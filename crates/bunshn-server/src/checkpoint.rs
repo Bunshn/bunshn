@@ -78,10 +78,11 @@ impl Target {
     }
 }
 
-/// A turn of another thread since the one that is rewound: what it changed is not taken back.
+/// The work of another thread, or of a helper that outlasted its turn, since the turn that is
+/// rewound: what it changed is not taken back.
 pub struct Beside {
-    /// The thread's title.
-    pub title: String,
+    /// Whose it is, to begin a sentence with.
+    pub who: String,
     pub before: String,
     /// Without one: up to now.
     pub after: Option<String>,
@@ -1137,7 +1138,7 @@ impl Checkpoints {
                         None => None,
                         Some(after) => repo.folders_of(after)?.remove(folder),
                     };
-                    others.push((b.title.as_str(), before, after));
+                    others.push((b.who.as_str(), before, after));
                 }
                 let repo = self.folder_repo(target, n)?;
                 let now_tree = repo.keep(thread_id, n + 1)?;
@@ -1145,7 +1146,7 @@ impl Checkpoints {
             }
         }
         let others: Vec<_> = (beside.iter().filter(|b| b.same_tree))
-            .map(|b| (b.title.as_str(), b.before.clone(), b.after.clone()))
+            .map(|b| (b.who.as_str(), b.before.clone(), b.after.clone()))
             .collect();
         let now_tree = repo.keep(thread_id, 0)?;
         all.push(Self::undoing(
@@ -1158,8 +1159,8 @@ impl Checkpoints {
         all.iter().try_for_each(Self::undo)
     }
 
-    /// What to do to undo `turns`. An error if that would also undo what `others` (the thread's
-    /// title, before, after) did, or reach into another folder.
+    /// What to do to undo `turns`. An error if that would also undo what `others` (who,
+    /// before, after) did, or reach into another folder.
     fn undoing(
         repo: Repo,
         now_tree: &str,
@@ -1215,7 +1216,7 @@ impl Checkpoints {
         for path in restore.iter().chain(&delete) {
             not_through_link(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
-        for (title, before, after) in others {
+        for (who, before, after) in others {
             let after = after.as_deref().unwrap_or(now_tree);
             let theirs = name_status(before, after)?.into_iter().map(|(_, p)| p);
             let theirs: std::collections::HashSet<_> = theirs.collect();
@@ -1227,7 +1228,7 @@ impl Checkpoints {
                     n => format!(" and {n} more"),
                 };
                 bail!(
-                    "\"{title}\" worked here too since then, and {}{more} may hold its changes; \
+                    "{who} worked here too since then, and {}{more} may hold its changes; \
                      nothing was rewound. Revert files one by one instead",
                     String::from_utf8_lossy(first)
                 );

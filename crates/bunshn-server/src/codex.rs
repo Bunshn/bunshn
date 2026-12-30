@@ -1531,7 +1531,7 @@ impl CodexAdapter {
             let stored = lock(&self.0.store).is_session(&id);
             let ended = match stored {
                 Ok(stored) if own || stored => {
-                    lock(&self.0.agents).remove(&id);
+                    self.forget_agent(thread_id, &id);
                     continue;
                 }
                 Ok(_) => tokio::time::timeout(
@@ -1582,12 +1582,9 @@ impl CodexAdapter {
                 let _ = rpc.request("thread/archive", p.clone()).await;
             }
             // The notice of it comes before the answer to this.
-            if !loaded(rpc).await?.contains(id) {
-                let mut agents = lock(&self.0.agents);
-                if agents.get(id).is_some_and(|a| a.archived) {
-                    agents.remove(id);
-                    return Ok(false);
-                }
+            if !loaded(rpc).await?.contains(id) && archived() {
+                self.forget_agent(thread_id, id);
+                return Ok(false);
             }
         }
         let deleted = match rpc.request("thread/delete", p).await {
@@ -1600,8 +1597,14 @@ impl CodexAdapter {
             }
             Err(e) => return Err(e.to_string()),
         };
-        lock(&self.0.agents).remove(id);
+        self.forget_agent(thread_id, id);
         Ok(deleted)
+    }
+
+    /// The agent was ended. Nothing more is heard of it.
+    fn forget_agent(&self, thread_id: &ThreadId, id: &str) {
+        lock(&self.0.agents).remove(id);
+        lock(&self.0.store).helpers_gone(thread_id, |other| other != id);
     }
 
     /// [`Self::end_wider`] for the mode the thread has now, without waiting for its next turn.
@@ -1727,8 +1730,12 @@ impl CodexAdapter {
                 if method == "thread/archived" {
                     let id = params["threadId"].as_str().unwrap_or_default();
                     // It stays: Codex can bring it back with its old access.
-                    if let Some(a) = lock(&self.0.agents).get_mut(id) {
+                    let ended = lock(&self.0.agents).get_mut(id).map(|a| {
                         a.archived = true;
+                        a.thread.clone()
+                    });
+                    if let Some(t) = ended {
+                        lock(&self.0.store).helpers_gone(&t, |other| other != id);
                     }
                 }
                 if method == "thread/deleted" {

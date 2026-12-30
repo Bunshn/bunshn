@@ -4237,6 +4237,7 @@ async fn steer_codex(rig: &mut Rig, text: &str) -> (String, Vec<String>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn codex_agents_end_when_the_mode_gets_narrower() {
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
     let server = start(&data).await;
     let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
     // The turn was given up, and its agent goes on.
@@ -4248,8 +4249,16 @@ async fn codex_agents_end_when_the_mode_gets_narrower() {
     })
     .await;
     rig.wait_idle_after_turn().await;
+    let given_up = rig.turns().await.pop().unwrap();
+    let refused = rig.rewind(&given_up).await.unwrap_err();
+    assert!(refused.contains("still working"), "{refused}");
     mode(&mut rig, PermissionMode::Auto).await;
     codex_logs(&rig, "\narchive ", 1).await;
+    // Once the news of it is in.
+    while let Err(e) = rig.rewind(&given_up).await {
+        assert!(e.contains("still working"), "{e}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // At any depth, at once, and never the thread itself, which an agent named too.
     rig.prompt("[agent asks]").await;
@@ -5781,6 +5790,148 @@ async fn a_rewind_keeps_the_work_of_another_thread() {
     );
     assert_eq!(read(&dir, "both.txt").trim(), "theirs");
     assert_eq!(read(&dir, "own.txt").trim(), "mine");
+    server.shutdown().await;
+}
+
+impl Rig {
+    /// The stand-in's background agent writes a file.
+    async fn agent_writes(&mut self, path: &str, text: &str) {
+        let ask = self.dir.join("agent-writes");
+        std::fs::write(self.dir.join("asked"), format!("{path}={text}")).unwrap();
+        std::fs::rename(self.dir.join("asked"), &ask).unwrap();
+        while ask.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.settle().await;
+    }
+
+    /// A turn that leaves a background agent at work, which writes `path` in the next one.
+    async fn agent_writes_later(&mut self, path: &str) -> Vec<bunshn_protocol::TurnInfo> {
+        self.events.clear();
+        self.prompt("[agent]").await;
+        self.wait_reply("DONE").await;
+        self.call(Request::QueuePrompt {
+            thread_id: self.thread.clone(),
+            text: "[text]".into(),
+        })
+        .await;
+        self.wait_reply("pong").await;
+        self.agent_writes(path, "agent").await;
+        self.go_on();
+        self.wait_turns(2).await;
+        self.settle().await;
+        std::fs::remove_file(self.dir.join("go-on")).unwrap();
+        self.turns().await
+    }
+
+    async fn rewind(&mut self, turn: &bunshn_protocol::TurnInfo) -> Result<Response, String> {
+        let to = Request::RewindToTurn {
+            thread_id: self.thread.clone(),
+            turn_id: turn.turn_id.clone(),
+        };
+        self.try_call(to).await.map_err(|e| e.message)
+    }
+}
+
+/// Another thread's agent wrote the file in a turn in which that thread itself only talked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_keeps_the_work_of_another_threads_background_agent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mine = rig.thread.clone();
+    let one = rig.turn("[fs write both.txt=mine] [tool]").await;
+    rig.thread = rig.new_thread("Beside").await;
+    rig.agent_writes_later("both.txt").await;
+    rig.thread = mine;
+    let refused = rig.rewind(&one).await;
+    assert_eq!(read(&dir, "both.txt").trim(), "agent", "{refused:?}");
+    let refused = refused.unwrap_err();
+    assert!(
+        refused.contains("Beside") && refused.contains("both.txt"),
+        "{refused}"
+    );
+    server.shutdown().await;
+}
+
+/// The thread's own agent, started before the turn that is rewound or in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_keeps_the_work_of_a_background_agent() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let turns = rig.agent_writes_later("late.txt").await;
+    assert_eq!(turns.len(), 2);
+    let after = rig.turn("[fs write after.txt=mine] [tool]").await;
+    for turn in turns.iter().rev() {
+        let refused = rig.rewind(turn).await;
+        assert!(dir.join("late.txt").exists(), "{refused:?}");
+        let refused = refused.unwrap_err();
+        assert!(
+            refused.contains("helper") && refused.contains("late.txt"),
+            "{refused}"
+        );
+        assert!(dir.join("after.txt").exists());
+    }
+    // It was over by then.
+    rig.rewind(&after).await.unwrap();
+    assert!(dir.join("late.txt").exists() && !dir.join("after.txt").exists());
+    server.shutdown().await;
+}
+
+/// The thread is idle, but its agent is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rewind_under_a_background_agent_at_work() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mine = rig.thread.clone();
+    let one = rig.turn("[fs write a.txt=mine] [tool]").await;
+    rig.thread = rig.new_thread("Beside").await;
+    rig.prompt("[held helpers]").await;
+    rig.wait_event(
+        |e| matches!(e, Event::ToolCallStarted { call_id, .. } if call_id == "toolu_fg"),
+    )
+    .await;
+    let thread_id = rig.thread.clone();
+    rig.call(Request::Interrupt { thread_id }).await;
+    rig.wait_idle_after_turn().await;
+    rig.thread = mine;
+    let refused = rig.rewind(&one).await;
+    assert!(dir.join("a.txt").exists(), "{refused:?}");
+    let refused = refused.unwrap_err();
+    assert!(refused.contains("still working"), "{refused}");
+    server.shutdown().await;
+}
+
+/// Codex's agent goes on after the turn, and no other turn begins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_keeps_what_a_codex_agent_wrote_after_the_turn() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Codex, "gpt-6-luna").await;
+    let codex = rig.thread.clone();
+    rig.thread = rig.new_thread("Mine").await;
+    let mine = rig.thread.clone();
+    let one = rig.turn("[fs write both.txt=mine] [tool]").await;
+    rig.thread = codex;
+    rig.events.clear();
+    rig.prompt("[helpers]").await;
+    rig.wait_idle_after_turn().await;
+    std::fs::write(dir.join("both.txt"), "agent\n").unwrap();
+    rig.go_on();
+    rig.wait_event(
+        |e| matches!(e, Event::ToolCallFinished { call_id, .. } if call_id == "agent-b"),
+    )
+    .await;
+    rig.thread = mine;
+    let refused = rig.rewind(&one).await;
+    assert_eq!(read(&dir, "both.txt").trim(), "agent", "{refused:?}");
+    assert!(refused.unwrap_err().contains("both.txt"));
     server.shutdown().await;
 }
 

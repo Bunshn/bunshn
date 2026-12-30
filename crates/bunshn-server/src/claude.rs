@@ -607,16 +607,14 @@ impl ClaudeAdapter {
 
     /// The child's stdout closed: it exited, was killed, or crashed.
     fn on_exit(&self, s: &Arc<Session>) {
-        {
+        let replaced = {
             let mut threads = lock(&self.0.threads);
-            if let Some(t) = threads.get_mut(&s.thread_id)
-                && t.session
-                    .as_ref()
-                    .is_some_and(|c| c.generation == s.generation)
-            {
-                t.session = None;
-            }
-        }
+            let t = threads.get_mut(&s.thread_id);
+            t.and_then(|t| {
+                t.session.take_if(|c| c.generation == s.generation);
+                t.session.as_ref().map(|new| new.tree.since)
+            })
+        };
         let stderr = lock(&s.stderr_tail).clone();
         let mut st = s.state();
         st.asks.clear();
@@ -676,6 +674,9 @@ impl ClaudeAdapter {
         // process that took this one's place.
         let gone =
             lock(&self.0.store).helpers_gone(&s.thread_id, |id| !open.iter().any(|o| o == id));
+        // Nor is any other of its helpers at work.
+        let own = |began| replaced.is_none_or(|since| began < since);
+        lock(&self.0.store).runs_end(&s.thread_id, |_, _, began| own(began));
         open.retain(|id| !gone.contains(id));
         let ended = open.into_iter().map(|call_id| Event::ToolCallFinished {
             thread_id: s.thread_id.clone(),
@@ -854,12 +855,12 @@ impl ClaudeAdapter {
             .is_some_and(|s| s.state().agents)
     }
 
-    /// `tasks` is all that Claude runs in the background now.
-    fn background_changed(&self, s: &Arc<Session>, tasks: &Value) {
+    /// `v["tasks"]` is all that Claude runs in the background now.
+    fn background_changed(&self, s: &Arc<Session>, v: &Value) {
         let mut st = s.state();
         st.agents = false;
         st.background.clear();
-        for t in tasks.as_array().into_iter().flatten() {
+        for t in v["tasks"].as_array().into_iter().flatten() {
             // Claude's own housekeeping.
             if t["ambient"] == true {
                 continue;
@@ -871,6 +872,12 @@ impl ClaudeAdapter {
                 t["task_type"].as_str(),
                 Some("local_agent" | "local_workflow")
             );
+        }
+        // Not each one's end is told by its own call. One that waits for a command is no task.
+        let waiting = v["waiting_task_ids"].as_array();
+        if !st.agents && waiting.is_none_or(Vec::is_empty) {
+            let in_turn = |root: &str| st.tool_calls.contains(root);
+            lock(&self.0.store).runs_end(&s.thread_id, |root, _, _| !in_turn(root));
         }
         if st.agents && st.turn.is_none() {
             self.own_turn(s, st, "A background agent goes on.");
@@ -1048,7 +1055,7 @@ impl ClaudeAdapter {
                 self.emit(thread_id, None, vec![compacted(thread_id)]);
             }
             Some("system") if v["subtype"] == "background_tasks_changed" => {
-                self.background_changed(s, &v["tasks"]);
+                self.background_changed(s, v);
             }
             Some("system") if v["subtype"] == "task_notification" => self.task_ended(s, v),
             Some("rate_limit_event") => {

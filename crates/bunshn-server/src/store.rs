@@ -540,7 +540,7 @@ const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
 const WARM: RangeInclusive<u32> = 0..=32;
 
 /// Whether the tool `name`, as any harness calls it, changes no file and runs no command.
-fn only_reads(name: &str) -> bool {
+pub(crate) fn only_reads(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
         return !matches!(own, "run_command" | "merge_thread");
     }
@@ -900,6 +900,15 @@ impl Store {
             )?
             .query_map([], |r| Ok((ThreadId(r.get(0)?), TurnId(r.get(1)?))))?
             .collect::<rusqlite::Result<_>>()?;
+        // Before the turns: a helper that ended with its turn did not outlast it.
+        let helped: Vec<String> = self
+            .db
+            .prepare("SELECT thread_id FROM helpers UNION SELECT thread_id FROM helper_runs")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in helped {
+            self.helpers_gone(&ThreadId(id), |_| false);
+        }
         self.mutate(|tx, events| {
             // A turn that was cut off asks nothing.
             tx.execute("DELETE FROM open_questions WHERE approval_id IS NULL", [])
@@ -969,14 +978,6 @@ impl Store {
             crate::goal::recover(tx, events)
         })
         .map_err(|e| anyhow::anyhow!(e.message))?;
-        let helped: Vec<String> = self
-            .db
-            .prepare("SELECT DISTINCT thread_id FROM helpers")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        for id in helped {
-            self.helpers_gone(&ThreadId(id), |_| false);
-        }
         Ok(())
     }
 
@@ -1366,8 +1367,18 @@ impl Store {
         (n > 0 || !self.may_have_written(turn)).then_some(n)
     }
 
-    /// Whether `turn` called a tool that is not known to only read.
+    /// Whether `turn` called a tool that is not known to only read, or a helper from before it did.
     fn may_have_written(&self, turn: &TurnId) -> bool {
+        let helped = self.db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM turns t JOIN helper_runs r ON r.thread_id = t.thread_id
+                AND r.wrote >= t.started_at AND r.began <= COALESCE(t.finished_at, r.began)
+             WHERE t.turn_id = ?1)",
+            [&turn.0],
+            |r| r.get(0),
+        );
+        if helped.unwrap_or(true) {
+            return true;
+        }
         let names = || -> rusqlite::Result<Vec<String>> {
             self.db
                 .prepare_cached(
@@ -3879,7 +3890,8 @@ impl Store {
     }
 
     /// The turns of the project's other threads that were at work since `turn_id` began and may
-    /// have changed files. Oldest first.
+    /// have changed files, oldest first; then what helpers of any thread, this one too, may have
+    /// changed after the turn that started them. Refused while such a helper is at work.
     pub fn worked_beside(
         &self,
         thread_id: &ThreadId,
@@ -3905,7 +3917,7 @@ impl Store {
             .and_then(|mut s| {
                 s.query_map([&thread_id.0, &turn_id.0], |r| {
                     let beside = Beside {
-                        title: r.get(1)?,
+                        who: format!("\"{}\"", r.get::<_, String>(1)?),
                         before: r.get(2)?,
                         after: r.get(3)?,
                         same_tree: r.get(4)?,
@@ -3916,7 +3928,69 @@ impl Store {
             })
             .map_err(internal)?;
         let wrote = |(turn, beside)| self.may_have_written(&turn).then_some(beside);
-        Ok(found.into_iter().filter_map(wrote).collect())
+        let mut all: Vec<Beside> = found.into_iter().filter_map(wrote).collect();
+        all.extend(self.helpers_beside(thread_id, turn_id)?);
+        Ok(all)
+    }
+
+    /// See [`Self::worked_beside`]. A turn's snapshots do not tell the work of its agent from that
+    /// of a helper an earlier turn left at work.
+    fn helpers_beside(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: &TurnId,
+    ) -> Result<Vec<Beside>, ProtoError> {
+        // From the end of the turn that started it, or from `turn_id` on if that is later, to the
+        // first snapshot after its last change.
+        let mut q = self
+            .db
+            .prepare(
+                "SELECT o.id = t.id, o.title, o.workspace_path IS t.workspace_path,
+                        r.ended IS NULL,
+                        COALESCE(CASE WHEN s.finished_at > me.started_at THEN s.after_commit END,
+                                 me.before_commit),
+                        (SELECT n.before_commit FROM turns n
+                         WHERE n.thread_id = o.id AND n.started_at >= r.wrote
+                            AND n.before_commit IS NOT NULL ORDER BY n.rowid LIMIT 1)
+                 FROM turns me JOIN threads t ON t.id = me.thread_id
+                 JOIN threads o ON o.project_id = t.project_id
+                 JOIN helper_runs r ON r.thread_id = o.id
+                 LEFT JOIN turns s ON s.rowid =
+                    (SELECT MAX(rowid) FROM turns
+                     WHERE thread_id = o.id AND started_at <= r.began)
+                 WHERE t.id = ?1 AND me.turn_id = ?2 AND (r.ended IS NULL
+                    OR r.wrote >= me.started_at AND r.ended > COALESCE(s.finished_at, 0))
+                 ORDER BY r.rowid",
+            )
+            .map_err(internal)?;
+        let shares = !self.ctx(thread_id)?.folders.is_empty();
+        let mut rows = q.query(params![thread_id.0, turn_id.0]).map_err(internal)?;
+        let mut all = Vec::new();
+        while let Some(r) = rows.next().map_err(internal)? {
+            let row = || -> rusqlite::Result<(bool, Beside)> {
+                let who = match r.get(0)? {
+                    true => "A background helper".to_owned(),
+                    false => format!("A background helper of \"{}\"", r.get::<_, String>(1)?),
+                };
+                let beside = Beside {
+                    who,
+                    before: r.get(4)?,
+                    after: r.get(5)?,
+                    same_tree: r.get(2)?,
+                };
+                Ok((r.get(3)?, beside))
+            };
+            let (at_work, beside) = row().map_err(internal)?;
+            if !at_work {
+                all.push(beside);
+            } else if shares || beside.same_tree {
+                return Err(bad(format!(
+                    "{} is still working here; nothing was rewound. Try again when it is done",
+                    beside.who
+                )));
+            }
+        }
+        Ok(all)
     }
 
     /// What `checkpoint::recover` found out about a turn that was cut off.
@@ -5411,6 +5485,7 @@ impl Store {
                     "judged",
                     "helpers",
                     "helper_steps",
+                    "helper_runs",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),
