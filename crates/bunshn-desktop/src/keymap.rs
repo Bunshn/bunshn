@@ -88,6 +88,10 @@ commands! {
     // Cmd+` is the system's, for the windows of an app.
     ToggleTerminal "toggle-terminal" "Toggle terminal" ["ctrl-`", "ctrl-j"] ["cmd-j", "ctrl-`"]
     ToggleTheme "toggle-theme" "Toggle theme" ["ctrl-shift-l"] ["cmd-shift-l"]
+    NextPanel "next-panel" "Next thread panel" ["f6"] ["f6"]
+    PrevPanel "previous-panel" "Previous thread panel" ["shift-f6"] ["shift-f6"]
+    ClosePanel "close-panel" "Close the thread panel" ["ctrl-w"] ["cmd-w"]
+    EnlargePanel "enlarge-panel" "Enlarge the thread panel, or back" ["shift-escape"] ["shift-escape"]
     ZoomIn "zoom-in" "Zoom in" ["ctrl-=", "ctrl-+"] ["cmd-=", "cmd-+"]
     ZoomOut "zoom-out" "Zoom out" ["ctrl--"] ["cmd--"]
     ZoomReset "zoom-reset" "Reset zoom" ["ctrl-0"] ["cmd-0"]

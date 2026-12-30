@@ -18,14 +18,15 @@ use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
 use crate::msgbox::{MsgBox, Seat};
+use crate::panes::{Key, Panes};
 use crate::reports::{Latest, placed};
-use crate::settings::PanelTab;
 use crate::sidebar::spinner;
 use crate::theme::{Palette, palette};
 use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The selected thread's sub-threads as the chat shows them.
+#[derive(Default)]
 pub(crate) struct Kids {
     /// Each child's loaded chat, kept current by its events.
     pub tl: HashMap<ThreadId, TimelineState>,
@@ -33,31 +34,12 @@ pub(crate) struct Kids {
     pub brief: HashSet<ThreadId>,
     /// Each child's turns: how many, and when the latest ran.
     pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
-    /// The sub-thread shown in the side panel.
-    pub panel: Option<ThreadId>,
-    /// The helper shown there instead, and how many were opened.
-    pub helper: Option<crate::helpers::Pane>,
+    /// The panels of the Threads tab.
+    pub panes: Panes,
+    /// How many agents were opened.
     pub opened: u64,
     /// A message box per sub-thread opened there, so a draft stays with its sub-thread.
     pub boxes: HashMap<ThreadId, MsgBox>,
-    /// The panel's rows: the sub-thread's items, its streaming reply, then the working spinner or
-    /// why its turn failed.
-    pub list: ListState,
-}
-
-impl Default for Kids {
-    fn default() -> Self {
-        Self {
-            tl: HashMap::new(),
-            brief: HashSet::new(),
-            turns: HashMap::new(),
-            panel: None,
-            helper: None,
-            opened: 0,
-            boxes: HashMap::new(),
-            list: ListState::new(0, ListAlignment::Top, px(600.)),
-        }
-    }
 }
 
 /// A reply as running text, without its Markdown marks, code blocks and tables: what comes
@@ -182,19 +164,28 @@ impl BunshnApp {
     // shortcut: a sub-thread shows its newest page only; page back like the main chat if people
     // read long sub-threads in the panel.
     pub(crate) fn load_kids(&mut self, cx: &mut Context<Self>) {
+        let in_sight = self.panes_in_sight(cx);
         let due = |t: &Thread| {
             let has = match self.kids.brief.contains(&t.id) {
                 true => Load::Reply,
                 false => Load::Page,
             };
             let has = self.kids.tl.contains_key(&t.id).then_some(has);
-            let load = Load::due(t, self.kids.panel.as_ref() == Some(&t.id), has)?;
+            let shown = in_sight.contains(&Key::Thread(t.id.clone()));
+            let load = Load::due(t, shown, has)?;
             Some((t.id.clone(), load))
         };
         let top = self.selected_thread();
         let deeper = top.map(|t| busy_deeper(t, &self.threads));
         let all = self.kid_threads().into_iter();
         let all = all.chain(deeper.into_iter().flatten());
+        // Also a settled one deeper down that has a panel.
+        let panels = in_sight.iter().filter_map(|k| match k {
+            Key::Thread(id) => self.threads.iter().find(|t| t.id == *id),
+            Key::Agent(_) => None,
+        });
+        let mut seen = HashSet::new();
+        let all = all.chain(panels).filter(|t| seen.insert(&t.id));
         let all: Vec<_> = all.filter_map(due).collect();
         for (id, load) in all {
             self.load_kid(id, load, cx);
@@ -234,9 +225,9 @@ impl BunshnApp {
                     // The page does not say it, and its turns are known already.
                     tl.turn_error = old.and_then(|old| old.turn_error);
                     app.kids.tl.insert(id.clone(), tl);
-                    if app.kids.panel.as_ref() == Some(&id) {
+                    if let Some(p) = app.kids.panes.of(&id) {
                         // Its rows are not those of the reply alone.
-                        app.kids.list.reset(0);
+                        p.list.reset(0);
                     }
                     app.sync_kid_list();
                     app.load_kid_turns(id, cx);
@@ -275,37 +266,55 @@ impl BunshnApp {
         });
     }
 
-    /// The sub-thread the side panel shows.
-    pub(crate) fn kid_in_panel(&self) -> Option<&Thread> {
-        let id = self.kids.panel.as_ref()?;
-        self.kid_threads().into_iter().find(|t| &t.id == id)
+    /// This sub-thread's panel is in sight.
+    pub(crate) fn kid_beside(&self, id: &ThreadId, cx: &App) -> bool {
+        self.pane_in_sight(&Key::Thread(id.clone()), cx)
     }
 
-    /// The side panel is open on this sub-thread's chat.
-    pub(crate) fn kid_beside(&self, id: &ThreadId) -> bool {
-        self.settings.places.on_show(PanelTab::Thread) && self.kids.panel.as_ref() == Some(id)
-    }
-
-    /// Bring the panel's list in line with its sub-thread's rows.
+    /// Bring each panel's list in line with its rows.
     pub(crate) fn sync_kid_list(&self) {
-        let helper = self.helper_shown().map(|(p, _)| {
-            let ended = |w: Worker| w.state == State::Done;
-            p.tl.items.len() + usize::from(!self.helper_state().is_some_and(ended))
-        });
-        let rows = helper.or_else(|| {
-            let t = self.kid_in_panel()?;
-            let tl = self.kids.tl.get(&t.id)?;
-            let last = t.status == ThreadStatus::Working || tl.turn_error.is_some();
-            Some(tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last))
-        });
-        let (old, new) = (self.kids.list.item_count(), rows.unwrap_or(0));
-        let keep = old.min(new);
-        if old != new {
-            self.kids.list.splice(keep..old, new - keep);
+        for p in &self.kids.panes.open {
+            let rows = match &p.agent {
+                Some(a) => {
+                    let ended = |w: Worker| w.state == State::Done;
+                    let end = !self.helper_state(a.n).is_some_and(ended);
+                    Some(a.tl.items.len() + usize::from(end))
+                }
+                None => self.kids.tl.get(&p.thread).map(|tl| {
+                    let mut all = self.threads.iter();
+                    let working =
+                        all.any(|t| t.id == p.thread && t.status == ThreadStatus::Working);
+                    let last = working || tl.turn_error.is_some();
+                    tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last)
+                }),
+            };
+            let (old, new) = (p.list.item_count(), rows.unwrap_or(0));
+            let keep = old.min(new);
+            if old != new {
+                p.list.splice(keep..old, new - keep);
+            }
         }
     }
 
-    /// Show a sub-thread's chat in the side panel, beside its parent.
+    /// The box of a sub-thread's panel, made once: its draft stays with its sub-thread.
+    pub(crate) fn make_box(&mut self, id: &ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kids.boxes.contains_key(id) {
+            return;
+        }
+        let to = MessageTo::Thread(id.clone());
+        let left = self.unsent.texts.remove(&to);
+        let (typed, comments) = split(&left.map(|u| u.text).unwrap_or_default());
+        self.review.put(&to, comments);
+        let side = (self.threads.iter()).any(|t| &t.id == id && crate::flow::is_side(t));
+        let says = match side {
+            true => "Ask on in this side chat",
+            false => "Message this sub-thread",
+        };
+        let mine = MsgBox::new(Seat::Panel(id.clone()), says, typed, window, cx);
+        self.kids.boxes.insert(id.clone(), mine);
+    }
+
+    /// Show a sub-thread's chat in a panel beside its parent.
     pub(crate) fn open_kid_panel(
         &mut self,
         id: ThreadId,
@@ -317,108 +326,12 @@ impl BunshnApp {
                 app.open_kid_panel(id, window, cx)
             });
         }
-        // Another sub-thread would take the box away from the recorder.
-        if self.kids.panel.as_ref() != Some(&id) && self.panel_dictating(window, cx) {
-            return;
-        }
-        if !self.kids.boxes.contains_key(&id) {
-            let to = MessageTo::Thread(id.clone());
-            let left = self.unsent.texts.remove(&to);
-            let (typed, comments) = split(&left.map(|u| u.text).unwrap_or_default());
-            self.review.put(&to, comments);
-            let side = (self.threads.iter()).any(|t| t.id == id && crate::flow::is_side(t));
-            let says = match side {
-                true => "Ask on in this side chat",
-                false => "Message this sub-thread",
-            };
-            let seat = Seat::Panel(id.clone());
-            let mine = MsgBox::new(seat, says, typed, window, cx);
-            self.kids.boxes.insert(id.clone(), mine);
-        }
-        self.kids.panel = Some(id);
-        self.kids.helper = None;
-        self.kids.list.reset(0);
-        self.load_kids(cx);
-        self.kids.list.set_follow_mode(FollowMode::Tail);
-        self.set_panel_tab(PanelTab::Thread, window, cx);
-    }
-
-    /// The side panel's sub-thread tab: its chat, then a box to message it. Of a helper, its
-    /// steps and messages alone.
-    pub(crate) fn render_kid_panel(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
-        let pal = palette(cx);
-        let helper = self.helper_shown();
-        let Some(t) = helper.map(|(_, t)| t).or_else(|| self.kid_in_panel()) else {
-            return div().into_any_element();
-        };
-        let earlier = match helper {
-            Some((p, _)) => p.open.cut.then_some("Earlier steps are not kept"),
-            None => {
-                let more = self.kids.tl.get(&t.id).is_some_and(|tl| tl.more);
-                more.then_some("Earlier messages are in the sub-thread")
-            }
-        };
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .when_some(earlier, |d, earlier| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .pt_3()
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(earlier),
-                )
-            })
-            .child(
-                list(
-                    self.kids.list.clone(),
-                    cx.processor(|app: &mut Self, ix: usize, _, cx| app.render_kid_row(ix, cx)),
-                )
-                .flex_1()
-                .min_h_0()
-                .pt_4(),
-            )
-            // A helper takes no messages.
-            .when(helper.is_some(), |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "kid-read-only".into())
-                        .flex_none()
-                        .px_4()
-                        .py_3()
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child("Read only"),
-                )
-            })
-            .when(helper.is_none(), |d| {
-                let seat = Seat::Panel(t.id.clone());
-                let to = MessageTo::Thread(t.id.clone());
-                let view = self.cview_of(&seat);
-                d.child(
-                    div()
-                        // Its buttons and popups are not the main box's.
-                        .id(("kid-composer", hash(&t.id.0) as usize))
-                        .debug_selector(|| "kid-box".into())
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .p_3()
-                        .children(self.render_comment_editor(&to, cx))
-                        .children(view.map(|v| self.render_composer(&v, &seat, width, cx))),
-                )
-            })
-            .into_any_element()
+        self.show_pane(id, window, cx);
     }
 
     /// What a thread under the open one asks, unless its chat beside this one asks it already.
-    pub(crate) fn kid_ask(&self, t: &Thread) -> Option<&ApprovalItem> {
-        let needs = t.status == ThreadStatus::NeedsYou && !self.kid_beside(&t.id);
+    pub(crate) fn kid_ask(&self, t: &Thread, cx: &App) -> Option<&ApprovalItem> {
+        let needs = t.status == ThreadStatus::NeedsYou && !self.kid_beside(&t.id, cx);
         let tl = self.kids.tl.get(&t.id).filter(|_| needs)?;
         tl.first_approval()
     }
@@ -461,9 +374,9 @@ impl BunshnApp {
     }
 
     /// The last row of a helper: the spinner while its call runs, why it ended if not well.
-    fn render_helper_end(&self, pal: &Palette) -> AnyElement {
+    fn render_helper_end(&self, n: u64, pal: &Palette) -> AnyElement {
         let small = px(crate::theme::text::SM);
-        match self.helper_state() {
+        match self.helper_state(n) {
             Some(w) if w.state == State::Working => {
                 div().flex().child(spinner(pal, 14.)).into_any_element()
             }
@@ -485,15 +398,24 @@ impl BunshnApp {
         }
     }
 
-    /// One row of the panel's chat.
-    fn render_kid_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
+    /// One row of a panel's chat.
+    pub(crate) fn render_kid_row(
+        &self,
+        key: &Key,
+        ix: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let helper = self.helper_shown();
-        let kid = || {
-            let t = self.kid_in_panel()?;
-            Some((t, self.kids.tl.get(&t.id)?))
+        let Some(p) = self.kids.panes.get(key) else {
+            return div().into_any_element();
         };
-        let Some((t, tl)) = helper.map(|(p, t)| (t, &p.tl)).or_else(kid) else {
+        let helper = p.agent.as_ref();
+        let t = self.threads.iter().find(|t| t.id == p.thread);
+        let tl = match helper {
+            Some(a) => Some(&a.tl),
+            None => self.kids.tl.get(&p.thread),
+        };
+        let (Some(t), Some(tl)) = (t, tl) else {
             return div().into_any_element();
         };
         // The chat it was started from is beside this one, and an allowed step is right here.
@@ -513,9 +435,9 @@ impl BunshnApp {
         let small = px(crate::theme::text::SM);
         let row = match (tl.items.get(ix), &tl.live) {
             (None, Some(live)) if ix == tl.items.len() => self
-                .chat_markdown("kidp-live", &live.text, None, &pal, cx)
+                .chat_markdown(&format!("kidp-live-{}", t.id.0), &live.text, None, &pal, cx)
                 .into_any_element(),
-            (None, _) if helper.is_some() => self.render_helper_end(&pal),
+            (None, _) if let Some(a) = helper => self.render_helper_end(a.n, &pal),
             (None, _) => match &tl.turn_error {
                 Some(e) => div()
                     .flex()
@@ -541,7 +463,7 @@ impl BunshnApp {
                     let mut all = tl.items.iter().rev();
                     let last = all.find(|i| i.report().is_some_and(|r| r.kid == report.kid));
                     let last = last.is_some_and(|i| i.key() == *key);
-                    let card = self.render_report(item, report, last, true, cx);
+                    let card = self.render_report(item, report, last, Some(t.id.clone()), cx);
                     return self.chat_row().pb(px(10.)).child(card).into_any_element();
                 }
                 let (files, text) = match helper {
@@ -583,7 +505,7 @@ impl BunshnApp {
             ) if *role == Role::Assistant => {
                 // A helper's rows are built anew with each answer, so not by their keys.
                 let md = match helper {
-                    Some((p, _)) => format!(
+                    Some(p) => format!(
                         "helper-{}-{}-{}",
                         t.id.0,
                         p.open.call_id,

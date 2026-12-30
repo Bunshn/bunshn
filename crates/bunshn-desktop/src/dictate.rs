@@ -432,7 +432,7 @@ impl BunshnApp {
         let base = Button::new("dictate").small().rounded(px(999.));
         // There is one recorder, and another box has it.
         // While it records out of sight, any microphone stops it.
-        let unseen = matches!(&self.dictation.seat, Seat::Panel(id) if !self.kid_beside(id))
+        let unseen = matches!(&self.dictation.seat, Seat::Panel(id) if !self.kid_beside(id, cx))
             && matches!(self.dictation.phase, Phase::Recording { .. });
         if self.dictating() && self.dictation.seat != *seat && !unseen {
             return (base.ghost().icon(icon("mic")).disabled(true))

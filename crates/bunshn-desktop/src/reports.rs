@@ -262,20 +262,23 @@ impl BunshnApp {
         &mut self,
         key: u64,
         open: bool,
-        panel: bool,
+        panel: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) {
         self.tl.group_open.insert(key, open);
-        let ix = match panel {
-            true => (self.kid_in_panel())
-                .and_then(|t| self.kids.tl.get(&t.id))
-                .and_then(|tl| tl.items.iter().position(|i| i.key() == key)),
-            false => (self.tl_rows.iter())
+        let ix = match &panel {
+            Some(id) => {
+                (self.kids.tl.get(id)).and_then(|tl| tl.items.iter().position(|i| i.key() == key))
+            }
+            None => (self.tl_rows.iter())
                 .position(|r| matches!(r.row, Row::User(a, _) | Row::Item(a) if a.key == key)),
         };
-        let list = match panel {
-            true => &self.kids.list,
-            false => &self.tl_list,
+        let list = match &panel {
+            Some(id) => match self.kids.panes.of(id) {
+                Some(p) => &p.list,
+                None => return,
+            },
+            None => &self.tl_list,
         };
         list.pause_following_tail();
         // Folded from its end, the card comes back into view.
@@ -460,13 +463,13 @@ impl BunshnApp {
     }
 
     /// The card of a report, which came as a prompt. `latest`: no newer one of its thread is in
-    /// the chat. `panel`: that chat is the one beside the open one.
+    /// the chat. `panel`: that chat is the one in the panel of this thread.
     pub(crate) fn render_report(
         &self,
         item: &Item,
         r: &Report,
         latest: bool,
-        panel: bool,
+        panel: Option<ThreadId>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Item::Msg {
@@ -502,6 +505,7 @@ impl BunshnApp {
         };
         let go = kid.map(|t| t.id.clone());
         let id = r.id.clone();
+        let fold_in = panel.clone();
         let head = div()
             .id(("report", key as usize))
             .debug_selector(move || format!("report-{key}"))
@@ -519,7 +523,7 @@ impl BunshnApp {
                             app.tell_read(&id);
                         }
                         match folds {
-                            true => app.fold_report(key, !open, panel, cx),
+                            true => app.fold_report(key, !open, fold_in.clone(), cx),
                             false => app.open_kid_panel(id.clone(), window, cx),
                         }
                     }))
@@ -545,7 +549,7 @@ impl BunshnApp {
             // Its blocks run where it was written.
             let of = kid.map(|t| &t.id);
             let text = self.rich_text(id.clone(), message.markdown(body), of, &pal, cx);
-            if !panel {
+            if panel.is_none() {
                 self.mark_message(&id, key, message.markdown(body), cx);
             }
             div()
@@ -559,45 +563,44 @@ impl BunshnApp {
         let told = body.as_ref().and_then(|_| told(&r.answers, &pal));
         let worked = work.filter(|_| latest).map(|w| w.worked(now_ms()));
         let worked = worked.filter(|w| !w.is_empty());
-        let foot =
-            open.then(|| {
-                div()
-                    .debug_selector(move || format!("report-foot-{key}"))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(6.))
-                    .py(px(4.))
-                    .border_t_1()
-                    .border_color(pal.border)
-                    .child(
-                        Button::new(("report-fold", key as usize))
-                            .ghost()
-                            .small()
-                            .icon(icon("chevron-up"))
-                            .label("Fold")
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.fold_report(key, false, panel, cx)
-                            })),
-                    )
-                    .child(div().flex_1())
-                    .children(worked.map(|w| {
-                        div()
-                            .text_size(px(text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(format!("Worked {w}"))
-                    }))
-                    .children(go.map(|id| {
-                        Button::new(("report-thread", key as usize))
-                            .ghost()
-                            .small()
-                            .label("Open thread")
-                            .text_color(pal.primary)
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.open_thread(id.clone(), window, cx)
-                            }))
-                    }))
-            });
+        let foot = open.then(|| {
+            div()
+                .debug_selector(move || format!("report-foot-{key}"))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(6.))
+                .py(px(4.))
+                .border_t_1()
+                .border_color(pal.border)
+                .child(
+                    Button::new(("report-fold", key as usize))
+                        .ghost()
+                        .small()
+                        .icon(icon("chevron-up"))
+                        .label("Fold")
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.fold_report(key, false, panel.clone(), cx)
+                        })),
+                )
+                .child(div().flex_1())
+                .children(worked.map(|w| {
+                    div()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(format!("Worked {w}"))
+                }))
+                .children(go.map(|id| {
+                    Button::new(("report-thread", key as usize))
+                        .ghost()
+                        .small()
+                        .label("Open thread")
+                        .text_color(pal.primary)
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_thread(id.clone(), window, cx)
+                        }))
+                }))
+        });
         card(pal.border, &pal)
             .child(head)
             .children(body)
@@ -663,7 +666,7 @@ impl BunshnApp {
                     .child(self.card_document(row, &t.id, &place, true, cx))
             }));
         // Its chat beside this one asks it already.
-        let asks = self.kid_ask(t).map(|a| {
+        let asks = self.kid_ask(t, cx).map(|a| {
             let ask = self.ask_card(a, Some(t), false, cx);
             div().child(ask.body).child(ask.foot.pb(px(10.)))
         });
@@ -1202,7 +1205,7 @@ mod tests {
         });
         draw(cx);
         assert!(bounds(card.clone(), cx).is_none_or(|b| b.bottom() < px(0.)));
-        app.update(cx, |app, cx| app.fold_report(key, false, false, cx));
+        app.update(cx, |app, cx| app.fold_report(key, false, None, cx));
         draw(cx);
         draw(cx);
         let folded = bounds(card, cx).expect("the card is back");

@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- You can now see several sub-threads at once in panels you can move and resize. (computer)
 - A sub-thread in the side panel now has the full message box. (computer)
 - OpenCode now asks before it uses the web or works outside your project.
 - Windows no longer shows error boxes when a program Bunshn starts cannot run. (computer)

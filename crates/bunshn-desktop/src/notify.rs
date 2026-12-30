@@ -332,7 +332,7 @@ impl BunshnApp {
     ) {
         let on = self.settings.notify;
         let open = self.view == View::Chat
-            && [&self.selected, &self.kids.panel].contains(&&Some(id.clone()));
+            && (self.selected.as_ref() == Some(id) || self.kid_beside(id, cx));
         if !on.wants(kind) || crate::windows::in_front(window, cx) && (open || !on.in_front) {
             return;
         }

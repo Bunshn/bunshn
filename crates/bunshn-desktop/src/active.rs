@@ -30,7 +30,9 @@ impl BunshnApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let waiting = self.waiting_here();
+        // A request shows in one place: a panel in sight has its own.
+        let mut waiting = self.waiting_here();
+        waiting.retain(|id| !self.kid_beside(id, cx));
         let line = self.working_line();
         let (lines, room) = self.lines_now(line.is_some());
         let reads = self.below.open.is_some();

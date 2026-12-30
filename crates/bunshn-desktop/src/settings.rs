@@ -445,6 +445,9 @@ pub struct Settings {
     pub default_extras: HashSet<String>,
     /// The unsent new threads whose extra switch is on; for any other it is off.
     pub draft_extras: Vec<bunshn_protocol::MessageTo>,
+    /// The panels of the Threads tab, of the chats used last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) thread_panels: Vec<crate::panes::Saved>,
     /// Remote environments (Local is implicit).
     pub environments: Vec<crate::env::EnvConfig>,
     /// Terminal drawer height in px.
@@ -555,6 +558,7 @@ impl Default for Settings {
             default_efforts: HashMap::new(),
             default_extras: HashSet::new(),
             draft_extras: Vec::new(),
+            thread_panels: Vec::new(),
             environments: Vec::new(),
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
