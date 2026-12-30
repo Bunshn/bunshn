@@ -48,6 +48,8 @@ By default OpenCode allows edits and shell commands, so no `session/request_perm
 
 Bunshn's MCP tools (`bunshn_*`) are `ask` too, `allow` in Bypass; the adapter answers its read-only ones `allow_once` itself. The config also sets `agent.build.disable = false` (see the end of this page).
 
+Over ACP, Bunshn cannot confirm its check for tools of plugins and tool servers (`opencode-http.md`). So outside Bypass the user's plugins are not loaded (`plugins: ["-*", "opencode.*", …]`), and a tool that is not OpenCode's own asks (`permission` begins with `"*": "ask"`; the last rule that fits wins). OpenCode also gets `OPENCODE_FILEWATCHER_DISABLE=1` and `OPENCODE_DISABLE_FILEWATCHER=1`.
+
 The web, what is outside the project, images, videos and OpenCode's own session, worktree and automation tools are handled as over HTTP (`opencode-http.md`), but by the config only, for the `build` and `plan` agents: a rule of one of these actions with `"*"` alone is written as one word, or OpenCode drops the agent's block. Bunshn cannot read the user's settings first here, so what they deny asks instead.
 
 **Restart triggers:** a change of model, permission mode, effort or picked agent kills the process at the next turn; the new one runs `session/load`.
@@ -119,4 +121,4 @@ Example: OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin, whose config dis
 
 `opencode acp` starts sessions on `build` and does not load plugin agents (`session/set_mode` to a plugin agent fails with "mode not found"). With `agent.build.disable: true` in the user's config (e.g. oh-my-opencode-slim setups), the session has no agent: OpenCode logs `AgentNotFoundError: Agent not found: "build"` and `session/prompt` never answers. Bunshn's `OPENCODE_CONFIG_CONTENT` therefore sets `agent.build.disable = false` for its own sessions.
 
-Other MCP tools from `mcpServers` run without a permission request; only `edit`, `bash`, `bunshn_*` and what the Permissions section names ask.
+In Bypass, other MCP tools from `mcpServers` run without a permission request; in the other modes they ask (Permissions).

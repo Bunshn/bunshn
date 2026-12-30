@@ -3718,6 +3718,17 @@ impl Store {
                 crate::questions::turn_over(tx, events, thread_id, turn_id, ok)?;
             }
             match status {
+                // It ends with a question open, unless that was answered while the turn was
+                // stored.
+                Some(ThreadStatus::NeedsYou) => {
+                    let sql = "SELECT EXISTS(SELECT 1 FROM approvals WHERE thread_id = ?1)";
+                    let open = tx.query_row(sql, [&thread_id.0], |r| r.get(0));
+                    let s = match open.map_err(internal)? {
+                        true => ThreadStatus::NeedsYou,
+                        false => ThreadStatus::Idle,
+                    };
+                    set_status(tx, events, thread_id, s)
+                }
                 Some(s) => set_status(tx, events, thread_id, s),
                 None => Ok(()),
             }

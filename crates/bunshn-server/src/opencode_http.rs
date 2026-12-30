@@ -6,6 +6,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -32,6 +33,7 @@ use crate::{
     goalcheck::{self, Judge, Rounds},
     http::{Endpoint, base64},
     limits::{only_reads, permits},
+    opencode_asks::{self, ASK, Asks, NotInForce},
     project_trust,
     provider::{
         Before, Left, ProviderAdapter, compacted, idle_since, is_compact, plan_mode, still_running,
@@ -41,6 +43,13 @@ use crate::{
 };
 
 const NAME: &str = "opencode";
+/// What the user said "Always" to for a tool of a plugin or tool server: the permission mode, where
+/// the tool is from, and the tool.
+type Allowed = (PermissionMode, String, String);
+
+/// Inputs of subagents' running calls remembered for their questions.
+const BELOW_MAX: usize = 256;
+
 /// Event ids remembered to drop the duplicates the stream sometimes sends.
 const SEEN_MAX: usize = 512;
 
@@ -90,9 +99,23 @@ struct St {
     interrupting: bool,
     denied: bool,
     error: Option<String>,
-    /// Approval -> (session, permission request id).
-    pending: HashMap<ApprovalId, (String, String)>,
+    /// Approval -> (session, permission request id, what an "Always" to it allows where Bunshn
+    /// keeps that itself).
+    pending: HashMap<ApprovalId, (String, String, Option<Allowed>)>,
+    /// Whether the check of plugins' tools is in force, once that was looked at.
+    asks: Option<bool>,
+    /// The names of the plugins beside it.
+    plugins: Vec<String>,
+    /// Why Bunshn ended the server.
+    ended: Option<String>,
+    /// The server is gone.
+    exited: bool,
+    /// The plugins changed before the check was first looked at.
+    changed: bool,
     tools: HashMap<String, Tool>,
+    /// The inputs of subagents' running calls, with or without a turn: a question can come when
+    /// `tools` no longer has its call.
+    below: HashMap<String, Value>,
     /// The assistant text being streamed: `(message id, text so far)`.
     msg: Option<(String, String)>,
     input_tokens: u64,
@@ -118,6 +141,8 @@ struct Session {
     extra: bool,
     picked: Option<String>,
     folders: Vec<String>,
+    /// The check of plugins' tools; none in Bypass.
+    asks: Option<Asks>,
     /// `project_trust::Look::open` that it started with.
     open: Option<String>,
     /// 0 until the server says where it listens.
@@ -168,6 +193,8 @@ struct ThreadState {
     interrupt_requested: bool,
     /// Held while a session starts, so a turn and a model list cannot start two.
     start: Arc<tokio::sync::Mutex<()>>,
+    /// Outlives the server; see [`Allowed`].
+    allowed: Vec<Allowed>,
 }
 
 struct Inner {
@@ -232,9 +259,82 @@ fn limited(tools: &[String], mode: PermissionMode, bunshn: &str) -> Value {
     json!({"mode": "primary", "permission": p})
 }
 
-/// The inline config merged over the user's own: the permission policy for the thread's mode
-/// and Bunshn's MCP server.
-fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
+/// A new password for a server of its own, and the `Authorization` header that goes with it.
+fn password() -> (String, String) {
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    let header = base64(format!("opencode:{password}").as_bytes());
+    (password, format!("Basic {header}"))
+}
+
+/// A started `opencode serve`. Dropping it ends its process tree.
+struct Served {
+    child: tokio::process::Child,
+    tree: crate::job::Tree,
+    /// Where it listens, once it says so.
+    port: oneshot::Receiver<u16>,
+    stderr: Arc<Mutex<String>>,
+    stderr_done: tokio::task::JoinHandle<()>,
+}
+
+/// Start `opencode serve` on a free port of 127.0.0.1 in `cwd`, with what `set` adds.
+fn serve(
+    bin: &OsString,
+    cwd: &Path,
+    password: &str,
+    set: impl FnOnce(&mut Command),
+) -> std::io::Result<Served> {
+    let mut cmd = Command::new(bin);
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .current_dir(cwd)
+        .env("OPENCODE_SERVER_PASSWORD", password)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::job::skip_current_dir(&mut cmd);
+    set(&mut cmd);
+    crate::job::prepare_agent(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
+    let tail = Arc::new(Mutex::new(String::new()));
+    let stderr_done = crate::acp::keep_stderr_tail(stderr, tail.clone());
+    // Ready once stdout says it listens; the rest of stdout is drained.
+    let (ready, port) = oneshot::channel();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stdout).lines();
+        let mut ready = Some(ready);
+        while let Ok(Some(l)) = lines.next_line().await {
+            if ready.is_some()
+                && let Some(port) = crate::http::listening_port(&l)
+                && let Some(tx) = ready.take()
+            {
+                let _ = tx.send(port);
+            }
+        }
+    });
+    let tree = crate::job::contain_agent(&child);
+    Ok(Served {
+        child,
+        tree,
+        port,
+        stderr: tail,
+        stderr_done,
+    })
+}
+
+/// A file that is removed with this.
+struct Removed(PathBuf);
+
+impl Drop for Removed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The inline config merged over the user's own: the permission policy for the thread's mode,
+/// Bunshn's MCP server, and the check of plugins' tools.
+fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>, asks: Option<&Asks>) -> Value {
     let (edit, bash) = match ctx.thread.permission_mode {
         PermissionMode::Default | PermissionMode::Plan => ("ask", "ask"),
         // In Auto the adapter answers for commands that only read.
@@ -248,8 +348,15 @@ fn config(ctx: &ThreadCtx, mcp: Option<&crate::mcp::Spec>) -> Value {
     };
     let folders = crate::opencode::folder_rules(ctx);
     let mut c = json!({"permission": {"edit": edit, "bash": bash, "bunshn_*": bunshn,
-        "external_directory": folders},
+        "external_directory": folders, "opencode_api": "deny"},
         "plugins": crate::opencode::REMOVED_PLUGINS});
+    if let Some(asks) = asks {
+        c["permission"][ASK] = json!("ask");
+        // Last: no plugin after it changes a call that it has asked about.
+        if let (Some(own), Some(plugins)) = (&asks.own, c["plugins"].as_array_mut()) {
+            plugins.push(json!({"package": asks.dir, "options": {"own": own}}));
+        }
+    }
     if let Some(tools) = ctx.thread.tools.as_deref() {
         let mut agent = limited(tools, ctx.thread.permission_mode, bunshn);
         agent["permission"]["external_directory"] = folders;
@@ -493,21 +600,97 @@ impl OpenCodeHttp {
         ctx: &ThreadCtx,
         open: Option<String>,
     ) -> anyhow::Result<Arc<Session>> {
-        let (session, listens) = self.spawn_server(ctx, open)?;
+        let stopped = || self.thread_state(&ctx.thread.id, |t| t.interrupt_requested);
+        let asks = if ctx.thread.permission_mode == PermissionMode::BypassPermissions {
+            None
+        } else {
+            let data = lock(&self.0.store).data_dir().to_path_buf();
+            let dir = opencode_asks::install(&data)
+                .map_err(|e| anyhow::anyhow!("could not write Bunshn's plugin: {e}"))?;
+            let dir = dir.to_string_lossy().into_owned();
+            // Each time: OpenCode updates itself.
+            let record = async {
+                let own = self.record(&data, &dir).await;
+                Ok(own
+                    .map_err(|e| eprintln!("{NAME}: recording its tools: {e:#}"))
+                    .ok())
+            };
+            let own = crate::provider::start(stopped, record).await?;
+            Some(Asks { dir, own })
+        };
+        let (session, listens) = self.spawn_server(ctx, open, asks)?;
         let opened = async {
             if listens.await.is_err() {
                 anyhow::bail!("opencode serve did not start");
             }
             self.open_session(&session, ctx).await
         };
-        let stopped = || self.thread_state(&ctx.thread.id, |t| t.interrupt_requested);
         // A failed start ends the server: its own tasks would keep it running untracked.
         if let Err(e) = crate::provider::start(stopped, opened).await {
             session.kill();
+            // It says all there is to say.
+            if e.is::<NotInForce>() {
+                return Err(e);
+            }
             let why = format!("{e:#}\n{}", lock(&session.stderr));
             anyhow::bail!("{}", why.trim());
         }
         Ok(session)
+    }
+
+    /// What OpenCode's own tools look like, as the plugin in `dir` writes it down in a start of
+    /// its own without other plugins.
+    async fn record(&self, data: &Path, dir: &str) -> anyhow::Result<Value> {
+        let base = std::path::absolute(data.join("opencode-asks-record"))?;
+        let (work, settings) = (base.join("work"), base.join("config"));
+        std::fs::create_dir_all(&work)?;
+        std::fs::create_dir_all(&settings)?;
+        let name = format!("own-{}.json", uuid::Uuid::new_v4().simple());
+        // Removed after the process below has ended.
+        let file = Removed(base.join(name));
+        let options = json!({"record": file.0.to_string_lossy()});
+        let config = json!({"plugins": ["-*", "opencode.*",
+            {"package": dir, "options": options}]});
+        let (password, auth) = password();
+        let mut served = serve(&self.0.bin, &work, &password, |cmd| {
+            cmd.env("OPENCODE_CONFIG_DIR", &settings)
+                .envs(project_trust::OPENCODE_CLOSED)
+                .envs(opencode_asks::NO_WATCH)
+                .env_remove("OPENCODE_CONFIG")
+                .env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        })?;
+        let written = async {
+            let port = (&mut served.port).await?;
+            let ep = Endpoint { port, auth };
+            let cwd = crate::http::encode(&work.to_string_lossy().replace('\\', "/"));
+            let header = [("x-opencode-directory", cwd.as_str())];
+            loop {
+                if let Ok(v) = ep.request("GET", "/api/plugin", None, &header).await {
+                    match opencode_asks::check(&v, dir) {
+                        opencode_asks::Check::InForce(others) if others.is_empty() => break,
+                        opencode_asks::Check::Wait => {}
+                        _ => anyhow::bail!("the plugin is not in force alone"),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            // It may come a moment later.
+            loop {
+                if let Ok(text) = std::fs::read(&file.0) {
+                    let own: Value = serde_json::from_slice(&text)?;
+                    anyhow::ensure!(
+                        own.as_object().is_some_and(|o| !o.is_empty()),
+                        "the record is empty"
+                    );
+                    return Ok(own);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let written = tokio::time::timeout(Duration::from_secs(15), written).await;
+        served.tree.kill();
+        let _ = served.child.kill().await;
+        written.map_err(|_| anyhow::anyhow!("no record in 15 seconds"))?
     }
 
     /// Start `opencode serve`, with the project's settings only if they are `open`. The receiver
@@ -516,33 +699,29 @@ impl OpenCodeHttp {
         &self,
         ctx: &ThreadCtx,
         open: Option<String>,
+        asks: Option<Asks>,
     ) -> anyhow::Result<(Arc<Session>, oneshot::Receiver<()>)> {
-        let password = uuid::Uuid::new_v4().simple().to_string();
+        let (password, auth) = password();
         let mcp = lock(&self.0.store).mcp_server(&ctx.thread);
-        let mut cmd = Command::new(&self.0.bin);
-        cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
-            .current_dir(&ctx.cwd)
-            .env("OPENCODE_SERVER_PASSWORD", &password)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        crate::job::skip_current_dir(&mut cmd);
-        let mut config = config(ctx, mcp.as_ref());
-        if open.is_none() {
-            cmd.envs(project_trust::close_opencode(
-                &self.0.store,
-                ctx,
-                &mut config,
-            ));
-        }
-        cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
-        crate::job::prepare_agent(&mut cmd);
-        let mut child = cmd.spawn()?;
-        let stdout = child.stdout.take().expect("piped");
-        let stderr = child.stderr.take().expect("piped");
-        let tail = Arc::new(Mutex::new(String::new()));
-        let stderr_done = crate::acp::keep_stderr_tail(stderr, tail.clone());
+        let mut config = config(ctx, mcp.as_ref(), asks.as_ref());
+        let closed = open
+            .is_none()
+            .then(|| project_trust::close_opencode(&self.0.store, ctx, &mut config));
+        let Served {
+            mut child,
+            tree,
+            port,
+            stderr: tail,
+            stderr_done,
+        } = serve(&self.0.bin, Path::new(&ctx.cwd), &password, |cmd| {
+            if asks.is_some() {
+                cmd.envs(opencode_asks::NO_WATCH);
+            }
+            if let Some(closed) = closed {
+                cmd.envs(closed);
+            }
+            cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
+        })?;
 
         let (kill_tx, kill_rx) = oneshot::channel();
         let session = Arc::new(Session {
@@ -554,14 +733,12 @@ impl OpenCodeHttp {
             extra: lock(&self.0.store).extra_on(&ctx.thread.id),
             picked: ctx.thread.agent.clone(),
             folders: ctx.extra_folders(),
+            asks,
             open,
             port: AtomicU16::new(0),
-            auth: format!(
-                "Basic {}",
-                base64(format!("opencode:{password}").as_bytes())
-            ),
+            auth,
             dir: ctx.cwd.replace('\\', "/"),
-            tree: crate::job::contain_agent(&child),
+            tree,
             kill: Mutex::new(Some(kill_tx)),
             stderr: tail,
             state: Mutex::new(St {
@@ -571,20 +748,12 @@ impl OpenCodeHttp {
             }),
         });
 
-        // Ready once stdout says it listens; the rest of stdout is drained.
         let (ready_tx, ready_rx) = oneshot::channel::<()>();
         let s = session.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            let mut ready = Some(ready_tx);
-            while let Ok(Some(l)) = lines.next_line().await {
-                if ready.is_some()
-                    && let Some(port) = crate::http::listening_port(&l)
-                    && let Some(tx) = ready.take()
-                {
-                    s.port.store(port, Ordering::Relaxed);
-                    let _ = tx.send(());
-                }
+            if let Ok(port) = port.await {
+                s.port.store(port, Ordering::Relaxed);
+                let _ = ready_tx.send(());
             }
         });
         let (this, s) = (self.clone(), session.clone());
@@ -622,6 +791,19 @@ impl OpenCodeHttp {
             .map_err(|_| anyhow::anyhow!("could not subscribe to opencode events"))?;
 
         let agents = self.fetch_agents(session).await;
+        // Before the session is opened.
+        if let Some(asks) = &session.asks {
+            let (on, plugins) = self
+                .check_asks(session, asks, Duration::from_secs(15))
+                .await
+                .ok_or(NotInForce)?;
+            let mut st = session.state();
+            (st.asks, st.plugins) = (Some(on), plugins);
+            if std::mem::take(&mut st.changed) {
+                let (this, s) = (self.clone(), session.clone());
+                tokio::spawn(async move { this.recheck_asks(&s).await });
+            }
+        }
         let (models, limits) = match session.call("GET", "/api/model", None).await {
             Ok(v) => parse_models(&v),
             Err(e) => {
@@ -785,6 +967,76 @@ impl OpenCodeHttp {
         Ok(())
     }
 
+    /// The names of the plugins beside the check in `dir`, once the list shows it in force;
+    /// `None` if it does not within `wait`.
+    async fn asks_in_force(&self, s: &Session, dir: &str, wait: Duration) -> Option<Vec<String>> {
+        let listed = async {
+            loop {
+                if let Ok(v) = s.call("GET", "/api/plugin", None).await {
+                    match opencode_asks::check(&v, dir) {
+                        opencode_asks::Check::InForce(plugins) => return Some(plugins),
+                        opencode_asks::Check::Not => return None,
+                        opencode_asks::Check::Wait => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        };
+        tokio::time::timeout(wait, listed).await.ok().flatten()
+    }
+
+    /// Whether the check is in force, with the names of the plugins beside it. `None`: it is not
+    /// and there may be something to ask about, so the server is not to be used.
+    async fn check_asks(
+        &self,
+        s: &Session,
+        asks: &Asks,
+        wait: Duration,
+    ) -> Option<(bool, Vec<String>)> {
+        let dir = &asks.dir;
+        // Without a record it was not loaded, so there is nothing to wait for.
+        if asks.own.is_some()
+            && let Some(plugins) = self.asks_in_force(s, dir, wait).await
+        {
+            return Some((true, plugins));
+        }
+        let mut servers = Value::Null;
+        // The list is empty until OpenCode has read its settings.
+        for _ in 0..20 {
+            servers = s.call("GET", "/api/mcp", None).await.ok()?;
+            if !parse_tool_servers(&servers).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        let plugins = s.call("GET", "/api/plugin", None).await.ok()?;
+        opencode_asks::nothing_to_ask(&plugins, &servers, dir).then(|| (false, Vec::new()))
+    }
+
+    /// The plugins changed: look again, and end the server if it is no longer to be used.
+    /// Tools can run meanwhile: a short wait for a list that does not show it yet, and none for
+    /// one that shows it failed or not last.
+    async fn recheck_asks(&self, s: &Arc<Session>) {
+        let Some(asks) = &s.asks else { return };
+        let wait = Duration::from_secs(5);
+        let was_on = s.state().asks == Some(true);
+        let now = if was_on {
+            let plugins = self.asks_in_force(s, &asks.dir, wait).await;
+            plugins.map(|p| (true, p))
+        } else {
+            self.check_asks(s, asks, wait).await
+        };
+        let mut st = s.state();
+        match now {
+            Some((on, plugins)) => (st.asks, st.plugins) = (Some(on), plugins),
+            None => {
+                st.ended = Some(NotInForce.to_string());
+                drop(st);
+                s.kill();
+            }
+        }
+    }
+
     /// Put the thread's rules on its session and on those of its subagents, which keep what
     /// they were made with (see `opencode::session_rules`).
     async fn rule(
@@ -803,7 +1055,12 @@ impl OpenCodeHttp {
             .and_then(|a| a["permissions"].as_array())
             .cloned()
             .unwrap_or_default();
-        let rules: Vec<Value> = crate::opencode::session_rules(ctx, &permissions)
+        let mut rules = crate::opencode::session_rules(ctx, &permissions);
+        // Last, so that it holds also where no hook of the check is there.
+        if session.asks.is_some() {
+            rules.push((ASK.to_owned(), "*".to_owned(), "ask"));
+        }
+        let rules: Vec<Value> = rules
             .into_iter()
             .map(|(action, resource, effect)| {
                 json!({"action": action, "resource": resource, "effect": effect})
@@ -832,6 +1089,8 @@ impl OpenCodeHttp {
                 }
             }
         }
+        // A subagent of an earlier turn is one of the thread's too.
+        session.state().children.extend(ids.into_iter().skip(1));
         Ok(())
     }
 
@@ -949,6 +1208,10 @@ impl OpenCodeHttp {
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
         let _starting = start.lock().await;
+        // An "Always" ends with the permission mode it was said in.
+        self.thread_state(&ctx.thread.id, |t| {
+            t.allowed.retain(|a| a.0 == ctx.thread.permission_mode);
+        });
         let look = project_trust::look(&self.0.store, ctx).await;
         let extra = lock(&self.0.store).extra_on(&ctx.thread.id);
         if let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
@@ -1025,12 +1288,12 @@ impl OpenCodeHttp {
             Ok(s) => s,
             Err(e) => {
                 keep_note();
-                fail_turn(
-                    &self.0.store,
-                    &thread_id,
-                    turn_id,
-                    format!("failed to start {NAME}: {e:#}"),
-                );
+                let why = if e.is::<NotInForce>() {
+                    e.to_string()
+                } else {
+                    format!("failed to start {NAME}: {e:#}")
+                };
+                fail_turn(&self.0.store, &thread_id, turn_id, why);
                 return;
             }
         };
@@ -1065,6 +1328,10 @@ impl OpenCodeHttp {
                 keep_note();
                 return self.finish_locked(&s, st, "interrupted", None, false);
             }
+            if let Some(why) = st.ended.clone() {
+                keep_note();
+                return self.finish_locked(&s, st, "failed", Some(why), false);
+            }
         }
         let sent = s.call("POST", &path, Some(&body)).await;
         let again = {
@@ -1088,19 +1355,32 @@ impl OpenCodeHttp {
         }
     }
 
-    fn deny_all_pending(&self, st: &mut St, thread_id: &ThreadId) -> Vec<Event> {
+    /// Close the cards of the pending approvals, but those of the sessions that `keep` names.
+    fn close_pending(
+        &self,
+        st: &mut St,
+        thread_id: &ThreadId,
+        keep: impl Fn(&str) -> bool,
+    ) -> Vec<Event> {
         let mut approvals = lock(&self.0.approvals);
-        st.pending
-            .drain()
-            .map(|(id, _)| {
-                approvals.remove(&id);
-                Event::ApprovalResolved {
-                    approval_id: id,
-                    decision: ApprovalDecision::Deny,
-                    thread_id: thread_id.clone(),
-                }
-            })
-            .collect()
+        let gone = st.pending.extract_if(|_, (sid, ..)| !keep(sid));
+        gone.map(|(id, _)| {
+            approvals.remove(&id);
+            denied(thread_id, id)
+        })
+        .collect()
+    }
+
+    /// The thread's status once one of its questions is gone. A turn that ended can still be on
+    /// its way into the store.
+    fn still(&self, st: &St, thread_id: &ThreadId) -> ThreadStatus {
+        if !st.pending.is_empty() {
+            ThreadStatus::NeedsYou
+        } else if st.turn.is_some() || lock(&self.0.store).open_turn(thread_id).is_some() {
+            ThreadStatus::Working
+        } else {
+            ThreadStatus::Idle
+        }
     }
 
     /// A round of the goal ended well: judge it. False when no goal is worked on, or the turn is
@@ -1207,7 +1487,20 @@ impl OpenCodeHttp {
             lock(&self.0.store).goal_ends(&s.thread_id, GoalStatus::Paused);
         }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
-        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
+        // A subagent can go on in the background after the turn, also one that ends at a no to
+        // the session: what it asks stays open. Not after Stop, which says no to it as well.
+        let stays = !st.exited && !interrupted;
+        let root = st.session_id.clone().unwrap_or_default();
+        if interrupted && !st.exited {
+            for (sid, req, _) in st.pending.values().filter(|(sid, ..)| *sid != root) {
+                reply(s, sid, req, json!({"decision": "reject"}));
+            }
+        }
+        events.extend(self.close_pending(&mut st, &s.thread_id, |sid| stays && sid != root));
+        let status = match st.pending.is_empty() {
+            true => ThreadStatus::Idle,
+            false => ThreadStatus::NeedsYou,
+        };
         for (call_id, t) in st.tools.drain() {
             if t.started && !t.finished {
                 events.push(Event::ToolCallFinished {
@@ -1262,35 +1555,54 @@ impl OpenCodeHttp {
             ));
         }
         drop(st);
-        self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+        self.emit(&s.thread_id, Some(status), events);
     }
 
     fn on_exit(&self, s: &Arc<Session>) {
-        self.thread_state(&s.thread_id, |t| {
-            if t.session
+        // False: Bunshn ended it, and has let it go already.
+        let by_itself = self.thread_state(&s.thread_id, |t| {
+            let own = t
+                .session
                 .as_ref()
-                .is_some_and(|c| c.generation == s.generation)
-            {
+                .is_some_and(|c| c.generation == s.generation);
+            if own {
                 t.session = None;
             }
+            own
         });
         let mut st = s.state();
+        st.exited = true;
         if st.turn.is_some() {
             let tail = lock(&s.stderr).trim().to_owned();
-            let why = if tail.is_empty() {
-                format!("{NAME} exited")
-            } else {
-                format!("{NAME} exited: {tail}")
+            let why = match &st.ended {
+                Some(why) => why.clone(),
+                None if tail.is_empty() => format!("{NAME} exited"),
+                None => format!("{NAME} exited: {tail}"),
             };
             // Not what a step failed with before the server ended.
             st.error = None;
             return self.finish_locked(s, st, "failed", Some(why), false);
         }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
-        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
+        let gone = self.close_pending(&mut st, &s.thread_id, |_| false);
+        let asked = gone.last().cloned();
+        events.extend(gone);
+        let status = self.still(&st, &s.thread_id);
         drop(st);
         if !events.is_empty() {
-            self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
+            self.emit(&s.thread_id, Some(status), events);
+        }
+        if let Some(gone) = asked.filter(|_| by_itself) {
+            self.send_held(&s.thread_id, status, gone);
+        }
+    }
+
+    /// The last card of a thread went without an answer while no turn ran: no turn will end to
+    /// send what was queued meanwhile.
+    fn send_held(&self, thread_id: &ThreadId, status: ThreadStatus, gone: Event) {
+        let store = lock(&self.0.store);
+        if status == ThreadStatus::Idle && !store.asks(thread_id) {
+            store.end_again(gone);
         }
     }
 
@@ -1308,6 +1620,16 @@ impl OpenCodeHttp {
             }
             st.seen.push_back(id.to_owned());
         }
+        // It is of no session.
+        if ty == "plugin.updated" {
+            if st.asks.is_some() {
+                let (this, s) = (self.clone(), s.clone());
+                tokio::spawn(async move { this.recheck_asks(&s).await });
+            } else {
+                st.changed = true;
+            }
+            return;
+        }
         let Some(root) = st.session_id.clone() else {
             return;
         };
@@ -1320,6 +1642,43 @@ impl OpenCodeHttp {
             return;
         }
         let is_root = sid == root;
+        if ty == "permission.replied" {
+            return self.settled(s, st, d);
+        }
+        let child = st.children.contains(sid);
+        if child && let Some(call) = d["id"].as_str() {
+            match ty {
+                "session.tool.called" if st.below.len() < BELOW_MAX => {
+                    st.below.insert(call.to_owned(), d["input"].clone());
+                }
+                "session.tool.success" | "session.tool.failed" => {
+                    st.below.remove(call);
+                }
+                _ => {}
+            }
+        }
+        // A question of the check must not stay open: not from a session that nobody knows. And
+        // a subagent may ask anything after the turn has ended.
+        if ty == "permission.asked" {
+            let check = d["action"] == ASK;
+            if check && !is_root && !child {
+                drop(st);
+                if let Some(req) = d["id"].as_str() {
+                    let why = "Bunshn does not know this session, so it said no.";
+                    reply(s, sid, req, json!({"decision": "reject", "message": why}));
+                }
+                return;
+            }
+            if st.turn.is_none() && (check || child) {
+                drop(st);
+                let shared = lock(&self.0.store).shared_servers();
+                st = s.state();
+                let (events, ask) = self.permission(&mut st, s, d, &shared);
+                drop(st);
+                let status = ask.then_some(ThreadStatus::NeedsYou);
+                return self.emit(thread_id, status, events);
+            }
+        }
         // Only a running turn's events are shown (a resumed session may still be finishing).
         if !is_root && !st.children.contains(sid) || st.turn.is_none() {
             drop(st);
@@ -1585,6 +1944,32 @@ impl OpenCodeHttp {
         self.spent(s, used);
     }
 
+    /// OpenCode has settled a question that the user was not the one to answer: its card goes,
+    /// as on Stop. One that Bunshn answers is no longer pending by now.
+    fn settled(&self, s: &Session, mut st: std::sync::MutexGuard<'_, St>, d: &Value) {
+        let found = st.pending.iter().find(|(_, (sid, req, _))| {
+            d["sessionID"] == sid.as_str() && d["requestID"] == req.as_str()
+        });
+        let Some(approval_id) = found.map(|(id, _)| id.clone()) else {
+            return;
+        };
+        st.pending.remove(&approval_id);
+        lock(&self.0.approvals).remove(&approval_id);
+        let status = self.still(&st, &s.thread_id);
+        drop(st);
+        let gone = denied(&s.thread_id, approval_id);
+        lock(&self.0.store).emit_answer(&s.thread_id, status, vec![gone.clone()]);
+        self.send_held(&s.thread_id, status, gone);
+    }
+
+    /// The thread of an approval that waits while no turn runs.
+    pub fn asked_outside_turn(&self, approval_id: &ApprovalId) -> Option<ThreadId> {
+        let thread_id = lock(&self.0.approvals).get(approval_id).cloned()?;
+        let s = self.thread_state(&thread_id, |t| t.session.clone())?;
+        let outside = s.state().turn.is_none();
+        outside.then_some(thread_id)
+    }
+
     /// A step of the goal's round used tokens, and the turn has cost so much. At the cap the
     /// round ends there, unless that was its last step.
     fn spent(&self, s: &Arc<Session>, used: Option<(u64, f64, bool)>) {
@@ -1620,13 +2005,17 @@ impl OpenCodeHttp {
         };
         let resources = texts(&d["resources"]);
         // The tool call it belongs to, if known.
-        let call_id = d["source"]["id"]
-            .as_str()
+        let source = d["source"]["id"].as_str();
+        let call_id = source
             .filter(|c| st.tools.contains_key(*c))
             .map(str::to_owned);
+        if action == ASK {
+            return self.tool_asks(st, s, d, (sid, req), call_id);
+        }
         let mut input = call_id
             .as_ref()
             .map(|c| st.tools[c].input.clone())
+            .or_else(|| source.and_then(|c| st.below.get(c).cloned()))
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
         // What it asks for can be more than its call says, such as a folder outside the project.
@@ -1665,23 +2054,12 @@ impl OpenCodeHttp {
             && input["command"].as_str().is_some_and(only_reads);
         let own = crate::mcp::own_call(&action, shared);
         if reads || own.is_some_and(crate::mcp::is_free_tool) {
-            let (ep, dir, path) = (
-                s.ep(),
-                crate::http::encode(&s.dir),
-                format!("/api/session/{sid}/permission/{req}/reply"),
-            );
-            tokio::spawn(async move {
-                let body = json!({"decision": "once"});
-                let h = [("x-opencode-directory", dir.as_str())];
-                if let Err(e) = ep.request("POST", &path, Some(&body), &h).await {
-                    eprintln!("{NAME}: auto-allow failed: {e:#}");
-                }
-            });
+            allow_once(s, sid, req);
             return (events, false);
         }
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         st.pending
-            .insert(approval_id.clone(), (sid.to_owned(), req.to_owned()));
+            .insert(approval_id.clone(), (sid.to_owned(), req.to_owned(), None));
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         let tool_name = match own {
             Some(t) => format!("bunshn__{t}"),
@@ -1697,6 +2075,81 @@ impl OpenCodeHttp {
         });
         (events, true)
     }
+
+    /// A question of the check about a tool of a plugin or a tool server. Its input is the one
+    /// the question names: in OpenCode's script tool the call is the script's.
+    fn tool_asks(
+        &self,
+        st: &mut St,
+        s: &Arc<Session>,
+        d: &Value,
+        (sid, req): (&str, &str),
+        call_id: Option<String>,
+    ) -> (Vec<Event>, bool) {
+        let asked = &d["metadata"];
+        let action = asked["tool"].as_str().unwrap_or("tool");
+        let origin = match asked["server"].as_str() {
+            None if asked["own"] == true => "OpenCode".to_owned(),
+            server => opencode_asks::origin(server, &st.plugins),
+        };
+        let allowed = (st.mode, origin.clone(), action.to_owned());
+        let mut events = Vec::new();
+        if let Some(c) = &call_id {
+            events.extend(start_tool(st, &s.thread_id, c));
+        }
+        let said = self.thread_state(&s.thread_id, |t| {
+            t.allowed.retain(|a| a.0 == allowed.0);
+            t.allowed.contains(&allowed)
+        });
+        if said {
+            allow_once(s, sid, req);
+            return (events, false);
+        }
+        let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let pending = (sid.to_owned(), req.to_owned(), Some(allowed));
+        st.pending.insert(approval_id.clone(), pending);
+        lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
+        let tool_name = opencode_asks::tool_name(action, &origin);
+        // The input is below a key of its own, so that it cannot pose as the card's fields.
+        events.push(Event::ApprovalRequested {
+            thread_id: s.thread_id.clone(),
+            approval_id,
+            input_summary: summarize(&tool_name, "", &asked["input"]),
+            input_json: opencode_asks::card(&asked["input"]),
+            tool_name,
+            call_id,
+        });
+        (events, true)
+    }
+}
+
+/// The end of a card that the user did not answer.
+fn denied(thread_id: &ThreadId, approval_id: ApprovalId) -> Event {
+    Event::ApprovalResolved {
+        approval_id,
+        decision: ApprovalDecision::Deny,
+        thread_id: thread_id.clone(),
+    }
+}
+
+/// Answer a permission request with yes, for this call.
+fn allow_once(s: &Session, sid: &str, req: &str) {
+    reply(s, sid, req, json!({"decision": "once"}));
+}
+
+/// Answer a permission request, without waiting for that.
+fn reply(s: &Session, sid: &str, req: &str, body: Value) {
+    let (ep, dir, path) = (
+        s.ep(),
+        crate::http::encode(&s.dir),
+        format!("/api/session/{sid}/permission/{req}/reply"),
+    );
+    tokio::spawn(async move {
+        let h = [("x-opencode-directory", dir.as_str())];
+        if let Err(e) = ep.request("POST", &path, Some(&body), &h).await {
+            eprintln!("{NAME}: answering failed: {e:#}");
+        }
+    });
 }
 
 fn flush_msg(st: &mut St, thread_id: &ThreadId) -> Option<Event> {
@@ -1783,6 +2236,24 @@ impl ProviderAdapter for OpenCodeHttp {
             t.session.clone().filter(|_| !t.starting)
         });
         let Some(s) = session else { return Ok(()) };
+        // Every question that is open gets a no, also one that no turn waits for.
+        let (asked, gone, status) = {
+            let mut st = s.state();
+            st.interrupting = st.turn.is_some();
+            let asked: Vec<_> = st
+                .pending
+                .values()
+                .map(|(sid, req, _)| (sid.clone(), req.clone()))
+                .collect();
+            let gone = self.close_pending(&mut st, thread_id, |_| false);
+            (asked, gone, self.still(&st, thread_id))
+        };
+        if !gone.is_empty() {
+            lock(&self.0.store).emit_answer(thread_id, status, gone);
+        }
+        for (sid, req) in asked {
+            reply(&s, &sid, &req, json!({"decision": "reject"}));
+        }
         let steers = {
             let mut st = s.state();
             if st.turn.is_none() {
@@ -1834,21 +2305,30 @@ impl ProviderAdapter for OpenCodeHttp {
             .thread_state(&thread_id, |t| t.session.clone())
             .ok_or_else(|| bad("approval is no longer pending"))?;
         let deny = decision == ApprovalDecision::Deny;
-        let ((sid, req), remaining, turn) = {
+        let ((sid, req, allowed), turn) = {
             let mut st = s.state();
             let p = st
                 .pending
                 .remove(approval_id)
                 .ok_or_else(|| bad("approval is no longer pending"))?;
             // Set before the reply: the agent may end the turn before the POST returns.
-            st.denied |= deny;
-            (p, st.pending.len(), st.turn.clone())
+            st.denied |= deny && st.turn.is_some();
+            (p, st.turn.clone())
         };
         let word = match decision {
             ApprovalDecision::AllowOnce => "once",
+            // Bunshn keeps that "Always": OpenCode's would last for the whole project, for good.
+            ApprovalDecision::AllowAlways if allowed.is_some() => "once",
             ApprovalDecision::AllowAlways => "always",
             ApprovalDecision::Deny => "reject",
         };
+        // Kept before the reply: the next call may ask before the POST returns.
+        let always = allowed
+            .clone()
+            .filter(|_| decision == ApprovalDecision::AllowAlways);
+        if let Some(a) = &always {
+            self.thread_state(&thread_id, |t| t.allowed.push(a.clone()));
+        }
         let mut body = json!({"decision": word});
         if let Some(m) = message {
             body["message"] = json!(m);
@@ -1861,31 +2341,44 @@ impl ProviderAdapter for OpenCodeHttp {
             )
             .await
         {
+            if let Some(a) = &always {
+                self.thread_state(&thread_id, |t| t.allowed.retain(|x| x != a));
+            }
+            // OpenCode has settled it meanwhile: there is nothing left to answer.
+            if format!("{e:#}").contains(": HTTP 404") {
+                let status = {
+                    let mut st = s.state();
+                    st.denied &= !deny;
+                    self.still(&st, &thread_id)
+                };
+                let gone = denied(&thread_id, approval_id.clone());
+                lock(&self.0.store).emit_answer(&thread_id, status, vec![gone]);
+                return Ok(None);
+            }
             // Keep it pending so the user can answer again, unless its turn ended meanwhile.
             let mut st = s.state();
-            if st.turn.is_some() && st.turn == turn {
+            let lives = || {
+                let now = self.thread_state(&thread_id, |t| t.session.clone());
+                now.is_some_and(|c| c.generation == s.generation)
+            };
+            if st.turn == turn && (turn.is_some() || lives()) {
                 st.denied &= !deny;
-                st.pending.insert(approval_id.clone(), (sid, req));
+                st.pending.insert(approval_id.clone(), (sid, req, allowed));
                 lock(&self.0.approvals).insert(approval_id.clone(), thread_id);
             } else {
+                // Nobody else closes its card. During a turn the status is that turn's.
+                let status = st.turn.is_none().then(|| self.still(&st, &thread_id));
                 drop(st);
-                // Nobody else closes its card. The thread's status is another turn's by now.
-                let gone = Event::ApprovalResolved {
-                    approval_id: approval_id.clone(),
-                    decision: ApprovalDecision::Deny,
-                    thread_id: thread_id.clone(),
-                };
-                self.emit(&thread_id, None, vec![gone]);
+                let gone = denied(&thread_id, approval_id.clone());
+                self.emit(&thread_id, status, vec![gone]);
             }
             return Err(internal(format!("{e:#}")));
         }
+        // Looked at now: OpenCode may have settled others meanwhile.
+        let status = self.still(&s.state(), &thread_id);
         lock(&self.0.store).emit_answer(
             &thread_id,
-            if remaining == 0 {
-                ThreadStatus::Working
-            } else {
-                ThreadStatus::NeedsYou
-            },
+            status,
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,

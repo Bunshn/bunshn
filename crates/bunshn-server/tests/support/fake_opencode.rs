@@ -12,6 +12,22 @@
 //!   waits for a message that OpenCode does not take
 //! - `[steer refused]`: the execution ends while a message is on its way, which is then refused
 //! - `[fail]`: the step fails with "model exploded"
+//! - `[asks]`: tools of a plugin, of a tool server and of OpenCode ask as Bunshn's check does, one
+//!   of them from a script and one from a subagent
+//! - `[asks big]`: an ask with an input of 2 MB
+//! - `[asks settled]`: OpenCode settles an ask by itself; the turn goes on until a file `go-on`
+//! - `[asks later]`: a subagent asks after the turn has ended
+//! - `[asks stray]`: a session that nobody knows asks
+//! - `[asks kept]`: the session and a subagent ask, and the turn ends
+//! - `[asks die]`: a subagent asks, and it exits during the turn
+//! - `[asks denied]`: a subagent asks, then the session does and waits for the reply
+//! - `[asks after stop]`: a subagent asks once the turn is stopped
+//! - `[asks shell]`: a subagent asks as OpenCode itself does, before the turn ends and after it
+//! - `[asks orphan]`: a subagent asks, the turn ends, and with a file `die` it exits
+//! - `[asks gone]`: a subagent asks, the turn ends, and with a file `go-settle` OpenCode settles it
+//!
+//! With a file `reply-gone` a permission reply finds nothing, with `reply-broken` it fails.
+//! - `[asks lost]`: the check is no longer in force, `plugin.updated` says so, and it runs on
 //! - `[crash]`: exits with "boom" on stderr
 //! - `[die]`: starts a tool, streams "working", then exits silently
 //!
@@ -21,6 +37,13 @@
 //!
 //! A prompt of Bunshn's goal loop plays a round (`Fake::round`), and `run` as the first argument
 //! judges one (`common::judges`).
+//!
+//! A start to record OpenCode's own tools writes the record; with a file `record-fails` in its
+//! folder the plugin fails instead.
+//!
+//! Bunshn's check is listed as the config names it: with a file `asks-failed` it failed, with
+//! `foreign-plugin` another one is listed, and with `no-tool-servers` the only tool server is
+//! `bunshn`.
 //!
 //! Requests that matter are appended to `fake-opencode.log` in the working directory. With a file
 //! `hang-start` there, it never gets ready.
@@ -87,6 +110,46 @@ impl Fake {
                    "source": {"id": call}}),
         );
         rx.await.unwrap_or_default()
+    }
+
+    /// Ask as Bunshn's check does about `tool`; `from` says where it is from.
+    /// `call` is the call's id as OpenCode names it: inside its script tool, the script's.
+    async fn asks(&self, sid: &str, call: &str, tool: &str, from: Value) -> String {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.reply.lock().unwrap() = Some(tx);
+        let n = self.next.fetch_add(1, Ordering::SeqCst);
+        let mut metadata = from;
+        metadata["tool"] = json!(tool);
+        metadata["input"] = json!({"a": tool});
+        self.emit(
+            "permission.asked",
+            json!({"id": format!("per_{n}"), "sessionID": sid, "action": "bunshn_asks",
+                   "resources": [tool], "metadata": metadata,
+                   "source": {"type": "tool", "id": call}}),
+        );
+        rx.await.unwrap_or_default()
+    }
+
+    /// Ask, and do not wait for the reply.
+    fn asks_and_goes_on(&self, sid: &str, req: &str, input: Value) {
+        self.emit(
+            "permission.asked",
+            json!({"id": req, "sessionID": sid, "action": "bunshn_asks", "resources": ["poke"],
+                   "metadata": {"tool": "poke", "input": input}}),
+        );
+    }
+
+    /// A permission question of OpenCode's own about the command of the call `call`.
+    fn asks_shell(&self, sid: &str, req: &str, call: &str, command: &str) {
+        self.emit(
+            "session.tool.called",
+            json!({"sessionID": sid, "id": call, "input": {"command": command}}),
+        );
+        self.emit(
+            "permission.asked",
+            json!({"id": req, "sessionID": sid, "action": "bash", "resources": [command],
+                   "source": {"type": "tool", "id": call}}),
+        );
     }
 
     fn tool(&self, sid: &str, call: &str) {
@@ -219,6 +282,123 @@ impl Fake {
             // Let the event stream send it, so the process dies mid-turn.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             std::process::exit(3);
+        }
+        if text.contains("[asks lost]") {
+            std::fs::write("asks-failed", "").unwrap();
+            self.emit("plugin.updated", json!({}));
+            say("working");
+            self.interrupt.notified().await;
+            return;
+        }
+        if text.contains("[asks big]") {
+            self.asks_and_goes_on(s, "per_big", json!({"a": "x".repeat(2 << 20)}));
+            self.interrupt.notified().await;
+            return;
+        }
+        if text.contains("[asks settled]") {
+            self.asks_and_goes_on(s, "per_settled", json!({}));
+            held_until("go-settle").await;
+            let about = json!({"sessionID": s, "requestID": "per_settled", "reply": "reject"});
+            self.emit("permission.replied", about);
+            held_until("go-on").await;
+        }
+        if text.contains("[asks stray]") {
+            self.asks_and_goes_on("ses_stray", "per_stray", json!({}));
+        }
+        if text.contains("[asks kept]") || text.contains("[asks gone]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_bg", "parentID": s}),
+            );
+            self.asks_and_goes_on("ses_bg", "per_bg", json!({"of": "subagent"}));
+            if text.contains("[asks kept]") {
+                self.asks_and_goes_on(s, "per_root", json!({"of": "root"}));
+            }
+            say("hi");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            if text.contains("[asks gone]") {
+                held_until("go-settle").await;
+                std::fs::remove_file("go-settle").unwrap();
+                let about =
+                    json!({"sessionID": "ses_bg", "requestID": "per_bg", "reply": "reject"});
+                self.emit("permission.replied", about);
+            }
+            return;
+        }
+        if text.contains("[asks die]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_bg", "parentID": s}),
+            );
+            self.asks_and_goes_on("ses_bg", "per_bg", json!({}));
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            std::process::exit(3);
+        }
+        let child = |sid: &str| {
+            self.emit("session.created", json!({"sessionID": sid, "parentID": s}));
+        };
+        if text.contains("[asks denied]") {
+            child("ses_bg");
+            self.asks_and_goes_on("ses_bg", "per_bg", json!({"of": "subagent"}));
+            self.asks(s, "call_1", "poke", json!({})).await;
+            let why = json!({"sessionID": s, "reason": "permission"});
+            return self.emit("session.execution.interrupted", why);
+        }
+        if text.contains("[asks after stop]") {
+            child("ses_bg");
+            say("working");
+            self.interrupt.notified().await;
+            self.asks_and_goes_on("ses_bg", "per_after", json!({}));
+            let why = json!({"sessionID": s, "reason": "user"});
+            return self.emit("session.execution.interrupted", why);
+        }
+        if text.contains("[asks shell]") {
+            child("ses_bg");
+            self.asks_shell("ses_bg", "per_before", "call_before", "rm before");
+            say("hi");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.asks_shell("ses_bg", "per_reads", "call_reads", "ls src");
+            self.asks_shell("ses_bg", "per_writes", "call_writes", "rm after");
+            return;
+        }
+        if text.contains("[asks orphan]") {
+            child("ses_bg");
+            self.asks_and_goes_on("ses_bg", "per_bg", json!({"of": "subagent"}));
+            say("hi");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            held_until("die").await;
+            std::fs::remove_file("die").unwrap();
+            std::process::exit(3);
+        }
+        if text.contains("[asks later]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_later", "parentID": s}),
+            );
+            say("hi");
+            self.emit("session.execution.succeeded", json!({"sessionID": s}));
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            self.asks_and_goes_on("ses_later", "per_later", json!({}));
+            return;
+        }
+        if text.contains("[asks]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_child", "parentID": s}),
+            );
+            self.tool(s, "call_script");
+            for (sid, call, tool, from) in [
+                (s, "call_1", "poke", json!({})),
+                (s, "call_script", "poke", json!({})),
+                ("ses_child", "call_child", "poke", json!({})),
+                (s, "call_2", "mine_poke", json!({"server": "mine"})),
+                (s, "call_3", "apply", json!({"own": true})),
+            ] {
+                if self.asks(sid, call, tool, from).await == "reject" {
+                    break;
+                }
+            }
         }
         if text.contains("[hang]") {
             say("working");
@@ -379,6 +559,13 @@ impl Fake {
     }
 }
 
+/// Wait until the file `name` is there.
+async fn held_until(name: &str) {
+    while !std::path::Path::new(name).exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
 /// Wait for as long as the file `name` is there.
 async fn held(name: &str) {
     while std::path::Path::new(name).exists() {
@@ -394,6 +581,15 @@ async fn respond(s: &mut TcpStream, status: u16, body: &Value) {
     );
     let _ = s.write_all(head.as_bytes()).await;
     let _ = s.write_all(b.as_bytes()).await;
+}
+
+/// Bunshn's plugin as the config names it: its folder and options.
+fn check_plugin() -> Option<(String, Value)> {
+    let config = std::env::var("OPENCODE_CONFIG_CONTENT").unwrap_or_default();
+    let config: Value = serde_json::from_str(&config).unwrap_or_default();
+    let last = config["plugins"].as_array()?.last()?;
+    let package = last["package"].as_str()?.to_owned();
+    Some((package, last["options"].clone()))
 }
 
 async fn serve(fake: Arc<Fake>, stream: TcpStream) {
@@ -458,12 +654,25 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
             }
         }
         ("GET", ["plugin"]) => {
-            respond(
-                &mut s,
-                200,
-                &json!({"data": [{"id": "p", "state": {"status": "active"}}]}),
-            )
-            .await
+            let has = |f: &str| std::path::Path::new(f).exists();
+            let active = json!({"status": "active"});
+            let mut list =
+                vec![json!({"id": "opencode.p", "source": {"type": "builtin"}, "state": active})];
+            if has("foreign-plugin") {
+                list.push(json!({"id": "far", "state": active,
+                    "source": {"type": "package", "target": "far-tools@1.0.0"}}));
+            }
+            if let Some((package, options)) = check_plugin() {
+                let failed = if options["record"].is_string() {
+                    has("record-fails")
+                } else {
+                    has("asks-failed")
+                };
+                let status = if failed { "failed" } else { "active" };
+                list.push(json!({"id": "bunshn.asks", "state": {"status": status},
+                    "source": {"type": "local", "path": package}}));
+            }
+            respond(&mut s, 200, &json!({"data": list})).await
         }
         ("GET", ["agent"]) => {
             let agents = json!({"data": [
@@ -511,6 +720,10 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 Some(u) => respond(&mut s, 200, &u).await,
                 None => respond(&mut s, 500, &json!({"error": "no usage for a@b.example"})).await,
             }
+        }
+        ("GET", ["mcp"]) if std::path::Path::new("no-tool-servers").exists() => {
+            let list = json!({"data": [{"name": "bunshn", "status": {"status": "connected"}}]});
+            respond(&mut s, 200, &list).await
         }
         ("GET", ["mcp"]) => {
             let list = json!({"data": [
@@ -626,6 +839,14 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
         }
         ("POST", ["session", sid, "permission", req, "reply"]) => {
             log(&format!("reply {sid} {req} {}", body["decision"]));
+            if std::path::Path::new("reply-gone").exists() {
+                return respond(&mut s, 404, &json!({"_tag": "PermissionNotFoundError"})).await;
+            }
+            if std::path::Path::new("reply-broken").exists() {
+                return respond(&mut s, 500, &json!({"error": "busy"})).await;
+            }
+            let about = json!({"sessionID": sid, "requestID": req, "reply": body["decision"]});
+            fake.emit("permission.replied", about);
             if let Some(tx) = fake.reply.lock().unwrap().take() {
                 let _ = tx.send(body["decision"].as_str().unwrap_or_default().to_owned());
             }
@@ -703,6 +924,12 @@ async fn main() {
         "project: {}",
         if closed { "closed" } else { "open" }
     ));
+    let watch = [
+        "OPENCODE_FILEWATCHER_DISABLE",
+        "OPENCODE_DISABLE_FILEWATCHER",
+    ];
+    let watch = watch.map(|name| std::env::var(name).unwrap_or_default());
+    log(&format!("watch off: {}", watch.join(",")));
     if args.first().map(String::as_str) == Some("--version") {
         println!("0.0.0-fake");
         return;
@@ -716,6 +943,19 @@ async fn main() {
     let password = std::env::var("OPENCODE_SERVER_PASSWORD").unwrap_or_default();
     if common::hangs() {
         common::hang("fake-opencode.log");
+    }
+    // A start to record its tools: what it got, then the record.
+    let record = check_plugin().and_then(|(_, o)| o["record"].as_str().map(str::to_owned));
+    if let Some(record) = record {
+        let set = std::env::var("OPENCODE_CONFIG_DIR").unwrap_or_default();
+        let empty = std::fs::read_dir(&set).is_ok_and(|mut d| d.next().is_none());
+        let own = std::env::var_os("OPENCODE_CONFIG").is_some();
+        log(&format!(
+            "record: empty config folder {empty}, own config {own}"
+        ));
+        if !std::path::Path::new("record-fails").exists() {
+            std::fs::write(record, r#"{"read":"h1","shell":"h2"}"#).unwrap();
+        }
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let port = listener.local_addr().unwrap().port();

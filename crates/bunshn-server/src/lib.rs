@@ -43,6 +43,7 @@ mod near;
 mod notes;
 mod oauth;
 mod opencode;
+mod opencode_asks;
 mod opencode_http;
 mod plan;
 mod polish;
@@ -1074,6 +1075,8 @@ impl Core {
                     }
                     return Ok(Response::Ok);
                 }
+                // No turn will end to send what was queued while it waited.
+                let outside = self.opencode.asked_outside_turn(&approval_id);
                 let left = if self.opencode.has_approval(&approval_id) {
                     self.opencode
                         .answer_approval(&approval_id, decision, message)
@@ -1097,6 +1100,9 @@ impl Core {
                 };
                 if let Some((thread_id, text)) = left {
                     self.queue_user_prompt(&thread_id, text).await?;
+                }
+                if let Some(thread_id) = outside {
+                    self.send_queued(&thread_id).await;
                 }
                 Ok(Response::Ok)
             }
