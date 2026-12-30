@@ -5805,6 +5805,15 @@ async fn checkpoints_diff_revert_and_rewind() {
     server.shutdown().await;
 }
 
+/// Git needs `secs` for each new `.slow` file in a snapshot of the project.
+fn slow_files(data: &Path, project: &str, secs: u32) {
+    let shadow = data.join("checkpoints").join(format!("{project}.git"));
+    std::fs::write(shadow.join("info/attributes"), "*.slow filter=slow\n").unwrap();
+    let config = std::fs::read_to_string(shadow.join("config")).unwrap();
+    let slow = format!("[filter \"slow\"]\n\tclean = \"sleep {secs}; cat\"\n");
+    std::fs::write(shadow.join("config"), config + &slow).unwrap();
+}
+
 /// A folder that takes long to record holds up neither the agent nor the end of the turn, and no
 /// diff or rewind goes by a snapshot that came too late.
 #[tokio::test(flavor = "multi_thread")]
@@ -5816,13 +5825,8 @@ async fn a_slow_folder_holds_up_no_message() {
     let one = rig.turn("[fs write keep.txt=one] [tool]").await;
     assert!(one.has_checkpoint);
 
-    // Git needs 20 s for each new file of this kind.
     let pid = rig.project.id.0.clone();
-    let shadow = data.join("checkpoints").join(format!("{pid}.git"));
-    std::fs::write(shadow.join("info/attributes"), "*.slow filter=slow\n").unwrap();
-    let config = std::fs::read_to_string(shadow.join("config")).unwrap();
-    let slow = "[filter \"slow\"]\n\tclean = \"sleep 20; cat\"\n";
-    std::fs::write(shadow.join("config"), config + slow).unwrap();
+    slow_files(&data, &pid, 20);
     std::fs::write(dir.join("a.slow"), "big\n").unwrap();
 
     let sent = std::time::Instant::now();
@@ -5870,6 +5874,41 @@ async fn a_slow_folder_holds_up_no_message() {
     let refused = rig.rewind(&four).await.unwrap_err();
     assert!(refused.contains("turn 4"), "{refused}");
     assert_eq!(read(&dir, "keep.txt").trim(), "four");
+    server.shutdown().await;
+}
+
+/// A snapshot that came too late still reads a thread's folder after the turn. On Windows nobody can
+/// delete a folder that a program works in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_snapshot_does_not_keep_a_worktree() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_offline(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mut late = Vec::new();
+    for title in ["Removed", "Deleted"] {
+        let t = rig.new_thread(title).await;
+        let (wt, _) = rig.worktree(&t, None).await;
+        turn_in(&mut rig, &t, &wt, "[text]").await;
+        late.push((t, wt));
+    }
+    slow_files(&data, &rig.project.id.0, 120);
+    for (n, (t, wt)) in late.iter().enumerate() {
+        std::fs::write(wt.join("a.slow"), "big\n").unwrap();
+        turn_in(&mut rig, t, wt, "[text]").await;
+        let thread_id = t.clone();
+        let (delete_branch, force) = (false, true);
+        rig.call(match n {
+            0 => Request::RemoveWorktree {
+                thread_id,
+                delete_branch,
+                force,
+            },
+            _ => Request::DeleteThread { thread_id },
+        })
+        .await;
+        assert!(!wt.exists(), "{n}");
+    }
     server.shutdown().await;
 }
 

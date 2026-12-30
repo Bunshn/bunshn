@@ -2072,6 +2072,11 @@ impl Core {
                     s.branch_prefix(),
                 )
             };
+            if !doomed.worktrees.is_empty() || !doomed.folders.is_empty() {
+                let projects = doomed.checkpoints.iter().map(|(p, _)| p);
+                let projects: std::collections::HashSet<_> = projects.collect();
+                projects.into_iter().for_each(|p| cp.make_way(p));
+            }
             let roots = [data_dir.join("worktrees"), root.clone()];
             let removed = remove_worktrees(&doomed, &roots, &prefix)
                 .and_then(|()| remove_folders(&doomed.folders, &data_dir.join("threads")));

@@ -710,6 +710,13 @@ impl Checkpoints {
         locks.entry(project_id.to_owned()).or_default().clone()
     }
 
+    /// End the late snapshots in the project: Windows deletes no folder that a git works in. No turn
+    /// may begin meanwhile in the one that is to go.
+    pub fn make_way(&self, project_id: &str) {
+        let by = Instant::now() + AFTER_LIMIT;
+        drop(self.locks_of(project_id).alone_by(by));
+    }
+
     /// Whether [`Self::repo`] has nothing to write.
     fn is_ready(&self, target: &Target) -> bool {
         let git_dir = self.root.join(format!("{}.git", target.project_id));
