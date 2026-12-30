@@ -15146,6 +15146,49 @@ async fn an_owed_reply_is_sent_once() {
     server.shutdown().await;
 }
 
+/// A report of an earlier turn that goes out while a message is on its way to the child marks
+/// the reply as paid. The message's own reply is still owed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_that_goes_out_as_a_message_is_queued_leaves_its_reply_owed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.thread.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    send(&mut rig, &child, "[allow]").await;
+    let asked = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    // The race, made certain: the reply is marked paid just before the message is queued.
+    rusqlite::Connection::open(data.join("bunshn.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER paid_meanwhile BEFORE INSERT ON prompt_queue
+             BEGIN UPDATE threads SET owes_reply = 0 WHERE id = NEW.thread_id; END",
+        )
+        .unwrap();
+    let text = serde_json::json!({"thread_id": child.0, "text": "[text]"});
+    mcp.tool("send_message", text).await.unwrap();
+    rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+        .await;
+    for _ in 0..2 {
+        turn_of(&mut rig, &watcher).await;
+        rig.events.clear();
+    }
+    let prompts = prompts_of(&mut rig, &parent).await;
+    assert!(
+        prompts
+            .iter()
+            .any(|p| p.starts_with("[Bunshn] Child thread")),
+        "{prompts:?}"
+    );
+    server.shutdown().await;
+}
+
 /// Until an agent waits for `thread` in `wait_thread`.
 async fn waited_on(server: &Server, thread: &ThreadId) {
     let begun = async {
