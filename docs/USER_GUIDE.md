@@ -271,7 +271,7 @@ sub-threads in any project. It cannot be archived or deleted.
   picking the old harness again takes it back. A line in the chat says what the new agent got.
   The same happens when a harness no longer has the session of a thread (Claude Code deletes
   old ones after 30 days).
-- **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest.
+- **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest. In every mode but Bypass, OpenCode also asks before it uses the web, goes outside the project, or makes an image or a video. In all modes, its own tools for sessions, worktrees and automations are off: Bunshn has its own.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
 - **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the
   message box, or pick them with **+**. They show above the text, × removes one, and they go with the message; the agent

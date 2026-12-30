@@ -465,7 +465,30 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                 {"id": "plan", "name": "plan", "mode": "primary", "hidden": false},
                 {"id": "title", "name": "title", "mode": "primary", "hidden": true},
                 {"id": "explorer", "name": "explorer", "mode": "subagent", "hidden": false}]});
+            let mut agents = agents;
+            // The user's own settings deny the web to it.
+            if std::path::Path::new("agent-denies-web").exists() {
+                agents["data"][0]["permissions"] = json!([
+                    {"action": "*", "resource": "*", "effect": "allow"},
+                    {"action": "webfetch", "resource": "*", "effect": "deny"},
+                    {"action": "websearch", "resource": "https://no.example/*", "effect": "deny"}]);
+            }
             respond(&mut s, 200, &agents).await
+        }
+        ("PATCH", ["session", id]) => {
+            log(&format!("patch {id} {}", body["permissions"]));
+            if std::path::Path::new("patch-fails").exists() {
+                return respond(&mut s, 500, &json!({"error": "no"})).await;
+            }
+            respond(&mut s, 200, &json!({"data": {}})).await
+        }
+        // A subagent's session of an earlier turn, and one of somebody else.
+        ("GET", ["session"]) => {
+            let parent = path.split("parentID=").nth(1).unwrap_or_default();
+            let parent = parent.split('&').next().unwrap_or_default();
+            let list = json!({"data": [{"id": "ses_child", "parentID": parent},
+                {"id": "ses_other"}]});
+            respond(&mut s, 200, &list).await
         }
         ("GET", ["experimental", "usage", "limits"]) => {
             match common::usage("opencode", "usage_limits.json") {
