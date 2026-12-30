@@ -2111,6 +2111,10 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 st.pass_web(caller, &t).map_err(|e| e.message)?;
             }
             let (sent, count) = core.deliver(&t, text).await.map_err(|e| e.message)?;
+            // Again: a report that went out meanwhile has marked the reply as paid.
+            lock(&core.store)
+                .owe_reply(caller, &t)
+                .map_err(|e| e.message)?;
             let mut out =
                 json!({"thread_id": t.0, "delivery": if sent { "sent" } else { "queued" }});
             if !sent && lock(&core.store).asks(&t) {
