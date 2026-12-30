@@ -41,7 +41,12 @@ pub fn usage(agent: &str, name: &str) -> Option<Value> {
         .join("tests/fixtures")
         .join(agent)
         .join(name);
-    let text = fs::read_to_string("usage.json").or_else(|_| fs::read_to_string(recorded));
+    let text = fs::read_to_string("usage.json").or_else(|_| {
+        // A running Claude's account is known only while a reset is ahead, so the recorded
+        // one moves with the clock.
+        let ahead = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
+        fs::read_to_string(recorded).map(|t| t.replace("2026-12-30T20:00:00+00:00", &ahead))
+    });
     serde_json::from_str(&text.unwrap()).ok()
 }
 
