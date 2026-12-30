@@ -456,6 +456,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "switched", "INTEGER NOT NULL DEFAULT 0"),
     // The branch the turn began on.
     ("turns", "branch", "TEXT"),
+    // 1 when the turn ended without its after-snapshot. One that a restart cut off has NULL.
+    ("turns", "end_missed", "INTEGER"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // `Project.actions` as a JSON list.
@@ -1383,7 +1385,8 @@ impl Store {
             self.db
                 .prepare_cached(
                     "SELECT c.name FROM turns t JOIN tool_calls c ON c.thread_id = t.thread_id
-                     AND c.started_at BETWEEN t.started_at AND t.finished_at
+                     AND c.started_at >= t.started_at
+                     AND c.started_at <= COALESCE(t.finished_at, c.started_at)
                      WHERE t.turn_id = ?1",
                 )?
                 .query_map([&turn.0], |r| r.get(0))?
@@ -3659,7 +3662,8 @@ impl Store {
             }
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
-                                  additions = ?6, deletions = ?7, usage = ?8
+                                  additions = ?6, deletions = ?7, usage = ?8,
+                                  end_missed = before_commit IS NOT NULL AND ?4 IS NULL
                  WHERE turn_id = ?1",
                 params![
                     turn_id.0,
@@ -3870,6 +3874,7 @@ impl Store {
 
     /// Validate a rewind and return what to restore: the project, the turn's before commit, and
     /// the (before, after) commits of the live turns from it on, whose files are the ones put back.
+    /// Refused if one of them may have changed files that no two snapshots show.
     #[allow(clippy::type_complexity)]
     pub fn rewind_target(
         &self,
@@ -3891,19 +3896,40 @@ impl Store {
         // A turn that was cut off can lack its end. It was over when the next one began: what came
         // in between is not its work.
         let next = |n: usize| turns[n + 1..].iter().find_map(|t| t.1.clone());
-        let live = (at..turns.len())
-            .filter(|n| !turns[*n].3)
-            .filter_map(|n| {
-                let (_, before, after, _) = &turns[n];
-                Some((before.clone()?, after.clone().or_else(|| next(n))))
-            })
-            .collect();
+        let mut live = Vec::new();
+        for (n, (id, before, after, reverted)) in turns.iter().enumerate().skip(at) {
+            if *reverted {
+                continue;
+            }
+            // Not where only the end is missing: the user may have worked there until the next.
+            let end = || next(n).filter(|_| !self.end_missed(id));
+            match (before, after.clone().or_else(end)) {
+                (Some(before), after @ Some(_)) => live.push((before.clone(), after)),
+                _ if self.may_have_written(id) => {
+                    return Err(bad(format!(
+                        "turn {} may have changed files, but Bunshn has no complete checkpoint \
+                         of it, so it cannot take them back; nothing was rewound. Revert files \
+                         one by one instead",
+                        n + 1
+                    )));
+                }
+                _ => {}
+            }
+        }
         Ok((self.target(thread_id)?, commit, live))
+    }
+
+    /// Whether the turn has a snapshot from before it and ended without the one after.
+    fn end_missed(&self, turn: &TurnId) -> bool {
+        let sql = "SELECT end_missed IS 1 FROM turns WHERE turn_id = ?1";
+        let missed = self.db.query_row(sql, [&turn.0], |r| r.get(0));
+        missed.unwrap_or(true)
     }
 
     /// The turns of the project's other threads that were at work since `turn_id` began and may
     /// have changed files, oldest first; then what helpers of any thread, this one too, may have
-    /// changed after the turn that started them. Refused while such a helper is at work.
+    /// changed after the turn that started them. Refused while such a helper is at work, and if one
+    /// of those turns has no snapshot from before it: nobody knows what it changed.
     pub fn worked_beside(
         &self,
         thread_id: &ThreadId,
@@ -3941,6 +3967,34 @@ impl Store {
             .map_err(internal)?;
         let wrote = |(turn, beside)| self.may_have_written(&turn).then_some(beside);
         let mut all: Vec<Beside> = found.into_iter().filter_map(wrote).collect();
+        let shares = !self.ctx(thread_id)?.folders.is_empty();
+        let unknown: Vec<(TurnId, String)> = self
+            .db
+            .prepare(
+                "SELECT u.turn_id, o.title
+                 FROM threads t
+                 JOIN threads o ON o.project_id = t.project_id AND o.id <> t.id
+                 JOIN turns u ON u.thread_id = o.id
+                 WHERE t.id = ?1 AND u.reverted = 0 AND u.before_commit IS NULL
+                    AND o.origin IS NOT ?3 AND (?4 OR o.workspace_path IS t.workspace_path)
+                    AND (u.finished_at IS NULL OR u.finished_at >=
+                        (SELECT started_at FROM turns WHERE turn_id = ?2))
+                 ORDER BY u.rowid",
+            )
+            .and_then(|mut s| {
+                let side = origin_to_i(ThreadOrigin::Side);
+                s.query_map(params![thread_id.0, turn_id.0, side, shares], |r| {
+                    Ok((TurnId(r.get(0)?), r.get(1)?))
+                })?
+                .collect()
+            })
+            .map_err(internal)?;
+        if let Some((_, who)) = unknown.iter().find(|(id, _)| self.may_have_written(id)) {
+            return Err(bad(format!(
+                "\"{who}\" worked here too since then, and Bunshn has no checkpoint of what it \
+                 changed; nothing was rewound. Revert files one by one instead"
+            )));
+        }
         all.extend(self.helpers_beside(thread_id, turn_id)?);
         Ok(all)
     }
@@ -7839,6 +7893,86 @@ mod tests {
         s.emit(&t, Some(ThreadStatus::Idle), vec![]).unwrap();
         let (ctx, _) = s.begin_turn(&t, "go").unwrap();
         assert_eq!(ctx.rewind_note.as_deref(), Some("files are back"));
+    }
+
+    /// The first of a thread's turns is rewound, with others after it or beside it.
+    #[test]
+    fn a_rewind_is_refused_where_a_turn_without_a_checkpoint_may_have_written() {
+        const YES: Option<&str> = Some("x");
+        // Of the second turn: before, after, whether its end was missed, its tool, whether there is
+        // a third turn, and how many turns are put back or whether it is refused.
+        for (before, after, missed, tool, third, back) in [
+            (YES, YES, false, "Write", false, Some(2)),
+            (None, None, false, "Write", false, None),
+            (None, None, false, "Write", true, None),
+            (None, None, false, "Read", false, Some(1)),
+            (YES, None, true, "Write", false, None),
+            (YES, None, true, "Write", true, None),
+            (YES, None, true, "Read", true, Some(2)),
+            // Cut off by a restart.
+            (YES, None, false, "Write", true, Some(3)),
+            (YES, None, false, "Write", false, None),
+        ] {
+            let case = format!("{before:?} {after:?} {missed} {tool} {third}");
+            let dir = crate::temp::temp_dir("store");
+            let mut s = Store::open(&dir.join("t.db")).unwrap();
+            let path = dir.to_string_lossy().into_owned();
+            let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+                panic!("project")
+            };
+            let t = p.default_thread_id;
+            let turn = |s: &Store, t: &ThreadId, n: i64, before, after, missed: bool| {
+                let sql = "INSERT INTO turns(turn_id, thread_id, started_at, finished_at,
+                           before_commit, after_commit, end_missed)
+                           VALUES (?1, ?2, ?3, ?3 + 5, ?4, ?5, ?6)";
+                let row = params![format!("{n}"), t.0, n * 10, before, after, missed];
+                s.db.execute(sql, row).unwrap();
+            };
+            let used = |s: &mut Store, t: &ThreadId, n: i64, tool: &str| {
+                let call = Event::ToolCallStarted {
+                    thread_id: t.clone(),
+                    call_id: format!("call-{n}"),
+                    name: tool.into(),
+                    input_summary: String::new(),
+                    input_json: "{}".into(),
+                };
+                s.emit(t, None, vec![call]).unwrap();
+                let sql = "UPDATE tool_calls SET started_at = ?2 WHERE call_id = ?1";
+                s.db.execute(sql, params![format!("call-{n}"), n * 10 + 1])
+                    .unwrap();
+            };
+            turn(&s, &t, 1, YES, YES, false);
+            turn(&s, &t, 2, before, after, missed);
+            used(&mut s, &t, 2, tool);
+            if third {
+                turn(&s, &t, 3, YES, YES, false);
+            }
+            let first = TurnId("1".into());
+            match (s.rewind_target(&t, &first), back) {
+                (Ok((_, _, live)), Some(n)) => assert_eq!(live.len(), n, "{case}"),
+                (Err(e), None) => assert!(e.message.starts_with("turn 2 may"), "{case}"),
+                (got, _) => panic!("{case}: {:?}", got.map(|g| g.2).map_err(|e| e.message)),
+            }
+
+            // The same turn in another thread of the folder.
+            let req = Request::CreateThread {
+                project_id: p.id.clone(),
+                title: "Other".into(),
+                provider: Provider::ClaudeCode,
+                model: None,
+                permission_mode: PermissionMode::Default,
+            };
+            let Response::Thread(other) = s.handle(req).unwrap() else {
+                panic!("thread")
+            };
+            turn(&s, &other.id, 4, before, after, missed);
+            used(&mut s, &other.id, 4, tool);
+            let beside = s.worked_beside(&t, &first).map_err(|e| e.message);
+            match before.is_none() && tool == "Write" {
+                true => assert!(beside.err().unwrap().starts_with("\"Other\""), "{case}"),
+                false => assert!(beside.is_ok(), "{case}"),
+            }
+        }
     }
 
     #[test]

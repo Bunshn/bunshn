@@ -473,7 +473,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ApprovalResolved{approval_id, decision, thread_id}` | Answered or dropped. |
 | `PlanUpdated{thread_id, entries}` | The agent's plan, replacing the last one. |
 | `TurnCompleted{thread_id, turn_id, ok, error, usage}` | The turn ended. |
-| `TurnCheckpointed{thread_id, turn}` | Follows `TurnCompleted`: the turn's files and line counts; `has_checkpoint` false if the snapshot failed. |
+| `TurnCheckpointed{thread_id, turn}` | Follows `TurnCompleted`: the turn's files and line counts; `has_checkpoint` false if a snapshot failed or came too late, or Claude began the turn by itself. |
 | `FilesReverted{thread_id, paths}` | `RevertFile` restored these paths. |
 | `ThreadRewound{thread_id, turn_id}` | The work tree is back before `turn_id`. |
 | `GitStatusChanged{thread_id, status}` | After a turn, commit, push or worktree change, in git repos. |

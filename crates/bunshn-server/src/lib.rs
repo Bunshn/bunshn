@@ -308,15 +308,17 @@ impl Core {
         Ok(Response::Clients(list))
     }
 
-    /// Snapshot the work tree before the provider sees the prompt.
+    /// Snapshot the work tree before the provider sees the prompt, which does not wait for long.
     async fn snapshot_before(&self, ctx: &store::ThreadCtx, turn_id: &bunshn_protocol::TurnId) {
         let (store, ctx, turn) = (self.store.clone(), ctx.clone(), turn_id.clone());
-        let res = tokio::task::spawn_blocking(move || {
-            checkpoint::snapshot_before(&store, &ctx, &turn);
+        let by = std::time::Instant::now() + checkpoint::BEFORE_LIMIT;
+        let (done, wait) = tokio::sync::oneshot::channel::<()>();
+        // Not a thread of the runtime: a late one goes on, and the server's end would wait for it.
+        std::thread::spawn(move || {
+            checkpoint::snapshot_before(&store, &ctx, &turn, by);
+            drop(done);
         });
-        if let Err(e) = res.await {
-            eprintln!("checkpoint: before snapshot panicked: {e}");
-        }
+        let _ = timeout_at(by.into(), wait).await;
     }
 
     /// The thread's agent fetched its instructions, with the delegate rule or without.
