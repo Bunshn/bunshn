@@ -9900,6 +9900,28 @@ async fn opencode_http_asks_before_the_web_and_outside_the_project() {
     let kept = at("websearch https://no.example/* deny");
     assert!(kept > at("websearch * ask"), "{rules:?}");
 
+    // Bunshn's own folders do not lift what the user's settings deny there.
+    for (file, denied) in [("agent-denies-part", "D:/no/*"), ("agent-denies-all", "*")] {
+        std::fs::write(rig.dir.join(file), "").unwrap();
+        set_mode(&mut rig, if denied == "*" { Default } else { AcceptEdits }).await;
+        rig.turn("hello").await;
+        let rules = http_rules(&rig, "ses_fake1");
+        let outside: Vec<&String> = rules
+            .iter()
+            .filter(|r| r.starts_with("external_directory "))
+            .collect();
+        let last = outside.last().unwrap().as_str();
+        assert_eq!(
+            last,
+            format!("external_directory {denied} deny"),
+            "{rules:?}"
+        );
+        if denied == "*" {
+            assert_eq!(outside.len(), 1, "{rules:?}");
+        }
+        std::fs::remove_file(rig.dir.join(file)).unwrap();
+    }
+
     // A thread in Bypass whose OpenCode changed to Plan asks again from the next turn on.
     std::fs::remove_file(rig.dir.join("agent-denies-web")).unwrap();
     set_mode(&mut rig, BypassPermissions).await;

@@ -35,6 +35,7 @@ opencode serve --hostname 127.0.0.1 --port 0
 
 - Bunshn sets them with `PATCH /api/session/{id} {"permissions": [{action, resource, effect}]}` before the first prompt of each server, on the session and on those of its subagents (`GET /api/session?parentID=`), which keep the rules they were made with. If that fails, the turn fails.
 - The rules follow the settings of the thread's main agent: what it denies for everything stays denied, for its subagents too, and what it allows by exception asks. A subagent whose own settings deny more than the main agent's asks instead of refusing. A thread with no web (`Thread.tools`) gets `deny`.
+- After a thread in Bypass changes to Plan by itself, the running turn keeps the rules of Bypass.
 - Outside the project, these need no ask: the project's other folders, the thread's attachments, `~/.opencode/plan`, and OpenCode's own temporary folder and saved tool output.
 - **OpenCode's own tools** for sessions, worktrees and automations are not loaded (`plugins: ["-opencode.tools", "-opencode.tool.automation", …]` in the inline config; the session also denies `opencode_session_*`, `opencode_worktree_*` and `automation_*`). Bunshn has its own for all three, and theirs would not show in the timeline. With them go `opencode.session.rename`/`move` and the model list tool. Outside Bypass `opencode_artifact_*` is denied too.
 - **Code mode** (the script tool `execute`): a call in a script meets the same rules and cards. The timeline shows the script, not each call.

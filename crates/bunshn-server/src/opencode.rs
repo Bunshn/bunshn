@@ -154,6 +154,14 @@ pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
         let all = own.iter().rposition(|r| r["resource"] == "*");
         let denied = tools.is_none() && all.is_some_and(|at| own[at]["effect"] == "deny");
         add(action, "*", if denied { "deny" } else { "ask" });
+        // Before the agent's exceptions, which can deny something in them.
+        let folders = match action {
+            "external_directory" if !denied => outside_folders(ctx),
+            _ => Vec::new(),
+        };
+        for folder in &folders {
+            add(action, folder, "allow");
+        }
         // A limited agent's are only Bunshn's own folders.
         let after = all.map_or(0, |at| at + 1);
         for r in own[after..].iter().filter(|_| tools.is_none()) {
@@ -161,13 +169,11 @@ pub fn session_rules(ctx: &ThreadCtx, agent: &[Value]) -> Vec<Rule> {
                 continue;
             };
             let effect = if r["effect"] == "deny" { "deny" } else { "ask" };
-            add(action, resource, effect);
-        }
-        // Last: the agent's exceptions name these folders too.
-        if action == "external_directory" {
-            for folder in outside_folders(ctx) {
-                add(action, &folder, "allow");
+            // Bunshn's config names its folders there too.
+            if effect == "ask" && folders.iter().any(|f| f == resource) {
+                continue;
             }
+            add(action, resource, effect);
         }
     }
     rules

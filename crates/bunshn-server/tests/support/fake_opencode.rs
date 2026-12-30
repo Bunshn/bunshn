@@ -481,6 +481,14 @@ async fn serve(fake: Arc<Fake>, stream: TcpStream) {
                     {"action": "webfetch", "resource": "https://yes.example/*", "effect": "allow"},
                     {"action": "websearch", "resource": "https://no.example/*", "effect": "deny"}]);
             }
+            // And what is outside the project, in part or for all.
+            for (file, resource) in [("agent-denies-part", "D:/no/*"), ("agent-denies-all", "*")] {
+                if std::path::Path::new(file).exists() {
+                    agents["data"][0]["permissions"] = json!([
+                        {"action": "*", "resource": "*", "effect": "allow"},
+                        {"action": "external_directory", "resource": resource, "effect": "deny"}]);
+                }
+            }
             respond(&mut s, 200, &agents).await
         }
         ("PATCH", ["session", id]) => {
