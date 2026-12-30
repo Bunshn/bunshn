@@ -199,6 +199,7 @@ impl Fake {
                     rest.truncate(gone.unwrap() + 1);
                     break;
                 }
+                agent_writes(&session);
                 std::thread::sleep(Duration::from_millis(20));
             }
             if !stopped.load(Ordering::Relaxed) {
@@ -637,6 +638,23 @@ impl Fake {
         self.emit(&lines[..at]);
         while self.wait_for("control_request").is_some() {}
     }
+}
+
+/// The background agent writes the file that `agent-writes` names, as `P=TEXT`.
+fn agent_writes(session: &str) {
+    let Ok(what) = fs::read_to_string("agent-writes") else {
+        return;
+    };
+    let (path, text) = what.split_once('=').unwrap();
+    fs::write(path, format!("{text}\n")).unwrap();
+    let agent = "toolu_01727jryCuGkcZBaB5sFUKur";
+    let call = json!({"type": "assistant", "parent_tool_use_id": agent, "message": {
+        "id": "msg_writes", "content": [{"type": "tool_use", "id": "toolu_writes",
+            "name": "Write", "input": {"file_path": path}}]}});
+    let done = json!({"type": "user", "parent_tool_use_id": agent, "message": {"role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "toolu_writes", "content": "ok"}]}});
+    emit(session, &[call.to_string(), done.to_string()]);
+    fs::remove_file("agent-writes").unwrap();
 }
 
 /// Apply `[fs op; op]` from the prompt to the working directory: `write P=TEXT`, `rm P`,

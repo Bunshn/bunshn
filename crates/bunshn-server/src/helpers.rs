@@ -19,7 +19,7 @@ use crate::{
     acp_adapter::truncate,
     claude, codex,
     shared::clean_text,
-    store::{Store, internal, lock, now_ms},
+    store::{Store, internal, lock, now_ms, only_reads},
 };
 
 pub(crate) const SCHEMA: &str = "
@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS helper_steps(
     finished_at INTEGER);
 CREATE INDEX IF NOT EXISTS helper_steps_of ON helper_steps(thread_id, helper, id);
 CREATE INDEX IF NOT EXISTS helper_steps_call ON helper_steps(thread_id, call_id);
+-- When a helper was at work, for a rewind: never trimmed, as the steps are. `root` is the helper of
+-- the thread it is below, or itself, and `began` is when that one began. `wrote` is the last time
+-- it may have changed a file.
+CREATE TABLE IF NOT EXISTS helper_runs(
+    thread_id TEXT NOT NULL, helper TEXT NOT NULL, root TEXT NOT NULL, began INTEGER NOT NULL,
+    wrote INTEGER, ended INTEGER);
+CREATE INDEX IF NOT EXISTS helper_runs_of ON helper_runs(thread_id, helper);
 ";
 
 const USER: i64 = 0;
@@ -99,6 +106,10 @@ impl Store {
         let mut input = fit(input);
         clean_text(&mut input, &self.shared_secrets());
         self.helper_change(thread, helper, |db, rev| {
+            run_begins(db, thread, helper, true)?;
+            if may_write(&name) {
+                run_wrote(db, thread, helper)?;
+            }
             let values = params![
                 thread.0,
                 helper,
@@ -139,6 +150,18 @@ impl Store {
     ) {
         let output = self.clean(output, PART);
         self.helper_change(thread, helper, |db, rev| {
+            let name = "SELECT name FROM helper_steps WHERE thread_id = ?1 AND helper = ?2
+                        AND call_id = ?3 AND role IS NULL";
+            let name = db
+                .prepare_cached(name)?
+                .query_row(params![thread.0, helper, call_id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?;
+            // One that was dropped may have been anything.
+            if name.is_none_or(|n| may_write(&n)) {
+                run_wrote(db, thread, helper)?;
+            }
             let done = db.execute(
                 "UPDATE helper_steps SET rev = ?4, ok = ?5, output = ?6, finished_at = ?7
                  WHERE thread_id = ?1 AND helper = ?2 AND call_id = ?3 AND role IS NULL",
@@ -146,6 +169,58 @@ impl Store {
             )?;
             Ok(done > 0)
         });
+    }
+
+    /// The helper is at work from now on, if it was not.
+    fn helper_begins(&self, thread: &ThreadId, helper: &str) {
+        if let Err(e) = run_begins(self.db(), thread, helper, false) {
+            eprintln!("failed to store that a helper began: {e}");
+        }
+    }
+
+    /// The helper works on in the background, also when the one that started it is done.
+    fn helper_alone(&self, thread: &ThreadId, helper: &str) {
+        let alone = "UPDATE helper_runs SET root = helper
+                     WHERE thread_id = ?1 AND helper = ?2 AND ended IS NULL";
+        if let Err(e) = self.db().execute(alone, params![thread.0, helper]) {
+            eprintln!("failed to store that a helper works on: {e}");
+        }
+    }
+
+    /// The helper is done, and `below`: those below it too.
+    fn helper_ends(&self, thread: &ThreadId, helper: &str, below: bool) {
+        self.runs_end(thread, |root, h, _| h == helper || below && root == helper);
+    }
+
+    /// The runs still open of which `over(root, helper, began)` holds are over.
+    pub(crate) fn runs_end(&self, thread: &ThreadId, over: impl Fn(&str, &str, i64) -> bool) {
+        let open = "SELECT rowid, root, helper, began FROM helper_runs
+                    WHERE thread_id = ?1 AND ended IS NULL";
+        let at = "SELECT name FROM helper_steps
+                  WHERE thread_id = ?1 AND helper = ?2 AND role IS NULL AND ok IS NULL";
+        let end = || -> rusqlite::Result<()> {
+            let mut q = self.db().prepare_cached(open)?;
+            let open = q
+                .query_map([&thread.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(i64, String, String, i64)>>>()?;
+            for (row, root, helper, began) in open {
+                if over(&root, &helper, began) {
+                    // A step that was cut off wrote until now, and nothing tells of its end.
+                    let at = self.call_ids(at, params![thread.0, helper]);
+                    if at.iter().any(|name| may_write(name)) {
+                        run_wrote(self.db(), thread, &helper)?;
+                    }
+                    let end = "UPDATE helper_runs SET ended = ?2 WHERE rowid = ?1";
+                    self.db().execute(end, [row, now_ms()])?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(e) = end() {
+            eprintln!("failed to store that a helper ended: {e}");
+        }
     }
 
     /// Without the keys of shared tools, and at most `max` bytes.
@@ -249,6 +324,7 @@ impl Store {
                     },
                 ),
             }
+            self.helper_begins(thread, agent);
         }
         if let Some(p) = prompt {
             self.helper_asked(thread, agent, p);
@@ -257,6 +333,7 @@ impl Store {
 
     /// The turn of Codex's agent `agent` ended: its row is over, if it is still open.
     fn codex_agent_done(&mut self, thread: &ThreadId, agent: &str, turn: &Value) {
+        self.helper_ends(thread, agent, false);
         let status = turn["status"].as_str().unwrap_or("completed");
         let last = || {
             let items = turn["items"].as_array().into_iter().flatten().rev();
@@ -325,6 +402,7 @@ impl Store {
             };
             self.agent_row(thread, done);
         }
+        self.runs_end(thread, |root, helper, _| !keep(root) || !keep(helper));
         gone
     }
 
@@ -367,6 +445,43 @@ impl Store {
             eprintln!("failed to record a helper's row: {}", e.message);
         }
     }
+}
+
+fn may_write(tool: &str) -> bool {
+    // What another helper does is its own.
+    !only_reads(tool) && !is_helper(tool)
+}
+
+/// `stray`: nothing told that it began, as of an agent of Claude's that was woken. It may be as old
+/// as any that is at work.
+fn run_begins(
+    db: &Connection,
+    thread: &ThreadId,
+    helper: &str,
+    stray: bool,
+) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "INSERT INTO helper_runs(thread_id, helper, root, began)
+         SELECT ?1, ?2, COALESCE(a.root, ?2), COALESCE(a.began,
+            (SELECT MIN(began) FROM helper_runs WHERE thread_id = ?1 AND ended IS NULL AND ?4), ?3)
+         FROM (SELECT 1) LEFT JOIN helper_runs a ON a.thread_id = ?1 AND a.ended IS NULL
+            AND a.helper IN (SELECT helper FROM helper_steps
+                             WHERE thread_id = ?1 AND call_id = ?2 AND role IS NULL)
+         WHERE NOT EXISTS (SELECT 1 FROM helper_runs
+                           WHERE thread_id = ?1 AND helper = ?2 AND ended IS NULL)
+         LIMIT 1",
+    )?
+    .execute(params![thread.0, helper, now_ms(), stray])
+    .map(drop)
+}
+
+fn run_wrote(db: &Connection, thread: &ThreadId, helper: &str) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "UPDATE helper_runs SET wrote = ?3 WHERE rowid =
+            (SELECT MAX(rowid) FROM helper_runs WHERE thread_id = ?1 AND helper = ?2)",
+    )?
+    .execute(params![thread.0, helper, now_ms()])
+    .map(drop)
 }
 
 fn change(
@@ -566,12 +681,23 @@ pub(crate) fn claude_line(store: &Mutex<Store>, thread: &ThreadId, v: &Value) {
         let text = |k: &str| v[k].as_str().unwrap_or_default();
         let ok = text("status") == "completed";
         lock(store).helper_task_ended(thread, text("tool_use_id"), ok, text("summary"));
+        lock(store).helper_ends(thread, text("tool_use_id"), true);
         return;
     }
     let launched = v["tool_use_result"]["status"] == "async_launched";
     let blocks = v["message"]["content"].as_array().into_iter().flatten();
     for block in blocks {
         let text = |k: &str| block[k].as_str().unwrap_or_default();
+        if block["type"] == "tool_result" {
+            let (store, id) = (lock(store), text("tool_use_id"));
+            if launched {
+                store.helper_alone(thread, id);
+            } else if v["tool_use_result"]["resumedAgentId"].is_string() {
+                store.helper_begins(thread, id);
+            } else {
+                store.helper_ends(thread, id, true);
+            }
+        }
         match (v["type"].as_str(), block["type"].as_str(), of) {
             (Some("assistant"), Some("text"), Some(of)) => {
                 lock(store).helper_said(thread, of, text("text"));
@@ -584,6 +710,7 @@ pub(crate) fn claude_line(store: &Mutex<Store>, thread: &ThreadId, v: &Value) {
                 }
                 if is_helper(name) {
                     let prompt = input["prompt"].as_str().unwrap_or_default();
+                    lock(store).helper_begins(thread, id);
                     lock(store).helper_asked(thread, id, prompt);
                 }
             }
@@ -653,6 +780,8 @@ pub(crate) fn codex_below(
             let (ok, output) = codex::outcome(item);
             lock(store).helper_step_done(thread, at, id, ok, &output);
         }
+        // Also of one that is used again.
+        "turn/started" => lock(store).helper_begins(thread, at),
         "turn/completed" => lock(store).codex_agent_done(thread, at, &p["turn"]),
         _ => {}
     }
@@ -816,8 +945,13 @@ mod tests {
         start(&mut s, &t, "other", "task");
         s.helper_step(&t, "a", "b", "Agent", "", &json!({}));
         s.helper_step(&t, "b", "c", "Bash", "", &json!({}));
+        // One that has said and done nothing yet.
+        s.helper_begins(&t, "new");
         drop(s);
         let mut s = Store::open(&dir.join("t.db")).unwrap();
+        let open = "SELECT COUNT(*) FROM helper_runs WHERE ended IS NULL";
+        let open: i64 = s.db().query_row(open, [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 0);
         assert_eq!(
             rows(&mut s, &t),
             [("a".into(), Some(false)), ("other".into(), None)]
@@ -871,6 +1005,105 @@ mod tests {
             "status": "completed", "summary": "Found it."}),
         );
         assert_eq!(state(), (Some(true), Some("Found it.".into())));
+    }
+
+    /// The second of two turns is rewound; each helper is of the first, but for `reused`.
+    #[test]
+    fn a_rewind_minds_what_a_helper_from_before_may_have_written() {
+        let (mut s, t) = store("helper-runs");
+        for (id, from, to) in [("one", 1, 2), ("two", 3, i64::MAX)] {
+            let turn = "INSERT INTO turns(turn_id, thread_id, started_at, finished_at,
+                        before_commit, after_commit) VALUES (?1, ?2, ?3, ?4, ?1, ?1 || '-end')";
+            let row = params![id, t.0, from, to];
+            s.db().execute(turn, row).unwrap();
+        }
+        let beside = |s: &Store, turn: &str| {
+            let turn = bunshn_protocol::TurnId(turn.into());
+            let all = s.worked_beside(&t, &turn).map_err(|e| e.message)?;
+            Ok::<_, String>(
+                all.into_iter()
+                    .map(|b| (b.before, b.after))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let step = |s: &mut Store, helper: &str, tool: &str| {
+            let call = format!("{helper}-{tool}");
+            s.helper_step(&t, helper, &call, tool, "", &json!({}));
+            s.helper_step_done(&t, helper, &call, true, "");
+        };
+        step(&mut s, "reused", "Write");
+        s.helper_ends(&t, "reused", true);
+        let first = "UPDATE helper_runs SET began = 1 WHERE helper = ?1";
+        s.helper_begins(&t, "reads");
+        s.db().execute(first, ["reads"]).unwrap();
+        step(&mut s, "reads", "Read");
+        assert!(beside(&s, "two").unwrap_err().contains("still working"));
+        s.helper_ends(&t, "reads", true);
+        assert_eq!(beside(&s, "two"), Ok(Vec::new()));
+
+        // One below another began with that one.
+        s.helper_begins(&t, "outer");
+        s.db().execute(first, ["outer"]).unwrap();
+        s.helper_step(&t, "outer", "inner", "Agent", "", &json!({}));
+        step(&mut s, "inner", "Write");
+        s.helper_ends(&t, "outer", true);
+        assert_eq!(beside(&s, "two"), Ok(vec![("two".into(), None)]));
+        assert_eq!(beside(&s, "one"), Ok(vec![("one-end".into(), None)]));
+    }
+
+    #[test]
+    fn a_helper_is_at_work_from_when_it_is_woken_until_its_last_step_is_cut_off() {
+        let (s, t) = store("helper-woken");
+        let s = Mutex::new(s);
+        let line = |v: Value| claude_line(&s, &t, &v);
+        // What a run has: when it began and last wrote, and whether it is over.
+        let run = |helper: &str| -> (i64, Option<i64>, bool) {
+            let sql = "SELECT began, wrote, ended IS NOT NULL FROM helper_runs
+                       WHERE helper = ?1 ORDER BY rowid DESC LIMIT 1";
+            let row = |r: &rusqlite::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
+            lock(&s).db().query_row(sql, [helper], row).unwrap()
+        };
+        let set = |sql: &str| lock(&s).db().execute(sql, []).unwrap();
+        // Its steps come under the call that once started it.
+        line(
+            json!({"type": "user", "tool_use_result": {"resumedAgentId": "x"}, "message":
+            {"content": [{"type": "tool_result", "tool_use_id": "send", "content": "ok"}]}}),
+        );
+        assert!(!run("send").2);
+        set("UPDATE helper_runs SET began = 1");
+        line(
+            json!({"type": "assistant", "parent_tool_use_id": "old", "message": {"content":
+            [{"type": "tool_use", "id": "bash", "name": "Bash", "input": {}}]}}),
+        );
+        assert_eq!(run("old").0, 1);
+        set("UPDATE helper_runs SET wrote = 2");
+        line(
+            json!({"type": "system", "subtype": "task_notification", "tool_use_id": "old",
+            "status": "stopped", "summary": ""}),
+        );
+        let (_, wrote, over) = run("old");
+        assert!(over && wrote > Some(2), "{wrote:?}");
+
+        // Codex's, used again: before its first step, and until its turn is over.
+        let agent = json!({"threadId": "a", "turn": {"status": "completed"}});
+        for (method, over) in [("turn/started", false), ("turn/completed", true)] {
+            codex_below(&s, &t, method, &agent, |_| true);
+            assert_eq!(run("a").2, over, "{method}");
+        }
+
+        // One in the background outlives the one that started it.
+        for (of, id) in [(None, "outer"), (Some("outer"), "inner")] {
+            line(
+                json!({"type": "assistant", "parent_tool_use_id": of, "message": {"content":
+                [{"type": "tool_use", "id": id, "name": "Agent", "input": {"prompt": "go"}}]}}),
+            );
+        }
+        line(json!({"type": "user", "parent_tool_use_id": "outer",
+            "tool_use_result": {"status": "async_launched"}, "message": {"content":
+            [{"type": "tool_result", "tool_use_id": "inner", "content": "started"}]}}));
+        line(json!({"type": "user", "message": {"content":
+            [{"type": "tool_result", "tool_use_id": "outer", "content": "done"}]}}));
+        assert!(run("outer").2 && !run("inner").2);
     }
 
     #[test]

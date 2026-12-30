@@ -569,7 +569,9 @@ flowchart LR
   thread's first turn; a file the agent added is deleted). A reverted file stays listed with a
   "Reverted" tag.
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
-  turns. The conversation is kept.
+  turns. The conversation is kept. Bunshn refuses, and says why, if another thread changed one of
+  those files since, or a background helper may have after the turn that started it; also while
+  such a helper is still at work.
 - **Several folders or repositories:** the diff, revert and rewind cover all of them. Files in
   another folder are listed under its name.
 
