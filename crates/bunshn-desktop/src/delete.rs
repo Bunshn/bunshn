@@ -161,7 +161,6 @@ impl BunshnApp {
         let live = |id: &ThreadId| live.contains(id);
         self.terms.retain(|(id, _), _| live(id));
         self.kids.boxes.retain(|id, _| live(id));
-        self.kids.helper = self.kids.helper.take().filter(|p| live(&p.open.thread));
         self.term_front.retain(|id, _| live(id));
         self.runs.retain(|id, _| live(id));
         self.git.retain(|id, _| live(id));

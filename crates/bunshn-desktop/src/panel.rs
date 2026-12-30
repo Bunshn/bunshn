@@ -141,7 +141,7 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 8] = [
+    pub(crate) const ALL: [PanelTab; 9] = [
         PanelTab::Context,
         PanelTab::Scratch,
         PanelTab::Activity,
@@ -150,6 +150,7 @@ impl PanelTab {
         PanelTab::Code,
         PanelTab::Automations,
         PanelTab::Preview,
+        PanelTab::Thread,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -161,7 +162,7 @@ impl PanelTab {
             PanelTab::Automations => "Automations",
             PanelTab::Preview => "Preview",
             PanelTab::Code => "Code",
-            PanelTab::Thread => "Sub-thread",
+            PanelTab::Thread => "Threads",
             PanelTab::Scratch => "Scratchpad",
             PanelTab::Handoff => "Handoff",
             PanelTab::Log => "Log",
@@ -333,7 +334,6 @@ impl BunshnApp {
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
             self.keep_written();
-            self.kids.helper = None;
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
             self.takeover_leave();
@@ -363,6 +363,7 @@ impl BunshnApp {
         let off = self.selected.is_none();
         let git_off = off || !self.connected();
         let term = self.term_open;
+        let threads = self.has_threads();
         let places = self.settings.places.clone();
         let dots: Vec<PanelTab> = self.offers.dots.iter().map(|(t, _)| *t).collect();
         let term_news = self.offers.run.is_some() && !term;
@@ -383,7 +384,7 @@ impl BunshnApp {
                 let git = app.clone();
                 let mut menu = menu.min_w(px(220.)).label("Tabs");
                 for t in PanelTab::ALL {
-                    if t == PanelTab::Preview {
+                    if t == PanelTab::Preview || t == PanelTab::Thread && !threads {
                         continue;
                     }
                     let key = (t == PanelTab::Diff).then(|| hint(Cmd::ToggleDiff, cx));
@@ -488,13 +489,6 @@ impl BunshnApp {
         if tab == PanelTab::Preview {
             self.clear_preview();
         }
-        if tab == PanelTab::Thread {
-            if self.panel_dictating(window, cx) {
-                return;
-            }
-            self.kids.panel = None;
-            self.kids.helper = None;
-        }
         if tab == PanelTab::Handoff {
             self.takeover_close();
         }
@@ -520,18 +514,15 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// What the sub-thread tab shows, by its title: a sub-thread's chat or a helper's steps.
-    fn thread_tab(&self) -> Option<SharedString> {
-        let helper = self.helper_shown().map(|(p, _)| p.title.clone());
-        helper.or_else(|| Some(self.kid_in_panel()?.title.clone().into()))
+    /// There is something for the Threads tab to show.
+    pub(crate) fn has_threads(&self) -> bool {
+        let open = self.kids.panes.chat == self.selected && !self.kids.panes.open.is_empty();
+        self.selected.is_some() && (open || !self.threads_below().is_empty())
     }
 
     /// [`PanelTab::label`], for what the tab holds now.
     pub(crate) fn tab_label(&self, tab: PanelTab) -> &'static str {
-        match tab {
-            PanelTab::Thread if self.kids.helper.is_some() => "Helper",
-            tab => tab.label(),
-        }
+        tab.label()
     }
 
     /// The tool to draw in front of `strip`: one with nothing to show gives way.
@@ -539,7 +530,7 @@ impl BunshnApp {
         // Show the Preview tab while it has content.
         match self.settings.places.front(strip) {
             PanelTab::Preview if !self.preview => PanelTab::Context,
-            PanelTab::Thread if self.thread_tab().is_none() => PanelTab::Context,
+            PanelTab::Thread if !self.has_threads() => PanelTab::Context,
             PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
             PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
             t => t,
@@ -552,7 +543,7 @@ impl BunshnApp {
         tabs.iter()
             .copied()
             .filter(|&t| t != PanelTab::Preview || self.preview)
-            .filter(|&t| t != PanelTab::Thread || self.thread_tab().is_some())
+            .filter(|&t| t != PanelTab::Thread || self.has_threads())
             .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
             .filter(|&t| t != PanelTab::Log || self.pull.log.is_some())
             .collect()
@@ -568,8 +559,6 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let shown = self.shown_tabs(strip);
-        // The sub-thread tab is named after the sub-thread or helper it shows.
-        let kid_title = self.thread_tab();
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
@@ -586,10 +575,7 @@ impl BunshnApp {
                     crate::settings::TabLabels::Icons => false,
                     crate::settings::TabLabels::Both => on || !compact,
                 };
-                let name = match (&kid_title, t) {
-                    (Some(title), PanelTab::Thread) => title.clone(),
-                    _ => SharedString::from(t.label()),
-                };
+                let name = SharedString::from(t.label());
                 let group = SharedString::from(format!("panel-tab-{}", t.label()));
                 let close =
                     div()
@@ -614,8 +600,6 @@ impl BunshnApp {
                     .items_center()
                     .gap(px(6.))
                     .h_full()
-                    // The sub-thread's name gives way, so its close button stays in view.
-                    .when(t == PanelTab::Thread, |d| d.min_w_0())
                     .px(px(if compact { 10. } else { 8. }))
                     .border_b_2()
                     .border_color(if on { pal.primary } else { transparent_black() })
@@ -638,9 +622,7 @@ impl BunshnApp {
                                 .max_w(px(180.))
                                 .min_w_0()
                                 .truncate()
-                                .child(name.clone())
-                                // A sub-thread's name is often cut short.
-                                .when(t == PanelTab::Thread, |d| d.tooltip(tip(name.to_string()))),
+                                .child(name.clone()),
                         )
                     })
                     .when(!named, |d| d.tooltip(tip(name.to_string())))
@@ -667,7 +649,7 @@ impl BunshnApp {
         let pal = palette(cx);
         match thread {
             _ if tab == PanelTab::Preview => self.render_preview(cx),
-            _ if tab == PanelTab::Thread => self.render_kid_panel(width, cx),
+            _ if tab == PanelTab::Thread => self.render_threads_tab(cx),
             _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
             _ if tab == PanelTab::Log => self.render_log_tab(cx),
             None => div()

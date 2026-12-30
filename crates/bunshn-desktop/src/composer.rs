@@ -575,7 +575,7 @@ impl BunshnApp {
                     )
                     .children(main.then(|| self.render_suggestion(&pal, cx)).flatten()),
             )
-            .child(footer);
+            .when(!b.slim, |d| d.child(footer));
         let card = self.drop_area(to, card, cx);
         let queued = self.seat_thread(seat).filter(|_| !view.draft);
         let queued = queued.and_then(|t| self.render_queued(&t.id, cx));

@@ -843,11 +843,18 @@ impl BunshnApp {
     /// Ask for the thumbnails of the images on screen that are not here: of the messages, and of
     /// what is attached to the next one.
     pub(crate) fn sync_thumbs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = self.kids.panel.as_ref();
-        let kid = panel.and_then(|id| Some((id, self.kids.tl.get(id)?)));
+        let panels: Vec<ThreadId> = (self.panes_in_sight(cx).into_iter())
+            .filter_map(|k| match k {
+                crate::panes::Key::Thread(id) => Some(id),
+                crate::panes::Key::Agent(_) => None,
+            })
+            .collect();
+        let kids = panels
+            .iter()
+            .filter_map(|id| Some((id, self.kids.tl.get(id)?)));
         let open = self.selected.as_ref().map(|id| (id, &self.tl));
         let mut wanted: HashMap<String, Request> = HashMap::new();
-        for (id, tl) in open.into_iter().chain(kid) {
+        for (id, tl) in open.into_iter().chain(kids) {
             for item in &tl.items {
                 let Item::Msg { role, text, .. } = item else {
                     continue;
@@ -859,8 +866,8 @@ impl BunshnApp {
                 }
             }
         }
-        let panel = panel.cloned().map(MessageTo::Thread);
-        for to in self.unsent.to.clone().into_iter().chain(panel) {
+        let panels = panels.into_iter().map(MessageTo::Thread);
+        for to in self.unsent.to.clone().into_iter().chain(panels) {
             for c in self.chips(&to) {
                 if let State::At(at) = &c.state
                     && c.thumb.is_none()
@@ -897,7 +904,9 @@ impl BunshnApp {
                         app.attached.thumbs.insert(key, thumb);
                         // The row is taller with the picture.
                         app.tl_list.remeasure();
-                        app.kids.list.remeasure();
+                        for p in &app.kids.panes.open {
+                            p.list.remeasure();
+                        }
                         cx.notify();
                     })
                     .ok();

@@ -1,0 +1,1381 @@
+//! The panels of the Threads tab: the open chat's sub-threads, several at once, in the toolkit's
+//! dock. Where each goes is `places_grid.rs`; this keeps that tree and the dock alike, saves it per
+//! chat, and draws each panel as a view of its own.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use bunshn_client::workers::{State, Turn, Worker, is_worker, sub_thread};
+use bunshn_protocol::{MessageTo, Thread, ThreadId};
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    dock::{
+        BasePanel, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
+        PaneNode, PaneRef, Panel, PanelControl, PanelEvent, PanelId, panel_handle,
+    },
+    menu::{DropdownMenu as _, PopupMenuItem},
+    notification::Notification,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use serde::{Deserialize, Serialize};
+
+use crate::msgbox::Seat;
+use crate::places_grid::{LEAST, Node, grid};
+use crate::settings::PanelTab;
+use crate::sidebar::icon;
+use crate::theme::{palette, text};
+use crate::windows::KeepWindow as _;
+use crate::{BunshnApp, helpers};
+
+/// The shortest gap between draws for streamed text, all panels and the chat together.
+const TEXT_FRAME: Duration = Duration::from_millis(66);
+/// How many chats keep their arrangement.
+const KEPT: usize = 30;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Key {
+    Thread(ThreadId),
+    /// A harness's own sub-agent, by the number it was opened with.
+    Agent(u64),
+}
+
+/// The arrangement of one chat, as the settings keep it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Saved {
+    pub chat: ThreadId,
+    pub arranged: bool,
+    /// The open panels, in the order they opened.
+    pub open: Vec<ThreadId>,
+    /// The direct sub-threads there were: a later one is new.
+    pub seen: Vec<ThreadId>,
+    /// Read apart, so that one that cannot be read is dropped alone.
+    pub tree: serde_json::Value,
+}
+
+/// One open panel.
+pub(crate) struct Open {
+    pub key: Key,
+    pub thread: ThreadId,
+    pub view: Entity<ThreadPane>,
+    /// Apart from the view, which cannot be read while it draws.
+    focus: FocusHandle,
+    /// Its rows: the thread's items, its streaming reply, then the working spinner or why its
+    /// turn failed. Of an agent, its steps.
+    pub list: ListState,
+    pub agent: Option<helpers::Pane>,
+    /// An agent's steps changed while it was out of sight.
+    pub stale: bool,
+    /// How wide it was drawn last.
+    width: f32,
+}
+
+#[derive(Default)]
+struct TextDraw {
+    at: Option<Instant>,
+    pending: bool,
+    chat: bool,
+    panes: HashSet<Key>,
+}
+
+#[derive(Default)]
+pub(crate) struct Panes {
+    dock: Option<Entity<DockArea>>,
+    /// In the order they opened.
+    pub open: Vec<Open>,
+    /// Whose panels these are.
+    pub(crate) chat: Option<ThreadId>,
+    tree: Option<Node<Key>>,
+    /// The user has dragged, split or resized: their arrangement is left alone.
+    arranged: bool,
+    /// The panel used last.
+    pub last: Option<Key>,
+    /// The room the dock was drawn in.
+    size: Option<(f32, f32)>,
+    /// One panel fills a room too small for the arrangement.
+    crammed: bool,
+    /// The panel to enlarge, or none, once this update is over (`set_large`).
+    large: Option<Option<Key>>,
+    /// The panels in sight when last looked.
+    seen: Vec<Key>,
+    text: TextDraw,
+}
+
+impl Panes {
+    pub(crate) fn get(&self, key: &Key) -> Option<&Open> {
+        self.open.iter().find(|p| p.key == *key)
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &Key) -> Option<&mut Open> {
+        self.open.iter_mut().find(|p| p.key == *key)
+    }
+
+    pub(crate) fn of(&self, thread: &ThreadId) -> Option<&Open> {
+        self.get(&Key::Thread(thread.clone()))
+    }
+
+    pub(crate) fn has(&self, thread: &ThreadId) -> bool {
+        self.of(thread).is_some()
+    }
+
+    /// The one panel shown in a room too small for them all.
+    fn alone(&self) -> Option<&Open> {
+        let used = self.last.as_ref().and_then(|k| self.get(k));
+        used.or_else(|| self.open.first()).filter(|_| self.crammed)
+    }
+}
+
+/// The view of one panel. All it shows is the app's; drawn again when the app changes or its own
+/// text grows.
+pub(crate) struct ThreadPane {
+    app: Entity<BunshnApp>,
+    key: Key,
+    focus: FocusHandle,
+}
+
+impl BasePanel for ThreadPane {
+    fn panel_name(&self) -> &'static str {
+        "thread"
+    }
+}
+
+impl Panel for ThreadPane {
+    fn title(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (app, key) = (self.app.clone(), self.key.clone());
+        let pal = palette(cx);
+        let its = app.read(cx);
+        let (mark, name) = its.pane_heading(&key, cx);
+        div()
+            .id("pane-title")
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .text_size(px(text::MD))
+            .text_color(pal.foreground)
+            .children(mark)
+            .child(div().min_w_0().truncate().child(name))
+            .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+                cx.stop_propagation();
+                app.update(cx, |app, cx| app.close_pane(&key, window, cx));
+            })
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        Some(PanelControl::Toolbar)
+    }
+
+    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+        let (app, key) = (self.app.clone(), self.key.clone());
+        let close = Button::new("close-pane")
+            .icon(icon("x"))
+            .tooltip("Close")
+            .on_click(move |_, window, cx| {
+                app.update(cx, |app, cx| app.close_pane(&key, window, cx));
+            });
+        Some(vec![close])
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for ThreadPane {}
+
+impl Focusable for ThreadPane {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for ThreadPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        tests::drawn(&self.key);
+        let (key, focus) = (self.key.clone(), self.focus.clone());
+        self.app
+            .update(cx, |app, cx| app.render_pane(&key, &focus, window, cx))
+    }
+}
+
+fn read(node: &PaneNode, key: &dyn Fn(PanelId) -> Option<Key>) -> Option<Node<Key>> {
+    match node.kind() {
+        PaneRef::Split {
+            axis,
+            children,
+            sizes,
+        } => {
+            let mut parts: Vec<_> = children
+                .iter()
+                .zip(sizes)
+                .filter_map(|(child, size)| Some((size.map(|s| s.as_f32()), read(child, key)?)))
+                .collect();
+            match parts.len() {
+                0 => None,
+                1 => Some(parts.remove(0).1),
+                _ => Some(Node::Split {
+                    across: axis == Axis::Horizontal,
+                    parts,
+                }),
+            }
+        }
+        PaneRef::Tabs { panels, active_ix } => {
+            let panes: Vec<Key> = panels.iter().filter_map(|p| key(*p)).collect();
+            (!panes.is_empty()).then(|| Node::Tabs {
+                front: active_ix.min(panes.len() - 1),
+                panes,
+            })
+        }
+    }
+}
+
+impl BunshnApp {
+    /// The sub-threads below the open chat at any depth, each with how deep it is, a thread
+    /// before those under it.
+    pub(crate) fn threads_below(&self) -> Vec<(usize, &Thread)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut next: Vec<(usize, &ThreadId)> = self.selected.iter().map(|id| (0, id)).collect();
+        while let Some((depth, up)) = next.pop() {
+            if let Some(t) = self.threads.iter().find(|t| t.id == *up)
+                && depth > 0
+            {
+                out.push((depth - 1, t));
+            }
+            let mut under: Vec<&Thread> = self
+                .threads
+                .iter()
+                .filter(|t| t.parent_id.as_ref() == Some(up) && !t.archived)
+                .collect();
+            under.sort_by_key(|t| std::cmp::Reverse(t.created_at));
+            // A server may say anything, also a circle.
+            next.extend(
+                under
+                    .into_iter()
+                    .filter(|t| seen.insert(&t.id))
+                    .map(|t| (depth + 1, &t.id)),
+            );
+        }
+        out
+    }
+
+    /// How a sub-thread stands.
+    fn thread_worker(&self, t: &Thread) -> Worker {
+        let tl = self.kids.tl.get(&t.id);
+        let turn: Turn = self.latest_turn(t, tl);
+        sub_thread(t, t.title.clone(), Vec::new(), turn, (0, 0))
+    }
+
+    /// The state mark and name in a panel's header.
+    fn pane_heading(&self, key: &Key, cx: &App) -> (Option<AnyElement>, SharedString) {
+        let pal = palette(cx);
+        match key {
+            Key::Thread(id) => {
+                let Some(t) = self.threads.iter().find(|t| t.id == *id) else {
+                    return (None, SharedString::default());
+                };
+                let state = self.thread_worker(t).state;
+                let mark = (state != State::Ended)
+                    .then(|| crate::workers::state_mark(state, t.unread_at.is_none(), &pal));
+                (mark, t.title.clone().into())
+            }
+            Key::Agent(n) => {
+                let state = self.helper_state(*n).map(|w| w.state);
+                let mark = state.map(|s| crate::workers::state_mark(s, true, &pal));
+                let agent = self.panes().get(key).and_then(|p| p.agent.as_ref());
+                (mark, agent.map(|a| a.title.clone()).unwrap_or_default())
+            }
+        }
+    }
+
+    pub(crate) fn panes(&self) -> &Panes {
+        &self.kids.panes
+    }
+
+    /// The panels the user can see now.
+    pub(crate) fn panes_in_sight(&self, cx: &App) -> Vec<Key> {
+        let panes = &self.kids.panes;
+        let Some(tree) = &panes.tree else {
+            return Vec::new();
+        };
+        // A new thread's draft has no panels of the chat that was open.
+        if panes.chat != self.selected || !self.in_sight(PanelTab::Thread) {
+            return Vec::new();
+        }
+        if let Some(one) = panes.alone() {
+            return vec![one.key.clone()];
+        }
+        let fronts: Vec<Key> = tree
+            .groups()
+            .into_iter()
+            .map(|(p, front)| p[front].clone())
+            .collect();
+        let zoomed = self.zoomed(cx).and_then(|node| {
+            let of = |key: &Key| self.group_of(key, cx);
+            fronts.iter().find(|k| of(k) == Some(node)).cloned()
+        });
+        match zoomed {
+            Some(one) => vec![one],
+            None => fronts,
+        }
+    }
+
+    pub(crate) fn pane_in_sight(&self, key: &Key, cx: &App) -> bool {
+        self.panes_in_sight(cx).contains(key)
+    }
+
+    /// The panel that has the keyboard: its box, its queued-message editor, its comment, or
+    /// anything in it.
+    pub(crate) fn keyboard_pane(&self, window: &Window, cx: &App) -> Option<Key> {
+        let has = |p: &Open| {
+            if p.focus.contains_focused(window, cx) {
+                return true;
+            }
+            let Key::Thread(id) = &p.key else {
+                return false;
+            };
+            let held = |i: FocusHandle| i.is_focused(window);
+            let to = MessageTo::Thread(id.clone());
+            (self.kids.boxes.get(id)).is_some_and(|b| held(b.input.focus_handle(cx)))
+                || (self.flow.editing.as_ref())
+                    .is_some_and(|(q, i)| q.thread_id == *id && held(i.focus_handle(cx)))
+                || self.commenting_on(&to, window, cx)
+        };
+        let open = self.kids.panes.open.iter();
+        let found = open.filter(|p| has(p)).map(|p| p.key.clone()).next();
+        found.filter(|k| self.pane_in_sight(k, cx))
+    }
+
+    fn dock(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<DockArea> {
+        if let Some(dock) = &self.kids.panes.dock {
+            return dock.clone();
+        }
+        let (dock, _) = DockSkin::dock_area("threads", None, window, cx);
+        cx.subscribe_at(&dock, window, |app, _, ev: &DockEvent, window, cx| {
+            if let DockEvent::LayoutChanged = ev {
+                app.dock_changed(window, cx);
+            }
+        })
+        .detach();
+        self.kids.panes.dock = Some(dock.clone());
+        dock
+    }
+
+    /// A panel for `key`, not placed yet.
+    fn new_pane(
+        &mut self,
+        key: Key,
+        thread: ThreadId,
+        agent: Option<helpers::Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Key::Thread(id) = &key {
+            self.make_box(id, window, cx);
+        }
+        let app = cx.entity();
+        let its = key.clone();
+        let focus = cx.focus_handle();
+        let view = cx.new(|cx| {
+            cx.observe(&app, |_, _, cx| cx.notify()).detach();
+            ThreadPane {
+                app: app.clone(),
+                key: its,
+                focus: focus.clone(),
+            }
+        });
+        let list = ListState::new(0, ListAlignment::Top, px(600.));
+        list.set_follow_mode(FollowMode::Tail);
+        self.kids.panes.open.push(Open {
+            key,
+            thread,
+            view,
+            focus,
+            list,
+            agent,
+            stale: false,
+            width: 0.,
+        });
+    }
+
+    /// The room for the panels, or what it is expected to be.
+    fn pane_room(&self, window: &Window) -> (f32, f32) {
+        self.kids.panes.size.unwrap_or_else(|| {
+            let height = window.viewport_size().height.as_f32() - 90.;
+            (self.settings.panel_width, height)
+        })
+    }
+
+    fn over(&self, key: &Key) -> bool {
+        match key {
+            Key::Thread(id) => (self.threads.iter())
+                .find(|t| t.id == *id)
+                .is_some_and(|t| self.thread_worker(t).state.over()),
+            Key::Agent(n) => self.helper_state(*n).is_some_and(|w| w.state.over()),
+        }
+    }
+
+    /// The even grid of the open panels, each group keeping the panel it showed.
+    fn even(&self, window: &Window) -> Option<Node<Key>> {
+        let (w, h) = self.pane_room(window);
+        let keys: Vec<Key> = self.kids.panes.open.iter().map(|p| p.key.clone()).collect();
+        let mut tree = grid(&keys, w, h, &|k| self.over(k))?;
+        if let Some(old) = &self.kids.panes.tree {
+            for (panes, front) in old.groups() {
+                show_in(&mut tree, &panes[front]);
+            }
+        }
+        Some(tree)
+    }
+
+    /// Draw `tree` on the dock. A panel that was enlarged stays so.
+    fn set_tree(&mut self, tree: Option<Node<Key>>, window: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock(window, cx);
+        let zoomed = self.zoomed(cx);
+        let large = zoomed.and_then(|node| {
+            let open = self.kids.panes.open.iter();
+            let mut keys = open.map(|p| &p.key);
+            keys.find(|k| self.group_of(k, cx) == Some(node)).cloned()
+        });
+        let layout = match &tree {
+            // The root of the dock is a split.
+            Some(tree @ Node::Tabs { .. }) => {
+                DockLayout::v_split().child(self.dock_layout(tree, cx), None)
+            }
+            Some(tree) => self.dock_layout(tree, cx),
+            None => DockLayout::v_split(),
+        };
+        dock.update(cx, |area, cx| {
+            area.set_zoomed_out(window, cx);
+            area.set_center(layout, window, cx);
+        });
+        self.kids.panes.tree = tree;
+        if large.is_some() {
+            self.set_large(large, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dock_layout(&self, tree: &Node<Key>, cx: &App) -> DockLayout {
+        match tree {
+            Node::Split { across, parts } => {
+                let split = match across {
+                    true => DockLayout::h_split(),
+                    false => DockLayout::v_split(),
+                };
+                parts.iter().fold(split, |split, (size, part)| {
+                    split.child(self.dock_layout(part, cx), size.map(px))
+                })
+            }
+            Node::Tabs { panes, front } => {
+                let views = panes.iter().filter_map(|k| self.kids.panes.get(k));
+                let tabs = views.fold(DockLayout::tabs(), |tabs, p| {
+                    tabs.panel_view(panel_handle(p.view.clone()), cx)
+                });
+                tabs.active_index(*front)
+            }
+        }
+    }
+
+    /// The dock's group of `key`.
+    fn group_of(&self, key: &Key, cx: &App) -> Option<NodeId> {
+        let view = &self.kids.panes.get(key)?.view;
+        let area = self.kids.panes.dock.as_ref()?.read(cx);
+        let layout = area.layout(DockPlacement::Center)?;
+        layout.find_panel_node(PanelId::from(view.entity_id()))
+    }
+
+    fn read_dock(&self, cx: &App) -> Option<Node<Key>> {
+        let area = self.kids.panes.dock.as_ref()?.read(cx);
+        let layout = area.layout(DockPlacement::Center)?;
+        read(layout.root(), &|id| {
+            let mut open = self.kids.panes.open.iter();
+            open.find(|p| PanelId::from(p.view.entity_id()) == id)
+                .map(|p| p.key.clone())
+        })
+    }
+
+    /// The user did something to the dock: a drag, a resize, a tab, the dock's own "Close".
+    fn dock_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = self.read_dock(cx);
+        let was = self.kids.panes.tree.clone();
+        if now == was {
+            return;
+        }
+        let there = now.as_ref().map(Node::panes).unwrap_or_default();
+        // The dock's own "Close" does not know of a recording.
+        if self
+            .kids
+            .panes
+            .open
+            .iter()
+            .any(|p| !there.contains(&p.key) && self.records_in(&p.key))
+        {
+            self.set_tree(was, window, cx);
+            return self.say_dictating(window, cx);
+        }
+        let before = self.kids.panes.open.len();
+        self.kids.panes.open.retain(|p| there.contains(&p.key));
+        self.kids.panes.tree = now.clone();
+        if before > self.kids.panes.open.len() {
+            // The keyboard does not go to another thread's box.
+            if self.keyboard_pane(window, cx).is_some() || window.focused(cx).is_none() {
+                self.focus_chat_box(window, cx);
+            }
+            self.after_close(window, cx);
+            return;
+        }
+        if let (Some(now), Some(was)) = (&now, &was)
+            && now.shape() != was.shape()
+        {
+            self.kids.panes.arranged = true;
+            let (w, h) = self.pane_room(window);
+            if let Some((moved, beside)) = now.crowded(was, w, h)
+                && let Some(node) = self.group_of(&beside, cx)
+                && let Some(view) = self.kids.panes.get(&moved).map(|p| p.view.entity_id())
+            {
+                // No room for two there: a tab instead.
+                let dock = self.dock(window, cx);
+                dock.update(cx, |area, cx| {
+                    let target = InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    };
+                    area.move_panel(PanelId::from(view), target, window, cx);
+                });
+                self.kids.panes.tree = self.read_dock(cx);
+            }
+        } else if let (Some(now), Some(was)) = (&self.kids.panes.tree, &was)
+            && sizes_differ(now, was)
+        {
+            self.kids.panes.arranged = true;
+            let (w, h) = self.pane_room(window);
+            if let Some(kept) = now.clamped(w, h) {
+                self.set_tree(Some(kept), window, cx);
+            }
+        }
+        self.cram(window, cx);
+        self.save_panes();
+        self.load_kids(cx);
+        cx.notify();
+    }
+
+    /// Where the arrangement has no room, the panel used last is drawn by itself, without the
+    /// dock. (Not the dock's own "enlarge": in a tiny room that never finished a frame.)
+    fn cram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = self.pane_room(window);
+        let panes = &self.kids.panes;
+        // Narrower than a panel can be, or than what the user arranged.
+        let tight = panes.tree.as_ref().is_some_and(|t| {
+            (panes.arranged && !t.fits(w, h)) || (w < LEAST.0 && t.groups().len() > 1)
+        });
+        if tight != panes.crammed {
+            self.kids.panes.crammed = tight;
+            self.load_kids(cx);
+            cx.notify();
+        }
+    }
+
+    /// The dock was drawn in a room of this size.
+    fn pane_room_is(&mut self, size: (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+        if self.kids.panes.size == Some(size) {
+            return;
+        }
+        self.kids.panes.size = Some(size);
+        if !self.kids.panes.arranged {
+            let tree = self.even(window);
+            let shape = |t: &Option<Node<Key>>| t.as_ref().map(Node::shape);
+            if shape(&tree) != shape(&self.kids.panes.tree) {
+                self.set_tree(tree, window, cx);
+            }
+        }
+        self.cram(window, cx);
+        cx.notify();
+    }
+
+    /// Put a panel that was just made where the rules say.
+    fn place_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let (w, h) = self.pane_room(window);
+        let tree = match (&self.kids.panes.tree, self.kids.panes.arranged) {
+            (Some(tree), true) => {
+                let mut tree = tree.clone();
+                tree.place(key.clone(), w, h, &|k| self.over(k));
+                Some(tree)
+            }
+            _ => self.even(window),
+        };
+        self.set_tree(tree, window, cx);
+    }
+
+    /// The panel of `key` comes to the front of its group, and no other stays enlarged over it.
+    fn front_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.kids.panes.last = Some(key.clone());
+        let (Some(dock), Some(view)) = (
+            self.kids.panes.dock.clone(),
+            self.kids.panes.get(key).map(|p| p.view.entity_id()),
+        ) else {
+            return;
+        };
+        dock.update(cx, |area, cx| {
+            area.select_panel(PanelId::from(view), window, cx)
+        });
+        if let Some(tree) = &mut self.kids.panes.tree {
+            show_in(tree, key);
+        }
+        let zoomed = self.zoomed(cx);
+        if zoomed.is_some() && zoomed != self.group_of(key, cx) {
+            self.set_large(Some(key.clone()), window, cx);
+        }
+    }
+
+    /// The group that fills the dock, or is about to.
+    fn zoomed(&self, cx: &App) -> Option<NodeId> {
+        match &self.kids.panes.large {
+            Some(large) => large.as_ref().and_then(|k| self.group_of(k, cx)),
+            None => self.kids.panes.dock.as_ref()?.read(cx).zoomed_group(),
+        }
+    }
+
+    /// Enlarge the group of `key`, or none. Only ever once an update: a zoom only queues an
+    /// event that the dock answers by zooming again, so two changes in one update undo each
+    /// other forever and the app hangs.
+    fn set_large(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kids.panes.large.replace(key).is_some() {
+            return;
+        }
+        let app = cx.entity();
+        window.defer(cx, move |window, cx| {
+            app.update(cx, |app, cx| {
+                let Some(key) = app.kids.panes.large.take() else {
+                    return;
+                };
+                let node = key.and_then(|k| app.group_of(&k, cx));
+                let Some(dock) = app.kids.panes.dock.clone() else {
+                    return;
+                };
+                dock.update(cx, |area, cx| match node {
+                    _ if area.zoomed_group() == node => {}
+                    Some(node) => area.set_zoomed_in(node, window, cx),
+                    None => area.set_zoomed_out(window, cx),
+                });
+                cx.notify();
+            });
+        });
+    }
+
+    /// The user asks for a sub-thread's panel: open it, or bring it to the front.
+    pub(crate) fn show_pane(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_panes(window, cx);
+        let key = Key::Thread(id.clone());
+        if self.kids.panes.get(&key).is_none() {
+            self.new_pane(key.clone(), id, None, window, cx);
+            self.place_pane(&key, window, cx);
+            self.save_panes();
+        }
+        self.front_pane(&key, window, cx);
+        self.set_panel_tab(PanelTab::Thread, window, cx);
+        self.load_kids(cx);
+    }
+
+    /// The same for an agent's read-only panel.
+    pub(crate) fn show_agent_pane(
+        &mut self,
+        thread: ThreadId,
+        agent: helpers::Pane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_panes(window, cx);
+        let key = Key::Agent(agent.n);
+        self.new_pane(key.clone(), thread, Some(agent), window, cx);
+        self.place_pane(&key, window, cx);
+        self.show_agent_front(key, window, cx);
+    }
+
+    pub(crate) fn show_agent_front(
+        &mut self,
+        key: Key,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.front_pane(&key, window, cx);
+        self.set_panel_tab(PanelTab::Thread, window, cx);
+    }
+
+    /// A thread started by the open chat opens its panel by itself. No tab is switched, no
+    /// hidden panel opened and the keyboard stays where it is: a dot says that it is there.
+    pub(crate) fn open_by_itself(
+        &mut self,
+        id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kids.panes.chat != self.selected || self.kids.panes.has(&id) {
+            return;
+        }
+        let key = Key::Thread(id.clone());
+        self.new_pane(key.clone(), id, None, window, cx);
+        self.place_pane(&key, window, cx);
+        self.settings.places.add(PanelTab::Thread);
+        self.offer_tab(PanelTab::Thread, None, cx);
+        self.save_panes();
+    }
+
+    /// Close a panel. The thread goes on as it was.
+    pub(crate) fn close_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        if self.records_in(key) {
+            return self.say_dictating(window, cx);
+        }
+        self.drop_pane(key, window, cx);
+    }
+
+    fn records_in(&self, key: &Key) -> bool {
+        matches!(key, Key::Thread(id)
+            if self.dictating() && self.dictation.seat == Seat::Panel(id.clone()))
+    }
+
+    fn say_dictating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let note = Notification::info("Finish dictating to close this box");
+        window.push_notification(note.id::<crate::dictate::Dictation>(), cx);
+    }
+
+    fn focus_chat_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    fn drop_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let had_keys = self.keyboard_pane(window, cx).as_ref() == Some(key);
+        let Some(at) = self.kids.panes.open.iter().position(|p| p.key == *key) else {
+            return;
+        };
+        let view = self.kids.panes.open.remove(at).view;
+        if self.kids.panes.arranged
+            && let Some(dock) = self.kids.panes.dock.clone()
+        {
+            dock.update(cx, |area, cx| area.remove_panel(view, window, cx));
+            self.kids.panes.tree = self.read_dock(cx);
+        }
+        if had_keys {
+            self.focus_chat_box(window, cx);
+        }
+        self.after_close(window, cx);
+    }
+
+    /// The others share the room of a panel that went.
+    fn after_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kids.panes.open.is_empty() {
+            self.kids.panes.arranged = false;
+        }
+        if !self.kids.panes.arranged {
+            let tree = self.even(window);
+            self.set_tree(tree, window, cx);
+        }
+        self.cram(window, cx);
+        self.save_panes();
+        self.load_kids(cx);
+        cx.notify();
+    }
+
+    /// "Tidy": the even grid again.
+    pub(crate) fn tidy_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.kids.panes.arranged = false;
+        self.cram(window, cx);
+        let tree = self.even(window);
+        self.set_tree(tree, window, cx);
+        self.save_panes();
+    }
+
+    /// F6 and Shift+F6: the next panel's box, and after the last one the chat's.
+    pub(crate) fn step_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.kids.panes.tree else {
+            return;
+        };
+        if !self.in_sight(PanelTab::Thread) {
+            return;
+        }
+        let all = tree.panes();
+        let now = self.keyboard_pane(window, cx);
+        let at = now.and_then(|k| all.iter().position(|p| *p == k));
+        let next = match (at, forward) {
+            (None, true) => Some(0),
+            (None, false) => all.len().checked_sub(1),
+            (Some(i), true) => Some(i + 1).filter(|i| *i < all.len()),
+            (Some(i), false) => i.checked_sub(1),
+        };
+        let Some(key) = next.map(|i| all[i].clone()) else {
+            let input = self.input.clone();
+            return input.update(cx, |i, cx| i.focus(window, cx));
+        };
+        self.front_pane(&key, window, cx);
+        self.focus_pane(&key, window, cx);
+        cx.notify();
+    }
+
+    fn focus_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.kids.panes.get(key) else {
+            return;
+        };
+        let own = p.focus.clone();
+        match key {
+            Key::Thread(id) if let Some(b) = self.kids.boxes.get(id) => {
+                let input = b.input.clone();
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            _ => window.focus(&own, cx),
+        }
+    }
+
+    /// The panel of the agent `from` shows `agent` now, a step of its own.
+    pub(crate) fn helper_in_place(
+        &mut self,
+        from: u64,
+        mut agent: helpers::Pane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (old, new) = (Key::Agent(from), Key::Agent(agent.n));
+        let Some(p) = self.kids.panes.get_mut(&old) else {
+            return;
+        };
+        if let Some(up) = p.agent.take() {
+            agent.follows(up);
+        }
+        p.agent = Some(agent);
+        p.key = new.clone();
+        p.list.reset(0);
+        p.list.set_follow_mode(FollowMode::Tail);
+        p.view.update(cx, |view, cx| {
+            view.key = new.clone();
+            cx.notify();
+        });
+        let renamed = |k: &Key| if *k == old { new.clone() } else { k.clone() };
+        self.kids.panes.tree = self.kids.panes.tree.as_ref().map(|t| t.map(&renamed));
+        self.show_agent_front(new.clone(), window, cx);
+    }
+
+    /// Shift+Escape: the panel with the keyboard fills the dock, or goes back.
+    pub(crate) fn enlarge_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zoomed(cx).is_some() {
+            self.set_large(None, window, cx);
+        } else if let Some(key) = self.keyboard_pane(window, cx) {
+            self.set_large(Some(key), window, cx);
+        }
+        self.load_kids(cx);
+        cx.notify();
+    }
+
+    fn save_panes(&mut self) {
+        let Some(chat) = self.kids.panes.chat.clone() else {
+            return;
+        };
+        let thread = |k: &Key| match k {
+            Key::Thread(id) => Some(id.clone()),
+            Key::Agent(_) => None,
+        };
+        let panes = &self.kids.panes;
+        let open: Vec<ThreadId> = panes.open.iter().filter_map(|p| thread(&p.key)).collect();
+        let tree = panes.tree.as_ref();
+        let tree = tree.and_then(|t| t.keep(&|k| matches!(k, Key::Thread(_))));
+        let tree = tree.map(|t| t.map(&|k| thread(k).expect("kept")));
+        let arranged = panes.arranged;
+        let seen = (self.threads.iter())
+            .filter(|t| t.parent_id.as_ref() == Some(&chat))
+            .map(|t| t.id.clone())
+            .collect();
+        let saved = Saved {
+            chat: chat.clone(),
+            arranged,
+            open,
+            seen,
+            tree: serde_json::to_value(tree).unwrap_or_default(),
+        };
+        let all = &mut self.settings.thread_panels;
+        all.retain(|s| s.chat != chat);
+        all.insert(0, saved);
+        all.truncate(KEPT);
+        self.write_settings();
+    }
+
+    /// The panels are those of the open chat, and of threads that are still there.
+    pub(crate) fn ensure_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panes_stale() {
+            self.restore_panes(window, cx);
+        }
+    }
+
+    fn panes_stale(&self) -> bool {
+        // Until the server said what threads there are.
+        let known = self.selected_thread().is_some();
+        known && self.kids.panes.chat != self.selected
+    }
+
+    fn gone_panes(&self) -> Vec<Key> {
+        let there = |id: &ThreadId| self.threads.iter().any(|t| t.id == *id && !t.archived);
+        let open = self.kids.panes.open.iter();
+        open.filter(|p| !there(&p.thread))
+            .map(|p| p.key.clone())
+            .collect()
+    }
+
+    /// From a render: what has to change of the panels is done after it.
+    pub(crate) fn sync_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let seen = self.panes_in_sight(cx);
+        let load = seen != self.kids.panes.seen;
+        let came: Vec<u64> = (seen.iter())
+            .filter(|k| !self.kids.panes.seen.contains(k))
+            .filter_map(|k| match k {
+                Key::Agent(n) => Some(*n),
+                Key::Thread(_) => None,
+            })
+            .collect();
+        self.kids.panes.seen = seen;
+        if load || self.panes_stale() || !self.gone_panes().is_empty() {
+            cx.defer_at(window, move |app, window, cx| {
+                app.ensure_panes(window, cx);
+                for key in app.gone_panes() {
+                    // Its thread is gone, and a recording for it with it.
+                    if app.records_in(&key) {
+                        app.drop_dictation(cx);
+                        app.dictation.seat = Seat::Main;
+                    }
+                    app.drop_pane(&key, window, cx);
+                }
+                if load {
+                    app.load_kids(cx);
+                }
+                for n in came {
+                    app.helper_seen(n, cx);
+                }
+            });
+        }
+        for key in self.kids.panes.seen.clone() {
+            if let Key::Thread(id) = key {
+                self.sync_box(&Seat::Panel(id), window, cx);
+            }
+        }
+    }
+
+    fn restore_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.selected.clone() else {
+            return;
+        };
+        let size = self.kids.panes.size;
+        let dock = self.kids.panes.dock.take();
+        let text = std::mem::take(&mut self.kids.panes.text);
+        self.kids.panes = Panes {
+            dock,
+            size,
+            text,
+            chat: Some(chat.clone()),
+            ..Panes::default()
+        };
+        let below: Vec<ThreadId> = (self.threads_below().iter())
+            .map(|(_, t)| t.id.clone())
+            .collect();
+        let mut direct: Vec<&Thread> = (self.kid_threads().into_iter())
+            .filter(|t| is_worker(t) && !t.archived)
+            .collect();
+        direct.sort_by_key(|t| t.created_at);
+        let busy = |t: &&Thread| t.status != bunshn_protocol::ThreadStatus::Idle;
+        let saved = self.settings.thread_panels.iter().find(|s| s.chat == chat);
+        let (open, tree, arranged): (Vec<ThreadId>, Option<Node<ThreadId>>, bool) = match saved {
+            Some(s) => {
+                let mut open = s.open.clone();
+                open.retain(|id| below.contains(id));
+                // Started while the chat was not on screen.
+                let new = direct.iter().filter(|t| busy(t) && !s.seen.contains(&t.id));
+                open.extend(new.map(|t| t.id.clone()));
+                let tree = serde_json::from_value(s.tree.clone()).ok().flatten();
+                (open, tree, s.arranged)
+            }
+            None => {
+                let (w, h) = self.pane_room(window);
+                let room = ((w / LEAST.0) as usize).max(1) * ((h / LEAST.1) as usize).max(1);
+                let open = direct.iter().copied().filter(busy).take(room);
+                (open.map(|t| t.id.clone()).collect(), None, false)
+            }
+        };
+        for id in &open {
+            self.new_pane(Key::Thread(id.clone()), id.clone(), None, window, cx);
+        }
+        let tree = tree.filter(|_| arranged).and_then(|t| {
+            let kept = t.keep(&|id| open.contains(id))?;
+            Some(kept.map(&|id| Key::Thread(id.clone())))
+        });
+        match tree {
+            Some(mut tree) => {
+                self.kids.panes.arranged = true;
+                // Those that the saved tree does not have.
+                let has = tree.panes();
+                let (w, h) = self.pane_room(window);
+                for id in &open {
+                    let key = Key::Thread(id.clone());
+                    if !has.contains(&key) {
+                        tree.place(key, w, h, &|k| self.over(k));
+                    }
+                }
+                self.set_tree(Some(tree), window, cx);
+            }
+            None => {
+                let tree = self.even(window);
+                self.set_tree(tree, window, cx);
+            }
+        }
+        self.cram(window, cx);
+        if !self.kids.panes.open.is_empty() {
+            self.settings.places.add(PanelTab::Thread);
+        }
+        // Also kept: that this chat was the last used.
+        let kept = self.settings.thread_panels.iter().any(|s| s.chat == chat);
+        if kept || !self.kids.panes.open.is_empty() {
+            self.save_panes();
+        }
+    }
+
+    /// Streamed text for the chat (`None`) or a panel: drawn at once after a quiet spell, else
+    /// with what else comes within the frame.
+    pub(crate) fn draw_text(&mut self, of: Option<Key>, cx: &mut Context<Self>) {
+        let text = &mut self.kids.panes.text;
+        match of {
+            Some(key) => {
+                text.panes.insert(key);
+            }
+            None => text.chat = true,
+        }
+        if text.pending {
+            return;
+        }
+        let wait = text
+            .at
+            .map_or(Duration::ZERO, |at| TEXT_FRAME.saturating_sub(at.elapsed()));
+        if wait.is_zero() {
+            return self.flush_text(cx);
+        }
+        text.pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |app, cx| {
+                app.kids.panes.text.pending = false;
+                app.flush_text(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn flush_text(&mut self, cx: &mut Context<Self>) {
+        let text = &mut self.kids.panes.text;
+        text.at = Some(Instant::now());
+        let chat = std::mem::take(&mut text.chat);
+        let keys = std::mem::take(&mut text.panes);
+        if chat {
+            self.draw_chat(cx);
+        }
+        for p in self
+            .kids
+            .panes
+            .open
+            .iter()
+            .filter(|p| keys.contains(&p.key))
+        {
+            p.view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// The Threads tab: the menu of all threads under the chat, then the panels.
+    pub(crate) fn render_threads_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let count = self.threads_below().len();
+        let app = cx.entity();
+        let bar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .px_2()
+            .h(px(34.))
+            .border_b_1()
+            .border_color(pal.border)
+            .child(
+                Button::new("threads-menu")
+                    .label(format!("Threads {count}"))
+                    .ghost()
+                    .small()
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, cx| Self::threads_menu(&app, menu, cx)),
+            );
+        let hears = cx.entity();
+        let room = canvas(
+            move |bounds, window, cx| {
+                let size = (bounds.size.width.as_f32(), bounds.size.height.as_f32());
+                let app = hears.clone();
+                window.defer(cx, move |window, cx| {
+                    app.update(cx, |app, cx| app.pane_room_is(size, window, cx));
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let empty = self.kids.panes.open.is_empty();
+        let body = match &self.kids.panes.dock {
+            Some(_) if let Some(one) = self.kids.panes.alone() => self.render_alone(one, cx),
+            Some(dock) if !empty => dock.clone().into_any_element(),
+            _ => div()
+                .p_4()
+                .text_size(px(text::MD))
+                .text_color(pal.muted_fg)
+                .child("No thread is open.")
+                .into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(bar)
+            .child(div().relative().flex_1().min_h_0().child(room).child(body))
+            .into_any_element()
+    }
+
+    /// A panel with no dock around it: its heading, then what it draws anyway.
+    fn render_alone(&self, one: &Open, cx: &mut Context<Self>) -> AnyElement {
+        let key = one.key.clone();
+        let (mark, name) = self.pane_heading(&key, cx);
+        let head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .px_2()
+            .h(px(34.))
+            .text_size(px(text::MD))
+            .children(mark)
+            .child(div().flex_1().min_w_0().truncate().child(name))
+            .child(
+                Button::new("close-alone")
+                    .icon(icon("x"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Close")
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.close_pane(&key, window, cx);
+                    })),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(head)
+            .child(div().flex_1().min_h_0().child(one.view.clone()))
+            .into_any_element()
+    }
+
+    fn threads_menu(
+        app: &Entity<Self>,
+        menu: gpui_kit::component::menu::PopupMenu,
+        cx: &App,
+    ) -> gpui_kit::component::menu::PopupMenu {
+        let its = app.read(cx);
+        let now = crate::timeline::now_ms();
+        let mut menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
+        for (depth, t) in its.threads_below() {
+            let w = its.thread_worker(t);
+            let (title, time, read) = (t.title.clone(), w.time(now), t.unread_at.is_none());
+            let (state, id, app) = (w.state, t.id.clone(), app.clone());
+            let shown = its.kids.panes.has(&t.id);
+            let item = PopupMenuItem::element(move |_, cx| {
+                let pal = palette(cx);
+                div()
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .gap(px(8.))
+                    .pl(px(depth as f32 * 14.))
+                    .child(crate::workers::state_mark(state, read, &pal))
+                    .child(div().max_w(px(240.)).truncate().child(title.clone()))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(text::SM))
+                            .text_color(pal.muted_fg)
+                            .child(time.clone()),
+                    )
+            })
+            .checked(shown)
+            .on_click(move |_, window, cx| {
+                app.update(cx, |app, cx| app.open_kid_panel(id.clone(), window, cx));
+            });
+            menu = menu.item(item);
+        }
+        let app = app.clone();
+        menu.separator()
+            .item(PopupMenuItem::new("Tidy").on_click(move |_, window, cx| {
+                app.update(cx, |app, cx| app.tidy_panes(window, cx));
+            }))
+    }
+
+    /// A panel: its thread's chat, then a box to message it. Of an agent, its steps alone.
+    fn render_pane(
+        &mut self,
+        key: &Key,
+        focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(p) = self.kids.panes.get(key) else {
+            return div().into_any_element();
+        };
+        let (thread, list) = (p.thread.clone(), p.list.clone());
+        let width = match p.width {
+            0. => self.panel_w,
+            w => w,
+        };
+        let pal = palette(cx);
+        let agent = p.agent.as_ref();
+        let earlier = match agent {
+            Some(a) => a.open.cut.then_some("Earlier steps are not kept"),
+            None => {
+                let more = self.kids.tl.get(&thread).is_some_and(|tl| tl.more);
+                more.then_some("Earlier messages are in the sub-thread")
+            }
+        };
+        let read_only = agent.is_some();
+        let seat = Seat::Panel(thread.clone());
+        let to = MessageTo::Thread(thread.clone());
+        let view = (!read_only).then(|| self.cview_of(&seat)).flatten();
+        if view.is_some() {
+            // One line, unless it is the one in use or holds something.
+            let full = self.keyboard_pane(window, cx).as_ref() == Some(key)
+                || self.pick.open.is_some() && self.pick.seat == seat
+                || !self.typed(&to, cx).is_empty()
+                || self.has_attached(&to)
+                || !self.review.of(&to).is_empty()
+                || self.dictating() && self.dictation.seat == seat;
+            if let Some(b) = self.msg_box_mut(&seat) {
+                b.slim = !full;
+            }
+        }
+        let used = key.clone();
+        let wide = key.clone();
+        let hears = cx.entity();
+        let measure = canvas(
+            move |bounds, window, cx| {
+                let width = bounds.size.width.as_f32();
+                let (app, key) = (hears.clone(), wide.clone());
+                window.defer(cx, move |_, cx| {
+                    app.update(cx, |app, cx| {
+                        if let Some(p) = app.kids.panes.get_mut(&key)
+                            && p.width != width
+                        {
+                            p.width = width;
+                            p.list.remeasure();
+                            p.view.update(cx, |_, cx| cx.notify());
+                        }
+                    });
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let rows = key.clone();
+        let composer = view.map(|v| self.render_composer(&v, &seat, width, cx));
+        let editor = (!read_only)
+            .then(|| self.render_comment_editor(&to, cx))
+            .flatten();
+        let id = crate::timeline::hash(&thread.0) as usize;
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .track_focus(focus)
+            .capture_any_mouse_down(cx.listener(move |app, _, _, _| {
+                app.kids.panes.last = Some(used.clone());
+            }))
+            .child(measure)
+            .when_some(earlier, |d, earlier| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px_4()
+                        .pt_3()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(earlier),
+                )
+            })
+            .child(
+                gpui_kit::list(
+                    list,
+                    cx.processor(move |app: &mut Self, ix: usize, _, cx| {
+                        app.render_kid_row(&rows, ix, cx)
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .pt_4(),
+            )
+            // An agent takes no messages.
+            .when(read_only, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "kid-read-only".into())
+                        .flex_none()
+                        .px_4()
+                        .py_3()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Read only"),
+                )
+            })
+            .when_some(composer, |d, composer| {
+                d.child(
+                    div()
+                        // Its buttons and popups are not the other boxes'.
+                        .id(("kid-composer", id))
+                        .debug_selector(|| "kid-box".into())
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .p_3()
+                        .children(editor)
+                        .child(composer),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// `pane` is the one its group shows.
+fn show_in(tree: &mut Node<Key>, pane: &Key) {
+    match tree {
+        Node::Tabs { panes, front } => {
+            if let Some(ix) = panes.iter().position(|p| p == pane) {
+                *front = ix;
+            }
+        }
+        Node::Split { parts, .. } => parts.iter_mut().for_each(|(_, p)| show_in(p, pane)),
+    }
+}
+
+/// The user dragged a divider.
+fn sizes_differ(a: &Node<Key>, b: &Node<Key>) -> bool {
+    let (Node::Split { parts: a, .. }, Node::Split { parts: b, .. }) = (a, b) else {
+        return false;
+    };
+    a.iter().zip(b).any(|((x, a), (y, b))| {
+        let apart = match (x, y) {
+            (Some(x), Some(y)) => (x - y).abs() > 1.,
+            (x, y) => x.is_some() != y.is_some(),
+        };
+        apart || sizes_differ(a, b)
+    })
+}
+
+#[cfg(test)]
+mod tests;

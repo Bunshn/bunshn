@@ -203,14 +203,15 @@ flowchart TD
   second after it comes up. In the sidebar a dot marks a thread that asks, and a ring with a number
   the threads and projects above it. To see requests only in the thread that asks and on its
   parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
-- **Side panel:** click a card to open the sub-thread's chat beside the parent. The arrows on
-  the card open the sub-thread in full.
+- **Panels:** the **Threads** tab beside the chat shows several sub-threads at once, each in its
+  own panel ([more](#thread-panels)). Click a card to open one; the arrows on the card open the
+  sub-thread in full.
 - **Its message box** is the same as the open chat's: attach, `/`, `@`, `$`, harness, model,
   effort and mode, queue, steer, stop, voice and limits, all on the sub-thread; the open chat's
   box stays as it is. Where to run (machine, worktree and branch), the goal and the suggested
   prompt stay with the open chat. One box records your voice at a time: finish before closing it.
 - **Helpers** are agents that Claude Code or Codex starts by itself. The row of one says what it
-  does now; click it to read its steps and messages in the side panel, also after it has ended. You
+  does now; click it to read its steps and messages in a panel of its own, also after it has ended. You
   cannot write to a helper, and its view says **Read only**. Of a long one, only the latest steps are kept. With the other agents, the
   row opens in place with what the helper was asked and what it answered.
 - **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
@@ -435,12 +436,12 @@ any tab. The maximise button lets the panel take the chat's place.
 
 The button beside it (Ctrl+Shift+P) gives the tool a window of its own, and in that window brings it
 back. To have tools always open in windows, set **Settings > Appearance > Tools open in**. Closing a
-window closes its tools; "+" opens them again. Sub-thread and Preview stay in the panel.
+window closes its tools; "+" opens them again. Threads and Preview stay in the panel.
 
 | Tab | Shows |
 |---|---|
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
-| Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box; of a helper, its steps and messages |
+| Threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
@@ -450,6 +451,21 @@ window closes its tools; "+" opens them again. Sub-thread and Preview stay in th
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### Thread panels
+
+- A sub-thread that the open chat starts opens its panel by itself. That never switches tabs, opens
+  a hidden tool panel or takes the keyboard. Helpers and sub-threads of sub-threads open when you
+  click them.
+- **Threads N** lists every sub-thread below the chat: pick one to open or show its panel. **Tidy**
+  puts the even grid back.
+- Drag a panel's title to another edge to split, or to the middle to make tabs; drag the dividers to
+  resize. No panel gets smaller than 360 by 280: where there is no room it becomes a tab, and in a
+  narrower tool panel only the one you used last shows.
+- The message box is full in the panel you type in, and one line in the others.
+- A panel stays when its thread ends, until you close it. Closing does not stop the thread.
+  Archiving or deleting the thread removes its panel.
+- Each chat keeps its own arrangement, also after a restart.
 
 ### What an agent shows you
 
@@ -774,6 +790,9 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
 | Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
+| F6 / Shift+F6 | Next / previous thread panel, then the chat's message box |
+| Shift+Escape | Enlarge the thread panel with the keyboard, or back |
+| Ctrl+W | Close the thread panel with the keyboard |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 
@@ -793,6 +812,7 @@ In context:
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
 | Overview, diagram viewer | Ctrl+wheel | zoom |
 | Tool panel | middle-click a tab | close it |
+| Thread panels | middle-click a title | close it |
 
 ## Platform support
 

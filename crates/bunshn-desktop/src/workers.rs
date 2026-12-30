@@ -185,7 +185,7 @@ impl BunshnApp {
     }
 
     /// How the latest turn of a sub-thread stands, as far as that is known here.
-    fn latest_turn(&self, t: &Thread, tl: Option<&TimelineState>) -> Turn {
+    pub(crate) fn latest_turn(&self, t: &Thread, tl: Option<&TimelineState>) -> Turn {
         let working = t.status != ThreadStatus::Idle;
         let last = self.kids.turns.get(&t.id).and_then(|all| all.last());
         // Once its turns are here, what happens is heard.
@@ -577,7 +577,7 @@ impl BunshnApp {
             .thread()
             .and_then(|id| self.threads.iter().find(|t| t.id == *id));
         let question = w.thread().and_then(|id| self.asks_back(id));
-        let ask = thread.and_then(|t| self.kid_ask(t));
+        let ask = thread.and_then(|t| self.kid_ask(t, cx));
         let line = match &question {
             // It is whole below.
             Some(q) if *q == w.line => "",
@@ -733,7 +733,7 @@ impl BunshnApp {
             true => crate::flow::side_label(t),
             false => word,
         };
-        let ask = self.kid_ask(t);
+        let ask = self.kid_ask(t, cx);
         let id = t.id.clone();
         let mark = match t.status {
             ThreadStatus::Working => Some(spinner(&pal, theme::glyph::MD)),

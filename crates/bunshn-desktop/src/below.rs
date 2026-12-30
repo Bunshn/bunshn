@@ -204,6 +204,13 @@ impl BunshnApp {
         open.map_or_else(Vec::new, |id| self.asks_below(id))
     }
 
+    /// Those that the strip shows: a panel in sight has its own.
+    fn asks_strip(&self, cx: &App) -> Vec<Asked> {
+        let mut out = self.asks_here();
+        out.retain(|(id, _)| !self.kid_beside(id, cx));
+        out
+    }
+
     /// The threads that wait below the open one, in the order in which they began to.
     pub(crate) fn waiting_here(&self) -> Vec<ThreadId> {
         let mut out: Vec<ThreadId> = Vec::new();
@@ -410,6 +417,11 @@ impl BunshnApp {
         (who.map(bunshn_client::asks::name), threads.len())
     }
 
+    /// The thread whose request is being read.
+    pub(crate) fn asked_shown(&self) -> Option<ThreadId> {
+        self.below.open.as_ref().map(|o| o.read.thread.clone())
+    }
+
     pub(crate) fn close_ask(&mut self, cx: &mut Context<Self>) {
         if self.below.open.take_if(|o| !o.sent).is_some() {
             self.moved(cx);
@@ -433,7 +445,7 @@ impl BunshnApp {
     }
 
     fn step_ask(&mut self, back: bool, cx: &mut Context<Self>) {
-        let line = self.asks_here();
+        let line = self.asks_strip(cx);
         let to = match (self.ask_at(&line), back) {
             // One that is over has no place: the first that waits is next.
             (None, _) => Some(0),
@@ -625,12 +637,12 @@ impl BunshnApp {
     pub(crate) fn render_ask_open(&self, max: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         let open = self.below.open.as_ref()?;
         let selected = self.selected.as_ref();
-        if Some(&open.of) != selected {
+        if Some(&open.of) != selected || self.kid_beside(&open.read.thread, cx) {
             return None;
         }
         let pal = palette(cx);
         let r = &open.read;
-        let line = self.asks_here();
+        let line = self.asks_strip(cx);
         let at = self.ask_at(&line);
         let thread: Option<&Thread> = self.threads.iter().find(|t| t.id == r.thread);
         let go = r.thread.clone();

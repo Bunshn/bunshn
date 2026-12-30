@@ -361,7 +361,7 @@ impl BunshnApp {
                     // Unless the user has moved on; its card is in the thread.
                     if app.selected == parent && app.view == View::Chat {
                         app.open_kid_panel(id, window, cx);
-                    } else if app.kids.panel == parent {
+                    } else if parent.as_ref().is_some_and(|p| app.kids.panes.has(p)) {
                         let note = Notification::info("Side chat started under this sub-thread");
                         window.push_notification(note, cx);
                     }
@@ -457,7 +457,11 @@ impl BunshnApp {
         }
         let open = self.selected.clone().filter(|_| self.view == View::Chat);
         // The chat of a sub-thread beside it is read as well.
-        let beside = self.kids.panel.clone().filter(|id| self.kid_beside(id));
+        let beside = self.panes_in_sight(cx).into_iter().filter_map(|k| match k {
+            crate::panes::Key::Thread(id) => Some(id),
+            crate::panes::Key::Agent(_) => None,
+        });
+        let beside: Vec<_> = beside.collect();
         for id in open.into_iter().chain(beside) {
             self.tell_read(&id);
         }
@@ -479,6 +483,10 @@ impl BunshnApp {
 
     pub(crate) fn next_needing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.next_below(cx) {
+            // Its panel comes into view too, if it has one.
+            if let Some(id) = self.asked_shown().filter(|id| self.kids.panes.has(id)) {
+                self.open_kid_panel(id, window, cx);
+            }
             return;
         }
         // Those are in the strip.

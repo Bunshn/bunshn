@@ -148,8 +148,8 @@ impl Places {
     /// in the strip, and each tool is in one place, whatever the file says.
     pub fn restore(&mut self) {
         let gone = |t: PanelTab| {
-            use PanelTab::{Handoff, Log, Preview, Thread};
-            matches!(t, Preview | Thread | Handoff | Log)
+            use PanelTab::{Handoff, Log, Preview};
+            matches!(t, Preview | Handoff | Log)
         };
         let mut out: Vec<PanelTab> = Vec::new();
         let mut keep = |t: &PanelTab| {
@@ -241,6 +241,23 @@ impl Places {
         match self.place(tool) {
             Some(Strip::Dock) => self.dock_open,
             place => place.is_some(),
+        }
+    }
+
+    /// A tab for `tool` beside the chat, if it has none: nothing comes to the front and a hidden
+    /// panel stays hidden.
+    pub fn add(&mut self, tool: PanelTab) {
+        if self.place(tool).is_none() {
+            self.dock.add(tool);
+        }
+    }
+
+    /// The dock's front tab had nothing to show and the Session tab stood in: that one stays,
+    /// whatever the front tab has from now on.
+    pub fn stay_off(&mut self, tool: PanelTab) {
+        if self.dock.front == tool {
+            self.dock.add(PanelTab::Context);
+            self.dock.front = PanelTab::Context;
         }
     }
 

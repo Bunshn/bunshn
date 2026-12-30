@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- You can now see several sub-threads at once in panels you can move and resize. (computer)
 - OpenCode now asks before it uses a tool from your plugins or tool servers.
 - A sub-thread in the side panel now has the full message box. (computer)
 - OpenCode now asks before it uses the web or works outside your project.

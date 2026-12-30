@@ -1429,7 +1429,7 @@ impl BunshnApp {
             },
             Row::User(a, n) => match items.get(a.ix) {
                 Some(item) if let Some(report) = item.report() => {
-                    let el = self.render_report(item, report, self.is_latest(report, a), false, cx);
+                    let el = self.render_report(item, report, self.is_latest(report, a), None, cx);
                     match self.turns.get(n).is_some_and(|t| t.reverted) {
                         true => div()
                             .flex()
@@ -1450,7 +1450,7 @@ impl BunshnApp {
             Row::Item(a) => match items.get(a.ix) {
                 // It was sent into the turn that ran.
                 Some(item) if let Some(report) = item.report() => {
-                    self.render_report(item, report, self.is_latest(report, a), false, cx)
+                    self.render_report(item, report, self.is_latest(report, a), None, cx)
                 }
                 Some(Item::Msg {
                     role: Role::User,

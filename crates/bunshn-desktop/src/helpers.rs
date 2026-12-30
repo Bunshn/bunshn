@@ -9,10 +9,10 @@ use bunshn_protocol::{HelperNow, Request, Response, Thread, ThreadId, ThreadStat
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::settings::PanelTab;
+use crate::panes::Key;
 use crate::timeline::{Item, TimelineState, ToolItem};
 
-/// The helper in the side panel, where a sub-thread's chat shows too: only ever one of the two.
+/// A helper with a panel of its own (`panes.rs`).
 pub(crate) struct Pane {
     pub open: Open,
     /// The helper it is a step of: only that one's steps say how it ended.
@@ -21,11 +21,18 @@ pub(crate) struct Pane {
     pub tl: TimelineState,
     /// How its call stood as it was opened, for when nothing here has the call any more.
     ended: (Option<bool>, String),
-    /// Answers to an earlier pane are dropped.
-    n: u64,
+    /// Which panel it is; answers to an earlier one are dropped.
+    pub n: u64,
 }
 
 impl Pane {
+    /// It is a step of the helper shown before it.
+    pub(crate) fn follows(&mut self, mut up: Pane) {
+        // Its answer would be to the old pane.
+        up.open.lost();
+        self.up = Some(up.open);
+    }
+
     fn of(&mut self, call: &str) -> Option<&mut Open> {
         let all = std::iter::once(&mut self.open).chain(&mut self.up);
         all.into_iter().find(|o| o.call_id == call)
@@ -91,16 +98,26 @@ impl BunshnApp {
         }
     }
 
-    /// The helper in the side panel, with its thread.
-    pub(crate) fn helper_shown(&self) -> Option<(&Pane, &Thread)> {
-        let p = self.kids.helper.as_ref()?;
+    fn helper_pane(&self, n: u64) -> Option<(&Pane, &Thread)> {
+        let p = self.kids.panes.get(&Key::Agent(n))?.agent.as_ref()?;
         let t = self.threads.iter().find(|t| t.id == p.open.thread)?;
         Some((p, t))
     }
 
-    /// How the helper in the panel stands.
-    pub(crate) fn helper_state(&self) -> Option<Worker> {
-        let (p, t) = self.helper_shown()?;
+    fn helper_mut(&mut self, n: u64) -> Option<&mut Pane> {
+        self.kids.panes.get_mut(&Key::Agent(n))?.agent.as_mut()
+    }
+
+    /// The numbers of the agents with a panel, of `thread` or of all.
+    fn helpers_open(&self, thread: Option<&ThreadId>) -> Vec<u64> {
+        let all = self.kids.panes.open.iter().filter_map(|p| p.agent.as_ref());
+        let its = all.filter(|a| thread.is_none_or(|t| a.open.thread == *t));
+        its.map(|a| a.n).collect()
+    }
+
+    /// How the helper in a panel stands.
+    pub(crate) fn helper_state(&self, n: u64) -> Option<Worker> {
+        let (p, t) = self.helper_pane(n)?;
         let call = p.open.call_id.as_str();
         let chat = self.chat_of(&t.id);
         let here = chat.and_then(|tl| Some((tl, step(tl, call)?)));
@@ -133,8 +150,8 @@ impl BunshnApp {
         Some(workers::helper(&t.id, call, open))
     }
 
-    /// Show a helper's steps and messages in the side panel. Its call is a step of the thread's
-    /// chat, or of the helper shown there now.
+    /// Show a helper's steps and messages in a read-only panel. Its call is a step of the
+    /// thread's chat, or of the helper in a panel.
     pub(crate) fn open_helper(
         &mut self,
         thread: ThreadId,
@@ -142,50 +159,70 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.panel_dictating(window, cx) {
-            return;
-        }
         if !self.in_main_window(window) {
             return self.show_in_main(window, cx, |app, window, cx| {
                 app.open_helper(thread, call, window, cx)
             });
         }
-        let shown = self.kids.helper.as_ref();
-        if !shown.is_some_and(|p| p.open.is(&thread, &call)) {
-            let in_chat = self.chat_of(&thread).and_then(|tl| step(tl, &call));
-            let nested = in_chat.is_none();
-            let found = in_chat.or_else(|| step(&shown?.tl, &call));
-            let Some((title, ended)) = found.map(|(_, c)| {
-                let ended = (c.ok, c.output.clone().unwrap_or_default());
-                (worker(&thread, c, None, false).title, ended)
-            }) else {
-                return;
-            };
-            let up = self.kids.helper.take().filter(|_| nested).map(|mut p| {
-                // Its answer would be to the old pane.
-                p.open.lost();
-                p.open
-            });
-            let up_call = up.as_ref().map(|u| u.call_id.clone());
-            self.kids.opened += 1;
-            self.kids.panel = None;
-            self.kids.helper = Some(Pane {
-                open: Open::new(thread, call.clone()),
-                up,
-                title: title.into(),
-                tl: TimelineState::default(),
-                ended,
-                n: self.kids.opened,
-            });
-            self.kids.list.reset(0);
-            self.ask_helper(&call, cx);
-            if let Some(up) = up_call {
-                self.ask_helper(&up, cx);
-            }
+        let shown = self
+            .kids
+            .panes
+            .open
+            .iter()
+            .find(|p| (p.agent.as_ref()).is_some_and(|a| a.open.is(&thread, &call)));
+        if let Some(key) = shown.map(|p| p.key.clone()) {
+            return self.show_agent_front(key, window, cx);
+        }
+        let in_chat = self.chat_of(&thread).and_then(|tl| step(tl, &call));
+        let nested = in_chat.is_none();
+        let from = self.kids.panes.open.iter().find_map(|p| {
+            let a = p.agent.as_ref().filter(|a| a.open.thread == thread)?;
+            Some((a.n, step(&a.tl, &call)?))
+        });
+        let found = in_chat.or(from.map(|(_, at)| at));
+        let Some((title, ended)) = found.map(|(_, c)| {
+            let ended = (c.ok, c.output.clone().unwrap_or_default());
+            (worker(&thread, c, None, false).title, ended)
+        }) else {
+            return;
+        };
+        let from = from.filter(|_| nested).map(|(n, _)| n);
+        self.kids.opened += 1;
+        let pane = Pane {
+            open: Open::new(thread.clone(), call.clone()),
+            up: None,
+            title: title.into(),
+            tl: TimelineState::default(),
+            ended,
+            n: self.kids.opened,
+        };
+        let n = pane.n;
+        match from {
+            // A step of an agent: shown in that agent's panel.
+            Some(from) => self.helper_in_place(from, pane, window, cx),
+            None => self.show_agent_pane(thread, pane, window, cx),
+        }
+        self.ask_helper(n, &call, cx);
+        let up = self.helper_mut(n).and_then(|p| p.up.as_ref());
+        if let Some(up) = up.map(|u| u.call_id.clone()) {
+            self.ask_helper(n, &up, cx);
         }
         self.sync_kid_list();
-        self.kids.list.set_follow_mode(FollowMode::Tail);
-        self.set_panel_tab(PanelTab::Thread, window, cx);
+    }
+
+    /// A call of `thread` ended: a helper in a panel that it was is asked again.
+    pub(crate) fn helper_call_ended(
+        &mut self,
+        thread: &ThreadId,
+        call: &str,
+        cx: &mut Context<Self>,
+    ) {
+        for n in self.helpers_open(Some(thread)) {
+            let its = self.helper_mut(n).is_some_and(|p| p.open.is(thread, call));
+            if its {
+                self.ask_shown_helper(n, call, cx);
+            }
+        }
     }
 
     /// The server of the thread that `req` is about answers for helpers.
@@ -193,24 +230,23 @@ impl BunshnApp {
         self.helper_servers.contains(&self.route(req).cfg.id)
     }
 
-    /// Ask what is new of the shown helper, or of the one it is a step of.
-    pub(crate) fn ask_helper(&mut self, call: &str, cx: &mut Context<Self>) {
-        let open = self.kids.helper.as_mut().and_then(|p| p.of(call));
+    /// Ask what is new of the helper in panel `n`, or of the one it is a step of.
+    pub(crate) fn ask_helper(&mut self, n: u64, call: &str, cx: &mut Context<Self>) {
+        let open = self.helper_mut(n).and_then(|p| p.of(call));
         if let Some(req) = open.and_then(Open::ask) {
-            self.send_helper(req, cx);
+            self.send_helper(n, req, cx);
         }
     }
 
-    fn send_helper(&mut self, req: Request, cx: &mut Context<Self>) {
+    fn send_helper(&mut self, n: u64, req: Request, cx: &mut Context<Self>) {
         let Request::GetHelper { call_id, .. } = &req else {
             return;
         };
         let call = call_id.clone();
         let shows = self.shows_helpers(&req);
-        let Some(p) = &mut self.kids.helper else {
+        let Some(p) = self.helper_mut(n) else {
             return;
         };
-        let n = p.n;
         if !shows {
             if let Some(o) = p.of(&call) {
                 o.lost();
@@ -218,7 +254,7 @@ impl BunshnApp {
             return;
         }
         self.request(req, cx, move |app, reply, cx| {
-            let Some(p) = app.kids.helper.as_mut().filter(|p| p.n == n) else {
+            let Some(p) = app.helper_mut(n) else {
                 return;
             };
             let Some(o) = p.of(&call) else {
@@ -232,13 +268,40 @@ impl BunshnApp {
             // Old steps go behind the prompt: those rows go there, so a reader stays put.
             let went = went(&p.tl.items, &tl.items);
             p.tl = tl;
-            app.kids.list.splice(1..1 + went, 0);
+            if let Some(pane) = app.kids.panes.get(&Key::Agent(n)) {
+                pane.list.splice(1..1 + went, 0);
+            }
             app.sync_kid_list();
             cx.notify();
             if let Some(req) = next {
-                app.send_helper(req, cx);
+                app.send_helper(n, req, cx);
             }
         });
+    }
+
+    /// An agent's steps are asked for only while its panel is shown.
+    fn ask_shown_helper(&mut self, n: u64, call: &str, cx: &mut Context<Self>) {
+        if self.pane_in_sight(&Key::Agent(n), cx) {
+            self.ask_helper(n, call, cx);
+        } else if let Some(p) = self.kids.panes.get_mut(&Key::Agent(n)) {
+            p.stale = true;
+        }
+    }
+
+    /// The panel of agent `n` came into sight: ask for what it missed.
+    pub(crate) fn helper_seen(&mut self, n: u64, cx: &mut Context<Self>) {
+        let p = self.kids.panes.get_mut(&Key::Agent(n));
+        if !p.is_some_and(|p| std::mem::take(&mut p.stale)) {
+            return;
+        }
+        // Also those above it: only their steps say how this one ended.
+        let calls: Vec<String> = self.helper_mut(n).map_or_else(Vec::new, |p| {
+            let all = std::iter::once(&p.open).chain(&p.up);
+            all.map(|o| o.call_id.clone()).collect()
+        });
+        for call in calls {
+            self.ask_helper(n, &call, cx);
+        }
     }
 
     /// Ask what the helpers did last, once for each chat loaded here that has any.
@@ -286,17 +349,21 @@ impl BunshnApp {
         let mut asked = std::mem::take(&mut self.helpers_asked);
         asked.retain(|id| !of(self, id));
         self.helpers_asked = asked;
-        let thread = self.kids.helper.as_ref().map(|p| p.open.thread.clone());
-        if thread.is_some_and(|id| of(self, &id))
-            && let Some(p) = &mut self.kids.helper
-        {
+        for n in self.helpers_open(None) {
+            let thread = self.helper_pane(n).map(|(p, _)| p.open.thread.clone());
+            if !thread.is_some_and(|id| of(self, &id)) {
+                continue;
+            }
+            let Some(p) = self.helper_mut(n) else {
+                continue;
+            };
             let mut calls = Vec::new();
             for o in std::iter::once(&mut p.open).chain(&mut p.up) {
                 o.lost();
                 calls.push(o.call_id.clone());
             }
             for call in calls {
-                self.ask_helper(&call, cx);
+                self.ask_helper(n, &call, cx);
             }
         }
         cx.notify();
@@ -320,9 +387,8 @@ impl BunshnApp {
         if here && was != says(self) {
             cx.notify();
         }
-        let shown = self.kids.helper.as_ref();
-        if shown.is_some_and(|p| p.open.thread == thread) {
-            self.ask_helper(&call, cx);
+        for n in self.helpers_open(Some(&thread)) {
+            self.ask_shown_helper(n, &call, cx);
         }
     }
 }
@@ -465,8 +531,14 @@ mod tests {
         cx.run_until_parked();
     }
 
+    /// The panel of the helper opened last.
+    fn shown(app: &BunshnApp) -> &crate::panes::Open {
+        let mut all = app.kids.panes.open.iter().rev();
+        all.find(|p| p.agent.is_some()).expect("a helper")
+    }
+
     fn texts(app: &BunshnApp) -> Vec<String> {
-        let (p, _) = app.helper_shown().expect("a helper");
+        let p = shown(app).agent.as_ref().unwrap();
         let all = p.tl.items.iter().filter_map(|i| match i {
             crate::timeline::Item::Msg { text, .. } => Some(text.clone()),
             crate::timeline::Item::Tool(t) => Some(t.call_id.clone()),
@@ -503,7 +575,7 @@ mod tests {
         let unfolded = |app: &BunshnApp| super::step(&app.tl, "h").unwrap().1.expanded;
         click(cx, "worker-Look");
         app.read_with(cx, |app, _| {
-            assert!(unfolded(app) && app.kids.helper.is_none());
+            assert!(unfolded(app) && app.kids.panes.open.is_empty());
         });
         asked(&sent);
         changed(&app, cx, "h", "Reading a.txt", 1);
@@ -515,15 +587,15 @@ mod tests {
             assert!(app.settings.places.on_show(PanelTab::Thread));
             assert_eq!(texts(app), ["On it"]);
             // Its message, and the spinner.
-            assert_eq!(app.kids.list.item_count(), 2);
-            assert_eq!(app.tab_label(PanelTab::Thread), "Helper");
+            assert_eq!(shown(app).list.item_count(), 2);
         });
         assert_eq!(cx.debug_bounds("kid-box"), None, "no message box");
         // Its call fails: the last row says why, and it is asked for what it may have missed.
         done(&app, cx, "h", false);
         assert_eq!(names(&asked(&sent)), ["h"]);
         app.read_with(cx, |app, _| {
-            assert_eq!(app.helper_state().unwrap().line, "no luck");
+            let n = shown(app).agent.as_ref().unwrap().n;
+            assert_eq!(app.helper_state(n).unwrap().line, "no luck");
         });
     }
 
@@ -574,8 +646,8 @@ mod tests {
         let full = (0..KEPT).map(step).collect();
         answer(cx, &asked(&sent)[0].1, "On it", full);
         app.update(cx, |app, _| {
-            app.kids.list.set_follow_mode(FollowMode::Normal);
-            app.kids.list.scroll_to(ListOffset {
+            shown(app).list.set_follow_mode(FollowMode::Normal);
+            shown(app).list.scroll_to(ListOffset {
                 item_ix: 50,
                 offset_in_item: px(0.),
             });
@@ -584,7 +656,7 @@ mod tests {
         answer(cx, &asked(&sent)[0].1, "On it", vec![step(KEPT)]);
         app.read_with(cx, |app, _| {
             assert_eq!(texts(app)[49], "c49");
-            assert_eq!(app.kids.list.logical_scroll_top().item_ix, 49);
+            assert_eq!(shown(app).list.logical_scroll_top().item_ix, 49);
         });
     }
 
@@ -623,7 +695,7 @@ mod tests {
         app.read_with(cx, |app, _| {
             assert_eq!(texts(app), ["from in"]);
             // The one it is in says that it ended: no spinner is left.
-            assert_eq!(app.kids.list.item_count(), 1);
+            assert_eq!(shown(app).list.item_count(), 1);
         });
     }
 }

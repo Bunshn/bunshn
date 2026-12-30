@@ -4,16 +4,14 @@
 use bunshn_client::choices::{mode_name, mode_named};
 use bunshn_protocol::{MessageTo, PermissionMode, Provider, Thread, ThreadId, ThreadStatus};
 use gpui_kit::component::{
-    WindowExt as _,
     input::{InputEvent, TextareaState},
-    notification::Notification,
     select::{SearchableVec, SelectEvent},
 };
 use gpui_kit::*;
 
 use crate::complete::{Complete, Found};
 use crate::composer::CView;
-use crate::dictate::Dictation;
+use crate::panes::Key;
 use crate::timeline::{Item, TimelineState};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, Choice, choice, opts};
@@ -40,6 +38,8 @@ pub(crate) struct MsgBox {
     pub mode_sel: Entity<Choice>,
     /// The harness and mode `mode_sel` shows, for a panel's box.
     pub shown_mode: Option<(Provider, PermissionMode)>,
+    /// A panel's box that is not in use: one line, without its footer.
+    pub slim: bool,
 }
 
 impl MsgBox {
@@ -91,6 +91,7 @@ impl MsgBox {
             placeholder: says,
             mode_sel,
             shown_mode: None,
+            slim: false,
         }
     }
 }
@@ -225,22 +226,16 @@ impl BunshnApp {
         if self.pick.open == Some(crate::modelpick::PickTarget::View) {
             return self.pick.seat.clone();
         }
-        let panel = self.kids.panel.as_ref().filter(|id| {
-            let to = MessageTo::Thread((*id).clone());
-            let has = |i: &Entity<TextareaState>| i.focus_handle(cx).is_focused(window);
-            self.kid_beside(id)
-                && ((self.kids.boxes.get(*id)).is_some_and(|b| has(&b.input))
-                    || (self.flow.editing.as_ref())
-                        .is_some_and(|(p, i)| p.thread_id == **id && has(i))
-                    || self.commenting_on(&to, window, cx))
-        });
-        panel.map_or(Seat::Main, |id| Seat::Panel(id.clone()))
+        match self.keyboard_pane(window, cx) {
+            Some(Key::Thread(id)) => Seat::Panel(id),
+            _ => Seat::Main,
+        }
     }
 
     /// Give the keyboard back to the box of `to`, after something in it closes.
     pub(crate) fn focus_box(&self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
         let seat = match self.seat_of(to) {
-            Some(Seat::Panel(id)) if self.kid_beside(&id) => Seat::Panel(id),
+            Some(Seat::Panel(id)) if self.kid_beside(&id, cx) => Seat::Panel(id),
             _ => Seat::Main,
         };
         if let Some(b) = self.msg_box(&seat) {
@@ -267,14 +262,10 @@ impl BunshnApp {
         }
     }
 
-    /// From a render: keep the box of the panel on show in step with its thread.
-    pub(crate) fn sync_panel_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.kids.panel.as_ref().filter(|id| self.kid_beside(id));
-        let Some(seat) = shown.map(|id| Seat::Panel(id.clone())) else {
-            return;
-        };
-        self.sync_placeholder(&seat, window, cx);
-        let (Some(v), Some(b)) = (self.cview_of(&seat), self.msg_box(&seat)) else {
+    /// From a render: keep a panel's box in step with its thread.
+    pub(crate) fn sync_box(&mut self, seat: &Seat, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_placeholder(seat, window, cx);
+        let (Some(v), Some(b)) = (self.cview_of(seat), self.msg_box(seat)) else {
             return;
         };
         if b.shown_mode == Some((v.provider, v.mode)) {
@@ -283,21 +274,10 @@ impl BunshnApp {
         // Another harness has other models and agents.
         let again = b.shown_mode.is_some_and(|(p, _)| p != v.provider)
             && b.input.focus_handle(cx).is_focused(window);
-        self.sync_box_mode(&seat, window, cx);
+        self.sync_box_mode(seat, window, cx);
         if again {
-            self.ask_box_lists(&seat, window, cx);
+            self.ask_box_lists(seat, window, cx);
         }
-    }
-
-    /// The panel on show has the recorder: it asks to finish before the panel goes.
-    pub(crate) fn panel_dictating(&self, window: &mut Window, cx: &mut App) -> bool {
-        let shown = self.kids.panel.clone().map(Seat::Panel);
-        let held = self.dictating() && shown.as_ref() == Some(&self.dictation.seat);
-        if held {
-            let note = Notification::info("Finish dictating to close this box");
-            window.push_notification(note.id::<Dictation>(), cx);
-        }
-        held
     }
 
     /// Show the thread's mode in its box's picker.
@@ -334,6 +314,7 @@ mod tests {
     use crate::dictate::Phase;
     use crate::drawn::{app, project, working};
     use crate::net::Cmd;
+    use crate::panes::Key;
     use gpui_kit::Focusable as _;
 
     use crate::BunshnApp;
@@ -556,15 +537,15 @@ mod tests {
                 _task: Task::ready(()),
             };
             // Closing its panel waits for the words; changing chats does not.
-            app.close_panel_tab(crate::settings::PanelTab::Thread, window, cx);
-            assert_eq!(app.kids.panel, Some(kid()));
+            app.close_pane(&Key::Thread(kid()), window, cx);
+            assert!(app.kids.panes.has(&kid()));
             assert!(!app.dictating_main());
             app.insert_dictation("Hello", window, cx);
             assert_eq!(text(app, &panel(), cx), "Hello");
             assert_eq!(text(app, &Seat::Main, cx), "");
             app.dictation.phase = Phase::Idle;
-            app.close_panel_tab(crate::settings::PanelTab::Thread, window, cx);
-            assert_eq!(app.kids.panel, None);
+            app.close_pane(&Key::Thread(kid()), window, cx);
+            assert!(!app.kids.panes.has(&kid()));
         });
     }
 

@@ -722,7 +722,7 @@ pub(crate) mod tests {
         });
         b.serve();
         // Its chat always stays beside the one above it.
-        b.act(|app, _, cx| app.fold_report(key, true, true, cx));
+        b.act(|app, _, cx| app.fold_report(key, true, Some(id(2)), cx));
         let mut at = VisualTestContext::from_window(b.main, b.cx);
         at.simulate_resize(gpui_kit::size(px(1600.), px(900.)));
         at.update(|window, cx| window.draw(cx).clear(cx));

@@ -66,9 +66,11 @@ mod overview;
 mod pairphone;
 mod palette;
 mod panel;
+mod panes;
 mod picker;
 mod picks;
 mod place;
+mod places_grid;
 mod plans;
 mod play;
 mod prefs;
@@ -1506,7 +1508,7 @@ impl BunshnApp {
                     .last()
                     .is_some_and(|t| t.open || t.text == *text)
                 {
-                    self.draw_chat(cx);
+                    self.draw_text(None, cx);
                 }
             }
             return;
@@ -1521,14 +1523,16 @@ impl BunshnApp {
         };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
-            self.draw_chat(cx);
-        } else if self.kids.panel.as_ref() == Some(&thread_id)
+            self.draw_text(None, cx);
+        } else if self.kids.panes.has(&thread_id)
             && let Some(kid) = self.kids.tl.get_mut(&thread_id)
         {
             kid.delta(&message_id, &text);
             self.sync_kid_list();
-            if self.kid_beside(&thread_id) {
-                self.draw_chat(cx);
+            // Out of sight it is kept, and drawn once it is seen.
+            let key = panes::Key::Thread(thread_id);
+            if self.pane_in_sight(&key, cx) {
+                self.draw_text(Some(key), cx);
             }
         }
     }
@@ -1756,8 +1760,26 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
                 let on_show = is_selected || t.parent_id == self.selected;
+                // Delegated by the open chat just now: its panel opens by itself.
+                let new = t.parent_id == self.selected
+                    && self.selected.is_some()
+                    && bunshn_client::workers::is_worker(&t)
+                    && !t.archived
+                    && !self.threads.iter().any(|x| x.id == t.id);
+                let id = new.then(|| t.id.clone());
+                let had = self.has_threads();
                 upsert(&mut self.threads, t, |t| &t.id);
+                // The first one here: the tool panel does not turn to it by itself.
+                if !had && self.has_threads() {
+                    self.settings.places.stay_off(PanelTab::Thread);
+                }
                 self.load_kids(cx);
+                if let Some(id) = id {
+                    self.in_window(self.main, cx, |app, window, cx| {
+                        app.ensure_panes(window, cx);
+                        app.open_by_itself(id, window, cx);
+                    });
+                }
                 if is_selected {
                     self.sync_selects(window, cx);
                     self.takeover_sync(window, cx);
@@ -1960,10 +1982,8 @@ impl BunshnApp {
                 let over = matches!(ev, Event::TurnCompleted { .. });
                 self.notify_event(&ev, window, cx);
                 // A change to the open helper may have been lost: ask as its call ends.
-                if let Event::ToolCallFinished { call_id, .. } = &ev
-                    && (self.kids.helper.as_ref()).is_some_and(|p| p.open.is(&thread_id, call_id))
-                {
-                    self.ask_helper(call_id, cx);
+                if let Event::ToolCallFinished { call_id, .. } = &ev {
+                    self.helper_call_ended(&thread_id, call_id, cx);
                 }
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
@@ -1990,7 +2010,7 @@ impl BunshnApp {
                     }
                 }
                 // Its last row says how its call stands.
-                if self.kids.helper.is_some() {
+                if self.kids.panes.open.iter().any(|p| p.agent.is_some()) {
                     self.sync_kid_list();
                 }
                 if started {
@@ -2101,7 +2121,7 @@ impl Render for BunshnApp {
         self.chat_text.read(cx);
         self.mark_read(window, cx);
         self.sync_placeholder(&Seat::Main, window, cx);
-        self.sync_panel_box(window, cx);
+        self.sync_panes(window, cx);
         self.goal_sync(window, cx);
         // The git status, the messages and the agent's state come after the thread was opened.
         if self.ws_places() != self.ws_items {
@@ -2465,7 +2485,9 @@ impl BunshnApp {
     fn save_settings(&self) {
         // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
         self.tl_list.remeasure();
-        self.kids.list.remeasure();
+        for p in &self.kids.panes.open {
+            p.list.remeasure();
+        }
         self.write_settings();
     }
 
@@ -2500,6 +2522,10 @@ impl BunshnApp {
 
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+        // Another window has no panels: the keys do there what they do without them.
+        if cmd == Key::ClosePanel && !self.in_main_window(window) {
+            return cx.propagate();
+        }
         let every = cmd.for_every_window();
         // Behind it nobody sees what the key does.
         if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
@@ -2576,6 +2602,16 @@ impl BunshnApp {
             Key::PickModel => self.open_model_pick(window, cx),
             Key::Find => self.open_find(window, cx),
             Key::NextNeeding => self.next_needing(window, cx),
+            Key::NextPanel => self.step_pane(true, window, cx),
+            Key::PrevPanel => self.step_pane(false, window, cx),
+            Key::EnlargePanel => self.enlarge_pane(window, cx),
+            Key::ClosePanel => match self.keyboard_pane(window, cx) {
+                Some(pane) => {
+                    self.close_pane(&pane, window, cx);
+                }
+                // On macOS these keys close the window (`mac.rs`).
+                None => cx.propagate(),
+            },
             Key::SideChat => self.ask_aside(window, cx),
             Key::OpenEditor => self.open_editor(window, cx),
             Key::SaveFile => self.save_shown(window, cx),
