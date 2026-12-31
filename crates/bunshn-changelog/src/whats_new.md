@@ -3,6 +3,8 @@
      top: the apps count them to tell which ones you have seen. -->
 
 - A project on two of your computers now shows a dot for each, and pointing at it tells you which branch is where and what is not pushed or committed; it stays listed while a computer is off. (computer)
+- Settings on your phone are now sorted into a few short pages, with a page for each computer, and you can name a computer when you pair it. (phone)
+- Rewind now keeps files that were ignored or that another thread changed under a different case, works after a turn that made a link, and changes nothing while one of its files is open in another program.
 - Right-click a project or its main thread to link it to the same project on another computer, and Bunshn offers this itself when both have the same name. (computer)
 - Rewind no longer deletes or overwrites a file that could not be read for a checkpoint, such as one another program had locked, and tells you which files it left alone.
 - A repository that is on two of your computers now shows as one project, and you pick the computer for a new thread. (computer)
