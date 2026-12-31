@@ -210,7 +210,7 @@ GitHub often has no Mac free: it cancels such a job after 15 minutes ("not acqui
 again by itself, 5, 30, 90 and 180 minutes after each refusal (`mac-2` to `mac-5`), and ends after about six
 hours. Before each it looks whether the build is still the newest, is out and has no files for macOS
 (`packaging/release/macos-again.mjs`); if not, it stops. `build-macos` passes on the one zip that was built. A
-refused try can leave the run marked as cancelled or failed although the files are out: the line below says which are.
+run with a refused try is marked as failed even when the files are out: the line below says which builds lack them.
 
 To see which test builds have no files for macOS:
 
@@ -220,9 +220,10 @@ gh api 'repos/Bunshn/bunshn/releases?per_page=20' --jq '.[] | select(.prerelease
 
 - **No run, or no Mac in five tries, or the build, its proof or its list fails:** the release has no files for
   macOS. Start the run again with the line above, or `gh run rerun RUN --failed`; neither builds anything for
-  another system. Not `--failed` once the release has a macOS file: see the next point. While a run still waits for a Mac, a new one for the same version waits for it: cancel the
-  old one first. For a build that is no longer the newest it asks only once. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
-  computers until they have a build with it.
+  another system. Not `--failed` once the release has a macOS file: see the next point. While a run still waits
+  for a Mac, a new one for the same version waits for it: cancel the old one first. For a build that is no
+  longer the newest it asks only once. Or leave it to the next build. If the protocol changed, Macs cannot talk
+  to phones and other computers until they have a build with it.
 - **`add-macos` fails:** the release may have the zip without its list. Re-run that one job, which adds what is
   missing and never replaces a file. `--failed` would also repeat a try that got no Mac, and so build another
   zip, which `add-macos` refuses. A new run would build another zip, so it refuses a release
