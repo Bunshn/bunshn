@@ -751,6 +751,7 @@ impl BunshnApp {
             | EphemeralEvent::AgentLimits(_)
             | EphemeralEvent::ListsSkills
             | EphemeralEvent::ShowsHelpers
+            | EphemeralEvent::TellsProjects
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::HelperChanged { .. }
             | EphemeralEvent::RunDefaults(_) => return,

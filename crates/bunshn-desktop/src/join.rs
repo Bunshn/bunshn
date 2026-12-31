@@ -11,6 +11,9 @@ use crate::BunshnApp;
 use crate::env::{EnvId, LOCAL};
 use crate::sidebar::icon;
 
+/// How long a server has to say that it takes `ProjectFacts` before the older way is used.
+const OLDER: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Each app keeps its own links: said where one links.
 pub(crate) const LINK_ON_EACH: &str = "Link on each computer you use";
 
@@ -34,7 +37,7 @@ pub(crate) struct Offer {
 }
 
 /// A project that can be linked: "No project" and the orchestrator cannot.
-fn real(p: &Project) -> bool {
+pub(crate) fn real(p: &Project) -> bool {
     p.main_thread().is_some() && p.id.0 != ORCHESTRATOR_PROJECT
 }
 
@@ -256,6 +259,7 @@ impl BunshnApp {
         if self.envs.len() < 2 {
             return;
         }
+        let mut told: Vec<(EnvId, Vec<ProjectId>)> = Vec::new();
         for env in &self.envs {
             if !env.connected() {
                 continue;
@@ -270,8 +274,20 @@ impl BunshnApp {
             }
             self.asked_remotes
                 .extend(ask.iter().map(|(p, _)| p.clone()));
-            let cmds = env.cmds.clone();
+            // One cheap request for all, from a server that takes it.
+            if self.facts.servers.contains(&env.cfg.id) {
+                let env = env.cfg.id.clone();
+                told.push((env, ask.into_iter().map(|(p, _)| p).collect()));
+                continue;
+            }
+            let (id, cmds) = (env.cfg.id.clone(), env.cmds.clone());
             cx.spawn(async move |this, cx| {
+                // A server that takes `ProjectFacts` says so right after connecting.
+                cx.background_executor().timer(OLDER).await;
+                let newer = this.read_with(cx, |app, _| app.facts.servers.contains(&id));
+                if newer.unwrap_or(true) {
+                    return;
+                }
                 for (project, thread_id) in ask {
                     let (reply, rx) = async_channel::bounded(1);
                     let req = Request::GetGitStatus { thread_id };
@@ -295,6 +311,7 @@ impl BunshnApp {
                             }
                         };
                         if new {
+                            app.remember_seen(&id);
                             app.rejoin();
                             cx.notify();
                         }
@@ -305,6 +322,9 @@ impl BunshnApp {
                 }
             })
             .detach();
+        }
+        for (env, projects) in told {
+            self.ask_facts(&env, projects, false, cx);
         }
     }
 
@@ -434,9 +454,16 @@ impl BunshnApp {
         if self.envs.len() < 2 {
             return Vec::new();
         }
+        // What a project may be the same as: those of its name, and those that hold one of its
+        // repositories. Offered only where that is one other, both ways.
         let mut names: HashMap<String, Vec<&ProjectId>> = HashMap::new();
+        let mut repos: HashMap<String, Vec<&ProjectId>> = HashMap::new();
         for p in self.projects.iter().filter(|p| real(p)) {
             names.entry(p.name.to_lowercase()).or_default().push(&p.id);
+            let told = self.facts.told.get(&p.id);
+            for (key, _) in told.into_iter().flat_map(crate::facts::repo_keys) {
+                repos.entry(key).or_default().push(&p.id);
+            }
         }
         let s = &self.settings;
         let free = |p: &ProjectId| {
@@ -451,18 +478,40 @@ impl BunshnApp {
             let remote = |p| self.remotes.get(p).and_then(Option::as_ref);
             matches!((remote(a), remote(b)), (Some(a), Some(b)) if a != b)
         };
-        // In the order of the list, so that the rows do not move.
-        (self.projects.iter())
-            .filter_map(|p| match names.get(&p.name.to_lowercase())?[..] {
-                [at, with] if at == &p.id && free(at) && free(with) && !differ(at, with) => {
-                    let (a, b) = (self.env_of_project(at), self.env_of_project(with));
-                    (a.cfg.id != b.cfg.id).then(|| Offer {
-                        at: at.clone(),
-                        with: with.clone(),
-                        computer: b.cfg.name.clone(),
-                    })
+        type Alike<'a> = HashMap<&'a ProjectId, HashSet<&'a ProjectId>>;
+        let (mut named, mut held) = (Alike::new(), Alike::new());
+        let by_name = names.values().map(|g| (true, g));
+        for (by_name, group) in by_name.chain(repos.values().map(|g| (false, g))) {
+            for &a in group {
+                for &b in group {
+                    if a != b && !differ(a, b) {
+                        let like = if by_name { &mut named } else { &mut held };
+                        like.entry(a).or_default().insert(b);
+                    }
                 }
-                _ => None,
+            }
+        }
+        // The only one that is like it: by name, and by repositories where no name says so.
+        let only = |p: &ProjectId| {
+            let all = named.get(p).or_else(|| held.get(p));
+            let all = all.filter(|all| all.len() == 1)?;
+            all.iter().next().copied()
+        };
+        // In the order of the list, so that the rows do not move.
+        let mut shown = HashSet::new();
+        (self.projects.iter())
+            .filter_map(|p| {
+                let (at, with) = (&p.id, only(&p.id)?);
+                if only(with) != Some(at) || !free(at) || !free(with) || !shown.insert(with) {
+                    return None;
+                }
+                shown.insert(at);
+                let (a, b) = (self.env_of_project(at), self.env_of_project(with));
+                (a.cfg.id != b.cfg.id).then(|| Offer {
+                    at: at.clone(),
+                    with: with.clone(),
+                    computer: b.cfg.name.clone(),
+                })
             })
             .collect()
     }
@@ -688,6 +737,14 @@ mod window_tests {
             .count()
     }
 
+    /// A server that does not say it takes `ProjectFacts` is asked the older way.
+    fn past_older(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(3));
+        cx.run_until_parked();
+    }
+
     /// Neither folder is a git repository: every question for a remote fails.
     fn refuse(asked: &async_channel::Receiver<Cmd>) {
         for c in std::iter::from_fn(|| asked.try_recv().ok()) {
@@ -731,7 +788,7 @@ mod window_tests {
             assert!(app.offers().is_empty(), "not before both have answered");
             app.ask_remotes(cx);
         });
-        cx.run_until_parked();
+        past_older(cx);
         refuse(&asked);
         refuse(&their_asked);
         cx.run_until_parked();
@@ -756,7 +813,7 @@ mod window_tests {
             app.forget_asked(&app.envs[1].cfg.id.clone());
             app.ask_remotes(cx);
         });
-        cx.run_until_parked();
+        past_older(cx);
         refuse(&their_asked);
         cx.run_until_parked();
         app.update_in(cx, |app, _, cx| {
@@ -917,7 +974,7 @@ mod window_tests {
             app.ask_remotes(cx);
             app.ask_remotes(cx);
         });
-        cx.run_until_parked();
+        past_older(cx);
         assert_eq!(answer(&asked, "git@example.com:team/shop.git"), 1, "once");
         assert_eq!(answer(&their_asked, "https://example.com/team/shop"), 1);
         cx.run_until_parked();

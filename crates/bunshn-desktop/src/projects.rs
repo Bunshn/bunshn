@@ -146,6 +146,7 @@ impl BunshnApp {
 
     /// Settings > Projects with this project unfolded.
     pub(crate) fn open_project_settings(&mut self, id: ProjectId, cx: &mut Context<Self>) {
+        self.card_opens(&id, cx);
         self.open_project = Some(id);
         self.open_settings(Page::Projects, cx);
     }
@@ -240,6 +241,9 @@ impl BunshnApp {
                 let was = app.open_project.as_ref();
                 let was = was.is_some_and(|o| app.joined.lead(o) == &id);
                 app.open_project = (!was).then(|| app.preferred(&id));
+                if !was {
+                    app.card_opens(&id, cx);
+                }
                 cx.notify();
             }))
             .child(
@@ -272,7 +276,13 @@ impl BunshnApp {
                             .font_family(theme::mono())
                             .text_size(px(theme::text::SM))
                             .text_color(pal.muted_fg)
-                            .child(if joined { computers() } else { folder(p) }),
+                            .child(match () {
+                                _ if joined => computers(),
+                                _ if self.kept_only(&p.id) => {
+                                    format!("{} is off", self.env_of_project(&p.id).cfg.name)
+                                }
+                                _ => folder(p),
+                            }),
                     ),
             )
             .child(shift(true, cx))
@@ -303,14 +313,6 @@ impl BunshnApp {
                 .pr(px(16.))
                 .pb(px(4.))
                 .child(div().flex().flex_wrap().gap(px(4.)).children(buttons))
-                .child(
-                    div()
-                        .truncate()
-                        .font_family(theme::mono())
-                        .text_size(px(theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(folder(part)),
-                )
         });
         div()
             .child(line)
@@ -320,6 +322,16 @@ impl BunshnApp {
     }
 
     fn project_options(&self, pal: &Palette, p: &Project, cx: &mut Context<Self>) -> Div {
+        // Where it lives, when there is more than one place it could.
+        let lives = (self.envs.len() > 1).then(|| {
+            div()
+                .px(px(2.))
+                .child(self.render_computers(&p.id, true, pal, cx))
+        });
+        // Of a project kept by name no setting is known: none is shown, and none written.
+        if self.kept_only(&p.id) {
+            return div().pl(px(22.)).pb(px(8.)).children(lives);
+        }
         let id = p.id.clone();
         let single = self.switch("set-single", p.single_thread, cx, move |app, on, _, cx| {
             let project_id = id.clone();
@@ -405,6 +417,7 @@ impl BunshnApp {
         div()
             .pl(px(22.))
             .pb(px(8.))
+            .children(lives)
             .child(row(
                 pal,
                 "One main thread",
