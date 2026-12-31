@@ -235,6 +235,20 @@ pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
     }
 }
 
+/// [`check`] for a worktree just made, before its files are. What is new here holds only in a
+/// worktree: the question is asked in the project's folder, where it never comes up.
+pub fn check_new_worktree(cwd: &Path) -> Result<()> {
+    match named(cwd, &settings(cwd)?).filter(|n| !allowed(&n.id)) {
+        None => Ok(()),
+        Some(n) => bail!(
+            "this repository's git settings start a program ({}) that holds only in a new worktree, \
+             so Bunshn makes none here. Work in the project folder instead, or take that setting out \
+             of the repository's git config",
+            n.lines[0].split(" = ").next().unwrap_or_default()
+        ),
+    }
+}
+
 /// Of the repositories inside a checkout, more than these are not looked at one by one.
 const MOST: usize = 1000;
 

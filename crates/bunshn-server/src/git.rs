@@ -543,10 +543,11 @@ fn add_at(project: &Path, path: &Path, branch: &str, base: &str, timeout: Durati
         branch,
     ];
     let added = run_git(project, &[&add[..], &[&dir, base]].concat(), timeout).and_then(|out| {
-        match out.ok {
-            true => run_git(path, &["reset", "-q", "--hard"], timeout),
-            false => Ok(out),
+        if !out.ok {
+            return Ok(out);
         }
+        git_trust::check_new_worktree(path)?;
+        run_git(path, &["reset", "-q", "--hard"], timeout)
     });
     let err = match added {
         Ok(out) if out.ok => return Ok(()),
@@ -1513,7 +1514,13 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let tree = dir.join("tree");
         let added = add_at(&repo, &tree, "b", "HEAD", WORKTREE_ADD);
         assert!(!marker.exists());
-        assert!(added.is_err() && !tree.exists() && !has_branch(&repo, "b"));
+        // No question comes for these, so none is promised.
+        let why = added.unwrap_err().to_string();
+        assert!(
+            why.contains("in the project folder") && !why.contains("asks"),
+            "{why}"
+        );
+        assert!(!tree.exists() && !has_branch(&repo, "b"));
     }
 
     #[test]
