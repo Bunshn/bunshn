@@ -3,6 +3,7 @@
 //! `config/read` then `model/list`, a short-lived `opencode serve`'s `/api/model/default`,
 //! `grok models` plus Grok's model cache, and `agy -p /model`. Cached for a while.
 
+use crate::limited::Lines;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -15,7 +16,7 @@ use std::{
 use bunshn_protocol::{ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
 };
 
@@ -85,7 +86,7 @@ pub(crate) async fn claude_answers(bin: &OsString, dir: &Path) -> anyhow::Result
             "request": {"subtype": subtype}});
         stdin.write_all(format!("{req}\n").as_bytes()).await?;
     }
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         let (mut init, mut settings) = (None, None);
         while let Some(l) = lines.next_line().await? {
@@ -205,7 +206,7 @@ pub(crate) async fn with_opencode<T>(
     }
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let auth = format!(
         "Basic {}",
         crate::http::base64(format!("opencode:{password}").as_bytes())

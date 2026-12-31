@@ -3,6 +3,7 @@
 //! over JSON requests, progress from the `/api/event` stream. Unlike `opencode acp` this lists
 //! every agent (plugin agents and subagents too) and can send a prompt to a subagent.
 
+use crate::limited::Lines;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
@@ -21,11 +22,7 @@ use bunshn_protocol::{
     TurnId, Usage,
 };
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    sync::oneshot,
-};
+use tokio::{io::BufReader, process::Command, sync::oneshot};
 
 use crate::{
     acp_adapter::{approval_json, changes_input, input_json, pick_mode, summarize},
@@ -301,10 +298,23 @@ fn serve(
     let stderr_done = crate::acp::keep_stderr_tail(stderr, tail.clone());
     // Ready once stdout says it listens; the rest of stdout is drained.
     let (ready, port) = oneshot::channel();
+    let said = tail.clone();
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut out = BufReader::new(stdout);
+        let mut lines = Lines::new(&mut out);
         let mut ready = Some(ready);
-        while let Ok(Some(l)) = lines.next_line().await {
+        loop {
+            let l = match lines.next_line().await {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(e) => {
+                    *said.lock().unwrap_or_else(|p| p.into_inner()) = e.to_string();
+                    drop(ready.take());
+                    // Thrown away: the server must not block on a full pipe.
+                    let _ = tokio::io::copy(&mut out, &mut tokio::io::sink()).await;
+                    break;
+                }
+            };
             if ready.is_some()
                 && let Some(port) = crate::http::listening_port(&l)
                 && let Some(tx) = ready.take()
@@ -782,6 +792,11 @@ impl OpenCodeHttp {
                 .await;
             if let Err(e) = res {
                 eprintln!("{NAME}: event stream ended: {e:#}");
+                // Above the limit: say so in the turn.
+                let kind = e.downcast_ref::<std::io::Error>().map(std::io::Error::kind);
+                if kind == Some(std::io::ErrorKind::InvalidData) {
+                    s.state().ended = Some(format!("{e:#}"));
+                }
             }
             // Without events no turn can finish: end the process (on_exit fails the turn).
             s.kill();

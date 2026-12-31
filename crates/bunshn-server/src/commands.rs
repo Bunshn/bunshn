@@ -4,6 +4,7 @@
 //! and Antigravity's `available_commands_update`. The same answers feed `skills.rs`.
 //! Claude's `initialize` also gives its models and agents (`ListModels`, `ListAgents`).
 
+use crate::limited::Lines;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -15,7 +16,7 @@ use std::{
 
 use bunshn_protocol::{AgentInfo, CommandInfo, CommandKind, ModelInfo, Provider};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::near::{self, Near as _};
 use crate::skills::{self, Origin, Skill};
@@ -352,7 +353,7 @@ pub async fn claude(bin: &OsString, dir: &str, open: bool) -> anyhow::Result<Lis
     let req = json!({"type": "control_request", "request_id": "init",
         "request": {"subtype": "initialize"}});
     stdin.write_all(format!("{req}\n").as_bytes()).await?;
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         while let Some(l) = lines.next_line().await? {
             let Ok(v) = serde_json::from_str::<Value>(&l) else {
@@ -549,7 +550,7 @@ pub async fn antigravity(bin: &OsString, dir: &str) -> anyhow::Result<Listing> {
     stdin
         .write_all(format!("{init}\n{new}\n").as_bytes())
         .await?;
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         while let Some(l) = lines.next_line().await? {
             let Ok(v) = serde_json::from_str::<Value>(&l) else {

@@ -496,7 +496,8 @@ impl Repo {
     /// Take the links to repositories further down out of the index. `add` puts them back; one that
     /// is there already it would look into, and git then runs what that repository's settings name.
     fn leave_nested(&self) -> Result<()> {
-        let list = self.git(&["ls-files", "-s", "-z"], None)?.stdout;
+        let list = self.git(&["ls-files", "-s", "-z"], None)?;
+        let list = crate::stash::done(list, "ls-files")?.stdout;
         let links = crate::git_trust::links(&list);
         if links.is_empty() {
             return Ok(());
@@ -4691,5 +4692,28 @@ mod tests {
             let of = all.iter().filter(|f| f.eq_ignore_ascii_case(&old));
             assert_eq!(of.count(), 1, "by file {by_file}: {all:?}");
         }
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_whole_list_of_links_or_stops() {
+        let dir = crate::temp::temp_dir("links");
+        let git_dir = dir.join("shadow.git");
+        std::fs::create_dir_all(&dir).unwrap();
+        let init = ["init", "-q", "--bare", "shadow.git"];
+        assert!(crate::git::run_git(&dir, &init, GIT_TIMEOUT).unwrap().ok);
+        let repo = Repo {
+            index: git_dir.join("index"),
+            work_tree: dir.clone(),
+            quiet: crate::git::Quiet::unasked(&dir).unwrap(),
+            git_dir,
+            limit: None,
+        };
+        let long = "p/".repeat(2000);
+        let entries: String = (0..4500)
+            .map(|n| format!("100644 {} 0\t{long}{n}\0", "1".repeat(40)))
+            .collect();
+        let args = ["update-index", "-z", "--index-info"];
+        assert!(repo.git(&args, Some(entries.as_bytes())).unwrap().ok);
+        assert!(repo.leave_nested().is_err());
     }
 }

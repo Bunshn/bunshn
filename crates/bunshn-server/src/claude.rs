@@ -1,6 +1,7 @@
 //! Claude Code adapter: one long-lived `claude` child per active thread, speaking the CLI's
 //! stream-json protocol (see docs/providers/claude-code.md).
 
+use crate::limited::Lines;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -15,7 +16,7 @@ use bunshn_protocol::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
 };
@@ -480,8 +481,18 @@ impl ClaudeAdapter {
 
         let (this, s) = (self.clone(), session.clone());
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            let mut lines = Lines::new(BufReader::new(stdout));
+            let mut refused = None;
+            loop {
+                let line = match lines.next_line().await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        refused = Some(e.to_string());
+                        s.tree.kill();
+                        break;
+                    }
+                };
                 match serde_json::from_str::<Value>(&line) {
                     // Not a sign of life of the thread: it would keep the process.
                     Ok(v) if is_usage(&v) => this.handle_line(&s, &v),
@@ -495,6 +506,9 @@ impl ClaudeAdapter {
             // Let the last stderr arrive (it names why the process ended); a grandchild may
             // hold the pipe open, so not for long.
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_done).await;
+            if let Some(why) = refused {
+                *lock(&s.stderr_tail) = why;
+            }
             this.on_exit(&s);
         });
         Ok(session)
