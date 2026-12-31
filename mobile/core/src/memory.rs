@@ -3,8 +3,8 @@
 
 use bunshn_client::notes::{self, Sorted};
 use bunshn_protocol::{
-    CardState, NoteAct, NoteCard, NoteScope, NoteState, ORCHESTRATOR_PROJECT, ProjectId,
-    ProtoError, Provider, Request, Response,
+    CardState, NoteAct, NoteCard, NoteScope, NoteState, ProjectId, ProtoError, Provider, Request,
+    Response,
 };
 
 use crate::model::State;
@@ -231,14 +231,7 @@ fn done(reply: Result<Response, ProtoError>) -> Result<(), CoreError> {
 impl Core {
     /// The projects that can have notes.
     pub fn note_projects(&self) -> Vec<NoteProject> {
-        let me = lock(&self.inner);
-        let projects = me.state.projects.iter();
-        let its = projects.filter(|p| p.main_thread().is_some() && p.id.0 != ORCHESTRATOR_PROJECT);
-        its.map(|p| NoteProject {
-            id: p.id.0.clone(),
-            name: p.name.clone(),
-        })
-        .collect()
+        self.folder_projects()
     }
 
     /// Goes up when an agent did something with a note, or the user somewhere else.

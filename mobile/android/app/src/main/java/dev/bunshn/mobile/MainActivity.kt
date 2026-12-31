@@ -33,6 +33,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -145,18 +146,19 @@ private fun Root(app: App) {
     var search by rememberSaveable { mutableStateOf(false) }
     var automations by rememberSaveable { mutableStateOf(false) }
     var today by rememberSaveable { mutableStateOf(false) }
+    // Back from a chat, the list is where it was.
+    val screens = rememberSaveableStateHolder()
     // The list is where the user says what another app's files are for.
     LaunchedEffect(app.shared) {
         if (app.shared != null) {
             settings = false
+            screens.removeState("settings")
             search = false
             automations = false
             today = false
             app.news.open = false
         }
     }
-    // Back from a chat, the list is where it was.
-    val screens = rememberSaveableStateHolder()
     // The thread was deleted elsewhere: there is nowhere for the words to go.
     LaunchedEffect(chat == null) { if (chat == null) app.dictation.stop() }
     // A pairing that worked closes its screen; one that did not says why there.
@@ -169,7 +171,13 @@ private fun Root(app: App) {
     when {
         app.pairing || link == Link.Unpaired -> PairScreen(app, version)
         app.news.open -> app.news.Screen()
-        settings -> SettingsScreen(app, version) { settings = false }
+        // Its page is still there after What's new and after pairing.
+        settings -> screens.SaveableStateProvider("settings") {
+            SettingsScreen(app, version) {
+                settings = false
+                screens.removeState("settings")
+            }
+        }
         chat != null -> ChatScreen(app, chat, link, version)
         // Back from a chat, what was found is still there.
         search -> screens.SaveableStateProvider("search") {
@@ -190,6 +198,14 @@ private fun Root(app: App) {
         }
     }
     app.update.Dialogs()
+    val unnamed = remember(version) { app.core.unnamed() }
+    if (unnamed != null && !app.pairing) key(unnamed.id) {
+        Rename(
+            "", { app.core.keepName() }, empty = true, title = "Name this computer", hint = unnamed.name,
+            // A tap beside it must not lose the only time the phone asks.
+            confirm = "Save", cancel = "Skip", outside = false,
+        ) { app.core.renameComputer(unnamed.id, it) }
+    }
     // Any web page can open such a link, and the server hears what is dictated: ask first.
     app.offered?.let { offered ->
         AlertDialog(
@@ -241,8 +257,9 @@ private fun PairScreen(app: App, version: Int) {
         ) {
             if (!others) Text("Pair with your computer", style = MaterialTheme.typography.headlineSmall)
             Text(
-                "In Bunshn on your computer open Settings > Environments, turn on \"Allow other " +
-                    "devices\" and press \"Show code\".",
+                // The desktop's settings are renamed: both names, as the two apps update apart.
+                "In Bunshn on your computer open Settings > Environments (or This computer), turn on " +
+                    "\"Allow other devices\" and press \"Show code\".",
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             if (trying) {
