@@ -173,7 +173,7 @@ async fn run(
             Err(e) => (lost(&e), e.is::<Silent>()),
         };
         // A code works once: trying it again cannot succeed.
-        if pairing.token.starts_with(PAIR_CODE_PREFIX) {
+        if pairing.token.0.starts_with(PAIR_CODE_PREFIX) {
             return sink(NetMsg::PairFailed(link));
         }
         refused = if link == Link::Unknown {
@@ -201,10 +201,10 @@ async fn run(
 
 /// Take the token that is saved. A pairing code is swapped for one first.
 fn renew(pairing: &mut Pairing, token: &dyn Fn() -> Option<String>) {
-    if !pairing.token.starts_with(PAIR_CODE_PREFIX)
+    if !pairing.token.0.starts_with(PAIR_CODE_PREFIX)
         && let Some(token) = token()
     {
-        pairing.token = token;
+        pairing.token = token.into();
     }
 }
 
@@ -250,7 +250,7 @@ fn back_off(tries: u32, most: u64) -> u64 {
 pub async fn ask_update(pairing: &Pairing, ask: UpdateAsk) -> Known {
     let asked = async {
         let (mut tx, mut rx) = open_quic(pairing).await?;
-        let answer = bunshn_client::ask_update(&mut tx, &mut rx, &pairing.token, ask).await;
+        let answer = bunshn_client::ask_update(&mut tx, &mut rx, &pairing.token.0, ask).await;
         tx.close();
         answer
     };
@@ -386,9 +386,9 @@ async fn session(
                     result,
                 } => {
                     match result {
-                        Ok(Response::Text(token)) if token == pairing.token => {}
+                        Ok(Response::Text(token)) if token == pairing.token.0 => {}
                         Ok(Response::Text(token)) => {
-                            pairing.token = token;
+                            pairing.token = token.into();
                             sink(NetMsg::Paired(pairing.clone()));
                         }
                         other => anyhow::bail!("the server did not give its token: {other:?}"),
@@ -523,7 +523,7 @@ mod tests {
             let token = Mutex::new(None);
             let sink = |msg| match msg {
                 NetMsg::Online(..) => drop(net.lock().unwrap().take()),
-                NetMsg::Paired(p) => *token.lock().unwrap() = Some(p.token),
+                NetMsg::Paired(p) => *token.lock().unwrap() = Some(p.token.0),
                 _ => {}
             };
             let (mut pairing, had) = (nowhere(), Position::default());
@@ -626,9 +626,9 @@ mod tests {
         assert_eq!(attempts("pair-x"), 0);
         let mut its = nowhere();
         renew(&mut its, &|| Some("newer".into()));
-        assert_eq!(its.token, "newer");
+        assert_eq!(its.token, "newer".into());
         renew(&mut its, &|| None);
-        assert_eq!(its.token, "newer");
+        assert_eq!(its.token, "newer".into());
     }
 
     #[test]

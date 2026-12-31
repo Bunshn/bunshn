@@ -37,7 +37,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use bunshn_protocol::{
-    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, ServerMsg, Snapshot, Unsent, UpdateAsk,
+    ALPN, ClientMsg, PROTOCOL_VERSION, Pairing, Secret, ServerMsg, Snapshot, Unsent, UpdateAsk,
     UpdateState, close, write_frame,
 };
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -89,7 +89,7 @@ pub fn load_pairing(dir: &Path) -> Result<Pairing> {
 pub fn pair_link(addr: &str, p: &Pairing) -> String {
     format!(
         "bunshn://pair?addr={addr}&fp={}&token={}",
-        p.cert_sha256, p.token
+        p.cert_sha256, p.token.0
     )
 }
 
@@ -258,7 +258,7 @@ pub fn parse_pair_link(link: &str) -> Result<Pairing> {
     Ok(Pairing {
         addr: get("addr")?,
         cert_sha256: fp.to_ascii_lowercase(),
-        token: get("token")?,
+        token: Secret(get("token")?),
     })
 }
 
@@ -709,7 +709,7 @@ pub async fn ask_update(
     token: &str,
     ask: UpdateAsk,
 ) -> Result<UpdateState> {
-    let token = token.to_owned();
+    let token = Secret(token.to_owned());
     let sent = tx.send(&ClientMsg::Update { token, ask }).await;
     let answer = match sent {
         Ok(()) => rx.recv().await,
@@ -753,7 +753,7 @@ pub async fn handshake(
     let res = async {
         tx.send(&ClientMsg::Hello {
             protocol_version: PROTOCOL_VERSION,
-            token: token.to_owned(),
+            token: Secret(token.to_owned()),
             last_seq,
         })
         .await
@@ -827,7 +827,7 @@ pub async fn connect_with(
     patience: Patience,
 ) -> Result<(ClientTx, ClientRx, Welcome)> {
     let (mut tx, mut rx) = open_quic_with(pairing, patience).await?;
-    let welcome = handshake(&mut tx, &mut rx, &pairing.token, last_seq).await?;
+    let welcome = handshake(&mut tx, &mut rx, &pairing.token.0, last_seq).await?;
     Ok((tx, rx, welcome))
 }
 
@@ -914,12 +914,22 @@ mod tests {
         assert!(super::host_addrs().iter().all(|a| !a.ip.is_loopback()));
     }
 
+    /// The token's type is not seen in `pairing.json`.
+    #[test]
+    fn pairing_json_is_as_it_was() {
+        let was = r#"{"addr":"a:1","cert_sha256":"ff","token":"t"}"#;
+        let p: super::Pairing = serde_json::from_str(was).unwrap();
+        assert_eq!(p.token, "t".into());
+        assert_eq!(serde_json::to_string(&p).unwrap(), was);
+        assert!(!format!("{p:?}").contains("\"t\""));
+    }
+
     #[test]
     fn pair_link_round_trips() {
         let p = super::Pairing {
             addr: "127.0.0.1:7878".into(),
             cert_sha256: FP.into(),
-            token: "t0k-en_".into(),
+            token: super::Secret("t0k-en_".into()),
         };
         let link = super::pair_link("devbox.ts.net:7878", &p);
         let back = super::parse_pair_link(&format!(

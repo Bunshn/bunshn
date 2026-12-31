@@ -556,7 +556,7 @@ impl AddEnvView {
                     return Some(Kind::Quic {
                         addr: p.addr,
                         cert_sha256: p.cert_sha256,
-                        token: p.token,
+                        token: p.token.0,
                     });
                 }
                 let token = Self::value(&self.token, cx);

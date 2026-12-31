@@ -911,7 +911,7 @@ impl Core {
                 }
                 sent.map(|()| Response::Ok)
             }
-            Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
+            Request::Mcp { token, message } => mcp::handle(self, &token.0, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
                 self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
@@ -2691,11 +2691,11 @@ async fn serve_connection(
                     token,
                     last_seq,
                 },
-            ))) => (send, recv, protocol_version, token, last_seq),
+            ))) => (send, recv, protocol_version, token.0, last_seq),
             // Whatever the client's protocol: this is how one side catches up with the other.
             Ok(Ok((send, _, ClientMsg::Update { token: given, ask }))) => {
                 let local = is_local(conn.remote_address(), conn.local_ip());
-                if !(local && same_secret(&given, &token) || core.paired(&given)?) {
+                if !(local && same_secret(&given.0, &token) || core.paired(&given.0)?) {
                     conn.close(close::UNAUTHORIZED.into(), b"bad token");
                     return Ok(());
                 }

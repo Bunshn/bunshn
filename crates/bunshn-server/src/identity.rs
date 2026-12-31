@@ -116,7 +116,7 @@ pub fn write_pairing(dir: &Path, id: &Identity, addr: SocketAddr) -> Result<Pair
     let pairing = Pairing {
         addr: addr.to_string(),
         cert_sha256: fingerprint(&id.cert),
-        token: id.token.clone(),
+        token: id.token.as_str().into(),
     };
     write_private(
         &dir.join("pairing.json"),

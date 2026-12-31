@@ -4,9 +4,9 @@
 # (`git::run_git`, `checkpoint::run_with`, `job::output`, `bunshn_update::system_program`).
 disallowed-methods = [
     { path = "std::process::Command::new", reason = "starts a program; see clippy.toml" },
-    { path = "tokio::process::Command::new", reason = "starts a program; see clippy.toml" },
-    { path = "async_process::Command::new", reason = "starts a program; see clippy.toml" },
-    { path = "portable_pty::CommandBuilder::new", reason = "starts a program; see clippy.toml" },
-    { path = "portable_pty::CommandBuilder::from_argv", reason = "starts a program; see clippy.toml" },
-    { path = "portable_pty::CommandBuilder::new_default_prog", reason = "starts a program; see clippy.toml" },
+    { path = "tokio::process::Command::new", allow-invalid = true, reason = "starts a program; see clippy.toml" },
+    { path = "async_process::Command::new", allow-invalid = true, reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::new", allow-invalid = true, reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::from_argv", allow-invalid = true, reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::new_default_prog", allow-invalid = true, reason = "starts a program; see clippy.toml" },
 ]

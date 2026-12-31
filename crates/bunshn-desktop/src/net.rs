@@ -137,7 +137,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
         Ok(Open {
             tx,
             rx,
-            token: p.token,
+            token: p.token.0,
             stderr: None,
         })
     };
@@ -154,7 +154,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             quic(Pairing {
                 addr: addr.clone(),
                 cert_sha256: cert_sha256.clone(),
-                token: token.clone(),
+                token: token.as_str().into(),
             })
             .await
         }
@@ -241,7 +241,7 @@ async fn open_local(
                     return Ok(Open {
                         tx,
                         rx,
-                        token: p.token,
+                        token: p.token.0,
                         stderr: None,
                     });
                 }
@@ -607,7 +607,7 @@ mod tests {
         let lock = hold();
         // It is starting: the port it had last time is silent, then it says where it listens.
         let dial = async |p: Pairing| {
-            if p.token == "old" {
+            if p.token.0 == "old" {
                 std::future::pending::<()>().await;
             }
             smol::Timer::after(Duration::from_millis(1200)).await;

@@ -21,7 +21,7 @@ use anyhow::{Context as _, Result};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationTarget, ClientMsg, Effort, EphemeralEvent, Event,
     MergeOutcome, Message, PermissionMode, Project, ProjectId, ProtoError, Provider, Request,
-    Response, ScratchPage, ServerMsg, SetupState, ShownPlace, StepState, Thread, ThreadId,
+    Response, ScratchPage, Secret, ServerMsg, SetupState, ShownPlace, StepState, Thread, ThreadId,
     ThreadOrigin, ThreadStatus, Trigger, Workspace, page_title,
 };
 use serde_json::{Value, json};
@@ -139,7 +139,7 @@ pub struct Launch {
 pub struct Spec {
     pub command: String,
     pub args: Vec<String>,
-    pub token: String,
+    pub token: Secret,
     /// The server's data directory.
     pub data_dir: PathBuf,
     /// The MCP servers whose tools come with Bunshn's: the harness must not start its own copy.
@@ -155,7 +155,7 @@ impl Launch {
                 "--data-dir".into(),
                 data_dir.to_string_lossy().into_owned(),
             ],
-            token,
+            token: Secret(token),
             data_dir: data_dir.to_path_buf(),
             shared: crate::shared::names(&self.defs),
         }
@@ -277,7 +277,7 @@ pub async fn shim(data_dir: PathBuf) -> Result<()> {
                         }
                         let msg = ClientMsg::Request {
                             id: next,
-                            req: Request::Mcp { token: token.clone(), message: line },
+                            req: Request::Mcp { token: token.as_str().into(), message: line },
                         };
                         lost = c.tx.send(&msg).await.is_err();
                     }

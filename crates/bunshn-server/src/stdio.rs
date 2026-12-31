@@ -138,7 +138,7 @@ async fn update(config: &Config, stdout: &mut tokio::io::Stdout, ask: UpdateAsk)
     let state = match dial(&config.data_dir).await? {
         Some((mut tx, mut rx)) => {
             let token = bunshn_client::load_pairing(&config.data_dir)?.token;
-            match bunshn_client::ask_update(&mut tx, &mut rx, &token, ask).await {
+            match bunshn_client::ask_update(&mut tx, &mut rx, &token.0, ask).await {
                 Ok(state) => state,
                 // The client reads this: the program on disk is newer than the running one.
                 Err(e) if e.is::<bunshn_client::TooOld>() => bail!("expected hello"),

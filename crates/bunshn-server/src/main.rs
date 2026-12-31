@@ -211,7 +211,7 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
     };
     // The phone gets a pairing code, never the lasting token.
     let mut code = p.clone();
-    code.token = bunshn_client::new_pair_code(data_dir)?;
+    code.token = bunshn_client::new_pair_code(data_dir)?.into();
     let link = bunshn_client::pair_link(&format!("{host}:{port}"), &code);
     println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
     println!("Pair a desktop with only the link: paste it in Add environment.");

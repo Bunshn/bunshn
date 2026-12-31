@@ -915,7 +915,7 @@ pub fn on_watch(
         let mut me = lock(inner);
         let live = me.watches.get(computer).is_some_and(|w| w.no == no);
         if let NetMsg::Paired(p) = msg {
-            me.new_token(dir, computer, p.token, live);
+            me.new_token(dir, computer, p.token.0, live);
             if let Some(w) = me.watches.get_mut(computer).filter(|_| live) {
                 w.renewed = true;
             }

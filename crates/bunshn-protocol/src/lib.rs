@@ -1706,7 +1706,7 @@ pub enum Request {
     /// One MCP JSON-RPC message from `bunshn-server mcp`, on behalf of the thread `token` belongs
     /// to. Responds `Mcp` with the JSON-RPC reply (empty for a notification).
     Mcp {
-        token: String,
+        token: Secret,
         message: String,
     },
     /// Create (empty `id`) or replace an automation. Responds `Automation`.
@@ -3094,6 +3094,18 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+impl From<String> for Secret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for Secret {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
 /// Which pull request API a git host speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ForgeKind {
@@ -4229,7 +4241,7 @@ pub enum ClientMsg {
     /// Must be the first message on the stream.
     Hello {
         protocol_version: u32,
-        token: String,
+        token: Secret,
         /// Last event seq the client has applied, if reconnecting.
         last_seq: Option<u64>,
     },
@@ -4242,7 +4254,7 @@ pub enum ClientMsg {
     /// versions, so its bytes are frozen (`tests/frozen.txt`): nothing here ever changes. The
     /// client says only what to do; the server finds, checks and installs the version itself.
     Update {
-        token: String,
+        token: Secret,
         ask: UpdateAsk,
     },
 }
@@ -4323,7 +4335,7 @@ pub struct Pairing {
     pub addr: String,
     /// Lowercase hex SHA-256 of the server certificate (DER).
     pub cert_sha256: String,
-    pub token: String,
+    pub token: Secret,
 }
 
 /// A turn and the summary of what it changed on disk.
