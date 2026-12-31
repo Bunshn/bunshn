@@ -140,14 +140,19 @@ impl BunshnApp {
         self.settings.waiting[ix].sent = true;
         cx.spawn(async move |this, cx| {
             // Lost with the connection: it stays.
-            if rx.recv().await.is_err() {
-                return;
-            }
+            let Ok(answer) = rx.recv().await else { return };
             let _ = this.update(cx, |app, cx| {
                 let done = Waiting { sent: true, ..w };
                 let before = app.settings.waiting.len();
                 app.settings.waiting.retain(|w| w != &done);
                 if before != app.settings.waiting.len() {
+                    match answer {
+                        // What is handed over may have lost to another device: the computer
+                        // said its records before this answer, so make it again now. Not after
+                        // an error, which would only come back.
+                        Ok(_) => _ = app.carry_over(cx),
+                        Err(e) => app.error = Some(e),
+                    }
                     app.save_settings();
                     app.rejoin();
                     cx.notify();
@@ -606,8 +611,12 @@ mod tests {
         computers[2]
             .records
             .insert(id("kiln"), told("kiln", &["harbour"], true));
-        settle(&app, &mut computers, cx);
+        // Refused: the records are said once, then the answer. No other event comes.
+        app.update_in(cx, |app, _, cx| hear(app, &mut computers, cx));
+        cx.run_until_parked();
+        computers[0].take();
         assert_eq!(record(&computers, 0, "harbour"), ["kiln", "port"]);
+        settle(&app, &mut computers, cx);
         app.update_in(cx, |app, _, _| {
             assert!(app.settings.joined.is_empty() && app.settings.waiting.is_empty());
             assert_eq!(entry(app, "port"), ["harbour", "kiln", "port"]);
