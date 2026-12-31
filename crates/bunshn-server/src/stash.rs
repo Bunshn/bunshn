@@ -105,7 +105,7 @@ fn plain(path: &Path) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(&p).replace('\\', "/")
 }
 
-fn done(out: Output, what: &str) -> Result<Output> {
+pub(crate) fn done(out: Output, what: &str) -> Result<Output> {
     if !out.ok {
         bail!("git {what}: {}", out.stderr.trim());
     }

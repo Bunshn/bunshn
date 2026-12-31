@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::{
     Core,
-    checkpoint::run_with,
+    checkpoint::{MAX_OUTPUT, run_with},
     git,
     marketplaces::elsewhere,
     near::{self, Near as _},
@@ -93,6 +93,10 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
     if !out.ok {
         bail!("git config: {}", out.stderr.trim());
     }
+    // What is longer was cut off.
+    if out.stdout.len() >= MAX_OUTPUT {
+        bail!("git config: the settings are too long to read");
+    }
     let mut parts = out.stdout.split(|b| *b == 0);
     let mut all = Vec::new();
     loop {
@@ -148,7 +152,12 @@ fn starts(key: &str, value: &str) -> bool {
                 .contains(&value)
         }
         // Git can start these too.
-        ("alias", _) if rest.starts_with("credential-") || rest.starts_with("remote-") => true,
+        ("alias", _) if ["credential-", "remote-", "merge-"]
+            .iter()
+            .any(|p| rest.starts_with(p)) =>
+        {
+            true
+        }
         ("diff", "command" | "textconv" | "external")
         | ("merge", "driver")
         | ("core", "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" | "editor")
@@ -168,10 +177,12 @@ fn starts(key: &str, value: &str) -> bool {
 
 /// The programs among `settings` of the repository of `cwd`. `None`: it names none.
 pub fn named(cwd: &Path, settings: &[Setting]) -> Option<Named> {
-    let own = settings
-        .iter()
-        .filter(|s| s.own && starts(&s.key, &s.value));
-    let lines: Vec<_> = own.map(|s| format!("{} = {}", s.key, s.value)).collect();
+    let own = || settings.iter().filter(|s| s.own);
+    // With one alias that counts, show them all.
+    let alias = |s: &Setting| s.key.starts_with("alias.");
+    let aliased = own().any(|s| alias(s) && starts(&s.key, &s.value));
+    let named = own().filter(|s| starts(&s.key, &s.value) || (aliased && alias(s)));
+    let lines: Vec<_> = named.map(|s| format!("{} = {}", s.key, s.value)).collect();
     if lines.is_empty() {
         return None;
     }
@@ -237,6 +248,9 @@ fn inside(cwd: &Path, see: &mut dyn FnMut(&Path) -> Result<bool>) -> Result<()> 
     let (mut next, mut seen) = (vec![PathBuf::from(top.text())], 0);
     while let Some(at) = next.pop() {
         let list = git::run_git(&at, &["ls-files", "-s", "-z"], git::LOCAL)?.stdout;
+        if list.len() >= MAX_OUTPUT {
+            bail!("git ls-files: too many files");
+        }
         for dir in links(&list).iter().map(|l| at.join(path_of(l))) {
             if near::symlink_metadata(dir.join(".git")).is_err() {
                 continue;

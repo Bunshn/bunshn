@@ -14,6 +14,8 @@ use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 use crate::{
     checkpoint::{Output, run_with, system_curl},
     git_trust,
+    marketplaces::elsewhere,
+    skill_check::git_folders,
 };
 
 pub(crate) const LOCAL: Duration = Duration::from_secs(60);
@@ -130,6 +132,49 @@ fn reads_symbolic_ref(args: &[&str]) -> bool {
         && options
             .iter()
             .all(|o| ["-q", "--quiet", "--short", "--no-recurse"].contains(o))
+}
+
+/// Whether a push to `remote` runs hooks on this computer: those of a repository in a folder,
+/// which git does not turn off with the pushing one's.
+pub(crate) fn push_would_run_hooks(cwd: &Path, remote: &str) -> Result<bool> {
+    const HOOKS: [&str; 7] = [
+        "pre-receive",
+        "update",
+        "post-receive",
+        "post-update",
+        "proc-receive",
+        "push-to-checkout",
+        "reference-transaction",
+    ];
+    for url in ok(cwd, &["remote", "get-url", "--push", "--all", remote])?.lines() {
+        let path = url.strip_prefix("file://");
+        // Another computer, or a helper's address.
+        if path.is_none() && (url.contains("://") || url.contains("::")) {
+            continue;
+        }
+        let mut path = path.unwrap_or(url);
+        if cfg!(windows) && path.get(2..3) == Some(":") {
+            path = path.trim_start_matches('/');
+        }
+        // What cannot be looked at counts as one with hooks.
+        if elsewhere(path) || (url.starts_with("file:") && path.contains('%')) {
+            return Ok(true);
+        }
+        for dir in [cwd.join(path), cwd.join(format!("{path}.git"))] {
+            let common = git_folders(&dir).map(|(_, common)| common);
+            let dirs = common.into_iter().chain([dir.join(".git"), dir]);
+            let Some(there) = dirs.into_iter().find(|d| d.join("HEAD").is_file()) else {
+                continue;
+            };
+            let named = git_trust::settings(&there)?
+                .into_iter()
+                .any(|s| s.own && (s.key.starts_with("hook.") || s.key == "core.hookspath"));
+            if named || HOOKS.iter().any(|h| there.join("hooks").join(h).is_file()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Run git with the user's hooks.
@@ -488,11 +533,21 @@ fn add_within(
 
 fn add_at(project: &Path, path: &Path, branch: &str, base: &str, timeout: Duration) -> Result<()> {
     let dir = path.to_string_lossy();
-    let added = run_git(
-        project,
-        &["worktree", "add", "--no-track", "-b", branch, &dir, base],
-        timeout,
-    );
+    // The files come second, so that the check is made in the new worktree too.
+    let add = [
+        "worktree",
+        "add",
+        "--no-checkout",
+        "--no-track",
+        "-b",
+        branch,
+    ];
+    let added = run_git(project, &[&add[..], &[&dir, base]].concat(), timeout).and_then(|out| {
+        match out.ok {
+            true => run_git(path, &["reset", "-q", "--hard"], timeout),
+            false => Ok(out),
+        }
+    });
     let err = match added {
         Ok(out) if out.ok => return Ok(()),
         Ok(out) => anyhow!("git worktree add: {}", out.stderr.trim()),
@@ -1413,6 +1468,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         for key in [
             "alias.credential-libsecret",
             "alias.remote-x",
+            "alias.merge-x",
             "alias.credential-libsecret.command",
         ] {
             let (_dir, repo) = repo();
@@ -1421,6 +1477,69 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             ok(&repo, &["config", key, "!true"]).unwrap();
             assert!(Quiet::of(&repo).is_err(), "{key}");
         }
+    }
+
+    #[test]
+    fn the_question_shows_every_alias_of_the_repository() {
+        let (_dir, repo) = repo();
+        ok(&repo, &["config", "alias.remote-x", "y"]).unwrap();
+        ok(&repo, &["config", "alias.y", "!true"]).unwrap();
+        let settings = git_trust::settings(&repo).unwrap();
+        let lines = git_trust::named(&repo, &settings).unwrap().lines;
+        assert_eq!(lines, ["alias.remote-x = y", "alias.y = !true"]);
+    }
+
+    #[test]
+    fn a_new_worktree_goes_through_the_same_check() {
+        let (dir, repo) = repo();
+        std::fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "a"];
+        ok(&repo, &["add", "."]).unwrap();
+        ok(&repo, &[&me[..], &commit].concat()).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            repo.join(".git/more"),
+            format!("[filter \"x\"]\n\tsmudge = \"echo ran > '{to}'; cat\"\n"),
+        )
+        .unwrap();
+        ok(
+            &repo,
+            &["config", "includeIf.gitdir:**/worktrees/**.path", "more"],
+        )
+        .unwrap();
+        let tree = dir.join("tree");
+        let added = add_at(&repo, &tree, "b", "HEAD", WORKTREE_ADD);
+        assert!(!marker.exists());
+        assert!(added.is_err() && !tree.exists() && !has_branch(&repo, "b"));
+    }
+
+    #[test]
+    fn long_settings_are_not_taken_as_whole() {
+        let (_dir, repo) = repo();
+        let config = repo.join(".git/config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        for n in 0..17 {
+            text.push_str(&format!("[pad]\n\ta{n} = {}\n", "x".repeat(1 << 20)));
+        }
+        text.push_str("[filter \"x\"]\n\tclean = cat\n");
+        std::fs::write(&config, text).unwrap();
+        assert!(Quiet::of(&repo).is_err());
+    }
+
+    #[test]
+    fn a_long_list_of_files_is_not_taken_as_whole() {
+        let (_dir, repo) = repo();
+        let long = "p/".repeat(2000);
+        let entries: String = (0..4500)
+            .map(|n| format!("100644 {} 0\t{long}{n}\0", "1".repeat(40)))
+            .collect();
+        let args = ["update-index", "-z", "--index-info"];
+        let out = run_git_in(&repo, &args, Some(entries.as_bytes()), LOCAL).unwrap();
+        assert!(out.ok, "{}", out.stderr);
+        assert!(git_trust::check_inside(&repo).is_err());
     }
 
     #[test]
