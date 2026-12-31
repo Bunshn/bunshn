@@ -137,7 +137,7 @@ fun NotificationsPage(app: App, onBack: () -> Unit) = SettingsPage("Notification
 }
 
 @Composable
-fun VoicePage(app: App, version: Int, onBack: () -> Unit) = SettingsPage("Voice", onBack) {
+fun VoicePage(app: App, onBack: () -> Unit) = SettingsPage("Voice", onBack) {
     val prefs = app.prefs
     Group("Dictation") {
         Toggle("Start with the mic", prefs.voiceFirst, "A chat opens with the mic, not the text box") { prefs.voiceFirst = it }
@@ -158,7 +158,6 @@ fun VoicePage(app: App, version: Int, onBack: () -> Unit) = SettingsPage("Voice"
             app.readAloud(it) { why -> unread = why }
         }
     }
-    if (app.voiceAsk) VoiceDialog(app, version)
 }
 
 @Composable

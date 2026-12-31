@@ -202,11 +202,19 @@ class App : Application(), Listener {
         if (something) answering += card else answering -= card
     }
 
-    /** Another computer must not get what is being dictated: no switch or unpair until it is written. */
+    /** A note of the memory is open with changes that are not saved. */
+    var noting = false
+
+    /** Another computer must not get what is being dictated or noted: no switch or unpair until it is
+     * written. */
     fun busy(): Boolean {
-        val busy = dictation.listening || dictation.writing
-        if (busy) Toast.makeText(this, "Finish dictating first", Toast.LENGTH_SHORT).show()
-        return busy
+        val why = when {
+            dictation.listening || dictation.writing -> "Finish dictating first"
+            noting -> "Save or leave your note first"
+            else -> return false
+        }
+        Toast.makeText(this, why, Toast.LENGTH_SHORT).show()
+        return true
     }
 
     fun addComputer() {

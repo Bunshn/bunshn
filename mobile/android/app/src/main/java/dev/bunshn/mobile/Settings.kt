@@ -30,12 +30,14 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
     val back = { page = "" }
     // Pages about the computer in use start anew with another one.
     val using = computers.find { it.current }?.id
+    // Asked for on the Voice page, and the answer may come after it is left.
+    if (app.voiceAsk) VoiceDialog(app, version)
     pages.SaveableStateProvider(page) {
         when {
             page == "appearance" -> AppearancePage(app, back)
             page == "chats" -> ChatsPage(app, back)
             page == "notifications" -> NotificationsPage(app, back)
-            page == "voice" -> VoicePage(app, version, back)
+            page == "voice" -> VoicePage(app, back)
             page == "projects" -> key(using) { ProjectsPage(app, version, back) }
             page == "memory" -> key(using) {
                 MemoryScreen(app, version, back) {

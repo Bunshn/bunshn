@@ -202,7 +202,8 @@ private fun Root(app: App) {
     if (unnamed != null && !app.pairing) key(unnamed.id) {
         Rename(
             "", { app.core.keepName() }, empty = true, title = "Name this computer", hint = unnamed.name,
-            confirm = "Save", cancel = "Skip",
+            // A tap beside it must not lose the only time the phone asks.
+            confirm = "Save", cancel = "Skip", outside = false,
         ) { app.core.renameComputer(unnamed.id, it) }
     }
     // Any web page can open such a link, and the server hears what is dictated: ask first.

@@ -1,5 +1,6 @@
 package dev.bunshn.mobile
 
+import androidx.compose.ui.window.DialogProperties
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -302,14 +303,15 @@ private fun BoxScope.Menu(
 @Composable
 fun Rename(
     old: String, onClose: () -> Unit, empty: Boolean = false, title: String = "", hint: String = "",
-    confirm: String = "Rename", cancel: String = "Cancel", onRename: (String) -> Unit,
+    confirm: String = "Rename", cancel: String = "Cancel", outside: Boolean = true, onRename: (String) -> Unit,
 ) {
-    var typed by remember { mutableStateOf(old) }
+    var typed by rememberSaveable { mutableStateOf(old) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     Holds(true)
     AlertDialog(
         onClose,
+        properties = DialogProperties(dismissOnClickOutside = outside),
         title = if (title.isEmpty()) null else ({ Text(title) }),
         text = { Field(typed, { typed = it }, hint, Modifier.fillMaxWidth().focusRequester(focus)) },
         confirmButton = {
