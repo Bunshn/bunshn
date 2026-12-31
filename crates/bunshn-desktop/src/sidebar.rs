@@ -16,6 +16,7 @@ use bunshn_protocol::{
 use gpui_kit::component::{
     Disableable as _, Icon, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
+    hover_card::HoverCard,
     input::Input,
     menu::{ContextMenuExt as _, DropdownMenu as _},
     select::Select,
@@ -24,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::facts::{Dot, dot_mark};
 use crate::join::{Joined, LINK_ON_EACH, Offer};
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
@@ -433,6 +435,8 @@ struct RowsIn<'a> {
     joined: &'a Joined,
     host: &'a HostOf<'a>,
     offers: &'a [Offer],
+    /// Whether a project's computer is not there.
+    off: &'a dyn Fn(&ProjectId) -> bool,
     /// Index in `BunshnApp::envs` of each project's environment.
     env_ix: &'a dyn Fn(&ProjectId) -> usize,
     envs: usize,
@@ -465,6 +469,7 @@ impl BunshnApp {
         // Always in the same order.
         unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
         let offers = self.offers();
+        let off = |p: &ProjectId| !self.env_of_project(p).connected();
         let mut out = rows(&RowsIn {
             threads: &self.threads,
             projects: &self.projects,
@@ -480,6 +485,7 @@ impl BunshnApp {
             joined: &self.joined,
             host: &host,
             offers: &offers,
+            off: &off,
             env_ix: &env_ix,
             envs: self.envs.len(),
             dots: (pal.warning_fg, pal.primary),
@@ -750,6 +756,26 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         }
         Group::None => {
             with_unsent(None, Chip::Env, 8., forest.roots.clone(), &mut out);
+        }
+    }
+    // Without headings, the projects of a computer that is off and of which no thread is known
+    // (the app started while it was) are listed at the end: they do not vanish.
+    if matches!(i.group, Group::Inbox | Group::None) && !searches && filter == Filter::All {
+        for (ix, p) in i.projects.iter().enumerate() {
+            // An entry once, and only when none of its computers shows it otherwise.
+            let members = i.joined.members(&p.id);
+            let listed = i.threads.iter().any(|t| members.contains(&t.project_id));
+            let off = members.iter().all(|m| (i.off)(m));
+            if p.main_thread().is_some() && i.joined.lead(&p.id) == &p.id && off && !listed {
+                out.push(Row::Project {
+                    ix,
+                    project: p.clone(),
+                    open: false,
+                    count: 0,
+                    asks: 0,
+                    env_chip: true,
+                });
+            }
         }
     }
     // Without headings: under the project's main thread, else on top, where it is seen.
@@ -1255,6 +1281,25 @@ impl BunshnApp {
         let app = cx.entity();
         // "No project" has nothing to manage.
         let managed = project.main_thread().is_some();
+        // With one computer there is nothing to tell apart.
+        let card = managed && self.envs.len() > 1;
+        // Of a project kept by name nothing can be done until its computer is back.
+        let kept = self.kept_only(&project.id);
+        // Under Environment the row is one computer's.
+        let entry = match self.settings.group {
+            Group::Environment => std::slice::from_ref(&project.id),
+            _ => self.joined.members(&project.id),
+        };
+        let off = entry.iter().all(|m| !self.env_of_project(m).connected());
+        let dots: Vec<_> = (entry.iter())
+            .filter(|_| entry.len() > 1)
+            .map(|m| self.dot(m))
+            .collect();
+        // A project on one computer that is off says which.
+        let gone = (off && entry.len() == 1).then(|| {
+            let name = &self.env_of_project(&project.id).cfg.name;
+            format!("{name} is off")
+        });
         let menu = {
             let (app, id) = (app.clone(), project.id.clone());
             move |menu, window: &mut Window, cx: &mut Context<_>| {
@@ -1265,6 +1310,19 @@ impl BunshnApp {
         let row = div()
             .id(("project", pix))
             .group("project")
+            .when(card, |d| {
+                let (press, back) = (project.id.clone(), project.id.clone());
+                d.capture_any_mouse_down(cx.listener(move |app, _, _, cx| {
+                    app.facts.card_mute = Some(press.clone());
+                    cx.notify();
+                }))
+                .on_hover(cx.listener(move |app, over: &bool, _, cx| {
+                    if *over && app.facts.card_mute.as_ref() == Some(&back) {
+                        app.facts.card_mute = None;
+                        cx.notify();
+                    }
+                }))
+            })
             .flex()
             .items_center()
             .gap(px(6.))
@@ -1272,6 +1330,7 @@ impl BunshnApp {
             .px_2()
             .rounded(px(6.))
             .cursor_pointer()
+            .when(off, |d| d.opacity(0.5))
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |app, _, _, cx| {
                 // All of an entry: another of them may stand for it next time.
@@ -1316,7 +1375,8 @@ impl BunshnApp {
                             cx.notify();
                         }),
                     )
-                    .when(managed && !self.no_path_tip, |d| {
+                    // The card says more, in the same place.
+                    .when(managed && !card && !self.no_path_tip, |d| {
                         d.tooltip(crate::panel::tip(
                             project
                                 .folder()
@@ -1326,7 +1386,7 @@ impl BunshnApp {
                     })
                     .child(project.name.clone()),
             )
-            .when(env_chip, |d| {
+            .when(env_chip && !off, |d| {
                 d.child(tag(pal, &self.env_of_project(&project.id).cfg.name))
             })
             .child(div().flex_1())
@@ -1340,6 +1400,7 @@ impl BunshnApp {
                     .group_hover("project", |s| s.visible())
                     // A click here does not fold the project.
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .when(kept, |d| d.hidden())
                     .child(
                         Button::new(("new-in", pix))
                             .icon(icon("plus"))
@@ -1370,17 +1431,53 @@ impl BunshnApp {
                     }),
             )
             .children((asks > 0).then(|| below_mark(pal, asks)))
-            .child(
+            .children(dots.into_iter().map(|d| dot_mark(pal, d)))
+            .children(gone.as_ref().map(|_| dot_mark(pal, Dot::Off)))
+            .children(gone.clone().map(|text| {
                 div()
+                    .flex_none()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.muted_fg)
-                    .child(count.to_string()),
-            );
-        if managed {
+                    .child(text)
+            }))
+            .when(gone.is_none() || count > 0, |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(count.to_string()),
+                )
+            });
+        let row = if managed && !kept {
             row.context_menu(menu).into_any_element()
         } else {
             row.into_any_element()
+        };
+        if !card {
+            return row;
         }
+        let (app, opened, id) = (cx.entity(), cx.entity(), project.id.clone());
+        let of = project.id.clone();
+        let muted = self.facts.card_mute.as_ref() == Some(&project.id);
+        HoverCard::new(("project-card", pix))
+            .anchor(Anchor::LeftCenter)
+            .open_delay(Duration::from_millis(500))
+            .w(px(320.))
+            .p(px(0.))
+            .when(muted, |c| c.invisible())
+            .trigger(div().w_full().child(row))
+            .on_open_change(move |open, _, cx| {
+                if *open {
+                    opened.update(cx, |app, cx| app.card_opens(&of, cx));
+                }
+            })
+            .content(move |_, _, cx| {
+                app.update(cx, |app, cx| {
+                    let pal = palette(cx);
+                    app.render_computers(&id, false, &pal, cx)
+                })
+            })
+            .into_any_element()
     }
 
     fn thread_row(
@@ -2121,6 +2218,8 @@ mod tests {
         subs: SubThreads,
         joined: Joined,
         offers: Vec<Offer>,
+        /// The second computer is off.
+        second_off: bool,
     }
 
     impl Case {
@@ -2142,6 +2241,7 @@ mod tests {
                 subs: SubThreads::Nested,
                 joined: Joined::default(),
                 offers: Vec::new(),
+                second_off: false,
             }
         }
 
@@ -2169,6 +2269,7 @@ mod tests {
                 joined: &self.joined,
                 host: &host,
                 offers: &self.offers,
+                off: &|p| self.second_off && p.0 == "p2",
                 env_ix: &env_ix,
                 envs: self.envs,
                 dots: (Hsla::default(), Hsla::default()),
@@ -2279,6 +2380,27 @@ mod tests {
         assert_eq!(at(&lines), Some(1), "{lines:?}");
         case.query = "till".into();
         assert!(!case.lines().iter().any(|l| l.starts_with('+')));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_project_of_a_computer_that_is_off_is_listed_in_every_grouping() {
+        let projects = vec![proj("p1", "d"), proj("p2", "e")];
+        let threads = vec![th("d", "p1", None, ThreadStatus::Idle, 0)];
+        let mut case = Case::new(Group::None, threads, projects);
+        case.envs = 2;
+        assert!(!case.lines().iter().any(|l| l.starts_with("[p2")));
+        case.second_off = true;
+        for group in [
+            Group::None,
+            Group::Inbox,
+            Group::Projects,
+            Group::Environment,
+        ] {
+            case.group = group;
+            let lines = case.lines();
+            let heads = lines.iter().filter(|l| l.starts_with("[p2 0"));
+            assert_eq!(heads.count(), 1, "{lines:?}");
+        }
     }
 
     #[core::prelude::v1::test]

@@ -30,6 +30,7 @@ mod diff;
 mod drawn;
 mod edits;
 mod env;
+mod facts;
 mod files;
 mod find;
 mod flow;
@@ -201,6 +202,7 @@ struct BunshnApp {
     remotes: HashMap<ProjectId, Option<String>>,
     /// The projects asked for on the present connection.
     asked_remotes: HashSet<ProjectId>,
+    facts: facts::Facts,
     /// Where each environment's network loop sends its updates.
     net_tx: Sender<(env::EnvId, NetEvent)>,
     /// Environment that "Add project" adds to.
@@ -738,6 +740,7 @@ impl BunshnApp {
             joined: Default::default(),
             remotes: HashMap::new(),
             asked_remotes: HashSet::new(),
+            facts: Default::default(),
             net_tx,
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
@@ -814,6 +817,17 @@ impl BunshnApp {
         if !cfg!(test) {
             app.load_unsent(&unsent_dir);
         }
+        app.restore_seen();
+        // "Last seen" is of a computer that was still there at the end.
+        cx.on_app_quit(|app: &mut Self, _| {
+            let there = app.envs.iter().filter(|e| e.connected());
+            let there: Vec<_> = there.map(|e| e.cfg.id.clone()).collect();
+            for env in there {
+                app.remember_seen(&env);
+            }
+            async {}
+        })
+        .detach();
         app
     }
 
@@ -875,7 +889,9 @@ impl BunshnApp {
                 .max_by_key(|t| t.updated_at)
                 .map(|t| &t.id)
         };
-        p.main_thread().or_else(newest).cloned()
+        // What is kept of a computer that is off names a thread that is not here.
+        let main = p.main_thread().filter(|_| !self.kept_only(&p.id));
+        main.or_else(newest).cloned()
     }
 
     /// The thread to open when none is asked for.
@@ -1605,6 +1621,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
                     (e.runs, e.lists, e.failed) = Default::default();
@@ -1622,8 +1639,14 @@ impl BunshnApp {
                 self.save_settings();
             }
             NetEvent::Status(s) => {
+                let was_there = self.env(&env_id).is_some_and(|e| e.connected());
                 if let Some(e) = self.env_mut(&env_id) {
                     e.status = s;
+                }
+                if was_there && !self.env(&env_id).is_some_and(|e| e.connected()) {
+                    // When it was last seen.
+                    self.remember_seen(&env_id);
+                    self.forget_facts_server(&env_id);
                 }
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
@@ -1697,6 +1720,7 @@ impl BunshnApp {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
                 }
                 self.replace_env_state(&env_id, projects, threads);
+                self.remember_seen(&env_id);
                 // Keep the other environments' automations.
                 let envs = &self.project_env;
                 self.automations
@@ -1729,6 +1753,9 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 self.helpers_shown_by(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::TellsProjects) => {
+                self.tells_projects(env_id, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);
@@ -1785,7 +1812,8 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t))
                 if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
-                self.put_project(env_id, p);
+                self.put_project(env_id.clone(), p);
+                self.remember_seen(&env_id);
                 self.ask_remotes(cx);
                 self.sync_selects(window, cx);
             }

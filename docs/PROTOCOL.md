@@ -128,7 +128,7 @@ sequenceDiagram
 - The client numbers requests; the server echoes the `id` in its `Response`. The desktop counts from 1 on each connection (`bunshn-desktop/src/net.rs`); id 0 only appears in the `--stdio` refusal. The desktop drops requests made while it was disconnected.
 - Before writing a `Response`, the server flushes every event already broadcast, so **events that arrive before a response are covered by it**.
 - Most requests run one after the other, and everything on the connection waits for them. The slow ones run out of band, so events and other replies keep flowing (`lane` in `crates/bunshn-server/src/lib.rs`):
-  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `Search`, `FindInThread`, `FindFiles`, `WriteFile`, `PolishText`, `Transcribe`, `Speak`, `CancelVoiceDownload`, `RemoveVoice`, `ListSkills`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `HarnessModels`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `SuggestActions`, `RunAction`, `RunScript`, `PrepareRunFix`, `SkipSetup`, `RetrySetup`, `GetSharedActions`, `TrustActions`, `ForgetActionsTrust`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
+  - in any order: `Mcp`, `LspDiagnostics`, `LspHover`, `CodeOutline`, `CodeSearch`, `CodeMap`, `Search`, `FindInThread`, `FindFiles`, `ProjectFacts`, `WriteFile`, `PolishText`, `Transcribe`, `Speak`, `CancelVoiceDownload`, `RemoveVoice`, `ListSkills`, `ListModels`, `ListAgents`, `ListToolServers`, `CheckSharedTool`, `KeySharedTool`, `SignInSharedTool`, `SignedInSharedTool`, `AddSharedTool`, `SetSharedTool`, `FindSharedTools`, `ListCommands`, `ListHarnesses`, `HarnessDefault`, `HarnessModels`, `GenerateCommitMessage`, `StartThread`, `StartWithFiles`, `SpawnThread` with a worktree, `RunAutomation`, `SuggestActions`, `RunAction`, `RunScript`, `PrepareRunFix`, `SkipSetup`, `RetrySetup`, `GetSharedActions`, `TrustActions`, `ForgetActionsTrust`, `RemoveProject`, `BrowseFolders`, `AnswerApproval`, `AnswerQuestion`;
   - in order among themselves in one thread: `Commit`, `CommitHunks`, `MergeIntoParent`, `Push`, `CreatePullRequest`, `GetGitStatus`;
   - in order among themselves in one thread: `SendPrompt`, `QueuePrompt`, `Interrupt`, `CreateWorktree`, `RemoveWorktree`, `RevertFile`, `RevertHunk`, `RewindToTurn`, `ClearContext`, `RestartAgent`, `DeleteThread`, `SendWithFiles`, `SteerPrompt`, `EditQueuedPrompt`, `MoveQueuedPrompt`, `SendQueuedNow`, `GoOnWith`, `SetThreadExtra`;
   - in order among themselves: `ListForges`, `ForgeSignIn`, `ForgeSignInPoll`, `ForgeSetToken`, `ForgeSignOut`.
@@ -275,6 +275,14 @@ Pages of Markdown that the user and the agents write together. They belong to th
 | `DeleteScratch{thread_id, id}` | `Ok` | `ScratchDeleted` (ephemeral) |
 
 Agents write through the MCP tools (`docs/agent-tools.md`), which end in the same `ScratchChanged`. The pages go when the top thread is deleted.
+
+### Project facts
+
+| Request | Response | Events |
+|---|---|---|
+| `ProjectFacts{projects, full}` | `ProjectFacts` | none |
+
+What the folders of up to 200 projects hold: whether the folder is missing, and for each repository (the folder itself, else those right inside it, and the project's other folders; at most 20) its name, `origin` without credentials and, with `full`, its branch, the commits no known remote branch has and the files not committed. Nothing is fetched. A repository that could not be read, or whose `.git` leads to another computer, is `unread` and git does not run for it. A client asks without `full` once per connection and with it when the user looks, never on a timer, and takes an answer only for the projects it asked that server for. Only a server that sent `TellsProjects` takes it: a newer client asks an older server for `GetGitStatus` as before and shows no facts, and an older client never sends it.
 
 ### Git and worktrees
 
@@ -515,5 +523,6 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `VoiceProgress(VoiceState)` | A voice is being downloaded, or that or a removal ended: a client then asks `GetVoice` for its own voice (v33). |
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
+| `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
 | `ShowsHelpers` | Sent once on each connection: the server answers `GetHelpers` and `GetHelper`. An older client skips it. |
 | `HelperChanged{thread_id, helper}` | A helper of the thread began a step, ended one or said something: its `HelperNow`. Only for the threads of a `Follow`. One may be lost, so a client also asks for the steps when the helper's call ends. |

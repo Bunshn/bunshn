@@ -442,6 +442,8 @@ pub struct Settings {
     pub apart: HashSet<ProjectId>,
     /// Projects whose "Also on <computer>?" the user dismissed: never offered again.
     pub no_offer: HashSet<ProjectId>,
+    /// What each other computer had, to list its projects while it is off.
+    pub seen: Vec<crate::facts::SeenComputer>,
     /// In each joined entry, the project something was last sent to.
     pub last_used: Vec<ProjectId>,
     /// Harness keys (see `providers::key`) hidden from the composer.
@@ -565,6 +567,7 @@ impl Default for Settings {
             joined: Vec::new(),
             apart: HashSet::new(),
             no_offer: HashSet::new(),
+            seen: Vec::new(),
             last_used: Vec::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),

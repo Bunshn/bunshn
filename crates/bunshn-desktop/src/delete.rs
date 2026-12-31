@@ -144,12 +144,15 @@ impl BunshnApp {
         self.stashes.retain(|s| &s.project_id != id);
         self.forget_gone_threads(cx);
         self.automations.retain(|a| &a.project_id != id);
-        self.project_env.remove(id);
+        let env = self.project_env.remove(id);
         self.remotes.remove(id);
         self.asked_remotes.remove(id);
         self.settings.collapsed_projects.remove(id);
         self.forget_link(id);
         self.rejoin();
+        if let Some(env) = env {
+            self.remember_seen(&env);
+        }
         let gone = |to| self.project_of(to).is_none();
         if self.unsent.to.as_ref().is_some_and(gone) {
             self.select_fallback(None, window, cx);

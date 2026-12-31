@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- A project on two of your computers now shows a dot for each, and pointing at it tells you which branch is where and what is not pushed or committed; it stays listed while a computer is off. (computer)
 - Right-click a project or its main thread to link it to the same project on another computer, and Bunshn offers this itself when both have the same name. (computer)
 - Rewind no longer deletes or overwrites a file that could not be read for a checkpoint, such as one another program had locked, and tells you which files it left alone.
 - A repository that is on two of your computers now shows as one project, and you pick the computer for a new thread. (computer)

@@ -73,6 +73,49 @@ fn leads_away(cwd: &Path) -> bool {
     near::away(&git).is_some() || elsewhere(&names(&git.join("commondir")))
 }
 
+/// Whether git can be asked about `cwd` without going to another computer, for a look that nobody
+/// asked for: stricter than [`settings`].
+pub(crate) fn stays(cwd: &Path) -> bool {
+    !near::opened([cwd.to_path_buf()], || leads_away(cwd) || names_others(cwd))
+}
+
+/// Whether the repository's own files can send git elsewhere: an include, borrowed objects, a path
+/// to another computer in the settings, or a link to one. Such a repository is rare and not read.
+fn names_others(cwd: &Path) -> bool {
+    let mut dots = cwd.ancestors().map(|d| d.join(".git"));
+    let Some(dot) = dots.find(|g| near::symlink_metadata(g).is_ok()) else {
+        return false;
+    };
+    // A folder that the user put on another computer is their choice.
+    if elsewhere(&cwd.to_string_lossy()) {
+        return false;
+    }
+    let text = |file: &Path| near::read_to_string(file).unwrap_or_default();
+    let git = match dot.is_a_file() {
+        true => dot.with_file_name(text(&dot).trim().trim_start_matches("gitdir:").trim()),
+        false => dot,
+    };
+    let common = git.join(text(&git.join("commondir")).trim());
+    let configs = [
+        git.join("config.worktree"),
+        common.join("config"),
+        common.join("config.worktree"),
+    ];
+    let alternates = common.join("objects").join("info").join("alternates");
+    let read = [common.join("objects"), alternates.clone()];
+    if configs.iter().chain(&read).any(|f| near::away(f).is_some()) {
+        return true;
+    }
+    let names = |file: &PathBuf| {
+        let mut said = text(file).to_ascii_lowercase();
+        said.retain(|c| !c.is_ascii_whitespace());
+        // `//host`, `\\host` as a value writes it, and either in quotes.
+        let away = ["=//", "=\"//", "=\\\\", "=\"\\\\"];
+        said.contains("[include") || away.iter().any(|a| said.contains(a))
+    };
+    !text(&alternates).trim().is_empty() || configs.iter().any(names)
+}
+
 /// All settings that hold in `cwd`. `config` itself starts none of the programs.
 pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
     if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {

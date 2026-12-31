@@ -174,21 +174,28 @@ When two computers have a project with the same git remote (`origin`; the https 
 count as the same), the app shows them as one entry. Each computer keeps its own project, threads,
 files and settings; only what you see is joined, and no computer gets a right it did not have.
 
+- **Where it is:** the entry has one dot per computer: filled is on, hollow is off, amber means
+  something is missing there (the folder, or a repository another computer has). Point at the entry
+  for a card, or open its page under Settings > Projects: per computer each repository with its
+  branch, and in words only what is not normal, such as commits not pushed or files not committed.
+  "Not pushed" counts commits of any local branch that no known remote branch has; nothing is
+  fetched. A folder that holds several repositories shows each of them.
 - **Threads** of the entry carry their computer's name, and it has one main thread per computer.
   Grouped by Environment, the computers stay apart.
 - **New thread:** pick the computer in the message box's environment menu; the project and what you
   typed stay. The first choice is the computer you last sent something to for this project, else
   this one.
 - **Automations:** the form has the computer too. It runs there, while that computer's Bunshn runs.
-- **A computer that is off:** its threads stay, greyed, for as long as the app knows them, and it
-  cannot be picked. Nothing moves to another computer by itself.
+- **A computer that is off:** its projects stay listed, greyed, also after the app starts again;
+  only names are kept, no thread titles or texts. It cannot be picked. Nothing moves to another
+  computer by itself. A computer whose Bunshn is too old for this app says so on the card.
 - **Link by hand:** right-click a project, or its main thread, and pick **Link to another
   computer…**. This is needed for folders that are not a git repository themselves, repositories
   without a remote, forks, ssh host aliases and two clones on one computer. **Unlink** in the same
   menu takes the entry apart for good. Both are also in Settings > Projects. Each device remembers
   its own links, so link on each computer you use.
 - **Also on …? Link:** shown at a project (in Inbox and None, at its main thread) that no remote could match, when exactly one project on
-  another computer has the same name. Nothing is linked until you press **Link**; the **x** says not
+  another computer has the same name, or else holds one of its repositories. Nothing is linked until you press **Link**; the **x** says not
   to ask again.
 - **Rename** renames it on every connected computer. **Settings > Projects** lists the entry once;
   pick a computer there for its folder and settings.

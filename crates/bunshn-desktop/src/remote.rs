@@ -59,6 +59,11 @@ impl BunshnApp {
 
     /// List a new or changed project.
     pub(crate) fn put_project(&mut self, env_id: env::EnvId, p: Project) {
+        // Other folders hold other repositories: ask for them again.
+        let moved = |old: &Project| old.path != p.path || old.folders != p.folders;
+        if self.projects.iter().any(|o| o.id == p.id && moved(o)) {
+            self.asked_remotes.remove(&p.id);
+        }
         self.project_env.insert(p.id.clone(), env_id);
         crate::upsert(&mut self.projects, p, |p| &p.id);
         self.sort_projects();
@@ -132,6 +137,8 @@ impl BunshnApp {
             return;
         }
         self.forget_asked(id);
+        self.forget_facts_server(id);
+        self.settings.seen.retain(|s| s.env != id);
         // Dropping the command sender ends the environment's network loop.
         self.envs.retain(|e| e.cfg.id != id);
         self.settings.environments.retain(|e| e.id != id);

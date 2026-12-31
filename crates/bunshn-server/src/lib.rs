@@ -17,6 +17,7 @@ mod devices;
 #[cfg(test)]
 #[path = "../tests/support/direct_git.rs"]
 mod direct_git;
+mod facts;
 mod files;
 mod folders;
 mod forge;
@@ -91,9 +92,10 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo,
-    PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response, ServerMsg, TerminalOf,
-    ThreadId, ThreadStatus, close, encode, read_frame, read_frame_within, write_frame,
+    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FACTS_PROJECTS, FrameError, MAX_ATTACHMENTS,
+    MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response,
+    ServerMsg, TerminalOf, ThreadId, ThreadStatus, close, encode, read_frame, read_frame_within,
+    write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -1241,6 +1243,20 @@ impl Core {
                     self.commands.forget_dir(&dir);
                 }
                 Ok(Response::Skills(self.skill_list(&project_id, &dir).await))
+            }
+            Request::ProjectFacts { projects, full } => {
+                let asked: Vec<_> = {
+                    let store = lock(&self.store);
+                    let all = store.projects()?.into_iter();
+                    all.filter(|p| projects.contains(&p.id))
+                        .take(FACTS_PROJECTS)
+                        .map(|p| (p.id, p.path, p.folders))
+                        .collect()
+                };
+                tokio::task::spawn_blocking(move || facts::of(asked, full))
+                    .await
+                    .map_err(|e| internal_err(e.into()))
+                    .map(Response::ProjectFacts)
             }
             Request::BrowseFolders { path } => {
                 tokio::task::spawn_blocking(move || folders::browse(path.as_deref()))
@@ -2791,6 +2807,8 @@ async fn serve_connection(
     write_frame(&mut send, &helpers).await?;
     let scripts = ServerMsg::Ephemeral(EphemeralEvent::RunsScripts);
     write_frame(&mut send, &scripts).await?;
+    let projects = ServerMsg::Ephemeral(EphemeralEvent::TellsProjects);
+    write_frame(&mut send, &projects).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -2995,6 +3013,7 @@ impl Follows {
             | EphemeralEvent::ListsSkills
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::RunsScripts
+            | EphemeralEvent::TellsProjects
             | EphemeralEvent::RunDefaults(_) => true,
         }
     }
@@ -3051,6 +3070,7 @@ fn lane(req: &Request) -> Lane {
         | Request::FindSharedTools
         | Request::ListCommands { .. }
         | Request::ListSkills { .. }
+        | Request::ProjectFacts { .. }
         | Request::ListHarnesses
         | Request::HarnessDefault { .. }
         | Request::HarnessModels { .. }
