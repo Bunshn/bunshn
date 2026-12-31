@@ -556,14 +556,14 @@ impl AddEnvView {
                     return Some(Kind::Quic {
                         addr: p.addr,
                         cert_sha256: p.cert_sha256,
-                        token: p.token.0,
+                        token: p.token,
                     });
                 }
                 let token = Self::value(&self.token, cx);
                 (!addr.is_empty() && !token.is_empty()).then(|| Kind::Quic {
                     addr: with_port(&addr),
                     cert_sha256: cert.unwrap_or_default().to_owned(),
-                    token,
+                    token: token.into(),
                 })
             }
             Tab::Ssh => {
@@ -670,7 +670,7 @@ impl AddEnvView {
                         if let (Kind::Quic { token: t, .. }, Some(new)) = (&mut kind, token) {
                             v.token
                                 .update(cx, |i, cx| i.set_value(new.clone(), window, cx));
-                            *t = new;
+                            *t = new.into();
                         }
                         let s = if projects == 1 { "" } else { "s" };
                         let what = match &kind {

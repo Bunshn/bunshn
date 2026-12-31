@@ -154,7 +154,7 @@ async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
             quic(Pairing {
                 addr: addr.clone(),
                 cert_sha256: cert_sha256.clone(),
-                token: token.as_str().into(),
+                token: token.clone(),
             })
             .await
         }
@@ -528,9 +528,9 @@ async fn session(
                     // Kept here for the next hello, and by the UI for the next launch.
                     if let (Kind::Quic { token, .. }, Ok(Response::Text(new))) =
                         (&mut *kind, result)
-                        && *token != new
+                        && token.0 != new
                     {
-                        token.clone_from(&new);
+                        token.0.clone_from(&new);
                         send(NetEvent::Token(new)).await?;
                     }
                 }
