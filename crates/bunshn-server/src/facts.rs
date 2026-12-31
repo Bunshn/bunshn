@@ -104,30 +104,27 @@ fn has_git(dir: &Path) -> bool {
 }
 
 fn repo(dir: &Path, top: bool, full: bool, until: Instant) -> RepoFacts {
-    // A folder somebody else made can name a repository on another computer: git is not run.
-    let stays = git_trust::stays(dir);
-    let ask = |args: &[&str]| {
+    // A folder somebody else made can name a repository on another computer: its files are
+    // looked at first, and git is run in it only for what the user asked to see.
+    let own = git_trust::own(dir);
+    let counts = own.as_ref().is_some_and(|o| o.counts);
+    let run = |args: &[&str]| {
         let left = until.saturating_duration_since(Instant::now()).min(ONE);
-        if left.is_zero() || !stays {
+        if left.is_zero() || !counts {
             return None;
         }
-        git::run_git(dir, args, left).ok()
+        let out = git::run_git(dir, args, left).ok()?;
+        out.ok.then_some(out.stdout)
     };
-    let run = |args: &[&str]| ask(args).filter(|o| o.ok).map(|o| o.stdout);
     let line = |out: Vec<u8>| {
         let line = String::from_utf8_lossy(&out).trim().to_owned();
         (!line.is_empty()).then_some(line)
     };
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned());
-    let (remote, unread) = match ask(&["config", "--get", "remote.origin.url"]) {
-        Some(out) if out.ok => (line(out.stdout), false),
-        // It has none.
-        Some(out) if out.code == Some(1) => (None, false),
-        _ => (None, true),
-    };
+    let unread = own.is_none();
     let mut facts = RepoFacts {
         name: name.unwrap_or_default(),
-        remote: remote.map(without_user),
+        remote: own.and_then(|o| o.remote).map(without_user),
         top,
         branch: None,
         unpushed: None,
@@ -241,39 +238,53 @@ mod tests {
     #[test]
     fn a_repository_whose_settings_name_others_is_not_read() {
         let dir = crate::temp::temp_dir("facts");
-        let cases = [
-            ("included", "config", "[include]\n\tpath = other\n"),
+        let cases: [(&str, &str, &[u8]); 6] = [
+            ("borrowed", "objects/info/alternates", b"../../x/objects\n"),
+            ("included", "config", b"# \xff\n[include]\n\tpath = other\n"),
             (
-                "share",
+                "partial",
                 "config",
-                "[core]\n\tworktree = //nowhere.invalid/x\n",
+                b"[extensions]\n\tpartialClone = origin\n",
             ),
-            ("borrowed", "objects/info/alternates", "../../x/objects\n"),
+            (
+                "quoted",
+                "config",
+                b"[core]\n\tworktree = \"\"//nowhere.invalid/x\n",
+            ),
+            (
+                "remote-on-a-share",
+                "config",
+                b"[remote \"origin\"]\n\turl = //nowhere.invalid/x.git\n",
+            ),
+            ("unfit", "HEAD", b"not a head\n"),
         ];
         for (name, file, text) in cases {
             let at = dir.join("top").join(name);
             repository(&at, "https://example.com/t/x");
             let file = at.join(".git").join(file);
-            let old = std::fs::read_to_string(&file).unwrap_or_default();
-            std::fs::write(&file, old + text).unwrap();
+            let mut old = std::fs::read(&file).unwrap_or_default();
+            if name == "unfit" {
+                old.clear();
+            }
+            old.extend_from_slice(text);
+            std::fs::write(&file, old).unwrap();
         }
-        repository(
-            &dir.join("top").join("plain"),
-            "https://example.com/t/plain",
-        );
         let told = facts(&dir.join("top"), &[], true);
-        let unread: Vec<_> = told
+        let told: Vec<_> = told
             .repos
             .iter()
-            .map(|r| (r.name.as_str(), r.unread))
+            .map(|r| (r.name.as_str(), r.unread, r.unpushed.is_some()))
             .collect();
         assert_eq!(
-            unread,
+            told,
             [
-                ("borrowed", true),
-                ("included", true),
-                ("plain", false),
-                ("share", true)
+                ("borrowed", true, false),
+                ("included", true, false),
+                // Its remote is told, but nothing that could make it fetch is run.
+                ("partial", false, false),
+                ("quoted", true, false),
+                ("remote-on-a-share", false, true),
+                ("unfit", true, false),
             ]
         );
     }

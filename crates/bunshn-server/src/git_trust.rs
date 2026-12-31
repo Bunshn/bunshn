@@ -73,47 +73,108 @@ fn leads_away(cwd: &Path) -> bool {
     near::away(&git).is_some() || elsewhere(&names(&git.join("commondir")))
 }
 
-/// Whether git can be asked about `cwd` without going to another computer, for a look that nobody
-/// asked for: stricter than [`settings`].
-pub(crate) fn stays(cwd: &Path) -> bool {
-    !near::opened([cwd.to_path_buf()], || leads_away(cwd) || names_others(cwd))
+/// What a repository's own files say, read for a look that nobody asked for.
+pub(crate) struct Own {
+    pub remote: Option<String>,
+    /// Whether git can count in it: a partial clone would fetch what it misses.
+    pub counts: bool,
 }
 
-/// Whether the repository's own files can send git elsewhere: an include, borrowed objects, a path
-/// to another computer in the settings, or a link to one. Such a repository is rare and not read.
-fn names_others(cwd: &Path) -> bool {
+/// `None` if the files of the repository of `cwd` could send git elsewhere, or cannot be read:
+/// an include, borrowed objects, a path to another computer, a `.git` that git would pass over.
+/// Git is not run in the repository to find out, only to parse its settings files.
+pub(crate) fn own(cwd: &Path) -> Option<Own> {
+    near::opened([cwd.to_path_buf()], || {
+        if leads_away(cwd) {
+            return None;
+        }
+        read_own(cwd)
+    })
+}
+
+fn read_own(cwd: &Path) -> Option<Own> {
     let mut dots = cwd.ancestors().map(|d| d.join(".git"));
-    let Some(dot) = dots.find(|g| near::symlink_metadata(g).is_ok()) else {
-        return false;
+    let dot = dots.find(|g| near::symlink_metadata(g).is_ok())?;
+    // Only a file that is not there is empty: one that cannot be read says anything.
+    let text = |file: &Path| match near::read_to_string(file) {
+        Ok(text) => Some(text.trim().to_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(_) => None,
     };
-    // A folder that the user put on another computer is their choice.
-    if elsewhere(&cwd.to_string_lossy()) {
-        return false;
-    }
-    let text = |file: &Path| near::read_to_string(file).unwrap_or_default();
     let git = match dot.is_a_file() {
-        true => dot.with_file_name(text(&dot).trim().trim_start_matches("gitdir:").trim()),
+        true => dot.with_file_name(text(&dot)?.trim_start_matches("gitdir:").trim()),
         false => dot,
     };
-    let common = git.join(text(&git.join("commondir")).trim());
+    let common = git.join(text(&git.join("commondir"))?);
+    let objects = common.join("objects");
+    let alternates = objects.join("info").join("alternates");
     let configs = [
-        git.join("config.worktree"),
         common.join("config"),
         common.join("config.worktree"),
+        git.join("config.worktree"),
     ];
-    let alternates = common.join("objects").join("info").join("alternates");
-    let read = [common.join("objects"), alternates.clone()];
-    if configs.iter().chain(&read).any(|f| near::away(f).is_some()) {
-        return true;
+    let looked = [
+        &objects,
+        &alternates,
+        &common.join("refs"),
+        &git.join("HEAD"),
+    ];
+    if configs
+        .iter()
+        .chain(looked)
+        .any(|f| near::away(f).is_some())
+    {
+        return None;
     }
-    let names = |file: &PathBuf| {
-        let mut said = text(file).to_ascii_lowercase();
-        said.retain(|c| !c.is_ascii_whitespace());
-        // `//host`, `\\host` as a value writes it, and either in quotes.
-        let away = ["=//", "=\"//", "=\\\\", "=\"\\\\"];
-        said.contains("[include") || away.iter().any(|a| said.contains(a))
+    // A `.git` that is none makes git look further up, or at the folder itself.
+    let head = text(&git.join("HEAD"))?;
+    let is_head = head.starts_with("ref:") || head.bytes().all(|b| b.is_ascii_hexdigit());
+    let whole = near::metadata(&objects).is_ok() && near::metadata(common.join("refs")).is_ok();
+    if head.is_empty() || !is_head || !whole || !text(&alternates)?.is_empty() {
+        return None;
+    }
+    let mut own = Own {
+        remote: None,
+        counts: true,
     };
-    !text(&alternates).trim().is_empty() || configs.iter().any(names)
+    for file in configs.iter().filter(|f| near::symlink_metadata(f).is_ok()) {
+        for (key, value) in parsed(file)? {
+            // Keys that git opens as a path, and whatever brings more settings.
+            let path = matches!(
+                key.as_str(),
+                "core.worktree" | "core.excludesfile" | "core.attributesfile"
+            );
+            if key.starts_with("include")
+                || key == "extensions.refstorage"
+                || path && value.replace('\\', "/").contains("//")
+            {
+                return None;
+            }
+            own.counts &= key != "extensions.partialclone" && !key.ends_with(".promisor");
+            if key == "remote.origin.url" && !value.is_empty() {
+                own.remote = Some(value);
+            }
+        }
+    }
+    Some(own)
+}
+
+/// The settings in one file, as git parses them, without what it includes.
+fn parsed(file: &Path) -> Option<Vec<(String, String)>> {
+    let file = file.to_string_lossy();
+    let args = ["config", "--file", &file, "--no-includes", "--list", "-z"];
+    // From a folder that is in no repository of anybody's.
+    let out = git::run_git(&std::env::temp_dir(), &args, git::LOCAL).ok()?;
+    if !out.ok {
+        return None;
+    }
+    let settings = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty());
+    let pair = |s: &[u8]| {
+        let text = String::from_utf8_lossy(s);
+        let (key, value) = text.split_once('\n').unwrap_or((&text, ""));
+        (key.to_owned(), value.to_owned())
+    };
+    Some(settings.map(pair).collect())
 }
 
 /// All settings that hold in `cwd`. `config` itself starts none of the programs.
