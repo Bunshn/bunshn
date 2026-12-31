@@ -595,6 +595,9 @@ flowchart LR
   those files since, or a background helper may have after the turn that started it; also while
   such a helper is still at work, and across a turn that has no checkpoint but may have changed
   files.
+- **Files a checkpoint could not read** (locked by another program, no permission): revert and
+  rewind leave them as they are, and a rewind names them in the chat. A checkpoint made before
+  Bunshn noted this can not tell, so a rewind to it deletes nothing and names what it kept.
 - **Turns without a checkpoint:** a message waits 5 seconds at most for the checkpoint before it,
   and the end of a turn 15 seconds for the one after it. In a very big folder a turn can so have no
   diff and no rewind; Bunshn goes on reading the folder, so that later turns have them again. Nor
