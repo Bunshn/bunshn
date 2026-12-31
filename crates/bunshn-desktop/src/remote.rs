@@ -54,6 +54,7 @@ impl BunshnApp {
         self.projects.extend(projects);
         self.threads.extend(threads);
         self.sort_projects();
+        self.rejoin();
     }
 
     /// List a new or changed project.
@@ -61,6 +62,7 @@ impl BunshnApp {
         self.project_env.insert(p.id.clone(), env_id);
         crate::upsert(&mut self.projects, p, |p| &p.id);
         self.sort_projects();
+        self.rejoin();
     }
 
     /// By environment, as the user put them, "No project" last in each.
@@ -113,6 +115,8 @@ impl BunshnApp {
             cfg.name.clone_from(&name);
         }
         self.save_settings();
+        // Overview's lanes carry the name.
+        self.overview.version += 1;
         self.sync_selects(window, cx);
         cx.notify();
     }
@@ -127,6 +131,7 @@ impl BunshnApp {
         if id == env::LOCAL {
             return;
         }
+        self.forget_asked(id);
         // Dropping the command sender ends the environment's network loop.
         self.envs.retain(|e| e.cfg.id != id);
         self.settings.environments.retain(|e| e.id != id);
@@ -167,6 +172,33 @@ impl BunshnApp {
             return;
         };
         self.add_env = env_id.clone();
+        // In a joined project the computer changes and the project stays.
+        let of = self.draft.as_ref().map(|d| &d.project_id);
+        let of = of.or_else(|| self.selected_thread().map(|t| &t.project_id));
+        if let Some(of) = of.filter(|p| self.joined.is_joined(p)).cloned()
+            && let Some(there) = self.member_on(&of, &env_id)
+        {
+            // Without a draft only an unused main thread moves over; any other thread stays.
+            let on_main = self
+                .selected_thread()
+                .is_some_and(|t| self.project(&of).and_then(|p| p.main_thread()) == Some(&t.id));
+            if there == of || (self.draft.is_none() && !on_main) {
+                return self.sync_selects(window, cx);
+            }
+            if self.env(&env_id).is_some_and(|e| e.connected()) {
+                if self.draft.is_some() {
+                    self.move_draft(there, window, cx);
+                } else if let Some(main) =
+                    self.project(&there).and_then(|p| p.main_thread().cloned())
+                {
+                    // An unused main thread was open: its box goes to the other one.
+                    self.readdress(bunshn_protocol::MessageTo::Thread(main.clone()), window, cx);
+                    self.select(main, window, cx);
+                }
+            }
+            self.sync_selects(window, cx);
+            return cx.notify();
+        }
         let first = self
             .projects
             .iter()
@@ -1043,7 +1075,7 @@ mod tests {
 
 // `gpui_kit::test` cannot be used beside `use gpui_kit::*`.
 #[cfg(test)]
-mod window_tests {
+pub(crate) mod window_tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{AppContext as _, Context, TestAppContext, VisualTestContext};
 

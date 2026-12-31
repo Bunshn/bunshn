@@ -408,9 +408,16 @@ impl BunshnApp {
         let footer = if compact {
             // Icon-only buttons with tooltips; each opens a menu of the same choices.
             let env_id = self.env_of_project(&view.project_id).cfg.id.clone();
+            // As in the labelled select: not a computer that is off and has a part of this.
+            let off = |e: &&crate::env::Env| {
+                !e.connected()
+                    && self.joined.is_joined(&view.project_id)
+                    && self.member_on(&view.project_id, &e.cfg.id).is_some()
+            };
             let host_items: Vec<(String, bool)> = self
                 .envs
                 .iter()
+                .filter(|e| e.cfg.id == env_id || !off(e))
                 .map(|e| (e.cfg.name.clone(), e.cfg.id == env_id))
                 .chain([(ADD_HOST.to_owned(), false)])
                 .collect();
@@ -830,12 +837,16 @@ impl BunshnApp {
 
     /// Ctrl+N: a draft in the current project.
     pub(crate) fn new_draft_here(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A draft stays on its computer; a new one starts where the project's work last did.
         let project = self
             .draft
             .as_ref()
             .map(|d| d.project_id.clone())
-            .or_else(|| self.selected_thread().map(|t| t.project_id.clone()))
-            .or_else(|| self.projects.first().map(|p| p.id.clone()));
+            .or_else(|| {
+                let of = self.selected_thread().map(|t| &t.project_id);
+                of.or_else(|| self.projects.first().map(|p| &p.id))
+                    .map(|p| self.preferred(p))
+            });
         if let Some(p) = project {
             self.new_thread(p, window, cx);
         }

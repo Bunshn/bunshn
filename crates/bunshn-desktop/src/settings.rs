@@ -435,6 +435,12 @@ pub struct Settings {
     pub project_order: Vec<ProjectId>,
     /// Folded in the sidebar.
     pub collapsed_projects: HashSet<ProjectId>,
+    /// Projects on several computers that the user put together as one ("Same project as…").
+    pub joined: Vec<Vec<ProjectId>>,
+    /// Projects the user took apart ("Show separately"): a matching remote no longer joins them.
+    pub apart: HashSet<ProjectId>,
+    /// In each joined entry, the project something was last sent to.
+    pub last_used: Vec<ProjectId>,
     /// Harness keys (see `providers::key`) hidden from the composer.
     pub disabled_harnesses: Vec<String>,
     /// Default model per harness key; absent means the harness default.
@@ -553,6 +559,9 @@ impl Default for Settings {
             quiet_projects: HashSet::new(),
             project_order: Vec::new(),
             collapsed_projects: HashSet::new(),
+            joined: Vec::new(),
+            apart: HashSet::new(),
+            last_used: Vec::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
             default_efforts: HashMap::new(),

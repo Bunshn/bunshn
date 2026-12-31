@@ -24,6 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::join::Joined;
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
@@ -107,6 +108,8 @@ struct ThreadRow {
     orchestrator: bool,
     /// A sub-thread whose latest reply nobody has read.
     news: bool,
+    /// Its computer, and whether that is there: only in a project on several computers.
+    host: Option<(SharedString, bool)>,
 }
 
 impl ThreadRow {
@@ -256,11 +259,16 @@ impl<'a> Forest<'a> {
     }
 }
 
+/// The computer of a project's thread, and whether it is there, for those in a joined entry.
+type HostOf<'a> = dyn Fn(&ProjectId) -> Option<(SharedString, bool)> + 'a;
+
 struct Emit<'a> {
     forest: &'a Forest<'a>,
     collapsed: &'a HashSet<ThreadId>,
     defaults: &'a HashSet<ThreadId>,
     projects: &'a [Project],
+    joined: &'a Joined,
+    host: &'a HostOf<'a>,
     /// A thread is listed when it, or something below it, passes.
     pass: &'a dyn Fn(&Thread) -> bool,
     /// Listed only as context for something below it.
@@ -335,6 +343,8 @@ impl Emit<'_> {
         } else {
             t.status
         };
+        let host = (self.host)(&t.project_id);
+        let away = host.as_ref().is_some_and(|(_, there)| !there);
         out.push(Row::Thread(Box::new(ThreadRow {
             id: t.id.clone(),
             title: t.title.clone().into(),
@@ -352,12 +362,12 @@ impl Emit<'_> {
             } else {
                 0
             },
-            muted: (self.muted)(t) || t.archived,
+            muted: (self.muted)(t) || t.archived || away,
             chip: if depth == 0 { self.chip } else { Chip::None },
             project: self
                 .projects
                 .iter()
-                .find(|p| p.id == t.project_id && p.main_thread().is_some())
+                .find(|p| &p.id == self.joined.lead(&t.project_id) && p.main_thread().is_some())
                 .map(|p| p.name.clone())
                 .unwrap_or_default()
                 .into(),
@@ -370,6 +380,7 @@ impl Emit<'_> {
             archived: t.archived,
             orchestrator: t.projectless() && t.parent_id.is_none(),
             news: t.unread_at.is_some() && is_worker(t),
+            host,
         })));
         if folds {
             return;
@@ -415,6 +426,9 @@ struct RowsIn<'a> {
     query: String,
     group: Group,
     inbox_mode: InboxMode,
+    /// The projects that show as one.
+    joined: &'a Joined,
+    host: &'a HostOf<'a>,
     /// Index in `BunshnApp::envs` of each project's environment.
     env_ix: &'a dyn Fn(&ProjectId) -> usize,
     envs: usize,
@@ -431,6 +445,10 @@ impl BunshnApp {
         let env_ix = |p: &ProjectId| {
             let e = &self.env_of_project(p).cfg.id;
             self.envs.iter().position(|x| &x.cfg.id == e).unwrap_or(0)
+        };
+        let host = |p: &ProjectId| {
+            let found = self.host_of(p);
+            found.map(|(name, there)| (SharedString::from(name.to_owned()), there))
         };
         let mut unsent: Vec<_> = self
             .boxes()
@@ -454,6 +472,8 @@ impl BunshnApp {
             query: self.search_text(cx),
             group: self.settings.group,
             inbox_mode: self.settings.inbox_mode,
+            joined: &self.joined,
+            host: &host,
             env_ix: &env_ix,
             envs: self.envs.len(),
             dots: (pal.warning_fg, pal.primary),
@@ -509,6 +529,12 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let forest = Forest::new(&visible, orch.as_ref());
     let tree = Tree::new(i.threads);
     let marks = tree.marks();
+    // Under Environment the computers are listed apart, each with its own projects.
+    let alone = Joined::default();
+    let apart = i.group == Group::Environment;
+    let joined = if apart { &alone } else { i.joined };
+    let no_host = |_: &ProjectId| None;
+    let host: &HostOf = if apart { &no_host } else { i.host };
     let defaults: HashSet<ThreadId> = i
         .projects
         .iter()
@@ -540,6 +566,8 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             collapsed: i.collapsed,
             defaults: &defaults,
             projects: i.projects,
+            joined,
+            host,
             pass,
             muted,
             chip,
@@ -556,7 +584,7 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let unsent = |p: Option<&Project>| -> Vec<&Unsent> {
         let found = |(project, u): &&(ProjectId, Unsent)| {
             i.filter == Filter::All
-                && p.is_none_or(|p| &p.id == project)
+                && p.is_none_or(|p| joined.members(&p.id).contains(project))
                 && u.text.to_lowercase().contains(&i.query)
         };
         i.unsent.iter().filter(found).map(|(_, u)| u).collect()
@@ -568,8 +596,10 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                        base_lp: f32,
                        mut roots: Vec<&Thread>,
                        out: &mut Vec<Row>| {
-        let stays =
-            |t: &Thread| t.pinned_at.is_some() || p.is_some_and(|p| p.default_thread_id == t.id);
+        let stays = |t: &Thread| {
+            let own = |p: &Project| joined.members(&p.id).contains(&t.project_id);
+            t.pinned_at.is_some() || p.is_some_and(|p| own(p) && defaults.contains(&t.id))
+        };
         let rest = roots.split_off(roots.iter().take_while(|t| stays(t)).count());
         let mut n = mk(&base, &|_| false, chip, base_lp, roots, out);
         for u in unsent(p) {
@@ -578,17 +608,23 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         }
         n + mk(&base, &|_| false, chip, base_lp, rest, out)
     };
-    // Default thread first, then by recency.
+    // Default threads first (each computer has its own), then by recency.
     let project_roots = |p: &Project| -> Vec<&Thread> {
+        let members = joined.members(&p.id);
         let roots = forest.roots.iter().copied();
-        let mut r: Vec<&Thread> = roots.filter(|t| t.project_id == p.id).collect();
-        r.sort_by_key(|t| t.id != p.default_thread_id);
+        let mut r: Vec<&Thread> = roots.filter(|t| members.contains(&t.project_id)).collect();
+        // This computer's main thread before the others'.
+        r.sort_by_key(|t| match defaults.contains(&t.id) {
+            true => members.iter().position(|m| m == &t.project_id),
+            false => Some(usize::MAX),
+        });
         r
     };
     let project_count = |p: &Project| {
+        let members = joined.members(&p.id);
         visible
             .iter()
-            .filter(|t| t.project_id == p.id && base(t) && forest.under_pin(t).is_none())
+            .filter(|t| members.contains(&t.project_id) && base(t) && forest.under_pin(t).is_none())
             .count()
             + unsent(Some(p)).len()
     };
@@ -659,6 +695,10 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             // Under Environment, each environment heads its own projects.
             let mut last_env = None;
             for (ix, p) in i.projects.iter().enumerate() {
+                // Its threads are under the project that stands for the entry.
+                if joined.lead(&p.id) != &p.id {
+                    continue;
+                }
                 if env {
                     let e = (i.env_ix)(&p.id);
                     if last_env != Some(e) {
@@ -676,15 +716,17 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                 if count == 0 && (i.filter != Filter::All || p.main_thread().is_none()) {
                     continue;
                 }
-                let open = !i.collapsed_projects.contains(&p.id);
+                let members = joined.members(&p.id);
+                let open = !members.iter().any(|m| i.collapsed_projects.contains(m));
                 out.push(Row::Project {
                     ix,
                     project: p.clone(),
                     open,
                     count,
-                    asks: tree.asking_in(&p.id),
-                    // Only worth saying when there is more than one environment.
-                    env_chip: !env && i.envs > 1,
+                    asks: members.iter().map(|m| tree.asking_in(m)).sum(),
+                    // Only worth saying when there is more than one environment; in a joined
+                    // entry each thread says it.
+                    env_chip: !env && i.envs > 1 && !joined.is_joined(&p.id),
                 });
                 if open {
                     with_unsent(Some(p), Chip::None, 20., project_roots(p), &mut out);
@@ -1132,7 +1174,9 @@ impl BunshnApp {
         let managed = project.main_thread().is_some();
         let menu = {
             let (app, id) = (app.clone(), project.id.clone());
-            move |menu, _: &mut Window, cx: &mut Context<_>| project_menu(&app, &id, menu, cx)
+            move |menu, window: &mut Window, cx: &mut Context<_>| {
+                project_menu(&app, &id, menu, window, cx)
+            }
         };
         let hover = pal.accent.opacity(0.5);
         let row = div()
@@ -1147,9 +1191,16 @@ impl BunshnApp {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(move |app, _, _, cx| {
+                // All of an entry: another of them may stand for it next time.
+                let members = match app.settings.group {
+                    Group::Environment => vec![pid.clone()],
+                    _ => app.joined.members(&pid).to_vec(),
+                };
                 let folded = &mut app.settings.collapsed_projects;
-                if !folded.remove(&pid) {
-                    folded.insert(pid.clone());
+                if open {
+                    folded.extend(members);
+                } else {
+                    folded.retain(|p| !members.contains(p));
                 }
                 app.save_settings();
                 cx.notify();
@@ -1215,7 +1266,14 @@ impl BunshnApp {
                             .tooltip("New thread")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 cx.stop_propagation();
-                                app.new_thread(pid2.clone(), window, cx);
+                                // Under Environment the row is one computer's.
+                                let apart = app.settings.group == Group::Environment;
+                                let project = if apart {
+                                    pid2.clone()
+                                } else {
+                                    app.preferred(&pid2)
+                                };
+                                app.new_thread(project, window, cx);
                             })),
                     )
                     .when(managed, |d| {
@@ -1443,6 +1501,7 @@ impl BunshnApp {
                 )
             })
             .child(div().flex_1())
+            .children(t.host.as_ref().map(|(name, _)| tag(pal, name)))
             .when(t.collapsed, |d| {
                 d.child(
                     div()
@@ -1643,6 +1702,9 @@ impl BunshnApp {
         let line = u.text.lines().map(str::trim).find(|l| !l.is_empty());
         let title = line.map_or_else(|| crate::attach::names(&u.files), str::to_owned);
         let title: String = title.chars().take(200).collect();
+        let host = (self.settings.group != Group::Environment)
+            .then(|| self.project_of(&u.to).and_then(|p| self.host_of(p)))
+            .flatten();
         let what = match &u.to {
             MessageTo::Child(ChildOf::Spawn(_)) => "sub-thread",
             MessageTo::Child(ChildOf::Fork(..)) => "fork",
@@ -1677,6 +1739,7 @@ impl BunshnApp {
                     })
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                     .child(div().flex_1().min_w_0().truncate().child(title))
+                    .children(host.map(|(name, _)| tag(pal, name)))
                     .child(
                         icon("pencil")
                             .with_size(Size::Size(px(crate::theme::glyph::SM)))
@@ -1973,6 +2036,7 @@ mod tests {
         envs: usize,
         selected: Option<ThreadId>,
         subs: SubThreads,
+        joined: Joined,
     }
 
     impl Case {
@@ -1992,12 +2056,19 @@ mod tests {
                 envs: 1,
                 selected: None,
                 subs: SubThreads::Nested,
+                joined: Joined::default(),
             }
         }
 
         fn rows(&self) -> Vec<Row> {
             // Project "p2" lives in the second environment.
             let env_ix = |p: &ProjectId| usize::from(p.0 == "p2");
+            // Its computer is switched off.
+            let host = |p: &ProjectId| {
+                let name = if p.0 == "p2" { "devbox" } else { "Local" };
+                let found = (SharedString::from(name), p.0 != "p2");
+                self.joined.is_joined(p).then_some(found)
+            };
             rows(&RowsIn {
                 threads: &self.threads,
                 projects: &self.projects,
@@ -2010,6 +2081,8 @@ mod tests {
                 query: self.query.clone(),
                 group: self.group,
                 inbox_mode: self.inbox_mode,
+                joined: &self.joined,
+                host: &host,
                 env_ix: &env_ix,
                 envs: self.envs,
                 dots: (Hsla::default(), Hsla::default()),
@@ -2087,6 +2160,64 @@ mod tests {
             ],
             vec![proj("p1", "d")],
         )
+    }
+
+    #[core::prelude::v1::test]
+    fn a_project_on_two_computers_is_one_group_with_both_main_threads() {
+        let mut c = projects_case(Group::Projects);
+        c.envs = 2;
+        let ids = [ProjectId("p1".into()), ProjectId("p2".into())];
+        let candidates: Vec<_> = (ids.iter().zip(["local", "devbox"]))
+            .map(|(id, env)| crate::join::Candidate {
+                id,
+                env,
+                remote: Some("example.com/shop"),
+            })
+            .collect();
+        c.joined = crate::join::join(&candidates, &[], &HashSet::new());
+        let rows = c.rows();
+        let heads: Vec<_> = rows
+            .iter()
+            .filter(|r| matches!(r, Row::Project { .. }))
+            .collect();
+        assert!(matches!(
+            heads[..],
+            [Row::Project {
+                env_chip: false,
+                ..
+            }]
+        ));
+        let threads: Vec<_> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Thread(t) => {
+                    let (name, _) = t.host.clone()?;
+                    Some((t.id.0.clone(), name.to_string(), t.is_default, t.muted))
+                }
+                _ => None,
+            })
+            .collect();
+        // Both main threads lead; those of the computer that is off are greyed.
+        assert!(threads[0].2 && threads[1].2, "{threads:?}");
+        for (id, name, _, muted) in &threads {
+            assert_eq!(*muted, name == "devbox", "{id}");
+        }
+        assert!(threads.iter().any(|t| t.1 == "devbox"));
+        assert_eq!(
+            threads.len(),
+            rows.iter().filter(|r| matches!(r, Row::Thread(_))).count()
+        );
+
+        // Grouped by computer they are apart, each under its own, as before.
+        c.group = Group::Environment;
+        let apart = c.rows();
+        let heads = apart.iter().filter(|r| matches!(r, Row::Project { .. }));
+        assert_eq!(heads.count(), 2);
+        assert!(
+            apart
+                .iter()
+                .all(|r| !matches!(r, Row::Thread(t) if t.host.is_some()))
+        );
     }
 
     #[core::prelude::v1::test]

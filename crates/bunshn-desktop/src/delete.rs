@@ -64,7 +64,11 @@ impl BunshnApp {
         let Some(p) = self.projects.iter().find(|p| p.id == id) else {
             return;
         };
-        let name = p.name.clone();
+        // In a joined entry, say whose is removed.
+        let name = match self.host_of(&id) {
+            Some((on, _)) => format!("{} on {on}", p.name),
+            None => p.name.clone(),
+        };
         let its: Vec<_> = self.threads.iter().filter(|t| t.project_id == id).collect();
         let own = its
             .iter()
@@ -141,7 +145,10 @@ impl BunshnApp {
         self.forget_gone_threads(cx);
         self.automations.retain(|a| &a.project_id != id);
         self.project_env.remove(id);
+        self.remotes.remove(id);
+        self.asked_remotes.remove(id);
         self.settings.collapsed_projects.remove(id);
+        self.rejoin();
         let gone = |to| self.project_of(to).is_none();
         if self.unsent.to.as_ref().is_some_and(gone) {
             self.select_fallback(None, window, cx);

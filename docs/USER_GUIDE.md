@@ -107,7 +107,8 @@ An environment is a machine that runs a `bunshn-server`. Agents run on that mach
 folders. Add one from the composer's environment menu ("Add environment…"), the command palette or
 Settings > Environments, where you also rename and remove them. All of them are connected at once:
 the sidebar lists the threads of every machine (group it by Environment to keep them apart), and
-the composer's environment menu switches where a new thread starts.
+the composer's environment menu switches where a new thread starts. A repository that is on
+several of them shows once ([One project on several computers](#one-project-on-several-computers)).
 
 | Kind | How it connects | What you need |
 |---|---|---|
@@ -166,6 +167,29 @@ in that project, or in none.
 - **Thread menu:** right-click a thread in the sidebar for everything you can do with it.
 - **Rename:** double-click the title in the header, or "Rename…" in the thread's menu. A new thread is
   titled from the first line of its first prompt (up to 60 characters).
+
+### One project on several computers
+
+When two computers have a project with the same git remote (`origin`; the https and ssh forms
+count as the same), the app shows them as one entry. Each computer keeps its own project, threads,
+files and settings; only what you see is joined, and no computer gets a right it did not have.
+
+- **Threads** of the entry carry their computer's name, and it has one main thread per computer.
+  Grouped by Environment, the computers stay apart.
+- **New thread:** pick the computer in the message box's environment menu; the project and what you
+  typed stay. The first choice is the computer you last sent something to for this project, else
+  this one.
+- **Automations:** the form has the computer too. It runs there, while that computer's Bunshn runs.
+- **A computer that is off:** its threads stay, greyed, for as long as the app knows them, and it
+  cannot be picked. Nothing moves to another computer by itself.
+- **Undo or add a join** (the project's menu): **Show separately** takes the entry apart for good;
+  **Same project as…** joins projects by hand, which is needed for folders without git,
+  repositories without a remote, forks, ssh host aliases and two clones on one computer. Both are
+  remembered on the device where you choose them.
+- **Rename** renames it on every connected computer. **Settings > Projects** lists the entry once;
+  pick a computer there for its folder and settings.
+
+The phone app does not join projects yet.
 
 ### Sub-threads
 

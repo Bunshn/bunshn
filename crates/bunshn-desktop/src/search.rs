@@ -204,7 +204,8 @@ impl BunshnApp {
 
     /// The project of a thread, and its computer when there are several, as the sidebar has them.
     pub(crate) fn home_of(&self, t: &Thread) -> (Option<&str>, Option<&str>) {
-        let project = self.project(&t.project_id);
+        // A joined entry has one name.
+        let project = self.project(self.joined.lead(&t.project_id));
         let named = project.filter(|p| p.main_thread().is_some());
         let env = (self.envs.len() > 1).then(|| self.env_of_project(&t.project_id));
         (

@@ -29,7 +29,7 @@ pub(crate) enum Renamed {
 /// A menu entry that acts on the app.
 fn entry(
     app: &Entity<BunshnApp>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     glyph: &str,
     act: impl Fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>) + 'static,
 ) -> PopupMenuItem {
@@ -44,11 +44,28 @@ pub(crate) fn project_menu(
     app: &Entity<BunshnApp>,
     id: &ProjectId,
     menu: PopupMenu,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let a = app.read(cx);
     let Some(path) = a.project(id).map(|p| p.folder().map(str::to_owned)) else {
         return menu;
+    };
+    // In a joined entry, what is one computer's says which.
+    let on = a
+        .host_of(id)
+        .map(|(name, _)| name.to_owned())
+        .unwrap_or_default();
+    let on_it = |label: &str, joint: &str| match on.is_empty() {
+        true => label.to_owned(),
+        false => format!("{} {joint} {on}…", label.trim_end_matches('…')),
+    };
+    let joined = a.joined.is_joined(id);
+    // By hand, between computers only.
+    let choices = if a.envs.len() > 1 {
+        a.join_choices(id)
+    } else {
+        Vec::new()
     };
     let id = || id.clone();
     let (rename, folders, up, down, settings, remove) = (id(), id(), id(), id(), id(), id());
@@ -58,7 +75,7 @@ pub(crate) fn project_menu(
         }))
         .item(entry(
             app,
-            "Project folders…",
+            on_it("Project folders…", "on"),
             "folder-git-2",
             move |app, window, cx| app.open_project_folders(folders.clone(), window, cx),
         ))
@@ -80,14 +97,33 @@ pub(crate) fn project_menu(
         })),
         None => menu,
     };
-    menu.item(entry(app, "Settings…", "settings", move |app, _, cx| {
+    let mut menu = menu.item(entry(app, "Settings…", "settings", move |app, _, cx| {
         app.open_project_settings(settings.clone(), cx)
-    }))
-    .separator()
-    .item(
-        entry(app, "Remove project…", "trash", move |app, window, cx| {
-            app.confirm_remove_project(remove.clone(), window, cx)
-        })
+    }));
+    if joined {
+        let apart = id();
+        menu = menu.item(entry(app, "Show separately", "split", move |app, _, cx| {
+            app.show_apart(&apart, cx)
+        }));
+    }
+    if !choices.is_empty() {
+        let (app, id) = (app.clone(), id());
+        menu = menu.submenu("Same project as…", window, cx, move |menu, _, _| {
+            choices.iter().fold(menu, |menu, (other, label)| {
+                let (id, other) = (id.clone(), other.clone());
+                menu.item(entry(&app, label.clone(), "folder", move |app, _, cx| {
+                    app.join_by_hand(&id, &other, cx)
+                }))
+            })
+        });
+    }
+    menu.separator().item(
+        entry(
+            app,
+            on_it("Remove project…", "from"),
+            "trash",
+            move |app, window, cx| app.confirm_remove_project(remove.clone(), window, cx),
+        )
         .danger(),
     )
 }
@@ -237,10 +273,11 @@ impl BunshnApp {
                                 });
                                 return true;
                             }
-                            Renamed::Project(id) => Request::RenameProject {
-                                project_id: id.clone(),
-                                name,
-                            },
+                            // A joined entry is renamed on every computer that is there.
+                            Renamed::Project(id) => {
+                                app.update(cx, |app, cx| app.rename_project(id, &name, cx));
+                                return true;
+                            }
                             Renamed::Thread(id) => Request::RenameThread {
                                 thread_id: id.clone(),
                                 title: name,
