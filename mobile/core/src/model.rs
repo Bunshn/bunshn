@@ -47,6 +47,8 @@ pub enum Diagram {
 #[derive(Default)]
 pub struct State {
     pub conn: Link,
+    /// Of the computer's Bunshn, "" until it was reached.
+    pub version: String,
     /// Of the computer's voice, once it said.
     pub voice: Option<VoiceState>,
     pub projects: Vec<Project>,

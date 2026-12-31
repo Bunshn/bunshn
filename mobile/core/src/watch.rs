@@ -763,6 +763,10 @@ impl Watch {
                 }
                 (None, _) => Vec::new(),
             },
+            NetMsg::Version(version) => {
+                self.state.version = version;
+                Vec::new()
+            }
             NetMsg::Ephemeral(_)
             | NetMsg::Paired(_)
             | NetMsg::PairFailed(_)

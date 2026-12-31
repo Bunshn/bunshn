@@ -1,5 +1,6 @@
 package dev.bunshn.mobile
 
+import androidx.compose.ui.window.DialogProperties
 import android.Manifest
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -300,21 +301,26 @@ private fun BoxScope.Menu(
 
 /** `empty`: no name is an answer too. */
 @Composable
-fun Rename(old: String, onClose: () -> Unit, empty: Boolean = false, onRename: (String) -> Unit) {
-    var title by remember { mutableStateOf(old) }
+fun Rename(
+    old: String, onClose: () -> Unit, empty: Boolean = false, title: String = "", hint: String = "",
+    confirm: String = "Rename", cancel: String = "Cancel", outside: Boolean = true, onRename: (String) -> Unit,
+) {
+    var typed by rememberSaveable { mutableStateOf(old) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     Holds(true)
     AlertDialog(
         onClose,
-        text = { Field(title, { title = it }, "", Modifier.fillMaxWidth().focusRequester(focus)) },
+        properties = DialogProperties(dismissOnClickOutside = outside),
+        title = if (title.isEmpty()) null else ({ Text(title) }),
+        text = { Field(typed, { typed = it }, hint, Modifier.fillMaxWidth().focusRequester(focus)) },
         confirmButton = {
             TextButton({
                 onClose()
-                onRename(title)
-            }, enabled = empty || title.isNotBlank()) { Text("Rename") }
+                onRename(typed)
+            }, enabled = empty || typed.isNotBlank()) { Text(confirm) }
         },
-        dismissButton = { TextButton(onClose) { Text("Cancel") } },
+        dismissButton = { TextButton(onClose) { Text(cancel) } },
     )
 }
 
