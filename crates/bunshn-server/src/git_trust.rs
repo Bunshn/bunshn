@@ -263,9 +263,9 @@ pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
 /// Sections of git, and of tools that keep their notes there, in which no setting has git start a
 /// program that Bunshn's git comes to. Hooks are turned off, but for the user's own commit and push;
 /// the tools of `difftool`, `mergetool` and `guitool` start only from commands Bunshn does not run.
-const ANY: &str = "add advice am apply attr author blame bundle checkout clean clone color column \
-    commit commitgraph committer difftool extensions feature fetch format fsck git-town gitflow \
-    gitweb grep gui guitool hook http i18n index init log mailmap maintenance mergetool notes pack \
+const ANY: &str = "add advice am annex apply attr author bash blame branchless bugtraq bundle checkout clean clone color column \
+    commit commitgraph committer difftool gitbutler github help oh-my-zsh tgit extensions feature fetch format fsck git-town gitflow \
+    gitweb grep gui guitool hook i18n index init log mailmap maintenance mergetool notes pack \
     pager pretty pull push rebase receive reftable remotes repack rerere revert showbranch \
     sideband sparse splitindex stash status svn svn-remote tag transfer url user versionsort \
     windows worktree";
@@ -278,13 +278,13 @@ const NAMES: &[(&str, &str)] = &[
         "abbrev alternaterefsprefixes attributesfile autocrlf bare bigfilethreshold \
          checkroundtripencoding checkstat commentchar commentstring commitgraph compression \
          configlocktimeout createobject deltabasecachelimit eol excludesfile filemode \
-         filesreflocktimeout fscache fsmonitor fsmonitorhookversion fsync fsyncmethod \
+         filesreflocktimeout fscache fsmonitorhookversion fsync fsyncmethod \
          fsyncobjectfiles hidedotfiles hookspath ignorecase ignorestat lockfilepid \
          logallrefupdates longpaths loosecompression maxtreedepth multipackindex notesref \
          packedgitlimit packedgitwindowsize packedrefstimeout pager precomposeunicode \
          prefersymlinkrefs preloadindex protecthfs protectntfs quotepath repositoryformatversion \
          safecrlf sha1dcbackend sharedrepository sparsecheckout sparsecheckoutcone splitindex \
-         symlinks trustctime unsetenvvars untrackedcache usereplacerefs warnambiguousrefs \
+         symlinks trustctime untrackedcache usereplacerefs warnambiguousrefs \
          whitespace worktree wslcompat",
     ),
     (
@@ -295,7 +295,7 @@ const NAMES: &[(&str, &str)] = &[
     (
         "remote",
         "advertisedas fetch followremotehead lfsdefault lfspushdefault lfspushurl lfsurl mirror \
-         negotiationinclude negotiationrestrict partialclonefilter promisor proxy proxyauthmethod \
+         negotiationinclude negotiationrestrict partialclonefilter promisor \
          prune prunetags push pushdefault pushurl puttykeyfile serveroption skipdefaultupdate \
          skipfetchall tagopt url",
     ),
@@ -325,6 +325,13 @@ const NAMES: &[(&str, &str)] = &[
          interactive protectprotocol provider sanitizeprompt usehttppath username",
     ),
     ("credentialcache", "ignoresighup"),
+    // Not a proxy, cookies, certificates or sign-in: these send what the user has elsewhere.
+    (
+        "http",
+        "extraheader keepalivecount keepaliveidle keepaliveinterval lowspeedlimit lowspeedtime \
+         maxrequests maxretries maxretrytime minsessions noepsv postbuffer retryafter sslbackend \
+         useragent version",
+    ),
     ("credentialstore", "locktimeoutms"),
     (
         "gpg",
@@ -332,13 +339,14 @@ const NAMES: &[(&str, &str)] = &[
     ),
     (
         "lfs",
-        "access concurrenttransfers fetchexclude fetchinclude fetchrecentcommitsdays \
-         fetchrecentrefsdays locksverify pruneoffsetdays pushurl repositoryformatversion storage \
+        "access allowincompletepush concurrenttransfers fetchexclude fetchinclude fetchrecentcommitsdays \
+         fetchrecentrefsdays locksverify pruneoffsetdays pushurl repositoryformatversion setlockablereadonly storage \
          url",
     ),
     (
         "gc",
-        "aggressivedepth aggressivewindow auto autodetach autopacklimit cruftpacks logexpiry \
+        "aggressivedepth aggressivewindow auto autodetach autopacklimit bigpackthreshold cruftpacks \
+         logexpiry rerereresolved rerereunresolved \
          packrefs pruneexpire reflogexpire reflogexpireunreachable worktreepruneexpire \
          writecommitgraph",
     ),
@@ -387,6 +395,10 @@ pub(crate) fn unknown(key: &str, value: &str) -> bool {
         // Addresses like `ext::program`.
         ("protocol", "allow") => value == "never",
         ("submodule", "update") => !value.starts_with('!'),
+        // Else it names a program. These are git's words for yes and no.
+        ("core", "fsmonitor") => ["true", "false", "yes", "no", "on", "off", "1", "0"]
+            .contains(&value.to_ascii_lowercase().as_str()),
+        ("http", "sslverify") => ["true", "yes", "on", "1"].contains(&value),
         // A tool's own note: git's names have no hyphen here.
         ("branch" | "remote", _) if name.contains('-') => true,
         _ => {

@@ -1127,12 +1127,13 @@ impl Vault {
         if !names.is_empty() {
             let git_dir = git::ok(&root, &["rev-parse", "--absolute-git-dir"])?;
             let add = ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"];
-            let quiet = Quiet::of(&root)?;
+            Quiet::of(&root)?;
             // Git reads the settings for this folder, not for the checkout.
             let env = [("GIT_DIR", Path::new(&git_dir)), ("GIT_WORK_TREE", &files)];
             let there = crate::git_trust::settings_in(&files, &env)?;
             let made = "the folder this is done in";
             crate::git_trust::check_made(&root, &there, made, "Do it in a terminal, or")?;
+            let quiet = Quiet::with(&there)?;
             let mut cmd = git::command(&files, &[&quiet.args()[..], &add].concat());
             quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
             cmd.env("GIT_DIR", git_dir)

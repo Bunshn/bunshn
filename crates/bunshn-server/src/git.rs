@@ -46,6 +46,10 @@ pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
         "core.longpaths=true",
         "-c",
         "core.fsmonitor=false",
+        // A repository could have Git for Windows drop what carries these to the programs git
+        // starts. This is git's own list.
+        "-c",
+        "core.unsetenvvars=PERL5LIB",
     ])
     .args(args)
     .current_dir(cwd)
@@ -772,12 +776,14 @@ pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let git_dir = PathBuf::from(ok(project, &args)?);
     let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
-    let quiet = Quiet::of(project)?;
+    Quiet::of(project)?;
     // As git reads them for this folder: not all of the project's hold here, and others may.
     let env = [("GIT_DIR", git_dir.as_path()), ("GIT_WORK_TREE", folder)];
     let there = git_trust::settings_in(folder, &env)?;
     let instead = "Look at the folder in a terminal, or";
     git_trust::check_made(project, &there, "the folder looked at", instead)?;
+    // From the same settings: the hooks named there are turned off too.
+    let quiet = Quiet::with(&there)?;
     let run = |args: &[&str], stdin: Option<&[u8]>| -> Result<Output> {
         let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
         quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
@@ -952,7 +958,7 @@ impl Quiet {
         Self::with(&git_trust::settings(cwd)?)
     }
 
-    fn with(settings: &[git_trust::Setting]) -> Result<Self> {
+    pub(crate) fn with(settings: &[git_trust::Setting]) -> Result<Self> {
         // A path below a file exists on no system. An empty value would mean the root folder,
         // and `/dev/null` is an ordinary path on Windows.
         let exe = std::env::current_exe()?;
@@ -2226,6 +2232,17 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             ("core.untrackedCache", "true"),
             ("feature.manyFiles", "true"),
             ("http.sslBackend", "schannel"),
+            ("http.sslVerify", "true"),
+            ("http.postBuffer", "524288000"),
+            (
+                "http.https://github.com/.extraheader",
+                "AUTHORIZATION: basic x",
+            ),
+            ("oh-my-zsh.hide-dirty", "1"),
+            ("bash.showDirtyState", "false"),
+            ("github.user", "a"),
+            ("lfs.setlockablereadonly", "false"),
+            ("gc.bigPackThreshold", "1g"),
         ];
         for (key, value) in written {
             ok(&repo, &["config", key, value]).unwrap_or_else(|e| panic!("{key}: {e}"));
@@ -2245,10 +2262,22 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             "tar.x.command",
             "diff.x.command",
             "branch.main.newkey",
+            "core.unsetenvvars",
+            "http.proxy",
+            "http.cookieFile",
+            "http.sslVerify",
+            "http.https://example.com.proxy",
+            "remote.origin.proxy",
+            "core.fsmonitor",
         ] {
             ok(&repo, &["config", key, "program"]).unwrap();
             let e = ok(&repo, &["status"]).unwrap_err().to_string();
-            assert!(e.contains(&format!("({key})")), "{key}: {e}");
+            // Git says the section and the name in small letters.
+            let said = e.to_lowercase();
+            assert!(
+                said.contains(&format!("({})", key.to_lowercase())),
+                "{key}: {e}"
+            );
             ok(&repo, &["config", "--unset", key]).unwrap();
         }
         ok(&repo, &["status"]).unwrap();
@@ -2259,6 +2288,50 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let cmd = command(Path::new("."), &["config", "--list"]);
         let mut envs = cmd.get_envs();
         assert!(envs.any(|(name, value)| name == "GIT_CONFIG" && value.is_none()));
+    }
+
+    #[test]
+    fn a_look_at_what_is_left_runs_no_hook_of_those_settings() {
+        let (dir, repo) = repo();
+        let project = dir.join("project");
+        let add = ["worktree", "add", "-q", "-b", "p"];
+        ok(&repo, &[&add[..], &[&project.to_string_lossy()]].concat()).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let command = format!("echo ran > '{to}'");
+        for (key, value) in [
+            ("hook.x.command", command.as_str()),
+            ("hook.x.event", "post-index-change"),
+        ] {
+            ok(&repo, &["config", "--worktree", key, value]).unwrap();
+        }
+        let left = dir.join("left");
+        std::fs::create_dir(&left).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        holds_only(&project, &left, "HEAD").unwrap();
+        assert!(!marker.exists());
+    }
+
+    /// Also after a yes to it: what turns hooks off must reach git's own child processes.
+    #[test]
+    fn a_setting_cannot_drop_what_turns_hooks_off() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let hook = repo.join(".git/hooks/reference-transaction");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let drop = "GIT_CONFIG_PARAMETERS,GIT_CONFIG_COUNT";
+        ok(&repo, &["config", "core.unsetenvvars", drop]).unwrap();
+        say_yes(&repo);
+        // A branch made by a child process of git's, which has only what was passed on.
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
+        assert!(!marker.exists());
     }
 
     /// The settings of one worktree are not listed from the project folder.
