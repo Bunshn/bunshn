@@ -263,7 +263,7 @@ pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
 /// Sections of git, and of tools that keep their notes there, in which no setting has git start a
 /// program that Bunshn's git comes to. Hooks are turned off, but for the user's own commit and push;
 /// the tools of `difftool`, `mergetool` and `guitool` start only from commands Bunshn does not run.
-const ANY: &str = "add advice am annex apply attr author bash blame branchless bugtraq bundle checkout clean clone color column \
+const ANY: &str = "add advice am apply attr author bash blame branchless bugtraq bundle checkout clean clone color column \
     commit commitgraph committer difftool gitbutler github help oh-my-zsh tgit extensions feature fetch format fsck git-town gitflow \
     gitweb grep gui guitool hook i18n index init log mailmap maintenance mergetool notes pack \
     pager pretty pull push rebase receive reftable remotes repack rerere revert showbranch \
@@ -362,6 +362,10 @@ pub(crate) fn unknown(key: &str, value: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     let harmless = match (section, name) {
+        // Before the empty values: git reads an empty one here as no.
+        ("http", "sslverify") => {
+            ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str())
+        }
         _ if value.trim().is_empty() => true,
         // Git lists what an include brings in, so that is looked at like the rest.
         ("include", "path") => true,
@@ -398,7 +402,6 @@ pub(crate) fn unknown(key: &str, value: &str) -> bool {
         // Else it names a program. These are git's words for yes and no.
         ("core", "fsmonitor") => ["true", "false", "yes", "no", "on", "off", "1", "0"]
             .contains(&value.to_ascii_lowercase().as_str()),
-        ("http", "sslverify") => ["true", "yes", "on", "1"].contains(&value),
         // A tool's own note: git's names have no hyphen here.
         ("branch" | "remote", _) if name.contains('-') => true,
         _ => {

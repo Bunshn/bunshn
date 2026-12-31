@@ -2232,7 +2232,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             ("core.untrackedCache", "true"),
             ("feature.manyFiles", "true"),
             ("http.sslBackend", "schannel"),
-            ("http.sslVerify", "true"),
+            ("http.sslVerify", "True"),
             ("http.postBuffer", "524288000"),
             (
                 "http.https://github.com/.extraheader",
@@ -2280,6 +2280,9 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             );
             ok(&repo, &["config", "--unset", key]).unwrap();
         }
+        ok(&repo, &["config", "http.sslVerify", ""]).unwrap();
+        assert!(ok(&repo, &["status"]).is_err());
+        ok(&repo, &["config", "--unset", "http.sslVerify"]).unwrap();
         ok(&repo, &["status"]).unwrap();
     }
 
