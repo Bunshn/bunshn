@@ -148,6 +148,7 @@ impl BunshnApp {
         self.remotes.remove(id);
         self.asked_remotes.remove(id);
         self.settings.collapsed_projects.remove(id);
+        self.forget_link(id);
         self.rejoin();
         let gone = |to| self.project_of(to).is_none();
         if self.unsent.to.as_ref().is_some_and(gone) {
