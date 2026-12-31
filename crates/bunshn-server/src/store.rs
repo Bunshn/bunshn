@@ -1800,6 +1800,7 @@ impl Store {
             | Request::ForgeSetToken { .. }
             | Request::ForgeSignOut { .. }
             | Request::BrowseFolders { .. }
+            | Request::ProjectFacts { .. }
             | Request::Mcp { .. }
             | Request::LspDiagnostics { .. }
             | Request::LspHover { .. }

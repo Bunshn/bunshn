@@ -993,6 +993,9 @@ impl BunshnApp {
             }
             Act::Project(id) => {
                 let id = self.preferred(&id);
+                if self.kept_only(&id) {
+                    return self.say_off(&id, window, cx);
+                }
                 let main = self.projects.iter().find(|p| p.id == id);
                 match main.map(|p| p.main_thread().cloned()) {
                     Some(Some(t)) => self.open_thread(t, window, cx),

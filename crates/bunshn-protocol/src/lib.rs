@@ -2680,6 +2680,51 @@ pub enum Request {
         /// At most `SCRIPT_MAX` bytes.
         script: String,
     },
+    /// What these projects' folders hold, read when asked. `full` adds the branch, the commits
+    /// that are not pushed and the files that are not committed, which can take seconds in a
+    /// large repository. At most `FACTS_PROJECTS` of them. Responds `ProjectFacts`, without the
+    /// ids it does not know (appended, v40). Send only to a server that announced
+    /// `EphemeralEvent::TellsProjects`.
+    ProjectFacts {
+        projects: Vec<ProjectId>,
+        full: bool,
+    },
+}
+
+/// The most projects of one `Request::ProjectFacts`, and repositories told of each.
+pub const FACTS_PROJECTS: usize = 200;
+pub const FACTS_REPOS: usize = 20;
+
+/// What a project's folders hold on the server's computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectFacts {
+    pub project_id: ProjectId,
+    /// The project's folder is not there.
+    pub missing: bool,
+    /// The repository the folder is in, or those right inside it, then those of the project's
+    /// other folders.
+    pub repos: Vec<RepoFacts>,
+    /// There are more than `FACTS_REPOS`.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoFacts {
+    /// The name of its folder.
+    pub name: String,
+    /// `origin`, without a user or password in an address that could hold one.
+    pub remote: Option<String>,
+    /// The project's folder itself is in it.
+    pub top: bool,
+    /// The rest only with `full`, and `None` where git did not say in time. `branch` is `None`
+    /// on a detached commit too.
+    pub branch: Option<String>,
+    /// Commits of local branches that no remote branch has.
+    pub unpushed: Option<u32>,
+    /// Files of the checkout that are not committed.
+    pub uncommitted: Option<u32>,
+    /// The remote could not be read, or was not looked at: it may still have one.
+    pub unread: bool,
 }
 
 /// The most bytes of a script (`Request::RunScript`).
@@ -3376,6 +3421,7 @@ impl Request {
             | Request::RemoveVoice
             | Request::ListCommands { .. }
             | Request::ListSkills { .. }
+            | Request::ProjectFacts { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::RemoveProjectStashed { .. }
@@ -3585,6 +3631,8 @@ pub enum Response {
     /// Appended, v40.
     Helpers(Vec<HelperNow>),
     Helper(HelperSteps),
+    /// Appended, v40. Only answers `Request::ProjectFacts`.
+    ProjectFacts(Vec<ProjectFacts>),
 }
 
 /// What one file of a project offers as actions.
@@ -4104,6 +4152,9 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::RunScript`. Older clients
     /// skip it (appended, v40).
     RunsScripts,
+    /// Sent once on each connection: this server answers `Request::ProjectFacts`. Older clients
+    /// skip it (appended, v40).
+    TellsProjects,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

@@ -725,6 +725,10 @@ impl BunshnApp {
         let Some(d) = &self.draft else {
             return;
         };
+        if self.kept_only(&project_id) {
+            self.say_off(&project_id, window, cx);
+            return self.sync_selects(window, cx);
+        }
         // What was not changed follows the project.
         let was = RunsWith {
             provider: d.provider,
@@ -767,6 +771,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.kept_only(&project_id) {
+            return self.say_off(&project_id, window, cx);
+        }
         self.view = crate::View::Chat;
         // A maximised tool panel would hide what opens.
         if std::mem::take(&mut self.settings.panel_max) {
