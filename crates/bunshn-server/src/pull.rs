@@ -1323,9 +1323,9 @@ fn delete_remote(cwd: &Path, branch: &str, head: &str) -> anyhow::Result<()> {
     let full = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={full}:{head}");
     let gone = format!(":{full}");
-    let mut args = vec!["push", "--quiet", &lease];
-    args.extend(git::push_args(cwd, "origin", false)?);
-    args.extend(["origin", &gone]);
+    let start = git::push_args(cwd, "origin", false)?;
+    let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+    args.extend(["--quiet", &lease, "origin", &gone]);
     let out = git::run_git(cwd, &args, NETWORK)?;
     if out.ok {
         return Ok(());

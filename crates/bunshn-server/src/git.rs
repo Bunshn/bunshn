@@ -160,16 +160,15 @@ fn local_path(url: &str) -> Result<Option<&str>, ()> {
         return if path.contains('%') {
             Err(())
         } else {
-            Ok(Some(path))
+            followed(path).map(Some)
         };
     }
     let other = |mark| url.split_once(mark).is_some_and(|(head, _)| name(head));
     if other("://") || other("::") {
         return Ok(None);
     }
-    let drive = cfg!(windows)
-        && url.get(1..2) == Some(":")
-        && url.starts_with(|c: char| c.is_ascii_alphabetic());
+    // Git takes any one character before a colon for a drive.
+    let drive = cfg!(windows) && url.chars().nth(1) == Some(':');
     // `host:path`, over ssh.
     let ssh = url
         .split_once(':')
@@ -177,11 +176,18 @@ fn local_path(url: &str) -> Result<Option<&str>, ()> {
     if ssh && !drive {
         return Ok(None);
     }
-    // Git puts a home folder in its place.
-    if url.starts_with('~') {
+    followed(url).map(Some)
+}
+
+/// `path`, unless git reads it as another one than the file system does: it puts a home folder in
+/// place of `~`, drops what is in brackets, and on Windows has a shell that rewrites a path from
+/// the root.
+fn followed(path: &str) -> Result<&str, ()> {
+    let rooted = cfg!(windows) && path.starts_with('/') && !path.starts_with("//");
+    if rooted || path.starts_with(['~', '[']) || path.contains("@[") {
         return Err(());
     }
-    Ok(Some(url))
+    Ok(path)
 }
 
 /// Git's answer to `rev-parse` with `args`, which runs nothing: `None` if it has none.
@@ -281,10 +287,10 @@ fn check_receiving(cwd: &Path, git_dir: &Path, common: &Path, own: bool) -> Resu
     Ok(())
 }
 
-/// What a push to `remote` from `cwd` is to be run with, after an error if it cannot be told where
+/// How the command line of a push to `remote` from `cwd` begins, after an error if it cannot be told where
 /// it goes, or if a repository on this computer that takes it would run a program. `hooked`: the
 /// hooks of the project's own repository may run, as for the user's push.
-pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<&'static str>> {
+pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<String>> {
     let unknown = |what: &str| {
         anyhow!(
             "Bunshn cannot tell where a push to {what} goes, so it does not push. Push from a \
@@ -297,6 +303,13 @@ pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<&'
     if settings.iter().any(|s| {
         (s.key.starts_with("remote.") || s.key.starts_with("url."))
             && (broken(&s.key) || broken(&s.value))
+    }) {
+        return Err(unknown(remote));
+    }
+    // A group of this name is pushed to in place of the remote.
+    if settings.iter().any(|s| {
+        let group = s.key.strip_prefix("remotes.");
+        group.is_some_and(|g| g.eq_ignore_ascii_case(remote))
     }) {
         return Err(unknown(remote));
     }
@@ -352,7 +365,7 @@ pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<&'
     });
     let base = top.unwrap_or_else(|| cwd.to_path_buf());
 
-    let mut all_here = true;
+    let (mut all_here, mut any_here, mut any_own) = (true, false, false);
     for url in urls.split('\n').map(|u| u.trim_end_matches('\r')) {
         if url.is_empty() {
             continue;
@@ -371,17 +384,29 @@ pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<&'
                  address, or push from a terminal"
             );
         };
+        any_here = true;
         let common = common_of(&base, &git_dir)?;
         let own = std::fs::canonicalize(&common)? == here && hooked;
+        any_own |= own;
         check_receiving(cwd, &git_dir, &common, own)?;
     }
-    let mut args = vec!["--no-recurse-submodules"];
+    let mut args = Vec::new();
+    // Should git take an address for a folder here that was not read as one, it does not go on.
+    if !any_here {
+        args.extend(["-c".to_owned(), "protocol.file.allow=never".to_owned()]);
+    }
+    args.extend(["push".to_owned(), "--no-recurse-submodules".to_owned()]);
     // Over ssh this would name the program to run there.
-    if all_here && !has("receivepack") {
-        args.push(
-            "--receive-pack=git -c core.fsmonitor=false -c core.unsetenvvars=PERL5LIB \
-             receive-pack",
-        );
+    if any_here && all_here && !has("receivepack") {
+        let mut receive = "git -c core.fsmonitor=false -c core.unsetenvvars=PERL5LIB".to_owned();
+        // Also against a hook put there after the look. Those of the project's own repository
+        // run for the user's push.
+        if !any_own {
+            let none = format!("{}/none", std::env::current_exe()?.display());
+            let none = crate::files::slashed(&none).replace('\'', "'\\''");
+            receive += &format!(" -c 'core.hooksPath={none}'");
+        }
+        args.push(format!("--receive-pack={receive} receive-pack"));
     }
     Ok(args)
 }
@@ -1358,8 +1383,8 @@ pub fn push(cwd: &Path) -> Result<()> {
     } else {
         (remote, &new)
     };
-    let mut args = vec!["push"];
-    args.extend(push_args(cwd, to, true)?);
+    let start = push_args(cwd, to, true)?;
+    let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
     if !has_upstream {
         args.push("-u");
     }
@@ -1392,8 +1417,9 @@ pub(crate) fn push_over(
     let lease = format!("--force-with-lease={theirs}:{expect}");
     let what = format!("{head}:{theirs}");
     may_push(cwd)?;
-    let mut args = vec!["push", &lease];
-    args.extend(push_args(cwd, remote, true)?);
+    let start = push_args(cwd, remote, true)?;
+    let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+    args.push(&lease);
     args.extend(["--", remote, &what]);
     run_hooked(cwd, &args, timeout)
 }
@@ -1899,7 +1925,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
 
     #[test]
     fn a_push_looks_at_the_repository_that_really_takes_it() {
-        let cases: [(&str, Case); 12] = [
+        let cases: [(&str, Case); 14] = [
             ("plain", |repo, marker| {
                 taking(repo, "inner.git", marker);
                 origin(repo, "./inner.git");
@@ -1973,6 +1999,20 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
                 let branch = current_branch(repo).unwrap();
                 set(repo, &[(&format!("branch.{branch}.pushRemote"), "old")]);
             }),
+            ("a group of remotes", |repo, marker| {
+                ok(repo, &["init", "-q", "--bare", "ok.git"]).unwrap();
+                taking(repo, "inner.git", marker);
+                origin(repo, "./ok.git");
+                set(
+                    repo,
+                    &[("remote.a.url", "./inner.git"), ("remotes.origin", "a")],
+                );
+            }),
+            ("an empty program to receive with", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                origin(repo, "./inner.git");
+                set(repo, &[("remote.origin.receivepack", "")]);
+            }),
             ("a second address", |repo, marker| {
                 ok(repo, &["init", "-q", "--bare", "ok.git"]).unwrap();
                 taking(repo, "inner.git", marker);
@@ -1989,7 +2029,13 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             let pushed = push(&repo);
             assert!(!marker.exists(), "{name}: ran");
             let why = format!("{:#}", pushed.expect_err(name));
-            let said = ["has hooks", "settings", "cannot tell", "no repository"];
+            let said = [
+                "has hooks",
+                "settings",
+                "cannot tell",
+                "no repository",
+                "may start a program",
+            ];
             assert!(said.iter().any(|w| why.contains(w)), "{name}: {why}");
         }
     }
@@ -2081,6 +2127,21 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert!(!marker.exists());
     }
 
+    /// As when one is put there between the look and the push.
+    #[test]
+    fn the_receiving_side_of_another_repository_runs_no_hook() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        ok(&repo, &["init", "-q", "--bare", "../out.git"]).unwrap();
+        ok(&repo, &["remote", "add", "origin", "../out.git"]).unwrap();
+        let start = push_args(&repo, "origin", true).unwrap();
+        hook(&dir.join("out.git/hooks"), &marker);
+        let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+        args.extend(["origin", "HEAD:refs/heads/late"]);
+        let out = run_hooked(&repo, &args, LOCAL).unwrap();
+        assert!(out.ok && !marker.exists(), "{}", out.stderr);
+    }
+
     #[test]
     fn ordinary_pushes_still_work() {
         let (dir, repo) = repo();
@@ -2119,11 +2180,29 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         ] {
             set(&repo, &[("remote.net.url", url)]);
             let args = push_args(&repo, "net", true).unwrap();
-            assert_eq!(args, ["--no-recurse-submodules"], "{url}");
+            let network = [
+                "-c",
+                "protocol.file.allow=never",
+                "push",
+                "--no-recurse-submodules",
+            ];
+            assert_eq!(args, network, "{url}");
         }
         // The address itself in place of a name, as `gh` writes it.
         push_args(&repo, "https://github.com/o/r.git", true).unwrap();
-        for url in ["~/r.git", "file://host/r", "../nowhere", "file:///a%20b"] {
+        let mut refused = vec![
+            "~/r.git",
+            "file://host/r",
+            "../nowhere",
+            "file:///a%20b",
+            "[x]../out.git",
+            "a@[x]../out.git",
+        ];
+        // A shell rewrites these, and a drive need not be a letter.
+        if cfg!(windows) {
+            refused.extend(["/tmp/r.git", "file:///tmp/r.git", "1:/nowhere"]);
+        }
+        for url in refused {
             set(&repo, &[("remote.net.url", url)]);
             assert!(push_args(&repo, "net", true).is_err(), "{url}");
         }
@@ -2676,9 +2755,19 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
             );
             ok(&repo, &["config", "--unset", key]).unwrap();
         }
-        ok(&repo, &["config", "http.sslVerify", ""]).unwrap();
-        assert!(ok(&repo, &["status"]).is_err());
-        ok(&repo, &["config", "--unset", "http.sslVerify"]).unwrap();
+        for (key, value) in [
+            ("http.sslVerify", ""),
+            ("http.schannelCheckRevoke", ""),
+            ("core.sshCommand", " "),
+            ("remote.origin.uploadpack", ""),
+            ("diff.x.textconv", " "),
+            ("filter.x.clean", " "),
+        ] {
+            ok(&repo, &["config", key, value]).unwrap();
+            assert!(ok(&repo, &["status"]).is_err(), "{key}");
+            ok(&repo, &["config", "--unset", key]).unwrap();
+        }
+        ok(&repo, &["config", "filter.x.clean", ""]).unwrap();
         ok(&repo, &["status"]).unwrap();
     }
 

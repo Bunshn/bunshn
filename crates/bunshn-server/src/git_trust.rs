@@ -362,11 +362,16 @@ pub(crate) fn unknown(key: &str, value: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     let harmless = match (section, name) {
-        // Before the empty values: git reads an empty one here as no.
         ("http", "sslverify") => {
             ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str())
         }
-        _ if value.trim().is_empty() => true,
+        // Exactly empty, these name nothing. Elsewhere git can start something for an empty or
+        // blank value, or read it as no.
+        ("credential", "helper") | ("filter", "clean" | "smudge" | "process")
+            if value.is_empty() =>
+        {
+            true
+        }
         // Git lists what an include brings in, so that is looked at like the rest.
         ("include", "path") => true,
         // Refused before this: `conditional`.
