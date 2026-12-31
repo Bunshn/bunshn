@@ -182,10 +182,14 @@ files and settings; only what you see is joined, and no computer gets a right it
 - **Automations:** the form has the computer too. It runs there, while that computer's Bunshn runs.
 - **A computer that is off:** its threads stay, greyed, for as long as the app knows them, and it
   cannot be picked. Nothing moves to another computer by itself.
-- **Undo or add a join** (the project's menu): **Show separately** takes the entry apart for good;
-  **Same project as…** joins projects by hand, which is needed for folders without git,
-  repositories without a remote, forks, ssh host aliases and two clones on one computer. Both are
-  remembered on the device where you choose them.
+- **Link by hand:** right-click a project, or its main thread, and pick **Link to another
+  computer…**. This is needed for folders that are not a git repository themselves, repositories
+  without a remote, forks, ssh host aliases and two clones on one computer. **Unlink** in the same
+  menu takes the entry apart for good. Both are also in Settings > Projects. Each device remembers
+  its own links, so link on each computer you use.
+- **Also on …? Link:** shown at a project (in Inbox and None, at its main thread) that no remote could match, when exactly one project on
+  another computer has the same name. Nothing is linked until you press **Link**; the **x** says not
+  to ask again.
 - **Rename** renames it on every connected computer. **Settings > Projects** lists the entry once;
   pick a computer there for its folder and settings.
 

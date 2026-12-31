@@ -435,10 +435,13 @@ pub struct Settings {
     pub project_order: Vec<ProjectId>,
     /// Folded in the sidebar.
     pub collapsed_projects: HashSet<ProjectId>,
-    /// Projects on several computers that the user put together as one ("Same project as…").
+    /// Projects on several computers that the user put together as one ("Link to another
+    /// computer…").
     pub joined: Vec<Vec<ProjectId>>,
-    /// Projects the user took apart ("Show separately"): a matching remote no longer joins them.
+    /// Projects the user took apart ("Unlink"): a matching remote no longer joins them.
     pub apart: HashSet<ProjectId>,
+    /// Projects whose "Also on <computer>?" the user dismissed: never offered again.
+    pub no_offer: HashSet<ProjectId>,
     /// In each joined entry, the project something was last sent to.
     pub last_used: Vec<ProjectId>,
     /// Harness keys (see `providers::key`) hidden from the composer.
@@ -561,6 +564,7 @@ impl Default for Settings {
             collapsed_projects: HashSet::new(),
             joined: Vec::new(),
             apart: HashSet::new(),
+            no_offer: HashSet::new(),
             last_used: Vec::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
