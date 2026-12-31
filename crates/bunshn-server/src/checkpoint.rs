@@ -1382,6 +1382,9 @@ impl Checkpoints {
         match now {
             Some(now) => review::write(&repo.work_tree, &rel, &now, &text, old.is_none()),
             // A deleted file is one hunk. This way it comes back with its mode.
+            None if in_the_way(&repo.work_tree, &rel, &Default::default()) => {
+                bail!("something else is where {rel} was, so nothing is restored over it")
+            }
             None => repo.ok(&["checkout", &from, "--", &rel]).map(drop),
         }
     }
@@ -1687,7 +1690,13 @@ impl Checkpoints {
         // Restore before deleting: a failed checkout (a locked file) then deletes nothing.
         repo.checkout(commit, restore)?;
         for path in delete {
-            remove_file(&repo.work_tree, &String::from_utf8_lossy(path))?;
+            let path = String::from_utf8_lossy(path);
+            // A file that a folder has just been restored over is gone.
+            let at = std::fs::symlink_metadata(repo.work_tree.join(&*path));
+            if at.is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            remove_file(&repo.work_tree, &path)?;
         }
         Ok(())
     }
@@ -1755,7 +1764,15 @@ pub(crate) fn remove_file(root: &Path, rel: &str) -> Result<()> {
     let full = root.join(rel);
     match std::fs::remove_file(&full) {
         Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // The second: a file stands where its folder was.
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(());
+        }
         Err(e) => return Err(e).with_context(|| format!("deleting {rel}")),
     }
     let mut dir = full.parent();
@@ -3335,6 +3352,34 @@ mod tests {
             assert!(left.unwrap().is_some_and(|l| l.contains(then)));
             assert_eq!(read_to_string(&proj, now), "secret\n");
         }
+
+        // A file that became a folder, and the reverse, go back.
+        for (then, now) in [("d/y", "d"), ("d", "d/sub/y")] {
+            let (cp, t, proj) = project();
+            write(&proj, then, "v1\n");
+            let a = snap(&cp, &t, "a");
+            std::fs::remove_file(proj.join(then)).unwrap();
+            let _ = std::fs::remove_dir(proj.join("d"));
+            write(&proj, now, "new\n");
+            let b = snap(&cp, &t, "b");
+            cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
+                .unwrap();
+            assert_eq!(read_to_string(&proj, then), "v1\n");
+        }
+
+        // The deletion of a file, undone by its hunk, over an ignored file.
+        let (cp, t, proj) = project();
+        write(&proj, "d/y", "v1\n");
+        let a = snap(&cp, &t, "a");
+        std::fs::remove_dir_all(proj.join("d")).unwrap();
+        write(&proj, ".gitignore", "d\n");
+        let b = snap(&cp, &t, "b");
+        write(&proj, "d", "secret\n");
+        let shown = cp.diff(&t, from_ref(&a), &b).unwrap();
+        let f = shown.iter().find(|f| f.path == "d/y").unwrap();
+        let done = cp.revert_hunk(&t, &th, from_ref(&a), &b, "d/y", "d/y", &f.hunks[0]);
+        assert!(done.is_err());
+        assert_eq!(read_to_string(&proj, "d"), "secret\n");
 
         // A folder that is ignored now and cannot be read: git says nothing about it.
         let (cp, t, proj) = project();
