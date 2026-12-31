@@ -219,7 +219,8 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::NotTyped { .. }
         | Request::GetHelpers { .. }
         | Request::GetHelper { .. }
-        | Request::RunScript { .. } => Right::Any,
+        | Request::RunScript { .. }
+        | Request::ProjectFacts { .. } => Right::Any,
     }
 }
 
