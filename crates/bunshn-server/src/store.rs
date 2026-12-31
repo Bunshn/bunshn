@@ -3947,7 +3947,6 @@ impl Store {
                  JOIN threads o ON o.project_id = t.project_id AND o.id <> t.id
                  JOIN turns u ON u.thread_id = o.id
                  WHERE t.id = ?1 AND u.reverted = 0 AND u.before_commit IS NOT NULL
-                    AND (u.after_commit IS NULL OR u.files_changed > 0)
                     AND (u.finished_at IS NULL OR u.finished_at >=
                         (SELECT started_at FROM turns WHERE turn_id = ?2))
                  ORDER BY u.rowid",

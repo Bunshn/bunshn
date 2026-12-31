@@ -5985,6 +5985,102 @@ impl Rig {
     }
 }
 
+/// While it lives, the file cannot be read.
+struct Unreadable {
+    #[cfg(windows)]
+    _held: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+impl Unreadable {
+    fn new(path: &Path) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut open = std::fs::File::options();
+            let _held = open.read(true).share_mode(0).open(path).unwrap();
+            Self { _held }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o0)).unwrap();
+            Self {
+                path: path.to_owned(),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::Permissions::from_mode(0o644);
+        std::fs::set_permissions(&self.path, mode).unwrap();
+    }
+}
+
+/// Another thread's work counts although its snapshot could not read the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_keeps_another_threads_file_that_was_locked_when_its_turn_ended() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    // Both threads' stand-ins append to their log there.
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let mine = rig.thread.clone();
+    let one = rig.turn("[fs write both.txt=mine] [tool]").await;
+    rig.thread = rig.new_thread("Beside").await;
+    // Locked while the turn waits for an approval, so as it ends too.
+    rig.prompt("[fs write both.txt=theirs, longer] [allow]")
+        .await;
+    let asked = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let id = approval_id(&rig.wait_event(asked).await);
+    let lock = Unreadable::new(&dir.join("both.txt"));
+    rig.answer(&id, ApprovalDecision::AllowOnce, None).await;
+    rig.wait_idle_after_turn().await;
+    drop(lock);
+    rig.thread = mine;
+
+    assert_eq!(rig.rewind(&one).await, Ok(Response::Ok));
+    assert_eq!(read(&dir, "both.txt").trim(), "theirs, longer");
+}
+
+/// A file that another program holds when the turn begins is not one the turn made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_leaves_a_file_that_was_locked_when_the_turn_began() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let held = dir.join("held.db");
+    std::fs::write(&held, "mine\n").unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let lock = Unreadable::new(&held);
+    // Held as the turn begins, and let go while the agent is at work.
+    rig.prompt("[fs write new.txt=1] [slow]").await;
+    while rig.deltas.is_empty() {
+        let msg = rig.next_msg().await;
+        rig.absorb(msg);
+    }
+    drop(lock);
+    rig.call(Request::Interrupt {
+        thread_id: rig.thread.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    let turn = rig.turns().await.remove(0);
+
+    assert_eq!(rig.rewind(&turn).await, Ok(Response::Ok));
+    assert_eq!(read(&dir, "held.db"), "mine\n");
+    assert!(!dir.join("new.txt").exists());
+    rig.wait_event(|e| {
+        matches!(e, Event::MessageAppended { role: Role::System, text, .. }
+            if text.starts_with("Rewind left these files") && text.contains("held.db"))
+    })
+    .await;
+}
+
 /// Another thread's agent wrote the file in a turn in which that thread itself only talked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rewind_keeps_the_work_of_another_threads_background_agent() {
