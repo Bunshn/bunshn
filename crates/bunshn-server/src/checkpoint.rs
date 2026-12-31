@@ -57,7 +57,7 @@ const UNREAD: &str = "unread ";
 const IGNORED_NOTED: &str = "ignored noted";
 const IGNORED: &str = "ignored ";
 /// A longer list is not noted: a rewind to that snapshot deletes nothing then.
-const MAX_IGNORED: usize = 512 * 1024;
+const MAX_IGNORED: usize = 4 * 1024 * 1024;
 /// How much a git command may complain; a snapshot that says more may not name all it missed.
 const MAX_ERRORS: usize = 4 * 1024 * 1024;
 /// Stands in a nested repository for one moment, in the index only (see [`Repo::enter_nested`]).
@@ -191,6 +191,9 @@ struct Undoing {
     links: BTreeSet<String>,
     /// Before the paths of this work tree, to name them.
     prefix: String,
+    /// Something to be restored is left as it is, so nothing is deleted anywhere: what is to go
+    /// may be the only copy of it.
+    blocked: bool,
     repo: Repo,
     commit: String,
     restore: Vec<Vec<u8>>,
@@ -371,7 +374,64 @@ impl Repo {
             unread.1 = listed.and_then(|l| l.join().ok().flatten());
             tree
         })?;
+        if let Some(listed) = &mut unread.1 {
+            self.pass_over(&tree, listed)?;
+        }
         Ok((tree, unread))
+    }
+
+    /// Git says nothing about a repository right inside the work tree of which `tree` holds no
+    /// file: all that is in it was ignored.
+    fn pass_over(&self, tree: &str, ignored: &mut BTreeSet<String>) -> Result<()> {
+        let nested = nested(&self.work_tree)?;
+        if nested.is_empty() {
+            return Ok(());
+        }
+        let held = self.git(&["ls-tree", "-z", "--name-only", tree], None)?;
+        if !held.ok {
+            bail!("git ls-tree: {}", held.stderr.trim());
+        }
+        let held: HashSet<_> = held.stdout.split(|b| *b == 0).collect();
+        for name in nested {
+            let inside = std::fs::read_dir(self.work_tree.join(&name));
+            let mut inside = inside.into_iter().flatten().flatten();
+            if !held.contains(name.as_bytes()) && inside.any(|e| e.file_name() != ".git") {
+                ignored.insert(format!("{name}/"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Those of `paths` that hold more than a turn's work and are not to be deleted: in a folder
+    /// that was a repository of its own in the snapshot `commit`, which has only a link to it, or
+    /// what a file of `commit` is reached as through a link now.
+    fn not_ours(&self, commit: &str, paths: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
+        let list = self.git(&["ls-tree", "-r", "-z", "--full-tree", commit], None)?;
+        if !list.ok {
+            bail!("git ls-tree: {}", list.stderr.trim());
+        }
+        let real = |p: &str| std::fs::canonicalize(self.work_tree.join(p)).ok();
+        let (mut repos, mut reached) = (Vec::new(), HashSet::new());
+        for entry in list.stdout.split(|b| *b == 0) {
+            let entry = String::from_utf8_lossy(entry);
+            let Some((about, name)) = entry.split_once('\t') else {
+                continue;
+            };
+            if about.starts_with("160000 ") {
+                repos.push(format!("{}/", fold(name)));
+            } else if link_above(&self.work_tree, name).is_some() {
+                reached.extend(real(name));
+            }
+        }
+        let keep = |path: &&Vec<u8>| {
+            let name = String::from_utf8_lossy(path);
+            let at = std::fs::symlink_metadata(self.work_tree.join(&*name));
+            // Removing a link loses nothing.
+            repos.iter().any(|r| fold(&name).starts_with(r))
+                || at.is_ok_and(|m| !m.is_symlink())
+                    && real(&name).is_some_and(|r| reached.contains(&r))
+        };
+        Ok(paths.iter().filter(keep).cloned().collect())
     }
 
     /// What is ignored now, a folder as one entry where all of it is. `None`: not to be told.
@@ -493,7 +553,7 @@ impl Repo {
     fn unread_in(&self, commits: &[&str]) -> Result<(Unread, bool)> {
         let (mut unread, mut noted) = (Unread::default(), true);
         // A few at a time: their lists of ignored files can be long.
-        for commits in commits.chunks(16) {
+        for commits in commits.chunks(3) {
             let ask: String = commits.iter().map(|c| format!("{c}\n")).collect();
             let out = self.git(&["cat-file", "--batch"], Some(ask.as_bytes()))?;
             if !out.ok {
@@ -1455,6 +1515,13 @@ impl Checkpoints {
         {
             bail!("{path} was ignored then, so it may have been there and is not deleted");
         }
+        if !was
+            && !repo
+                .not_ours(&commit, &[path.clone().into_bytes()])?
+                .is_empty()
+        {
+            bail!("{path} may have been there under another name, so it is not deleted");
+        }
         if was && in_the_way(&repo.work_tree, &path, &Default::default()) {
             bail!("something else is where {path} was, so nothing is restored over it");
         }
@@ -1536,6 +1603,13 @@ impl Checkpoints {
             new.as_deref().unwrap_or_default(),
             hunk,
         )?;
+        if old.is_none()
+            && !repo
+                .not_ours(&from, &[rel.clone().into_bytes()])?
+                .is_empty()
+        {
+            bail!("{rel} may have been there under another name, so it is not deleted");
+        }
         if old.is_none() && !noted {
             bail!("the checkpoint may have missed {rel}, so it is not deleted");
         }
@@ -1691,16 +1765,30 @@ impl Checkpoints {
             .collect();
         let now = repo.keep(thread_id, 0)?;
         all.push(Self::undoing(repo, now, commit.to_owned(), turns, &others)?);
-        // From here on nothing ends it early: what cannot be done is named.
-        let failed: Vec<_> = all.iter().map(Self::undo).collect();
+        let busy: Vec<_> = (all.iter())
+            .flat_map(|u| {
+                let paths = u.restore.iter().chain(&u.delete);
+                let paths = paths.map(|p| String::from_utf8_lossy(p));
+                let busy = paths.filter(|p| held_open(&u.repo.work_tree.join(&**p)));
+                busy.map(|p| format!("{}{p}", u.prefix))
+            })
+            .collect();
+        if let Some(first) = busy.first() {
+            let more = match busy.len() - 1 {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            bail!(
+                "{first}{more} is open in another program, so nothing was rewound. Close it there \
+                 and rewind again"
+            );
+        }
+        let (failed, spared) = Self::undo(&all);
         let full = |of: fn(&Undoing) -> Vec<&String>| -> Vec<String> {
             let each = all.iter();
             each.flat_map(|u| of(u).into_iter().map(|p| format!("{}{p}", u.prefix)))
                 .collect()
         };
-        let failed: Vec<_> = (all.iter().zip(failed))
-            .flat_map(|(u, f)| f.into_iter().map(|p| format!("{}{p}", u.prefix)))
-            .collect();
         let named = |why: &str, paths: Vec<String>| {
             let more = match paths.len().saturating_sub(20) {
                 0 => String::new(),
@@ -1728,6 +1816,11 @@ impl Checkpoints {
             named(
                 "Rewind could not change these files, which may be open in another program",
                 failed,
+            ),
+            named(
+                "Rewind deleted nothing, as not every file could be brought back and these may \
+                 be the only copy",
+                spared,
             ),
         ];
         let notes: Vec<_> = notes.into_iter().flatten().collect();
@@ -1775,7 +1868,8 @@ impl Checkpoints {
         let (seen, _) = repo.unread_in(&taken)?;
         let ignored: HashSet<_> = then.ignored().chain(seen.ignored()).collect();
         unread.0.extend(seen.0);
-        unread.0.extend(then.0);
+        unread.0.extend(then.0.iter().cloned());
+        let mut blocked = false;
         let mut mine = std::collections::HashSet::new();
         for (before, after) in turns {
             let after = after.as_deref().unwrap_or(now_tree);
@@ -1789,6 +1883,8 @@ impl Checkpoints {
             // Also one that no turn seems to have changed: the user is told.
             let name = String::from_utf8_lossy(&path);
             if unread.covers(&name) {
+                // Not where it was unread then: there is nothing to bring back.
+                blocked |= !status.starts_with(b"D") && mine.contains(&path) && !then.covers(&name);
                 left.push(name.into_owned());
                 continue;
             }
@@ -1814,9 +1910,11 @@ impl Checkpoints {
         // A file that was ignored then, such as a `.env`, was there without being in the snapshot.
         if !delete.is_empty() {
             let by_rules = repo.ignored_in(&commit, &delete)?;
+            let others = repo.not_ours(&commit, &delete)?;
             delete.retain(|p| {
                 let name = String::from_utf8_lossy(p);
-                let keep = by_rules.contains(p) || was_ignored(&ignored, &name);
+                let keep =
+                    by_rules.contains(p) || others.contains(p) || was_ignored(&ignored, &name);
                 if keep {
                     left.push(name.into_owned());
                 }
@@ -1840,10 +1938,12 @@ impl Checkpoints {
             let link = link_above(&repo.work_tree, &name);
             if let Some(link) = link.as_ref().filter(|l| !gone.contains(*l)) {
                 links.insert(link.clone());
+                blocked = true;
                 continue;
             }
             if in_the_way(&repo.work_tree, &name, &gone) {
                 left.push(name);
+                blocked = true;
                 continue;
             }
             if link.is_none()
@@ -1851,6 +1951,7 @@ impl Checkpoints {
                 && repo.unkept(now_tree, &name, |n| gone.contains(n))?
             {
                 left.push(name);
+                blocked = true;
             } else {
                 back.push(path);
             }
@@ -1880,6 +1981,7 @@ impl Checkpoints {
             kept,
             links,
             prefix: String::new(),
+            blocked,
             repo,
             commit,
             restore,
@@ -1887,45 +1989,92 @@ impl Checkpoints {
         })
     }
 
-    /// Does what it can, and returns the files it could not restore or delete.
-    fn undo(all: &Undoing) -> Vec<String> {
-        let Undoing {
-            repo,
-            commit,
-            restore,
-            delete,
-            ..
-        } = all;
-        let mut failed = Vec::new();
-        // Restore before deleting: what cannot be brought back may be in a file to be deleted, as
-        // after a rename. Then nothing is deleted.
-        repo.restore(commit, restore, &mut failed);
-        let missing = |p: &String| std::fs::symlink_metadata(repo.work_tree.join(p)).is_err();
-        let lost = failed.iter().any(missing);
-        for path in delete {
-            let path = String::from_utf8_lossy(path);
-            // A file that a folder has just been restored over is gone.
-            let at = std::fs::symlink_metadata(repo.work_tree.join(&*path));
-            if at.is_ok_and(|m| m.is_dir()) {
-                continue;
+    /// Does what it can. Returns the files it could not restore or delete, and those it did not
+    /// delete because not all could be restored.
+    fn undo(all: &[Undoing]) -> (Vec<String>, Vec<String>) {
+        let (mut failed, mut spared) = (Vec::new(), Vec::new());
+        let mut blocked = all.iter().any(|u| u.blocked);
+        let named = |u: &Undoing, paths: Vec<String>| -> Vec<String> {
+            paths.iter().map(|p| format!("{}{p}", u.prefix)).collect()
+        };
+        // First, everywhere, what removes nothing. Restoring over a folder, or where one has to
+        // be, deletes what is there.
+        let split = |u: &Undoing| -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
+            let nothing = HashSet::new();
+            let over = |p: &Vec<u8>| {
+                let name = String::from_utf8_lossy(p);
+                in_the_way(&u.repo.work_tree, &name, &nothing)
+            };
+            u.restore.iter().cloned().partition(|p| !over(p))
+        };
+        let split: Vec<_> = all.iter().map(split).collect();
+        for (u, (plain, _)) in all.iter().zip(&split) {
+            let mut not = Vec::new();
+            u.repo.restore(&u.commit, plain, &mut not);
+            blocked |= !not.is_empty();
+            failed.extend(named(u, not));
+        }
+        for (u, (_, over)) in all.iter().zip(&split) {
+            let mut not = Vec::new();
+            if blocked {
+                let names = over.iter().map(|p| String::from_utf8_lossy(p).into_owned());
+                not.extend(names);
+            } else {
+                u.repo.restore(&u.commit, over, &mut not);
+                blocked |= !not.is_empty();
             }
-            // Nor is one that was just restored under a name in another case.
-            let mut back = restore.iter().map(|p| String::from_utf8_lossy(p));
-            if back.any(|p| same_file(&repo.work_tree, &p, &path)) {
-                continue;
+            failed.extend(named(u, not));
+        }
+        for u in all {
+            let root = &u.repo.work_tree;
+            let (mut not, mut kept) = (Vec::new(), Vec::new());
+            for path in &u.delete {
+                let path = String::from_utf8_lossy(path);
+                // A file that a folder has just been restored over is gone.
+                let at = std::fs::symlink_metadata(root.join(&*path));
+                if at.is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                // Nor is one that was just restored under a name in another case.
+                let mut back = u.restore.iter().map(|p| String::from_utf8_lossy(p));
+                if back.any(|p| same_file(root, &p, &path)) {
+                    continue;
+                }
+                if blocked {
+                    kept.push(path.into_owned());
+                } else if let Err(e) = remove_file(root, &path) {
+                    eprintln!("checkpoint: {e:#}");
+                    not.push(path.into_owned());
+                }
             }
-            if lost {
-                failed.push(path.into_owned());
-            } else if let Err(e) = remove_file(&repo.work_tree, &path) {
+            failed.extend(named(u, not));
+            spared.extend(named(u, kept));
+            if let Err(e) = u.repo.forget_other_names(&u.restore) {
                 eprintln!("checkpoint: {e:#}");
-                failed.push(path.into_owned());
             }
         }
-        if let Err(e) = repo.forget_other_names(restore) {
-            eprintln!("checkpoint: {e:#}");
-        }
-        failed
+        (failed, spared)
     }
+}
+
+/// Whether a program has `path` open in a way that lets nobody replace or delete it.
+#[cfg(windows)]
+fn held_open(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const SHARING_VIOLATION: i32 = 32;
+    /// A link itself, not what it leads to; and a folder can be opened.
+    const AS_IT_IS: u32 = 0x0020_0000 | 0x0200_0000;
+    let mut open = std::fs::File::options();
+    open.access_mode(DELETE).custom_flags(AS_IT_IS);
+    open.open(path)
+        .is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
+}
+
+/// Elsewhere an open file can be replaced.
+#[cfg(not(windows))]
+fn held_open(_: &Path) -> bool {
+    false
 }
 
 /// Whether two names that differ in case only are one file here.
@@ -4308,35 +4457,113 @@ mod tests {
         assert_eq!(read_to_string(&proj, "foo.txt"), "theirs\n");
     }
 
-    /// Open in a program that lets others read it, but not replace or delete it.
+    /// Open in a program that lets others read it, but not replace or delete it. Here the copy
+    /// the turn made is the only one of the old text.
     #[cfg(windows)]
     #[test]
-    fn a_rewind_does_the_rest_and_names_what_it_could_not_change() {
+    fn a_rewind_changes_nothing_while_a_file_of_it_is_held_open() {
         use std::os::windows::fs::OpenOptionsExt;
         let (data, proj) = (tmp("data"), tmp("proj"));
         let (cp, t) = (Checkpoints::new(&data), target(&proj));
-        for file in ["a.txt", "held.txt", "z.txt"] {
-            write(&proj, file, "v1\n");
-        }
+        write(&proj, "conf", "mine\n");
+        write(&proj, "z.txt", "v1\n");
         let a = snap(&cp, &t, "a");
-        for file in ["a.txt", "held.txt", "z.txt", "made.txt", "made-held.txt"] {
-            write(&proj, file, "v2\n");
-        }
+        write(&proj, "conf.bak", "mine\n");
+        write(&proj, "conf", "new\n");
+        write(&proj, "z.txt", "v2\n");
         let b = snap(&cp, &t, "b");
-        let held: Vec<_> = ["held.txt", "made-held.txt"]
-            .iter()
-            .map(|f| {
-                let mut open = std::fs::File::options();
-                open.read(true).share_mode(1).open(proj.join(f)).unwrap()
-            })
-            .collect();
-        let left = run_rewind(&cp, &t, &a, &b).unwrap();
-        drop(held);
-        assert!(left.contains(": held.txt, made-held.txt."), "{left}");
-        for (file, text) in [("a.txt", "v1\n"), ("z.txt", "v1\n"), ("held.txt", "v2\n")] {
-            assert_eq!(read_to_string(&proj, file), text, "{file}");
+        let turns = [(a.clone(), Some(b))];
+        for held in ["conf", "conf.bak"] {
+            let mut open = std::fs::File::options();
+            let open = open.read(true).share_mode(1).open(proj.join(held)).unwrap();
+            let done = cp.rewind(&t, &ThreadId("th".into()), &a, &turns, &[]);
+            drop(open);
+            let why = done.unwrap_err().to_string();
+            assert!(why.starts_with(&format!("{held} is open")), "{why}");
+            assert_eq!(read_to_string(&proj, "z.txt"), "v2\n");
+            assert_eq!(read_to_string(&proj, "conf.bak"), "mine\n");
         }
-        assert!(!proj.join("made.txt").exists() && proj.join("made-held.txt").exists());
+    }
+
+    /// What only shows when it is tried: a program that runs.
+    #[cfg(windows)]
+    #[test]
+    fn a_rewind_that_cannot_bring_all_back_deletes_nothing() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let ping = std::fs::read(system.join("System32/ping.exe")).unwrap();
+        write(&proj, "run.exe", "not a program yet\n");
+        write(&proj, "z.txt", "v1\n");
+        let a = snap(&cp, &t, "a");
+        std::fs::write(proj.join("run.exe"), ping).unwrap();
+        write(&proj, "z.txt", "v2\n");
+        write(&proj, "made.txt", "made\n");
+        let b = snap(&cp, &t, "b");
+        let mut running = Command::new(proj.join("run.exe"));
+        running
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null());
+        let mut running = running.spawn().unwrap();
+        let turns = [(a.clone(), Some(b))];
+        let done = cp.rewind(&t, &ThreadId("th".into()), &a, &turns, &[]);
+        let _ = running.kill();
+        let _ = running.wait();
+        let left = done.unwrap().unwrap();
+        assert!(left.contains("in another program: run.exe."), "{left}");
+        assert!(left.contains("only copy: made.txt."), "{left}");
+        assert_eq!(read_to_string(&proj, "z.txt"), "v1\n");
+        assert!(proj.join("made.txt").exists());
+    }
+
+    /// The file the turn moved is the only copy while its old place is a link.
+    #[test]
+    fn a_rewind_does_not_delete_what_stands_for_a_file_behind_a_link() {
+        for edited in [false, true] {
+            let (data, proj) = (tmp("data"), tmp("proj"));
+            let (cp, t) = (Checkpoints::new(&data), target(&proj));
+            write(&proj, "d/y", "mine\n");
+            let a = snap(&cp, &t, "a");
+            std::fs::rename(proj.join("d"), proj.join("e")).unwrap();
+            if edited {
+                write(&proj, "e/y", "edited\n");
+            }
+            junction(&proj.join("d"), &proj.join("e"));
+            let b = snap(&cp, &t, "b");
+            let done = cp.revert_file(&t, &ThreadId("th".into()), from_ref(&a), "e/y");
+            // Elsewhere the link is an entry, and gives way to the folder.
+            if cfg!(windows) {
+                assert!(done.is_err() || edited);
+                assert!(run_rewind(&cp, &t, &a, &b).is_some());
+                assert!(proj.join("e/y").exists(), "edited {edited}");
+            }
+        }
+    }
+
+    /// A repository's own files are not the turn's, though no snapshot has them.
+    #[test]
+    fn a_rewind_keeps_the_files_of_repositories() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        // Right inside, all ignored by its own rules.
+        write(&proj, "app/.gitignore", "*\n");
+        write(&proj, "app/s/x", "mine\n");
+        git(&proj.join("app"), &["init", "-q"]);
+        // Further down, which the snapshot holds only as a link.
+        write(&proj, "a/b/f", "v1\n");
+        git(&proj.join("a/b"), &["init", "-q"]);
+        git(&proj.join("a/b"), &["add", "-A"]);
+        git(&proj.join("a/b"), &["commit", "-qm", "x"]);
+        write(&proj, "a/b/not-committed", "mine\n");
+        let a = snap(&cp, &t, "a");
+        std::fs::remove_file(proj.join("app/.gitignore")).unwrap();
+        std::fs::rename(proj.join("a/b/.git"), proj.join("a/.was")).unwrap();
+        write(&proj, "a/.gitignore", ".was/\n");
+        let b = snap(&cp, &t, "b");
+        run_rewind(&cp, &t, &a, &b);
+        for file in ["app/s/x", "a/b/f", "a/b/not-committed"] {
+            assert!(proj.join(file).exists(), "{file}");
+        }
     }
 
     /// Makes `link` lead to the folder `to`: a junction on Windows, which needs no rights.
