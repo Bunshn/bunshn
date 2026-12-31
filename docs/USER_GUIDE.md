@@ -623,6 +623,9 @@ flowchart LR
   rewind leave them as they are, and a rewind names them in the chat. A checkpoint made before
   Bunshn noted this can not tell, so a rewind to it deletes nothing and names what it kept. It
   can still put older content over a file that was locked then; what it replaced is kept.
+- **What a rewind leaves alone**, and names in the chat: files that were ignored before the turn;
+  what is behind a link or junction to another folder; files it cannot replace or delete, for
+  example because another program holds them open (it does the rest).
 - **Turns without a checkpoint:** a message waits 5 seconds at most for the checkpoint before it,
   and the end of a turn 15 seconds for the one after it. In a very big folder a turn can so have no
   diff and no rewind; Bunshn goes on reading the folder, so that later turns have them again. Nor
