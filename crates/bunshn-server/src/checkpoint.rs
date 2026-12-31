@@ -393,9 +393,7 @@ impl Repo {
         }
         let held: HashSet<_> = held.stdout.split(|b| *b == 0).collect();
         for name in nested {
-            let inside = std::fs::read_dir(self.work_tree.join(&name));
-            let mut inside = inside.into_iter().flatten().flatten();
-            if !held.contains(name.as_bytes()) && inside.any(|e| e.file_name() != ".git") {
+            if !held.contains(name.as_bytes()) && has_file(&self.work_tree.join(&name)) {
                 ignored.insert(format!("{name}/"));
             }
         }
@@ -407,11 +405,14 @@ impl Repo {
     /// what a file of `commit` is reached as through a link now.
     fn not_ours(&self, commit: &str, paths: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>> {
         let list = self.git(&["ls-tree", "-r", "-z", "--full-tree", commit], None)?;
-        if !list.ok {
-            bail!("git ls-tree: {}", list.stderr.trim());
+        // One that is cut short would miss what is to be kept.
+        if !list.ok || list.stdout.len() >= MAX_OUTPUT {
+            bail!("the checkpoint has too many files to tell which may be deleted");
         }
         let real = |p: &str| std::fs::canonicalize(self.work_tree.join(p)).ok();
         let (mut repos, mut reached) = (Vec::new(), HashSet::new());
+        // By folder: a look at each file's would take seconds in a big tree.
+        let mut linked = HashMap::new();
         for entry in list.stdout.split(|b| *b == 0) {
             let entry = String::from_utf8_lossy(entry);
             let Some((about, name)) = entry.split_once('\t') else {
@@ -419,8 +420,12 @@ impl Repo {
             };
             if about.starts_with("160000 ") {
                 repos.push(format!("{}/", fold(name)));
-            } else if link_above(&self.work_tree, name).is_some() {
-                reached.extend(real(name));
+            } else {
+                let folder = name.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
+                let behind = || link_above(&self.work_tree, name).is_some();
+                if *linked.entry(folder).or_insert_with(behind) {
+                    reached.extend(real(name));
+                }
             }
         }
         let keep = |path: &&Vec<u8>| {
@@ -767,6 +772,15 @@ fn nested(dir: &Path) -> std::io::Result<Vec<String>> {
         .filter(|e| near::symlink_metadata(e.path().join(".git")).is_ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect())
+}
+
+/// Whether there is a file in `dir`, not counting git's own.
+fn has_file(dir: &Path) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter(|e| e.file_name() != ".git").any(|e| {
+        let folder = e.file_type().is_ok_and(|t| t.is_dir());
+        !folder || has_file(&e.path())
+    })
 }
 
 /// The object stores of the user's repositories in `target`, one a line. Those in `known` stay
@@ -1942,8 +1956,11 @@ impl Checkpoints {
                 continue;
             }
             if in_the_way(&repo.work_tree, &name, &gone) {
+                // A repository further down is a link in the snapshot: it has no old text.
+                let args = ["ls-tree", "--full-tree", "--format=%(objecttype)"];
+                let of = [&args[..], &[&commit, "--", &name]].concat();
+                blocked |= repo.ok(&of)? != "commit";
                 left.push(name);
-                blocked = true;
                 continue;
             }
             if link.is_none()
@@ -2040,7 +2057,10 @@ impl Checkpoints {
                 if back.any(|p| same_file(root, &p, &path)) {
                     continue;
                 }
-                if blocked {
+                if blocked && std::fs::symlink_metadata(root.join(&*path)).is_err() {
+                    // Gone with a folder that a failed restore had begun to replace.
+                    not.push(path.into_owned());
+                } else if blocked {
                     kept.push(path.into_owned());
                 } else if let Err(e) = remove_file(root, &path) {
                     eprintln!("checkpoint: {e:#}");
@@ -4564,6 +4584,31 @@ mod tests {
         for file in ["app/s/x", "a/b/f", "a/b/not-committed"] {
             assert!(proj.join(file).exists(), "{file}");
         }
+    }
+
+    /// Neither a commit in a repository further down nor an empty new one is a reason to keep
+    /// what a turn made.
+    #[test]
+    fn repositories_do_not_keep_what_a_turn_made() {
+        let (data, proj) = (tmp("data"), tmp("proj"));
+        let (cp, t) = (Checkpoints::new(&data), target(&proj));
+        let commit = |dir: &Path| {
+            git(dir, &["add", "-A"]);
+            git(dir, &["commit", "-qm", "x"]);
+        };
+        write(&proj, "a/b/f", "v1\n");
+        git(&proj.join("a/b"), &["init", "-q"]);
+        commit(&proj.join("a/b"));
+        std::fs::create_dir_all(proj.join("app/src")).unwrap();
+        git(&proj.join("app"), &["init", "-q"]);
+        let a = snap(&cp, &t, "a");
+        write(&proj, "a/b/f", "v2\n");
+        commit(&proj.join("a/b"));
+        write(&proj, "made", "x\n");
+        write(&proj, "app/src/made", "x\n");
+        let b = snap(&cp, &t, "b");
+        run_rewind(&cp, &t, &a, &b);
+        assert!(!proj.join("made").exists() && !proj.join("app/src/made").exists());
     }
 
     /// Makes `link` lead to the folder `to`: a junction on Windows, which needs no rights.
