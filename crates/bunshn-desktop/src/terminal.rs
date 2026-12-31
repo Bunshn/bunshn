@@ -752,6 +752,7 @@ impl BunshnApp {
             | EphemeralEvent::ListsSkills
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::TellsProjects
+            | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::HelperChanged { .. }
             | EphemeralEvent::RunDefaults(_) => return,

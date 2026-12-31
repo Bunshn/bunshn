@@ -139,6 +139,11 @@ impl BunshnApp {
         self.forget_asked(id);
         self.forget_facts_server(id);
         self.settings.seen.retain(|s| s.env != id);
+        self.settings.waiting.retain(|w| w.env != id);
+        let of = &self.project_env;
+        self.links
+            .said
+            .retain(|p, _| of.get(p).is_none_or(|e| e != id));
         // Dropping the command sender ends the environment's network loop.
         self.envs.retain(|e| e.cfg.id != id);
         self.settings.environments.retain(|e| e.id != id);

@@ -2809,6 +2809,10 @@ async fn serve_connection(
     write_frame(&mut send, &scripts).await?;
     let projects = ServerMsg::Ephemeral(EphemeralEvent::TellsProjects);
     write_frame(&mut send, &projects).await?;
+    let links = lock(&core.store).project_links();
+    let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
+    let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
+    write_frame(&mut send, &links).await?;
 
     // Reading in its own task keeps `read_frame` out of `select!`, which is not cancel-safe.
     let (req_tx, mut req_rx) = mpsc::channel(32);
@@ -3014,6 +3018,7 @@ impl Follows {
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
+            | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
     }

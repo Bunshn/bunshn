@@ -50,6 +50,7 @@ mod limitlens;
 mod limits;
 mod limitstop;
 mod linked_image;
+mod links;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(any(target_os = "macos", test))]
@@ -203,6 +204,7 @@ struct BunshnApp {
     /// The projects asked for on the present connection.
     asked_remotes: HashSet<ProjectId>,
     facts: facts::Facts,
+    links: links::Links,
     /// Where each environment's network loop sends its updates.
     net_tx: Sender<(env::EnvId, NetEvent)>,
     /// Environment that "Add project" adds to.
@@ -741,6 +743,7 @@ impl BunshnApp {
             remotes: HashMap::new(),
             asked_remotes: HashSet::new(),
             facts: Default::default(),
+            links: Default::default(),
             net_tx,
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
@@ -1753,6 +1756,9 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 self.helpers_shown_by(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ProjectLinks(said)) => {
+                self.links_told(env_id, said, cx)
             }
             NetEvent::Ephemeral(EphemeralEvent::TellsProjects) => {
                 self.tells_projects(env_id, cx);

@@ -20,13 +20,13 @@ use bunshn_client::{
 use bunshn_protocol::{
     AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
     CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, FileAt, GitStatus, LimitReading, LimitWindow, MAX_FRAME, MAX_SCRATCH,
-    MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message, MessageTo,
-    ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState, Project, ProjectAction,
-    ProjectId, ProjectSetup, ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role,
-    RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace, Snapshot, Stash, Thread,
-    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
-    Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    ErrorCode, Event, FileAt, GitStatus, LINKED, LINKED_ID, LimitReading, LimitWindow, MAX_FRAME,
+    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message,
+    MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState, Project,
+    ProjectAction, ProjectId, ProjectLink, ProjectSetup, ProtoError, Provider, QueuedPrompt,
+    Rebased, Request, Response, Role, RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace,
+    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
+    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -343,6 +343,9 @@ CREATE TABLE IF NOT EXISTS limit_readings(
     resets_at INTEGER);
 CREATE TABLE IF NOT EXISTS project_runs(project_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_extra(thread_id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS project_links(
+    project_id TEXT PRIMARY KEY, linked TEXT NOT NULL, alone INTEGER NOT NULL,
+    rev INTEGER NOT NULL, carried INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS offered(
     id INTEGER PRIMARY KEY AUTOINCREMENT, pasted INTEGER NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS judged(
@@ -1657,6 +1660,13 @@ impl Store {
             Request::SetUpdateMethod { project_id, method } => {
                 self.set_update_method(&project_id, method)
             }
+            Request::SetProjectLink {
+                project_id,
+                linked,
+                alone,
+                rev,
+                carried,
+            } => self.set_project_link(&project_id, (linked, alone), rev, carried),
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
@@ -5594,6 +5604,8 @@ impl Store {
                     .map_err(internal)?;
                 tx.execute("DELETE FROM project_runs WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
+                tx.execute("DELETE FROM project_links WHERE project_id = ?1", [&p.id.0])
+                    .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
@@ -6076,6 +6088,69 @@ impl Store {
                 [days.to_string()],
             )
             .map_err(internal)?;
+        Ok(Response::Ok)
+    }
+
+    /// What `EphemeralEvent::ProjectLinks` says.
+    pub fn project_links(&self) -> Result<Vec<ProjectLink>, ProtoError> {
+        let sql =
+            "SELECT project_id, linked, rev, carried, alone FROM project_links ORDER BY project_id";
+        let mut stmt = self.db.prepare(sql).map_err(internal)?;
+        let rows = stmt.query_map([], |r| {
+            let linked: String = r.get(1)?;
+            Ok(ProjectLink {
+                project_id: ProjectId(r.get(0)?),
+                linked: serde_json::from_str(&linked).unwrap_or_default(),
+                rev: r.get(2)?,
+                carried: r.get(3)?,
+                alone: r.get(4)?,
+            })
+        });
+        let rows = rows.map_err(internal)?.collect::<rusqlite::Result<_>>();
+        rows.map_err(internal)
+    }
+
+    fn tell_links(&self) {
+        match self.project_links() {
+            Ok(links) => self.kept(EphemeralEvent::ProjectLinks(links)),
+            Err(e) => eprintln!("project links: {}", e.message),
+        }
+    }
+
+    fn set_project_link(
+        &mut self,
+        project_id: &ProjectId,
+        (linked, alone): (Vec<ProjectId>, bool),
+        rev: Option<u32>,
+        carried: bool,
+    ) -> Result<Response, ProtoError> {
+        let real = |p: &Project| p.id == *project_id && p.main_thread().is_some();
+        if !self.projects()?.iter().any(real) {
+            return Err(not_found("project"));
+        }
+        let long = |p: &ProjectId| p.0.is_empty() || p.0.len() > LINKED_ID;
+        if linked.len() > LINKED || linked.iter().any(long) || linked.contains(project_id) {
+            return Err(bad("not a list of projects to link to"));
+        }
+        let sql = "SELECT rev FROM project_links WHERE project_id = ?1";
+        let now = self
+            .db
+            .query_row(sql, [&project_id.0], |r| r.get::<_, u32>(0));
+        let now = now.optional().map_err(internal)?.unwrap_or(0);
+        if rev.is_some_and(|rev| rev != now) {
+            // Said elsewhere meanwhile: that holds. The asker hears it again.
+            self.tell_links();
+            return Ok(Response::Ok);
+        }
+        let linked = serde_json::to_string(&linked).map_err(internal)?;
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO project_links(project_id, linked, alone, rev, carried)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![project_id.0, linked, alone, now.saturating_add(1), carried],
+            )
+            .map_err(internal)?;
+        self.tell_links();
         Ok(Response::Ok)
     }
 
@@ -8641,6 +8716,59 @@ mod tests {
         let doomed = s.doom_project(&a.id).unwrap();
         s.delete_rows(&doomed).unwrap();
         assert!(s.run_defaults().unwrap().projects.is_empty());
+    }
+
+    #[test]
+    fn a_link_is_kept_told_and_gone_with_its_project() {
+        let dir = crate::temp::temp_dir("project-links");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let a = new_project(&mut s, "A").id;
+        let other = ProjectId("on-another-computer".into());
+        let set = |linked: &[&ProjectId], rev, carried| Request::SetProjectLink {
+            project_id: a.clone(),
+            linked: linked.iter().map(|p| (*p).clone()).collect(),
+            alone: linked.is_empty(),
+            rev,
+            carried,
+        };
+        let now = |s: &Store| {
+            let links = s.project_links().unwrap().into_iter();
+            let all = links.map(|l| (l.linked.len(), l.rev, l.carried));
+            all.collect::<Vec<_>>()
+        };
+        // Only where nothing was said.
+        s.handle(set(&[&other], Some(0), true)).unwrap();
+        assert_eq!(now(&s), [(1, 1, true)]);
+        // Of two presses the later holds.
+        s.handle(set(&[], None, false)).unwrap();
+        assert_eq!(now(&s), [(0, 2, false)]);
+        // What was waiting since before them changes nothing.
+        s.handle(set(&[&other], Some(1), false)).unwrap();
+        s.handle(set(&[&other], Some(0), true)).unwrap();
+        assert_eq!(now(&s), [(0, 2, false)]);
+
+        let long = ProjectId("x".repeat(LINKED_ID + 1));
+        let many = vec![&other; LINKED + 1];
+        for bad in [
+            set(&[&a], None, false),
+            set(&[&long], None, false),
+            set(&many, None, false),
+        ] {
+            assert!(s.handle(bad.clone()).is_err(), "{bad:?}");
+        }
+        s.handle(Request::RenameProject {
+            project_id: a.clone(),
+            name: "B".into(),
+        })
+        .unwrap();
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        assert_eq!(now(&s), [(0, 2, false)]);
+        let doomed = s.doom_project(&a).unwrap();
+        s.delete_rows(&doomed).unwrap();
+        assert!(now(&s).is_empty());
+        assert!(s.handle(set(&[], None, false)).is_err(), "no such project");
     }
 
     #[test]

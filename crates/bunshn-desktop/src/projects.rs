@@ -12,7 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::join::{LINK_ON_EACH, Link, link_choices};
+use crate::join::{Link, link_choices};
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::modelpick::PickTarget;
@@ -408,7 +408,6 @@ impl BunshnApp {
                 Link::Pick(choices) => {
                     let (app, id) = (cx.entity(), p.id.clone());
                     (button.icon(icon("link")).label("Link to another computer…"))
-                        .tooltip(LINK_ON_EACH)
                         .dropdown_menu(move |menu, _, _| link_choices(&app, &id, &choices, menu))
                         .into_any_element()
                 }

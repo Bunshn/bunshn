@@ -192,8 +192,14 @@ files and settings; only what you see is joined, and no computer gets a right it
 - **Link by hand:** right-click a project, or its main thread, and pick **Link to another
   computer…**. This is needed for folders that are not a git repository themselves, repositories
   without a remote, forks, ssh host aliases and two clones on one computer. **Unlink** in the same
-  menu takes the entry apart for good. Both are also in Settings > Projects. Each device remembers
-  its own links, so link on each computer you use.
+  menu takes the entry apart for good. Both are also in Settings > Projects.
+- **On all your devices:** the computers keep what you link and unlink, so say it once. Of two
+  devices that say something at the same time, the later one holds. What you say of a computer
+  that is off shows on this device at once and reaches that computer when this device meets it
+  again; if something was said there meanwhile, that holds instead. Links made before are handed
+  over once, when both computers are there; where devices kept different ones, an unlink beats a
+  link. With a computer on an older Bunshn, and in an older app, links stay on the device.
+  A link changes only what you see.
 - **Also on …? Link:** shown at a project (in Inbox and None, at its main thread) that no remote could match, when exactly one project on
   another computer has the same name, or else holds one of its repositories. Nothing is linked until you press **Link**; the **x** says not
   to ask again.

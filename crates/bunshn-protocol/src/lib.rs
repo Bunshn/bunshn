@@ -2687,6 +2687,37 @@ pub enum Request {
         projects: Vec<ProjectId>,
         full: bool,
     },
+    /// Appended, v40. Say what a project of this computer is linked to (see `ProjectLink`). With
+    /// `rev`, only if that is still the revision it has (0: it has none), so that what was said
+    /// elsewhere meanwhile is kept. Responds `Ok`, also when nothing changed, and every client is
+    /// told. Only sent to a server that sent `EphemeralEvent::ProjectLinks`.
+    SetProjectLink {
+        project_id: ProjectId,
+        linked: Vec<ProjectId>,
+        alone: bool,
+        rev: Option<u32>,
+        carried: bool,
+    },
+}
+
+/// The most projects that one can be linked to, and the longest of their ids.
+pub const LINKED: usize = 16;
+pub const LINKED_ID: usize = 64;
+
+/// What the user said of a project beside those on other computers, kept by its computer so that
+/// every client of the user sees the same. It changes only what is shown: it gives no computer
+/// a right over another. Two projects are linked when each names the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectLink {
+    pub project_id: ProjectId,
+    pub linked: Vec<ProjectId>,
+    /// The user took it apart: it is not joined by its remote. What `linked` still holds are
+    /// links to computers that the client which said so did not know.
+    pub alone: bool,
+    /// Counts up with every change.
+    pub rev: u32,
+    /// Taken over from the links one device kept itself, not said since.
+    pub carried: bool,
 }
 
 /// The most projects of one `Request::ProjectFacts`, and repositories told of each.
@@ -3408,6 +3439,7 @@ impl Request {
             | Request::ListCommands { .. }
             | Request::ListSkills { .. }
             | Request::ProjectFacts { .. }
+            | Request::SetProjectLink { .. }
             | Request::Overview { .. }
             | Request::RemoveProject { .. }
             | Request::RemoveProjectStashed { .. }
@@ -4141,6 +4173,10 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::ProjectFacts`. Older clients
     /// skip it (appended, v40).
     TellsProjects,
+    /// Sent on each connection and after every change: what each project of this computer is
+    /// linked to, for those the user said something of. A server that sends it answers
+    /// `Request::SetProjectLink`. Older clients skip it. Never dropped.
+    ProjectLinks(Vec<ProjectLink>),
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

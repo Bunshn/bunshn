@@ -284,6 +284,14 @@ Agents write through the MCP tools (`docs/agent-tools.md`), which end in the sam
 
 What the folders of up to 200 projects hold: whether the folder is missing, and for each repository (the folder itself, else those right inside it, and the project's other folders; at most 20) its name, `origin` without credentials and, with `full`, its branch, the commits no known remote branch has and the files not committed. Nothing is fetched. Without `full` git does not run in a repository: it only parses its settings files, includes off. A repository whose files could send git elsewhere (another computer, an include, borrowed objects) or cannot be read is `unread`, and a partial clone is not counted in. A client asks without `full` once per connection and with it when the user looks, never on a timer, and takes an answer only for the projects it asked that server for. Only a server that sent `TellsProjects` takes it: a newer client asks an older server for `GetGitStatus` as before and shows no facts, and an older client never sends it.
 
+### Project links
+
+| Request | Response | Events |
+|---|---|---|
+| `SetProjectLink{project_id, linked, alone, rev, carried}` | `Ok` | `ProjectLinks`, to every client |
+
+What the user said of a project of this computer beside those on others: the ids of the projects it is linked to (at most 16), and `alone` once the user unlinked it, so that its remote does not join it again. A client that writes a record keeps the ids in it that it does not know: they are links of the user's other devices. The server stores it, counts `rev` up and removes it with the project. It reads no meaning into the ids. With `rev` the request changes nothing unless that is still the record's revision (0: none), and answers `Ok` either way. A client shows two projects as one only when each names the other, and takes from a server only records of that server's own projects, so a record gives no computer a right over another and cannot put it into a link by itself. Without `rev` the later request holds. `carried` marks what a client hands over from what it kept itself: such links are added to a record, and an unlink goes before them. A client keeps what it said until the request is answered. Only a server that sent `ProjectLinks` takes the request; an older client skips the event and goes on with its own links.
+
 ### Git and worktrees
 
 | Request | Response | Events |
@@ -523,6 +531,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `VoiceProgress(VoiceState)` | A voice is being downloaded, or that or a removal ended: a client then asks `GetVoice` for its own voice (v33). |
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
+| `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
 | `ShowsHelpers` | Sent once on each connection: the server answers `GetHelpers` and `GetHelper`. An older client skips it. |
 | `HelperChanged{thread_id, helper}` | A helper of the thread began a step, ended one or said something: its `HelperNow`. Only for the threads of a `Follow`. One may be lost, so a client also asks for the steps when the helper's call ends. |

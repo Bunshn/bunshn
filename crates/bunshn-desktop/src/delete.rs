@@ -149,6 +149,8 @@ impl BunshnApp {
         self.asked_remotes.remove(id);
         self.settings.collapsed_projects.remove(id);
         self.forget_link(id);
+        self.links.said.remove(id);
+        self.settings.waiting.retain(|w| &w.project != id);
         self.rejoin();
         if let Some(env) = env {
             self.remember_seen(&env);

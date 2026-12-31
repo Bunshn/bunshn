@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bunshn_client::server_update::Known;
-use bunshn_protocol::{FACTS_REPOS, Project, ProjectFacts, ProjectId, Request, Response, ThreadId};
+use bunshn_protocol::{
+    FACTS_REPOS, Project, ProjectFacts, ProjectId, ProjectLink, Request, Response, ThreadId,
+};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -42,6 +44,8 @@ pub(crate) struct SeenComputer {
     /// Unix milliseconds.
     pub at: i64,
     pub projects: Vec<SeenProject>,
+    /// It keeps links itself (`ProjectLink`).
+    pub keeps_links: bool,
 }
 
 /// Names only: no thread title and no text.
@@ -53,6 +57,11 @@ pub(crate) struct SeenProject {
     pub main_thread: String,
     /// What matches it on another computer, so that its entry holds while its computer is off.
     pub remote: String,
+    /// Its computer's record of what it is linked to, if it has one.
+    pub linked: Option<Vec<ProjectId>>,
+    pub alone: bool,
+    pub rev: u32,
+    pub carried: bool,
 }
 
 /// How a computer of an entry is, as its dot shows it.
@@ -113,6 +122,12 @@ impl BunshnApp {
     /// The connection to `env` is new or gone.
     pub(crate) fn forget_facts_server(&mut self, env: &str) {
         self.facts.servers.remove(env);
+        self.links.keepers.remove(env);
+        // What it did not confirm is said again when it is back.
+        let waiting = self.settings.waiting.iter_mut();
+        waiting
+            .filter(|w| w.env == env)
+            .for_each(|w| w.sent = false);
         let envs = &self.project_env;
         self.facts
             .asked
@@ -387,17 +402,28 @@ impl BunshnApp {
                     .cloned()
                     .flatten()
                     .unwrap_or_default(),
+                linked: self.links.said.get(&p.id).map(|l| l.linked.clone()),
+                alone: self.links.said.get(&p.id).is_some_and(|l| l.alone),
+                rev: self.links.said.get(&p.id).map_or(0, |l| l.rev),
+                carried: self.links.said.get(&p.id).is_some_and(|l| l.carried),
             })
             .collect();
         let seen = SeenComputer {
             env: env.to_owned(),
             at: now_ms(),
             projects,
+            keeps_links: self.keeps_links(env),
         };
         let all = &mut self.settings.seen;
         match all.iter_mut().find(|s| s.env == env) {
             // The time alone is not worth a write more than once a minute.
-            Some(old) if old.projects == seen.projects && seen.at - old.at < 60_000 => return,
+            Some(old)
+                if old.projects == seen.projects
+                    && old.keeps_links == seen.keeps_links
+                    && seen.at - old.at < 60_000 =>
+            {
+                return;
+            }
             Some(old) => *old = seen,
             None => all.push(seen),
         }
@@ -415,6 +441,16 @@ impl BunshnApp {
                 if !p.remote.is_empty() {
                     let id = ProjectId(p.id.clone());
                     self.remotes.insert(id, Some(p.remote.clone()));
+                }
+                if let Some(linked) = p.linked.clone() {
+                    let record = ProjectLink {
+                        project_id: ProjectId(p.id.clone()),
+                        linked,
+                        alone: p.alone,
+                        rev: p.rev,
+                        carried: p.carried,
+                    };
+                    self.links.said.insert(record.project_id.clone(), record);
                 }
                 ghosts.push((seen.env.clone(), ghost(p)));
             }
@@ -751,6 +787,10 @@ mod tests {
             name: "n".into(),
             main_thread: String::new(),
             remote: String::new(),
+            linked: None,
+            alone: false,
+            rev: 0,
+            carried: false,
         };
         assert_eq!((seen.at, seen.projects), (0, vec![project]));
     }
