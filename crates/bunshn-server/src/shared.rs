@@ -343,7 +343,7 @@ impl Pipe {
 enum Way {
     Local {
         pipe: Arc<Pipe>,
-        tree: Tree,
+        tree: Arc<Tree>,
         _child: Box<tokio::process::Child>,
     },
     Web {
@@ -469,7 +469,9 @@ impl Link {
             let mut child = cmd
                 .spawn()
                 .map_err(|e| other(format!("{program} could not start: {e}")))?;
-            let tree = job::contain(&child);
+            let tree = Arc::new(job::contain(&child));
+            // Weak: the reader must not keep the tree from being let go.
+            let end = Arc::downgrade(&tree);
             let mut stdin = child.stdin.take().expect("piped");
             let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
             let stderr = Arc::new(Mutex::new(String::new()));
@@ -496,7 +498,12 @@ impl Link {
                     match lines.next_line().await {
                         Ok(Some(line)) => p.heard(&line),
                         Ok(None) => break None,
-                        Err(e) => break Some(e.to_string()),
+                        Err(e) => {
+                            if let Some(tree) = end.upgrade() {
+                                tree.kill();
+                            }
+                            break Some(e.to_string());
+                        }
                     }
                 };
                 // Let the last of stderr arrive: it says why the server ended.

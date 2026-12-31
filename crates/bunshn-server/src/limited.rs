@@ -2,7 +2,7 @@
 
 use std::io::{self, ErrorKind};
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt};
 
 /// The most bytes of one message. A harness sends a whole tool result as one line, with pictures
 /// and documents in base64, some of them twice: an API request holds at most 32 MB, so this is
@@ -15,6 +15,16 @@ pub(crate) fn too_long(max: usize) -> io::Error {
         max >> 20
     );
     io::Error::new(ErrorKind::InvalidData, why)
+}
+
+/// All that `from` still sends, up to [`MAX`] bytes.
+pub(crate) async fn read_all(from: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> {
+    let mut all = Vec::new();
+    from.take(MAX as u64 + 1).read_to_end(&mut all).await?;
+    if all.len() > MAX {
+        return Err(too_long(MAX));
+    }
+    Ok(all)
 }
 
 /// tokio's `Lines` with a limit of [`MAX`] bytes a line. As safe to cancel.
@@ -67,9 +77,15 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::{AsyncReadExt as _, BufReader, repeat};
+    use tokio::io::{BufReader, repeat};
 
     use super::*;
+
+    #[tokio::test]
+    async fn all_of_it_has_a_limit() {
+        assert_eq!(read_all(&b"ab"[..]).await.unwrap(), b"ab");
+        assert!(read_all(repeat(b'x')).await.is_err());
+    }
 
     #[tokio::test]
     async fn lines_up_to_the_limit_and_no_further() {

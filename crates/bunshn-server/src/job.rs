@@ -11,6 +11,7 @@
 //! held back, it may take minutes to start on a busy machine. What an agent starts itself is in its
 //! tree. Every other tree keeps the server's own priority.
 
+use crate::limited;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use bunshn_protocol::AgentPriority;
@@ -121,9 +122,28 @@ pub fn contain_agent(child: &tokio::process::Child) -> Tree {
 /// Run `cmd` to its end. Nothing it started runs on, also when this is given up.
 pub async fn output(mut cmd: tokio::process::Command) -> std::io::Result<std::process::Output> {
     prepare(&mut cmd);
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     let _tree = contain(&child);
-    child.wait_with_output().await
+    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let out = async {
+        match out {
+            Some(pipe) => limited::read_all(pipe).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    let err = async {
+        match err {
+            Some(pipe) => limited::read_all(pipe).await,
+            None => Ok(Vec::new()),
+        }
+    };
+    // Together: a full pipe would stop the other. Above the limit, the tree ends with this.
+    let (status, stdout, stderr) = tokio::try_join!(child.wait(), out, err)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// [`contain`] for a `std` child. With `keep`, what it leaves running outlives the tree: only

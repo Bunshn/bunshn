@@ -1409,6 +1409,21 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     }
 
     #[test]
+    fn the_trust_check_covers_these_aliases_too() {
+        for key in [
+            "alias.credential-libsecret",
+            "alias.remote-x",
+            "alias.credential-libsecret.command",
+        ] {
+            let (_dir, repo) = repo();
+            ok(&repo, &["config", "alias.x", "!true"]).unwrap();
+            Quiet::of(&repo).unwrap();
+            ok(&repo, &["config", key, "!true"]).unwrap();
+            assert!(Quiet::of(&repo).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn hooks_are_turned_off_beside_the_environments_own_settings() {
         let quiet = Quiet {
             hooks_path: String::new(),

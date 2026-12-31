@@ -82,7 +82,7 @@ impl Endpoint {
         }
         let mut r = BufReader::new(s);
         let (status, chunked) = read_head(&mut r).await?;
-        let raw = read_body(&mut r).await?;
+        let raw = limited::read_all(&mut r).await?;
         let raw = if chunked { dechunk(&raw) } else { raw };
         let text = String::from_utf8_lossy(&raw);
         if !(200..300).contains(&status) {
@@ -167,18 +167,6 @@ async fn read_head(r: &mut (impl AsyncBufRead + Unpin)) -> Result<(u16, bool)> {
         }
     }
     Ok((status, chunked))
-}
-
-/// All that `r` still sends, up to the limit.
-async fn read_body(r: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    r.take(limited::MAX as u64 + 1)
-        .read_to_end(&mut raw)
-        .await?;
-    if raw.len() > limited::MAX {
-        return Err(limited::too_long(limited::MAX).into());
-    }
-    Ok(raw)
 }
 
 /// A chunk of the `n` bytes that the other side names.
@@ -326,9 +314,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_head_line_a_body_and_a_chunk_have_a_limit() {
+    async fn a_head_line_and_a_chunk_have_a_limit() {
         assert!(read_head(&mut endless()).await.is_err());
-        assert!(read_body(&mut endless()).await.is_err());
         assert!(read_chunk(&mut endless(), usize::MAX).await.is_err());
         assert_eq!(read_chunk(&mut endless(), 2).await.unwrap(), b"xx");
     }

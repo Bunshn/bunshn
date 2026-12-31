@@ -147,6 +147,8 @@ fn starts(key: &str, value: &str) -> bool {
             !["manager", "manager-core", "store", "cache", "osxkeychain", "libsecret", "wincred"]
                 .contains(&value)
         }
+        // Git can start these too.
+        ("alias", _) if rest.starts_with("credential-") || rest.starts_with("remote-") => true,
         ("diff", "command" | "textconv" | "external")
         | ("merge", "driver")
         | ("core", "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" | "editor")
