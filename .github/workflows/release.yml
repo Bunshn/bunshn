@@ -495,7 +495,8 @@ jobs:
   # "not acquired by Runner". About four in ten end so, at any hour, whatever else we run; minutes later
   # there often is one. So the build asks up to five times within about six hours (`mac-1` to `mac-5`),
   # and between two of them a `wait` sees whether the files are still wanted. Only a job that never began is
-  # followed by another: a build that fails, or runs out of its time (also "cancelled"), is not tried again.
+  # followed by another, not a build that failed or ran out of its time. By `began` and not by the result: that
+  # of a job without a Mac is "abandoned" here and "cancelled" in the API, and GitHub documents neither.
   # Started by hand without a version it builds too, as `build` does, and asks once.
   mac-1:
     needs: macos-release
@@ -546,7 +547,7 @@ jobs:
 
   wait-2:
     needs: [macos-release, mac-1]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result == 'cancelled' && !needs.mac-1.outputs.began }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result != 'skipped' && !needs.mac-1.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: &wait-permissions
@@ -579,7 +580,7 @@ jobs:
 
   wait-3:
     needs: [macos-release, mac-2]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result == 'cancelled' && !needs.mac-2.outputs.began }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result != 'skipped' && !needs.mac-2.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions: *wait-permissions
@@ -600,7 +601,7 @@ jobs:
 
   wait-4:
     needs: [macos-release, mac-3]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result == 'cancelled' && !needs.mac-3.outputs.began }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result != 'skipped' && !needs.mac-3.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     permissions: *wait-permissions
@@ -621,7 +622,7 @@ jobs:
 
   wait-5:
     needs: [macos-release, mac-4]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result == 'cancelled' && !needs.mac-4.outputs.began }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result != 'skipped' && !needs.mac-4.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 190
     permissions: *wait-permissions
