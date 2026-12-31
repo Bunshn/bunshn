@@ -139,6 +139,8 @@ impl Unread {
                 .or_else(|| between("error: open(\"", "\"): "))
                 .or_else(|| between("error: readlink(\"", "\"): "))
                 .or_else(|| between("error: unable to index file '", "'"))
+                .or_else(|| between("error: invalid path '", "'"))
+                .or_else(|| between("error: unable to add '", "' to index"))
                 .or_else(|| between("error: '", "' does not have a commit checked out"))
                 .or_else(|| between("error: ", ": failed to insert into database"))
         };
@@ -249,6 +251,9 @@ impl Repo {
             "core.fsmonitor=false",
             "-c",
             "commit.gpgsign=false",
+            // A line for each file with LF would not fit in what is read of its errors.
+            "-c",
+            "core.safecrlf=false",
             "-c",
             "gc.auto=0",
             // Without the hash `is_whole` knows nothing.
@@ -375,6 +380,17 @@ impl Repo {
             .filter_map(|l| l.split_once(' '))
             .map(|(commit, path)| (path.to_owned(), commit.to_owned()))
             .collect())
+    }
+
+    /// Whether the file at `path` is on disk but not in the snapshot `tree` of now, so that what
+    /// it holds would be lost: ignored, or git passed over it without a word.
+    fn unkept(&self, tree: &str, path: &str) -> Result<bool> {
+        let at = std::fs::symlink_metadata(self.work_tree.join(path));
+        if !at.is_ok_and(|m| !m.is_dir()) {
+            return Ok(false);
+        }
+        let args = ["ls-tree", "--full-tree", "--name-only", tree, "--", path];
+        Ok(self.ok(&args)?.is_empty())
     }
 
     /// What the snapshots `commits` could not read, and whether all of them noted it.
@@ -1283,8 +1299,16 @@ impl Checkpoints {
                  {path} may have been there and is not deleted"
             );
         }
+        // An old checkpoint may have missed what is in a folder that is there now.
+        if !noted && repo.work_tree.join(&path).is_dir() {
+            bail!("{path} is a folder now, which the checkpoint may not know all of");
+        }
         not_through_link(&repo.work_tree, &path)?;
-        readable(&repo.keep(thread_id, n)?.1, &path)?;
+        let (now, unread) = repo.keep(thread_id, n)?;
+        readable(&unread, &path)?;
+        if !then.is_empty() && repo.unkept(&now, &path)? {
+            bail!("{path} is not in a checkpoint as it is now, so it is left as it is");
+        }
         if then.is_empty() {
             remove_file(&repo.work_tree, &path)?;
         } else {
@@ -1338,7 +1362,7 @@ impl Checkpoints {
             let blob = format!("{commit}:{path}");
             review::whole(repo.git(&["cat-file", "blob", &blob], None)?).map(Some)
         };
-        let unread = repo.unread_in(&[&from, &to])?.0;
+        let (unread, noted) = repo.unread_in(&[&from, &to])?;
         readable(&unread, &rel)?;
         readable(&unread, &old_rel)?;
         let (old, new) = (at(&from, &old_rel)?, at(&to, &rel)?);
@@ -1352,6 +1376,9 @@ impl Checkpoints {
             new.as_deref().unwrap_or_default(),
             hunk,
         )?;
+        if old.is_none() && !noted {
+            bail!("the checkpoint may have missed {rel}, so it is not deleted");
+        }
         readable(&repo.keep(thread_id, n)?.1, &rel)?;
         match now {
             Some(now) => review::write(&repo.work_tree, &rel, &now, &text, old.is_none()),
@@ -1506,7 +1533,8 @@ impl Checkpoints {
         };
         let notes = [
             named(
-                "Rewind left these files as they are, because a checkpoint could not read them",
+                "Rewind left these files as they are, because a checkpoint could not read them or does \
+                 not hold them as they are now",
                 all.iter().flat_map(|u| &u.unread).collect(),
             ),
             named(
@@ -1553,7 +1581,9 @@ impl Checkpoints {
         };
         let now_tree = now_tree.as_str();
         let (then, noted) = repo.unread_in(&[&commit])?;
-        let taken = turns.iter().flat_map(|(b, a)| [Some(b), a.as_ref()]);
+        let theirs = others.iter().map(|(_, b, a)| (b, a));
+        let all = turns.iter().map(|(b, a)| (b, a)).chain(theirs);
+        let taken = all.flat_map(|(b, a)| [Some(b), a.as_ref()]);
         let taken: Vec<_> = taken.flatten().map(String::as_str).collect();
         unread.0.extend(repo.unread_in(&taken)?.0.0);
         unread.0.extend(then.0);
@@ -1563,7 +1593,16 @@ impl Checkpoints {
             mine.extend(name_status(before, after)?.into_iter().map(|(_, p)| p));
         }
         let (mut restore, mut delete) = (Vec::new(), Vec::new());
+        // To be restored, and not in the snapshot of now.
+        let mut absent = std::collections::HashSet::new();
+        let mut left = Vec::new();
         for (status, path) in name_status(now_tree, &commit)? {
+            // Also one that no turn seems to have changed: the user is told.
+            let name = String::from_utf8_lossy(&path);
+            if unread.covers(&name) {
+                left.push(name.into_owned());
+                continue;
+            }
             if !mine.contains(&path) {
                 continue;
             }
@@ -1571,6 +1610,9 @@ impl Checkpoints {
             if status.starts_with(b"D") {
                 delete.push(path);
             } else {
+                if status.starts_with(b"A") {
+                    absent.insert(path.clone());
+                }
                 restore.push(path);
             }
         }
@@ -1579,22 +1621,27 @@ impl Checkpoints {
             let ignored = repo.ignored_in(&commit, &delete)?;
             delete.retain(|p| !ignored.contains(p));
         }
-        let mut left = Vec::new();
-        let mut read = |path: &Vec<u8>| {
-            let name = String::from_utf8_lossy(path);
-            let covered = unread.covers(&name);
-            if covered {
-                left.push(name.into_owned());
-            }
-            !covered
-        };
-        restore.retain(&mut read);
-        delete.retain(&mut read);
+        // Where the names differ only in case, the file on disk may be the one to be deleted.
+        let lower = |p: &[u8]| String::from_utf8_lossy(p).to_lowercase();
+        let goes: std::collections::HashSet<_> = delete.iter().map(|p| lower(p)).collect();
         let mut kept = Vec::new();
         if !noted {
             let names = delete.drain(..);
             kept.extend(names.map(|p| String::from_utf8_lossy(&p).into_owned()));
         }
+        // A file is not restored over a folder that holds what is kept, or below a kept file.
+        let in_the_way = Unread(kept.iter().cloned().collect());
+        let mut back = Vec::new();
+        for path in restore {
+            let name = String::from_utf8_lossy(&path).into_owned();
+            let unseen = absent.contains(&path) && !goes.contains(&lower(&path));
+            if in_the_way.covers(&name) || (unseen && repo.unkept(now_tree, &name)?) {
+                left.push(name);
+            } else {
+                back.push(path);
+            }
+        }
+        let restore = back;
         for path in restore.iter().chain(&delete) {
             not_through_link(&repo.work_tree, &String::from_utf8_lossy(path))?;
         }
@@ -3198,6 +3245,98 @@ mod tests {
         assert!(kept.ends_with("may have been there: new.txt."), "{kept}");
         assert_eq!(read_to_string(&proj, "a.txt"), "v1\n");
         assert!(proj.join("new.txt").exists());
+    }
+
+    /// Ways around the record that a review found: each would delete or overwrite a file.
+    #[test]
+    fn nothing_near_an_unread_file_is_lost() {
+        let th = ThreadId("th".into());
+        let project = || {
+            let (data, proj) = (tmp("data"), tmp("proj"));
+            (Checkpoints::new(&data), target(&proj), proj)
+        };
+        let old = |cp: &Checkpoints, t: &Target| {
+            let repo = cp.repo(t).unwrap();
+            let tree = repo.ok(&["rev-parse", &format!("{}^{{tree}}", snap(cp, t, "a"))]);
+            repo.commit(&tree.unwrap(), "bunshn th a before").unwrap()
+        };
+
+        // A hunk of an old checkpoint whose revert would delete the file.
+        let (cp, t, proj) = project();
+        write(&proj, "a.txt", "v1\n");
+        let a = old(&cp, &t);
+        write(&proj, "new.txt", "new\n");
+        let b = snap(&cp, &t, "b");
+        let f = cp.diff(&t, from_ref(&a), &b).unwrap().remove(0);
+        let hunk = &f.hunks[0];
+        let done = cp.revert_hunk(&t, &th, from_ref(&a), &b, "new.txt", "new.txt", hunk);
+        assert!(done.is_err() && proj.join("new.txt").exists());
+
+        // A file then, a folder now, by an old checkpoint: the folder holds what is kept.
+        let (cp, t, proj) = project();
+        write(&proj, "config", "v1\n");
+        let a = old(&cp, &t);
+        std::fs::remove_file(proj.join("config")).unwrap();
+        write(&proj, "config/a.txt", "new\n");
+        let b = snap(&cp, &t, "b");
+        assert!(cp.revert_file(&t, &th, from_ref(&a), "config").is_err());
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert!(proj.join("config/a.txt").exists());
+
+        // A folder that is ignored now and cannot be read: git says nothing about it.
+        let (cp, t, proj) = project();
+        write(&proj, "ig/x", "v1\n");
+        snap(&cp, &t, "z");
+        write(&proj, ".gitignore", "ig/\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, "ig/x", "v2 by the user\n");
+        let held = Unreadable::new(proj.join("ig"));
+        let b = snap(&cp, &t, "b");
+        drop(held);
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert_eq!(read_to_string(&proj, "ig/x"), "v2 by the user\n");
+
+        // Another thread's snapshot could not read its own change.
+        let (cp, t, proj) = project();
+        let other = Target {
+            thread_id: "other".into(),
+            ..t.clone()
+        };
+        write(&proj, "f.txt", "v1\n");
+        let a = snap(&cp, &t, "a");
+        write(&proj, "f.txt", "mine\n");
+        let b = snap(&cp, &t, "b");
+        let before = snap(&cp, &other, "c");
+        write(&proj, "f.txt", "theirs, longer\n");
+        let held = Unreadable::new(proj.join("f.txt"));
+        let after = snap(&cp, &other, "d");
+        drop(held);
+        let beside = Beside {
+            who: "B".into(),
+            before,
+            after: Some(after),
+            same_tree: true,
+        };
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[beside])
+            .unwrap();
+        assert_eq!(read_to_string(&proj, "f.txt"), "theirs, longer\n");
+
+        // Unread at the end of the turn that made them: named all the same.
+        let (cp, t, proj) = project();
+        let a = snap(&cp, &t, "a");
+        write(&proj, "made.db", "agent\n");
+        let held = Unreadable::new(proj.join("made.db"));
+        let b = snap(&cp, &t, "b");
+        drop(held);
+        let left = cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[]);
+        assert!(left.unwrap().is_some_and(|l| l.contains("made.db")));
+
+        // A name that git refuses costs no checkpoint.
+        let (cp, t, proj) = project();
+        write(&proj, "git~1", "x\n");
+        snap(&cp, &t, "a");
     }
 
     /// What the user did after a turn was cut off is not that turn's work, be it before the server
