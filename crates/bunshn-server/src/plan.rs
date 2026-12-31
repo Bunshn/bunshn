@@ -225,6 +225,7 @@ impl Core {
         }
     }
 
+    #[allow(clippy::disallowed_methods)]
     async fn ask_new(&self, p: Provider) -> anyhow::Result<Reading> {
         let bin = self.bin(p).map_err(|_| NOT_STARTED)?;
         let dir = crate::polish::folder(lock(&self.store).data_dir())?;

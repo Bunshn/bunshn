@@ -97,7 +97,7 @@ impl BunshnApp {
         ) else {
             return;
         };
-        p.token = code;
+        p.token = code.as_str().into();
         let port = p.addr.rsplit(':').next().unwrap_or("7878");
         let link = bunshn_client::pair_link(&format!("{}:{port}", host.ip), &p);
         self.pair_phone.shown = qr_image(&link).map(|image| (link.clone(), image));

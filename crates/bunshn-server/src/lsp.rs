@@ -366,6 +366,7 @@ struct Client {
 }
 
 impl Client {
+    #[allow(clippy::disallowed_methods)]
     async fn start(bin: OsString, lang: &Lang, root: &Path) -> Result<Arc<Self>, String> {
         let shared = Arc::new(Shared::default());
         let me: Arc<OnceLock<Weak<AcpProcess>>> = Arc::default();

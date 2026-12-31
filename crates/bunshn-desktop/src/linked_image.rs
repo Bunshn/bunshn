@@ -360,6 +360,7 @@ fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u
     Ok(bytes)
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn download(url: &Url) -> Result<Vec<u8>> {
     // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
     // so the limit also applies when the server sends a response without a content length.

@@ -23,6 +23,7 @@ pub(crate) const NETWORK: Duration = Duration::from_secs(120);
 pub(crate) const WORKTREE_ADD: Duration = Duration::from_secs(300);
 const MAX_DIRTY: usize = 5000;
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     // A look at what has changed does not go into the repositories inside, whose settings can name

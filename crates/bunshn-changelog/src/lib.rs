@@ -5,6 +5,8 @@
 //! The notes are not signed. They are text for the screen and nothing else: the updaters never
 //! read what is here, and the only link shown is made here, not taken from the notes.
 
+#![forbid(unsafe_code)]
+
 use std::{cmp::Ordering, fs, io, path::Path};
 
 use bunshn_protocol::Version;

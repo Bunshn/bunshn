@@ -29,6 +29,7 @@ fn bare(path: &OsStr) -> bool {
 }
 
 /// Call this first thing in `main`, before any other thread exists.
+#[allow(clippy::disallowed_methods)]
 pub fn refresh() {
     // These answer at once, or are started by a harness that has the `PATH`.
     let quick = ["--version", "--help", "-h", "pair", "mcp"];

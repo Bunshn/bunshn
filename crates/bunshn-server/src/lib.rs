@@ -1,5 +1,7 @@
 //! Bunshn server: QUIC listener, SQLite state, event log with broadcast.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod acp;
 mod acp_adapter;
 mod actions;
@@ -57,6 +59,7 @@ mod rebase;
 mod repo_actions;
 mod resume;
 mod review;
+mod rights;
 mod runs;
 mod scripts;
 mod search;
@@ -81,6 +84,7 @@ pub mod vault;
 mod workspace;
 mod write;
 
+use rights::Right;
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
@@ -907,7 +911,7 @@ impl Core {
                 }
                 sent.map(|()| Response::Ok)
             }
-            Request::Mcp { token, message } => mcp::handle(self, &token, &message).await,
+            Request::Mcp { token, message } => mcp::handle(self, &token.0, &message).await,
             Request::LspDiagnostics { thread_id, path } => {
                 self.lsp_may_run(&thread_id)?;
                 let (root, path) = lock(&self.store).ctx(&thread_id)?.place(&path);
@@ -2656,18 +2660,6 @@ fn pair_token(core: &Core, who: &Who, presented: &str) -> Result<Response, Proto
     ))
 }
 
-/// Requests that decide which commands of a repository may run: only for `Who::Local`, a client
-/// on this machine or one that came in over SSH, which could run anything here anyway. A paired
-/// device, be it a phone or another computer, may not.
-fn trusts(req: &Request) -> bool {
-    matches!(
-        req,
-        Request::TrustActions { .. }
-            | Request::ForgetActionsTrust { .. }
-            | Request::AllowLanguageServers { .. }
-    )
-}
-
 /// Whether the client at `peer`, which reached the server at `here`, runs on this machine.
 fn is_local(peer: SocketAddr, here: Option<IpAddr>) -> bool {
     let peer = peer.ip().to_canonical();
@@ -2699,11 +2691,11 @@ async fn serve_connection(
                     token,
                     last_seq,
                 },
-            ))) => (send, recv, protocol_version, token, last_seq),
+            ))) => (send, recv, protocol_version, token.0, last_seq),
             // Whatever the client's protocol: this is how one side catches up with the other.
             Ok(Ok((send, _, ClientMsg::Update { token: given, ask }))) => {
                 let local = is_local(conn.remote_address(), conn.local_ip());
-                if !(local && same_secret(&given, &token) || core.paired(&given)?) {
+                if !(local && same_secret(&given.0, &token) || core.paired(&given.0)?) {
                     conn.close(close::UNAUTHORIZED.into(), b"bad token");
                     return Ok(());
                 }
@@ -2822,14 +2814,14 @@ async fn serve_connection(
                     return Ok(());
                 };
                 let own = matches!(who, Who::Local);
-                let why = if own {
-                    None
-                } else if trusts(&req) {
-                    Some("only Bunshn on the server's own computer can trust commands")
-                } else if core.trusts_a_skill(&req) {
-                    Some("only Bunshn on the server's own computer can always allow this; here you can allow it once")
-                } else {
-                    None
+                let why = match rights::of(&req) {
+                    _ if own => None,
+                    Right::Any => None,
+                    Right::Trust => Some("only Bunshn on the server's own computer can trust commands"),
+                    Right::Devices => Some("only this machine's own client may manage devices"),
+                    Right::Answer => core.trusts_a_skill(&req).then_some(
+                        "only Bunshn on the server's own computer can always allow this; here you can allow it once",
+                    ),
                 };
                 if let Some(why) = why {
                     let result = Err(store::bad(why));
@@ -2866,12 +2858,6 @@ async fn serve_connection(
                         Ok(Response::Ok)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
-                    // Every client's address, and who may connect.
-                    Request::ListClients | Request::RemoveDevice { .. }
-                        if !matches!(who, Who::Local) =>
-                    {
-                        Err(store::bad("only this machine's own client may manage devices"))
-                    }
                     req => core.handle(req).await,
                 };
                 (id, result)

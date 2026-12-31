@@ -10,7 +10,7 @@ fn main() -> Result<()> {
     let pairing = load_pairing(dir.as_ref())?;
     smol::block_on(async {
         let (mut tx, mut rx) = open_quic(&pairing).await?;
-        let state = ask_update(&mut tx, &mut rx, &pairing.token, UpdateAsk::Now).await?;
+        let state = ask_update(&mut tx, &mut rx, &pairing.token.0, UpdateAsk::Now).await?;
         println!("{state:?}");
         Ok(())
     })

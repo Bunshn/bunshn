@@ -367,6 +367,7 @@ impl Vault {
         Ok(dir)
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn cmd(&self, cwd: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
         let quiet = match self.quiet.get() {
             Some(quiet) => quiet,
@@ -404,6 +405,7 @@ impl Vault {
         Ok(done(out, args[0])?.text())
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn init(&self) -> Result<()> {
         if self.git_dir.join("HEAD").exists() {
             return Ok(());
@@ -759,6 +761,7 @@ impl Vault {
 
     /// Bring stash `id` back into the checkout. `begin` runs once it is clear that all of it can
     /// be, before the first file is written. The stash itself stays: see [`Self::forget`].
+    #[allow(clippy::disallowed_methods)]
     pub fn restore(
         &self,
         id: &str,
@@ -903,6 +906,7 @@ impl Vault {
     /// Put stash `id` into the checkout with its conflicts marked, for the user to solve. What the
     /// files were is in `before` first; `begin` runs after that, before the first file is written.
     /// An error after `begin` leaves the files to [`Copies::put_back`].
+    #[allow(clippy::disallowed_methods)]
     pub fn lay_out(
         &self,
         id: &str,

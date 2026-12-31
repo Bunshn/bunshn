@@ -12,6 +12,8 @@
 //!
 //! On macOS that folder is not in the app, and the whole app is swapped: `app.rs`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -313,6 +315,7 @@ impl Source {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 fn curl(url: &str, http: bool) -> Result<async_process::Command> {
     let program = system_program("curl")?;
     let mut cmd = async_process::Command::new(&program);
@@ -968,6 +971,7 @@ fn fresh_dir(dir: &Path) -> io::Result<()> {
 
 /// The system's `tar`; the one of Windows reads zip files too. On macOS what made the zip of the
 /// app.
+#[allow(clippy::disallowed_methods)]
 fn unpack(package: &Path, into: &Path) -> Result<()> {
     let mut cmd;
     if cfg!(target_os = "macos") {
@@ -990,6 +994,7 @@ pub fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn probe(program: &Path, v: Version) -> Result<()> {
     let mut cmd = Command::new(program);
     cmd.arg("--version")

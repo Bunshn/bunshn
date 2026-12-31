@@ -130,13 +130,14 @@ fn ssh_bin() -> std::ffi::OsString {
     std::env::var_os("BUNSHN_SSH_BIN").unwrap_or_else(|| "ssh".into())
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     let quic = |p: Pairing| async move {
         let (tx, rx) = open_quic(&p).await?;
         Ok(Open {
             tx,
             rx,
-            token: p.token,
+            token: p.token.0,
             stderr: None,
         })
     };
@@ -240,7 +241,7 @@ async fn open_local(
                     return Ok(Open {
                         tx,
                         rx,
-                        token: p.token,
+                        token: p.token.0,
                         stderr: None,
                     });
                 }
@@ -328,6 +329,7 @@ fn why_it_ended(log: &str) -> Option<String> {
 }
 
 /// Start the bundled server unless ours is still running. False when there is none to start.
+#[allow(clippy::disallowed_methods)]
 fn start_local_server(data_dir: &Path) -> Result<bool> {
     let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(child) = slot.as_mut()
@@ -526,9 +528,9 @@ async fn session(
                     // Kept here for the next hello, and by the UI for the next launch.
                     if let (Kind::Quic { token, .. }, Ok(Response::Text(new))) =
                         (&mut *kind, result)
-                        && *token != new
+                        && token.0 != new
                     {
-                        token.clone_from(&new);
+                        token.0.clone_from(&new);
                         send(NetEvent::Token(new)).await?;
                     }
                 }
@@ -605,7 +607,7 @@ mod tests {
         let lock = hold();
         // It is starting: the port it had last time is silent, then it says where it listens.
         let dial = async |p: Pairing| {
-            if p.token == "old" {
+            if p.token.0 == "old" {
                 std::future::pending::<()>().await;
             }
             smol::Timer::after(Duration::from_millis(1200)).await;

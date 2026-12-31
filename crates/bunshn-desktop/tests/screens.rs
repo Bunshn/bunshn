@@ -15,6 +15,8 @@
 //! stays under it, a moved panel or a missing element does not. Failures leave
 //! `<name>.actual.png` and `<name>.diff.png` (differences in red) in `target/screens/out`.
 #![cfg(windows)]
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::{Path, PathBuf},

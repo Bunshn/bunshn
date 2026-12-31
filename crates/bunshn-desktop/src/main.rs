@@ -1,5 +1,6 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod actions;
 mod active;
@@ -1616,7 +1617,7 @@ impl BunshnApp {
                 let live = self.envs.iter_mut().map(|e| &mut e.cfg);
                 for cfg in saved.chain(live).filter(|c| c.id == env_id) {
                     if let env::Kind::Quic { token, .. } = &mut cfg.kind {
-                        token.clone_from(&new);
+                        token.0.clone_from(&new);
                     }
                 }
                 self.save_settings();

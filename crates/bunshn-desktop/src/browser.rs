@@ -204,6 +204,7 @@ impl Drop for Browser {
 const ODD: &str = "the browser gave an answer Bunshn does not understand";
 
 impl Browser {
+    #[allow(clippy::disallowed_methods)]
     fn start(program: &Path, time: Duration) -> Result<Self, String> {
         let profile = Profile::new(program).map_err(|e| e.to_string())?;
         let mut data = std::ffi::OsString::from("--user-data-dir=");
@@ -405,6 +406,7 @@ fn printed(command: &mut Command, time: Duration) -> Option<String> {
 
 /// Writes `src` as a page and says where, for the default browser to open. There is one such
 /// file: the last page opened.
+#[allow(clippy::disallowed_methods)]
 pub fn save_page(src: &str, base: &Base, data_dir: &Path) -> std::io::Result<url::Url> {
     // Ubuntu's own Firefox and Chromium are snaps: their desktop files are "firefox_firefox".
     let default = printed(

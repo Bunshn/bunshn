@@ -25,6 +25,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods)]
 fn run(program: &str, args: &[&str]) -> Result<String> {
     let done = Command::new(program).args(args).output()?;
     let why = String::from_utf8_lossy(&done.stderr);

@@ -404,6 +404,7 @@ impl CodexAdapter {
         tokio::spawn(async move { this.start_proc().await }).await?
     }
 
+    #[allow(clippy::disallowed_methods)]
     async fn start_proc(&self) -> anyhow::Result<Arc<Proc>> {
         let mut slot = self.0.proc.lock().await;
         if let Some(p) = slot.as_ref().filter(|p| !p.rpc.is_closed()) {
