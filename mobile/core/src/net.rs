@@ -31,6 +31,8 @@ pub enum NetMsg {
     /// follow. With every message box's unsent text.
     Online(Option<Snapshot>, Vec<Unsent>),
     Offline(Link),
+    /// The version of the computer's Bunshn, at every connect.
+    Version(String),
     Event(Event),
     Ephemeral(EphemeralEvent),
     Response(u64, Result<Response, ProtoError>),
@@ -296,6 +298,7 @@ async fn session(
         at.heard.store(welcome.seq, Ordering::Relaxed);
     }
     at.head.store(welcome.seq, Ordering::Relaxed);
+    sink(NetMsg::Version(welcome.server_version));
     sink(NetMsg::Online(welcome.snapshot, welcome.unsent));
     // Tokens expire and the server swaps them while they are in use: ask at every connect,
     // before anything else. The first time this turns the pairing code into our token.

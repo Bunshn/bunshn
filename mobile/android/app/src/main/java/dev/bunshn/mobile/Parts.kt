@@ -161,18 +161,19 @@ fun ErrorNote(why: String) {
     if (why.isNotEmpty()) Note(R.drawable.circle_alert, why, MaterialTheme.colorScheme.error)
 }
 
-/** Under the name of a computer: its address, and what is wrong with it. */
-fun ComputerInfo.hint(offline: String? = "Offline"): String {
-    val wrong = when (link) {
-        is Link.Offline -> offline
-        Link.OldApp -> "Has a newer Bunshn: update this app"
-        Link.OldComputer -> "Update Bunshn on it"
-        Link.Unknown -> "No longer knows this phone: pair it again"
-        Link.Other -> "Another Bunshn answers at its address"
-        else -> null
-    }
-    return listOfNotNull(address.takeIf { it != name }, wrong).joinToString("\n")
+/** What is wrong with a computer, if anything. */
+fun ComputerInfo.wrong(offline: String? = "Offline") = when (link) {
+    is Link.Offline -> offline
+    Link.OldApp -> "Has a newer Bunshn: update this app"
+    Link.OldComputer -> "Update Bunshn on it"
+    Link.Unknown -> "No longer knows this phone: pair it again"
+    Link.Other -> "Another Bunshn answers at its address"
+    else -> null
 }
+
+/** Under the name of a computer: its address, and what is wrong with it. */
+fun ComputerInfo.hint(offline: String? = "Offline") =
+    listOfNotNull(address.takeIf { it != name }, wrong(offline)).joinToString("\n")
 
 /** The computer cannot be asked, and how old what is shown is. */
 @Composable

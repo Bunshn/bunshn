@@ -17,7 +17,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -66,15 +65,7 @@ fun SkillsScreen(app: App, version: Int, onBack: () -> Unit) {
             TopAppBar(
                 { Text("Skills", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = { IconButton(onBack) { Icon(painterResource(R.drawable.arrow_left), "Back") } },
-                actions = {
-                    if (project != null) TextButton({ pick = true }, enabled = projects.size > 1) {
-                        Text(project.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (projects.size > 1) Icon(
-                            painterResource(R.drawable.chevron_down), "Another project",
-                            Modifier.padding(start = 6.dp).size(14.dp),
-                        )
-                    }
-                },
+                actions = { ComputerPicker(app, version) },
             )
         },
     ) { inner ->
@@ -83,6 +74,15 @@ fun SkillsScreen(app: App, version: Int, onBack: () -> Unit) {
             contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 24.dp),
         ) {
             item {
+                if (project != null) Row(Modifier.padding(bottom = 12.dp)) {
+                    PickChip(true, { if (projects.size > 1) pick = true }) {
+                        Text(project.name, Modifier.weight(1f, false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (projects.size > 1) Icon(
+                            painterResource(R.drawable.chevron_down), "Another project",
+                            Modifier.padding(start = 6.dp).size(14.dp),
+                        )
+                    }
+                }
                 SearchField(find, { find = it }, "Search skills", false, Modifier) {}
                 if (error.isNotEmpty()) ErrorNote(error)
                 if (!online) Note(R.drawable.cloud_off, "${app.computerName()} is away")

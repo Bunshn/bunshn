@@ -33,6 +33,7 @@ mod review;
 mod runs;
 mod scan;
 mod search;
+mod settings;
 mod setup;
 mod skills;
 mod start;
@@ -118,6 +119,8 @@ pub struct ComputerInfo {
     pub address: String,
     pub current: bool,
     pub link: Link,
+    /// Of its Bunshn, "" while the app has not reached it.
+    pub version: String,
 }
 
 /// The connection to the computer.
@@ -419,6 +422,8 @@ struct Inner {
     runs_scripts: Option<u64>,
     /// A pairing code is not swapped for a token yet.
     trying: bool,
+    /// The computer just paired for the first time, until the user has named it.
+    unnamed: Option<String>,
     /// This connection has had a new token.
     renewed: bool,
     /// What the computer said about updating it.
@@ -466,6 +471,14 @@ struct Inner {
 }
 
 impl Inner {
+    /// Before `pairing` is saved: a computer that the phone did not have is to be named.
+    fn note_new(&mut self, pairing: &Pairing) {
+        let id = id_of(pairing);
+        if self.computers.get(&id).is_none() {
+            self.unnamed = Some(id);
+        }
+    }
+
     /// Leave the computer, and all that is on screen of it.
     fn disconnect(&mut self) {
         self.conn += 1;
@@ -1283,6 +1296,7 @@ fn on_net(
         // Requests are answered after what was missed.
         let answered = matches!(msg, NetMsg::Response(..));
         match msg {
+            NetMsg::Version(version) => me.state.version = version,
             NetMsg::Online(snapshot, unsent) => {
                 me.kept_online(snapshot.is_some());
                 me.state.conn = Link::Online;
@@ -1328,6 +1342,7 @@ fn on_net(
                 me.keep_pads(true);
             }
             NetMsg::Paired(pairing) => {
+                me.note_new(&pairing);
                 me.computers.put(pairing);
                 me.computers.current = Some(computer.to_owned());
                 me.trying = false;
@@ -1880,6 +1895,7 @@ impl Core {
             me.pair_error.clear();
             if !code {
                 me.computers.current = Some(id_of(&p));
+                me.note_new(&p);
                 me.computers.put(p.clone());
                 me.save_computers(&self.dir);
             }
@@ -1967,15 +1983,24 @@ impl Core {
     pub fn computers(&self) -> Vec<ComputerInfo> {
         let me = lock(&self.inner);
         let current = me.computers.current().map(|c| id_of(&c.pairing));
-        let info = |c: &computers::Computer| ComputerInfo {
-            id: id_of(&c.pairing),
-            name: c.name.clone(),
-            address: computers::host(&c.pairing.addr).to_owned(),
-            current: current == Some(id_of(&c.pairing)),
-            link: match me.watches.get(&id_of(&c.pairing)) {
-                Some(w) => w.state.conn.clone(),
-                None => me.state.conn.clone(),
-            },
+        let info = |c: &computers::Computer| {
+            let state = me.watches.get(&id_of(&c.pairing)).map(|w| &w.state);
+            let state = state.unwrap_or(&me.state);
+            ComputerInfo {
+                id: id_of(&c.pairing),
+                name: c.name.clone(),
+                address: computers::host(&c.pairing.addr).to_owned(),
+                current: current == Some(id_of(&c.pairing)),
+                link: state.conn.clone(),
+                // The one in use has no watch: what another one without has is not known.
+                version: if me.watches.contains_key(&id_of(&c.pairing))
+                    || current == Some(id_of(&c.pairing))
+                {
+                    state.version.clone()
+                } else {
+                    String::new()
+                },
+            }
         };
         me.computers.list.iter().map(info).collect()
     }
@@ -2001,10 +2026,24 @@ impl Core {
         self.listener.changed();
     }
 
+    /// The computer just paired for the first time, which the user is asked to name: two on one
+    /// address would else be called the same.
+    pub fn unnamed(&self) -> Option<ComputerInfo> {
+        let id = lock(&self.inner).unnamed.clone()?;
+        self.computers().into_iter().find(|c| c.id == id)
+    }
+
+    /// It keeps the name it has.
+    pub fn keep_name(&self) {
+        lock(&self.inner).unnamed = None;
+        self.listener.changed();
+    }
+
     /// An empty name is the computer's address again.
     pub fn rename_computer(&self, id: String, name: String) {
         {
             let mut me = lock(&self.inner);
+            me.unnamed.take_if(|new| *new == id);
             me.computers.rename(&id, &name);
             me.save_computers(&self.dir);
         }
@@ -6269,6 +6308,53 @@ pub(crate) mod tests {
         phone.hear(NetMsg::Paired(silent("cc", "token")));
         assert!(!core.trying() && core.pair_error().is_empty());
         assert_eq!(saved(&phone)[2], row("cc", "token", true));
+    }
+
+    #[test]
+    fn a_computer_that_is_new_to_the_phone_is_to_be_named() {
+        let (phone, [a, _]) = two();
+        let core = &phone.core;
+        let new = || core.unnamed().map(|c| c.id);
+        // Paired again: it has its name.
+        assert!(core.pair(serde_json::to_string(&silent("aa", "again")).unwrap()));
+        assert_eq!(new(), None);
+
+        let [cc, dd] = ["cc", "dd"].map(|x| x.repeat(32));
+        let addr = silent("cc", "").addr;
+        assert!(core.pair(format!("bunshn://pair?addr={addr}&fp={cc}&token=pair-x")));
+        // Not before the code has become a pairing.
+        assert_eq!(new(), None);
+        phone.hear(NetMsg::Paired(silent("cc", "token")));
+        assert_eq!(new(), Some(cc.clone()));
+        core.rename_computer(a, "Desk".into());
+        assert_eq!(new(), Some(cc.clone()));
+        core.rename_computer(cc, "Shed".into());
+        assert_eq!(new(), None);
+
+        // Kept as it is, or gone: it is not asked about.
+        let again = serde_json::to_string(&silent("dd", "t")).unwrap();
+        assert!(core.pair(again.clone()));
+        core.keep_name();
+        assert_eq!(new(), None);
+        core.forget(dd.clone());
+        assert!(core.pair(again));
+        assert_eq!(new(), Some(dd.clone()));
+        core.forget(dd);
+        assert_eq!(new(), None);
+    }
+
+    #[test]
+    fn each_computer_has_the_version_it_said() {
+        let (phone, _) = two();
+        let versions = || {
+            let all = phone.core.computers();
+            all.into_iter().map(|c| c.version).collect::<Vec<_>>()
+        };
+        assert_eq!(versions(), ["", ""]);
+        phone.hear(NetMsg::Version("0.5.0".into()));
+        phone.hear(NetMsg::Offline(Link::Offline { why: "".into() }));
+        // Still known while it is away.
+        assert_eq!(versions(), ["0.5.0", ""]);
     }
 
     #[test]

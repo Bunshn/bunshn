@@ -75,13 +75,18 @@ fn leads_away(cwd: &Path) -> bool {
 
 /// All settings that hold in `cwd`. `config` itself starts none of the programs.
 pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
+    settings_in(cwd, &[])
+}
+
+/// [`settings`] as a git with `env` reads them: which of them hold can depend on it.
+pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
     if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {
         bail!("git does not run here: {}", near::WHY);
     }
     let list = |args: &[&str]| {
         let mut cmd = git::command(cwd, args);
         // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.
-        cmd.env("LC_ALL", "C");
+        cmd.env("LC_ALL", "C").envs(env.iter().copied());
         run_with(cmd, None, git::LOCAL)
     };
     let mut out = list(&["config", "--list", "-z", "--show-scope"])?;
@@ -131,7 +136,7 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
 
 /// Whether git starts a program for this setting. Not the hooks: these are turned off, but for the
 /// user's own commit and push.
-fn starts(key: &str, value: &str) -> bool {
+pub(crate) fn starts(key: &str, value: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     match (section, name) {
@@ -235,15 +240,15 @@ pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
     }
 }
 
-/// [`check`] for a worktree just made, before its files are. What is new here holds only in a
-/// worktree: the question is asked in the project's folder, where it never comes up.
-pub fn check_new_worktree(cwd: &Path) -> Result<()> {
-    match named(cwd, &settings(cwd)?).filter(|n| !allowed(&n.id)) {
+/// [`check`] for a step that git takes in a folder Bunshn makes, with `settings` as git reads them
+/// there. What is new holds only in such a folder: the question is asked in the project's, where it
+/// never comes up.
+pub fn check_made(repo: &Path, settings: &[Setting], made: &str, instead: &str) -> Result<()> {
+    match named(repo, settings).filter(|n| !allowed(&n.id)) {
         None => Ok(()),
         Some(n) => bail!(
-            "this repository's git settings start a program ({}) that holds only in a new worktree, \
-             so Bunshn makes none here. Work in the project folder instead, or take that setting out \
-             of the repository's git config",
+            "this repository's git settings start a program ({}) that holds only in {made}, so \
+             Bunshn does not go on. {instead} take that setting out of the repository's git config",
             n.lines[0].split(" = ").next().unwrap_or_default()
         ),
     }

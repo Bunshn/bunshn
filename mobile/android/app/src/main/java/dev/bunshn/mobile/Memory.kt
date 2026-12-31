@@ -38,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -121,6 +122,7 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
                 { Text("Memory", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = { IconButton(onBack) { Icon(painterResource(R.drawable.arrow_left), "Back") } },
                 actions = {
+                    ComputerPicker(app, version)
                     IconButton({ fresh = true }, enabled = online && list != null) {
                         Icon(painterResource(R.drawable.plus), "New note")
                     }
@@ -247,6 +249,10 @@ private fun NotePage(
         }
     }
     Holds(changed)
+    if (changed) DisposableEffect(Unit) {
+        app.noting = true
+        onDispose { app.noting = false }
+    }
     val act = { closes: Boolean, ask: suspend () -> Unit ->
         busy = true
         scope.launch {
