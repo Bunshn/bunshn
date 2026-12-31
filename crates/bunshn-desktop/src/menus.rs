@@ -9,6 +9,7 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::join::link_item;
 use crate::sidebar::icon;
 
 /// What a thread's row offers. `Some` holds the present state, which the entry turns around.
@@ -60,19 +61,14 @@ pub(crate) fn project_menu(
         true => label.to_owned(),
         false => format!("{} {joint} {on}…", label.trim_end_matches('…')),
     };
-    let joined = a.joined.is_joined(id);
-    // By hand, between computers only.
-    let choices = if a.envs.len() > 1 {
-        a.join_choices(id)
-    } else {
-        Vec::new()
-    };
     let id = || id.clone();
+    let above = a.project_beside(&id(), true).is_none();
+    let below = a.project_beside(&id(), false).is_none();
     let (rename, folders, up, down, settings, remove) = (id(), id(), id(), id(), id(), id());
-    let menu = menu
-        .item(entry(app, "Rename…", "pencil", move |app, window, cx| {
-            app.open_rename(Renamed::Project(rename.clone()), window, cx)
-        }))
+    let menu = menu.item(entry(app, "Rename…", "pencil", move |app, window, cx| {
+        app.open_rename(Renamed::Project(rename.clone()), window, cx)
+    }));
+    let menu = link_item(app, &id(), menu, window, cx)
         .item(entry(
             app,
             on_it("Project folders…", "on"),
@@ -83,13 +79,13 @@ pub(crate) fn project_menu(
             entry(app, "Move up", "arrow-up", move |app, _, cx| {
                 app.move_project(&up, true, cx)
             })
-            .disabled(a.project_beside(&id(), true).is_none()),
+            .disabled(above),
         )
         .item(
             entry(app, "Move down", "arrow-down", move |app, _, cx| {
                 app.move_project(&down, false, cx)
             })
-            .disabled(a.project_beside(&id(), false).is_none()),
+            .disabled(below),
         );
     let menu = match path {
         Some(path) => menu.item(entry(app, "Copy path", "copy", move |_, _, cx| {
@@ -97,27 +93,11 @@ pub(crate) fn project_menu(
         })),
         None => menu,
     };
-    let mut menu = menu.item(entry(app, "Settings…", "settings", move |app, _, cx| {
+    menu.item(entry(app, "Settings…", "settings", move |app, _, cx| {
         app.open_project_settings(settings.clone(), cx)
-    }));
-    if joined {
-        let apart = id();
-        menu = menu.item(entry(app, "Show separately", "split", move |app, _, cx| {
-            app.show_apart(&apart, cx)
-        }));
-    }
-    if !choices.is_empty() {
-        let (app, id) = (app.clone(), id());
-        menu = menu.submenu("Same project as…", window, cx, move |menu, _, _| {
-            choices.iter().fold(menu, |menu, (other, label)| {
-                let (id, other) = (id.clone(), other.clone());
-                menu.item(entry(&app, label.clone(), "folder", move |app, _, cx| {
-                    app.join_by_hand(&id, &other, cx)
-                }))
-            })
-        });
-    }
-    menu.separator().item(
+    }))
+    .separator()
+    .item(
         entry(
             app,
             on_it("Remove project…", "from"),
@@ -134,16 +114,25 @@ pub(crate) fn thread_menu(
     id: &ThreadId,
     acts: ThreadActs,
     mut menu: PopupMenu,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let a = app.read(cx);
-    let Some(t) = a.threads.iter().find(|t| &t.id == id) else {
-        return menu;
-    };
     let tid = id.clone();
     menu = menu.item(entry(app, "Rename…", "pencil", move |app, window, cx| {
         app.open_rename(Renamed::Thread(tid.clone()), window, cx)
     }));
+    // A project's main thread stands for the project.
+    let a = app.read(cx);
+    let main_of = (a.projects.iter())
+        .find(|p| p.main_thread() == Some(id))
+        .map(|p| p.id.clone());
+    if let Some(project) = main_of {
+        menu = link_item(app, &project, menu, window, cx);
+    }
+    let a = app.read(cx);
+    let Some(t) = a.threads.iter().find(|t| &t.id == id) else {
+        return menu;
+    };
     if let Some(on) = acts.pin {
         let tid = id.clone();
         let label = if on { "Unpin" } else { "Pin to top" };

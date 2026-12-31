@@ -24,7 +24,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::join::Joined;
+use crate::join::{Joined, LINK_ON_EACH, Offer};
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
@@ -160,6 +160,9 @@ enum Row {
         text: Snippet,
     },
     Note(&'static str),
+    /// "Also on <computer>? Link", under a project that may be the same as one elsewhere. A
+    /// list without project headings names the project.
+    Offer(Offer, Option<String>),
     /// How many sub-threads of a thread are finished and not listed, and the row's left padding.
     Finished {
         of: ThreadId,
@@ -429,6 +432,7 @@ struct RowsIn<'a> {
     /// The projects that show as one.
     joined: &'a Joined,
     host: &'a HostOf<'a>,
+    offers: &'a [Offer],
     /// Index in `BunshnApp::envs` of each project's environment.
     env_ix: &'a dyn Fn(&ProjectId) -> usize,
     envs: usize,
@@ -460,6 +464,7 @@ impl BunshnApp {
             .collect();
         // Always in the same order.
         unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
+        let offers = self.offers();
         let mut out = rows(&RowsIn {
             threads: &self.threads,
             projects: &self.projects,
@@ -474,6 +479,7 @@ impl BunshnApp {
             inbox_mode: self.settings.inbox_mode,
             joined: &self.joined,
             host: &host,
+            offers: &offers,
             env_ix: &env_ix,
             envs: self.envs.len(),
             dots: (pal.warning_fg, pal.primary),
@@ -628,12 +634,18 @@ fn rows(i: &RowsIn) -> Vec<Row> {
             .count()
             + unsent(Some(p)).len()
     };
+    // Not between the results of a search or a filter.
+    let offers = match !searches && filter == Filter::All {
+        true => i.offers,
+        false => &[],
+    };
     // The orchestrator and the threads it started, above every grouping.
     if let Some(o) = orch.as_ref().and_then(|id| forest.threads.get(id).copied()) {
         let pass = |t: &Thread| t.id == o.id || base(t);
         mk(&pass, &|_| false, Chip::None, 8., vec![o], &mut out);
         out.push(Row::Gap);
     }
+    let above = out.len();
     match i.group {
         Group::Inbox => {
             let act = |t: &Thread| t.status != ThreadStatus::Idle;
@@ -728,6 +740,9 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                     // entry each thread says it.
                     env_chip: !env && i.envs > 1 && !joined.is_joined(&p.id),
                 });
+                // Under the heading, also of a folded project.
+                let offer = offers.iter().find(|o| o.at == p.id);
+                out.extend(offer.map(|o| Row::Offer(o.clone(), None)));
                 if open {
                     with_unsent(Some(p), Chip::None, 20., project_roots(p), &mut out);
                 }
@@ -735,6 +750,25 @@ fn rows(i: &RowsIn) -> Vec<Row> {
         }
         Group::None => {
             with_unsent(None, Chip::Env, 8., forest.roots.clone(), &mut out);
+        }
+    }
+    // Without headings: under the project's main thread, else on top, where it is seen.
+    if matches!(i.group, Group::Inbox | Group::None) {
+        let mut top = above;
+        for o in offers {
+            let Some(p) = i.projects.iter().find(|p| p.id == o.at) else {
+                continue;
+            };
+            let main = out
+                .iter()
+                .position(|r| matches!(r, Row::Thread(t) if Some(&t.id) == p.main_thread()));
+            match main {
+                Some(at) => out.insert(at + 1, Row::Offer(o.clone(), None)),
+                None => {
+                    out.insert(top, Row::Offer(o.clone(), Some(p.name.clone())));
+                    top += 1;
+                }
+            }
         }
     }
     out
@@ -805,6 +839,7 @@ impl BunshnApp {
                     )
                     .into_any_element()
             }
+            Row::Offer(offer, name) => self.offer_row(&pal, ix, offer, name.as_deref(), cx),
             Row::Note(text) => div()
                 .px_2()
                 .py(px(6.))
@@ -820,6 +855,54 @@ impl BunshnApp {
             } => self.finished_row(&pal, (ix, of, *count), *base_lp, *depth, cx),
             Row::Gap => div().h(px(6.)).into_any_element(),
         }
+    }
+
+    fn offer_row(
+        &self,
+        pal: &Palette,
+        ix: usize,
+        offer: &Offer,
+        name: Option<&str>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let asked = format!("Also on {}?", offer.computer);
+        let text = match name {
+            Some(name) => format!("{name}: {asked}"),
+            None => asked,
+        };
+        let (link, dismiss) = (offer.clone(), offer.clone());
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(if name.is_some() { 8. } else { 20. }))
+            .pr_1()
+            .h(px(24.))
+            .text_size(px(crate::theme::text::XS))
+            .text_color(pal.muted_fg)
+            .child(div().min_w_0().truncate().child(text))
+            .child(
+                Button::new(("offer-link", ix))
+                    .label("Link")
+                    .ghost()
+                    .xsmall()
+                    .tooltip(LINK_ON_EACH)
+                    .on_click(
+                        cx.listener(move |app, _, _, cx| {
+                            app.join_by_hand(&link.at, &link.with, cx)
+                        }),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(
+                Button::new(("offer-dismiss", ix))
+                    .icon(icon("x"))
+                    .ghost()
+                    .xsmall()
+                    .tooltip("Don't ask again")
+                    .on_click(cx.listener(move |app, _, _, cx| app.dismiss_offer(&dismiss, cx))),
+            )
+            .into_any_element()
     }
 
     /// The heading of the lines that a search found in a thread.
@@ -1632,7 +1715,7 @@ impl BunshnApp {
         .children(actions)
         .context_menu({
             let (app, id) = (cx.entity(), t.id.clone());
-            move |menu, _, cx| thread_menu(&app, &id, acts, menu, cx)
+            move |menu, window, cx| thread_menu(&app, &id, acts, menu, window, cx)
         })
         .into_any_element()
     }
@@ -2037,6 +2120,7 @@ mod tests {
         selected: Option<ThreadId>,
         subs: SubThreads,
         joined: Joined,
+        offers: Vec<Offer>,
     }
 
     impl Case {
@@ -2057,6 +2141,7 @@ mod tests {
                 selected: None,
                 subs: SubThreads::Nested,
                 joined: Joined::default(),
+                offers: Vec::new(),
             }
         }
 
@@ -2083,6 +2168,7 @@ mod tests {
                 inbox_mode: self.inbox_mode,
                 joined: &self.joined,
                 host: &host,
+                offers: &self.offers,
                 env_ix: &env_ix,
                 envs: self.envs,
                 dots: (Hsla::default(), Hsla::default()),
@@ -2123,6 +2209,10 @@ mod tests {
             Row::Found(id) => format!("? {}", id.0),
             Row::FoundLine { text, .. } => format!("?   {}", text.text),
             Row::Note(text) => format!("? {text}"),
+            Row::Offer(o, name) => {
+                let name = name.as_deref().unwrap_or_default();
+                format!("+{name} {}", o.computer)
+            }
             Row::Gap => "-".into(),
             Row::Finished { count, depth, .. } => {
                 format!("{}{}", "  ".repeat(*depth), listed::row(*count))
@@ -2160,6 +2250,35 @@ mod tests {
             ],
             vec![proj("p1", "d")],
         )
+    }
+
+    #[core::prelude::v1::test]
+    fn an_offer_is_under_its_project_or_named_at_the_end() {
+        let projects = vec![proj("p1", "d"), proj("p2", "e")];
+        let mut case = Case::new(Group::Projects, Vec::new(), projects);
+        case.offers = vec![Offer {
+            at: ProjectId("p1".into()),
+            with: ProjectId("p2".into()),
+            computer: "devbox".into(),
+        }];
+        let at = |lines: &[String]| lines.iter().position(|l| l == "+ devbox");
+        for group in [Group::Projects, Group::Environment] {
+            case.group = group;
+            let lines = case.lines();
+            let heading = lines.iter().position(|l| l.starts_with("[p1 "));
+            assert_eq!(at(&lines), heading.map(|i| i + 1), "{lines:?}");
+        }
+        // Without headings, and no main thread listed: on top.
+        for group in [Group::Inbox, Group::None] {
+            case.group = group;
+            assert_eq!(case.lines()[0], "+p1 devbox");
+        }
+        case.group = Group::None;
+        case.threads = vec![th("d", "p1", None, ThreadStatus::Idle, 0)];
+        let lines = case.lines();
+        assert_eq!(at(&lines), Some(1), "{lines:?}");
+        case.query = "till".into();
+        assert!(!case.lines().iter().any(|l| l.starts_with('+')));
     }
 
     #[core::prelude::v1::test]
