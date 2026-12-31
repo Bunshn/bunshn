@@ -406,9 +406,26 @@ impl BunshnApp {
         }))
     }
 
-    /// Whether the user linked `p` by hand, to a project that may not be known just now.
+    /// Whether the user linked `p` by hand to a project that is still there, or may be: one that
+    /// is unknown while every computer is connected is gone.
     fn saved_link(&self, p: &ProjectId) -> bool {
-        self.settings.joined.iter().any(|g| g.contains(p))
+        let away = self.envs.iter().any(|e| !e.connected());
+        let known = |m: &ProjectId| m != p && self.projects.iter().any(|q| &q.id == m);
+        let groups = self.settings.joined.iter().filter(|g| g.contains(p));
+        groups.flatten().any(|m| known(m) || (m != p && away))
+    }
+
+    /// A removed project is in no link any more.
+    pub(crate) fn forget_link(&mut self, p: &ProjectId) {
+        let joined = &mut self.settings.joined;
+        if !joined.iter().any(|g| g.contains(p)) {
+            return;
+        }
+        for group in joined.iter_mut() {
+            group.retain(|m| m != p);
+        }
+        joined.retain(|g| g.len() > 1);
+        self.save_settings();
     }
 
     /// Where a link is offered: exactly two projects have a name, on two computers that are
@@ -461,8 +478,19 @@ impl BunshnApp {
     /// "Unlink": take the entry of `p` apart, for good.
     pub(crate) fn show_apart(&mut self, p: &ProjectId, cx: &mut Context<Self>) {
         let mut members = self.joined.members(p).to_vec();
-        let saved = self.settings.joined.iter().filter(|g| g.contains(p));
-        members.extend(saved.flatten().cloned());
+        // Saved with `p`, but not shown with it while others of that link are one entry: a
+        // second project of one computer. Only it leaves.
+        let spare = !self.joined.is_joined(p)
+            && (self.settings.joined.iter().filter(|g| g.contains(p)))
+                .flatten()
+                .any(|m| self.joined.is_joined(m));
+        if !spare {
+            // Every saved link with a part in the entry, also with computers that are off.
+            let saved =
+                (self.settings.joined.iter()).filter(|g| g.iter().any(|m| members.contains(m)));
+            let saved: Vec<_> = saved.flatten().cloned().collect();
+            members.extend(saved);
+        }
         let s = &mut self.settings;
         for group in &mut s.joined {
             group.retain(|g| !members.contains(g));
@@ -632,8 +660,9 @@ mod tests {
 #[cfg(test)]
 mod window_tests {
     use bunshn_protocol::{GitStatus, ThreadStatus};
-    use gpui_kit::TestAppContext;
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
+    use crate::BunshnApp;
     use crate::join::{Link, Offer};
     use crate::net::{Cmd, Status};
     use bunshn_protocol::{ProjectId, Request, Response};
@@ -742,16 +771,112 @@ mod window_tests {
 
             // The other computer's project is not known yet: the link is still there.
             let theirs = app.projects.pop().unwrap();
+            app.envs[1].status = Status::Disconnected("off".into());
             app.rejoin();
             assert!(matches!(app.link_of(&shop), Some(Link::Unlink)));
             app.settings.no_offer.clear();
             assert!(app.offers().is_empty());
             app.projects.push(theirs);
+            app.envs[1].status = Status::Connected;
             app.rejoin();
             assert!(app.joined.is_joined(&shop));
 
             app.show_apart(&far, cx);
             assert!(!app.joined.is_joined(&shop) && app.offers().is_empty());
+        });
+        crate::drawn::quit(cx);
+    }
+
+    /// A window with Local and `others` computers, all connected, and these projects, each on
+    /// the computer of its number (0 is Local).
+    fn computers<'a>(
+        cx: &'a mut TestAppContext,
+        others: usize,
+        projects: &[(&str, usize)],
+    ) -> (Entity<BunshnApp>, &'a mut VisualTestContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        app.update_in(cx, |app, window, cx| {
+            for n in 0..others {
+                let port = (n + 1).to_string();
+                let server = crate::remote::window_tests::server(&format!("a{n}"), &port);
+                app.add_environment(server, &format!("box{}", n + 1), window, cx);
+            }
+            for env in &mut app.envs {
+                env.status = Status::Connected;
+            }
+            for (i, (name, env)) in projects.iter().enumerate() {
+                let env = app.envs[*env].cfg.id.clone();
+                app.put_project(env, crate::drawn::project(name, &format!("t{i}")));
+            }
+        });
+        (app, cx)
+    }
+
+    fn id(name: &str) -> ProjectId {
+        ProjectId(name.to_owned())
+    }
+
+    /// Saved links as names, each group sorted.
+    fn saved(app: &BunshnApp) -> Vec<String> {
+        let groups = app.settings.joined.iter().map(|g| {
+            let mut names: Vec<_> = g.iter().map(|p| p.0.as_str()).collect();
+            names.sort_unstable();
+            names.join("+")
+        });
+        groups.collect()
+    }
+
+    #[gpui_kit::test]
+    fn a_removed_project_leaves_no_link_behind(cx: &mut TestAppContext) {
+        let (app, cx) = computers(cx, 1, &[("shop", 0), ("far", 1)]);
+        app.update_in(cx, |app, window, cx| {
+            app.join_by_hand(&id("shop"), &id("far"), cx);
+            app.project_removed(&id("far"), window, cx);
+            assert!(saved(app).is_empty());
+
+            // Removed while the app was closed: saved still, but it links nothing.
+            app.settings.joined = vec![vec![id("shop"), id("gone")]];
+            app.rejoin();
+            assert!(matches!(app.link_of(&id("shop")), Some(Link::Cannot(_))));
+            app.envs[1].status = Status::Disconnected("off".into());
+            assert!(matches!(app.link_of(&id("shop")), Some(Link::Unlink)));
+        });
+        crate::drawn::quit(cx);
+    }
+
+    #[gpui_kit::test]
+    fn unlinking_a_second_project_of_a_computer_leaves_the_entry(cx: &mut TestAppContext) {
+        let projects = [("shop", 0), ("far1", 1), ("far2", 1)];
+        let (app, cx) = computers(cx, 1, &projects);
+        app.update_in(cx, |app, _, cx| {
+            app.settings.joined = vec![vec![id("shop"), id("far1"), id("far2")]];
+            app.rejoin();
+            assert!(!app.joined.is_joined(&id("far2")));
+            app.show_apart(&id("far2"), cx);
+            assert_eq!(saved(app), ["far1+shop"]);
+            assert!(app.joined.is_joined(&id("shop")));
+        });
+        crate::drawn::quit(cx);
+    }
+
+    #[gpui_kit::test]
+    fn unlinking_takes_apart_also_those_on_computers_that_are_off(cx: &mut TestAppContext) {
+        // "far" and "tow" are unknown: their computers have not connected since the start.
+        let (app, cx) = computers(cx, 3, &[("shop", 0), ("lap", 1)]);
+        app.update_in(cx, |app, _, cx| {
+            app.envs[2].status = Status::Disconnected("off".into());
+            app.envs[3].status = Status::Disconnected("off".into());
+            app.settings.joined = vec![vec![id("lap"), id("far"), id("tow")]];
+            for p in ["shop", "lap"] {
+                app.remotes.insert(id(p), Some("example.com/shop".into()));
+            }
+            app.rejoin();
+            assert!(app.joined.is_joined(&id("shop")));
+            app.show_apart(&id("shop"), cx);
+            assert!(saved(app).is_empty());
+            for p in ["shop", "lap", "far", "tow"] {
+                assert!(app.settings.apart.contains(&id(p)), "{p}");
+            }
         });
         crate::drawn::quit(cx);
     }
