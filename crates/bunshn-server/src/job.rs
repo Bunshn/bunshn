@@ -376,6 +376,7 @@ impl Tree {
 
     /// The same for the child's process group.
     #[cfg(unix)]
+    #[allow(clippy::disallowed_methods)]
     pub fn left_program(&self, first: i64, shells: bool) -> Option<String> {
         const SHELLS: [&str; 4] = ["bash", "dash", "sh", "zsh"];
         let fields = ["pid=", "ppid=", "pgid=", "etime=", "comm="];

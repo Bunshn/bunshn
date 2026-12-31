@@ -274,6 +274,7 @@ struct Served {
 }
 
 /// Start `opencode serve` on a free port of 127.0.0.1 in `cwd`, with what `set` adds.
+#[allow(clippy::disallowed_methods)]
 fn serve(
     bin: &OsString,
     cwd: &Path,

@@ -319,6 +319,7 @@ impl ClaudeAdapter {
 
     /// The one place where a Claude for a thread starts. `open` is from
     /// [`Self::threads_and_open`], still held.
+    #[allow(clippy::disallowed_methods)]
     fn spawn(&self, ctx: &ThreadCtx, open: bool) -> anyhow::Result<Arc<Session>> {
         let mut cmd = Command::new(&self.0.bin);
         cmd.args([

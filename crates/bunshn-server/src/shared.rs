@@ -415,6 +415,7 @@ fn safe(url: &str) -> bool {
 const UNSAFE: &str = "a key would travel unprotected to an http address; use https";
 
 impl Link {
+    #[allow(clippy::disallowed_methods)]
     fn open(def: &Def, cwd: &Path) -> Result<Link, Fail> {
         if !def.missing().is_empty() || def.locked() {
             return Err(Fail::SignIn(Refusal::default()));
@@ -1687,6 +1688,7 @@ impl Shared {
         out
     }
 
+    #[allow(clippy::disallowed_methods)]
     async fn theirs(&self, provider: Provider, codex: &std::ffi::OsStr) -> BTreeMap<String, Def> {
         let list: Option<Value> = match provider {
             Provider::ClaudeCode => {

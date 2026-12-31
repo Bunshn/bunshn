@@ -5,6 +5,8 @@
 //! append-only: add new variants and fields at the end, never reorder, rename
 //! or remove.
 
+#![forbid(unsafe_code)]
+
 mod frame;
 mod limit;
 mod passed;

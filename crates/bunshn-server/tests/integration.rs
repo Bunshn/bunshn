@@ -1,3 +1,6 @@
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};

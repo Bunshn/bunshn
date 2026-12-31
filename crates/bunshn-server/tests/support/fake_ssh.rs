@@ -2,6 +2,9 @@
 //! with the same stdio, as `ssh HOST COMMAND` would on the host. HOST `unreachable` fails the
 //! way ssh does.
 
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
+
 use std::process::{Command, ExitCode};
 
 fn main() -> ExitCode {

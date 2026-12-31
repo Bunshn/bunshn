@@ -94,6 +94,7 @@ pub(crate) fn no_player() -> bool {
 struct Running(Child);
 
 impl Running {
+    #[allow(clippy::disallowed_methods)]
     fn start(program: &(PathBuf, &[&str]), rate: u32, input: bool) -> Option<Self> {
         let pipe = |on| if on { Stdio::piped() } else { Stdio::null() };
         let rate = rate.to_string();

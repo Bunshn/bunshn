@@ -1,0 +1,12 @@
+# Starting a program is allowed only where the code says so, with
+# `#[allow(clippy::disallowed_methods)]` on the function: git has its trust check, a child its
+# process tree and limits. Before you add one, look for a helper that already does it
+# (`git::run_git`, `checkpoint::run_with`, `job::output`, `bunshn_update::system_program`).
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "starts a program; see clippy.toml" },
+    { path = "tokio::process::Command::new", reason = "starts a program; see clippy.toml" },
+    { path = "async_process::Command::new", reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::new", reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::from_argv", reason = "starts a program; see clippy.toml" },
+    { path = "portable_pty::CommandBuilder::new_default_prog", reason = "starts a program; see clippy.toml" },
+]

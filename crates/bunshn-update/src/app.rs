@@ -157,6 +157,7 @@ pub(crate) fn none_left(app: &Path) -> bool {
 
 /// The new app is whole and names itself Bunshn. Who made it only the signed list says: this
 /// signature has no name.
+#[allow(clippy::disallowed_methods)]
 fn seal(app: &Path) -> Result<()> {
     let sign = |args: &[&str]| {
         let mut cmd = Command::new(system_program("codesign")?);
@@ -182,6 +183,7 @@ pub(crate) fn marked(path: &Path) -> bool {
 /// Open `app` as the Dock does, so that what macOS allows is the app's own and not this program's.
 /// With `-W` that ends when the app does, but with the same code for a quit, a crash and a kill:
 /// it says nothing about how the app ended. Without `-n` macOS shows a Bunshn that runs already.
+#[allow(clippy::disallowed_methods)]
 fn open(how: &[&str], app: &Path, args: &[String], more: &str) -> Result<Child> {
     let mut cmd = Command::new(system_program("open")?);
     cmd.args(how)
@@ -198,6 +200,7 @@ fn open(how: &[&str], app: &Path, args: &[String], more: &str) -> Result<Child> 
 impl Folder {
     /// Start the updater. It waits until this program has ended, so keep what this returns until
     /// then; it opens Bunshn again with `args`, whatever becomes of the update.
+    #[allow(clippy::disallowed_methods)]
     pub fn hand_over(&self, data: &Path, args: &[String]) -> Result<Child> {
         let app = self.app.as_ref().context("this is not an app")?;
         private_dir(&self.files)?;
@@ -367,6 +370,7 @@ pub fn updater(mut args: impl Iterator<Item = String>) -> Result<()> {
 }
 
 /// macOS: tell the user, when there is no window. Returns once that is read.
+#[allow(clippy::disallowed_methods)]
 pub fn alert(text: &str) -> Result<()> {
     let mut cmd = Command::new(system_program("osascript")?);
     let done = cmd.args(alert_args(text)).stdin(Stdio::null()).status()?;

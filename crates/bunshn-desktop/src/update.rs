@@ -57,6 +57,7 @@ pub fn wait_for_quit(data: &Path) {
 }
 
 /// Start this program again once this one has ended, with the update. The caller quits.
+#[allow(clippy::disallowed_methods)]
 pub fn start_after_quit(data: &Path) -> Result<()> {
     if let Some(here) = Folder::here().filter(Folder::is_app) {
         return hand_over(&here, data);
@@ -71,6 +72,7 @@ pub fn start_after_quit(data: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::disallowed_methods)]
 fn start(program: &Path, on_trial: bool) -> Result<Child> {
     let mut cmd = Command::new(program);
     cmd.args(own_args()).args(on_trial.then_some(ON_TRIAL));

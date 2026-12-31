@@ -43,6 +43,7 @@ impl Defaults {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir)

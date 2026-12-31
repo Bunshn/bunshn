@@ -813,6 +813,7 @@ impl BunshnApp {
     }
 
     /// The scrim and the palette card, when open.
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn render_palette(
         &mut self,
         window: &mut Window,

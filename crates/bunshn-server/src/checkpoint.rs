@@ -244,6 +244,7 @@ impl Repo {
         collect(cmd, stdin, left, false, drain, &stop)
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new("git");
         cmd.args([
@@ -646,6 +647,7 @@ pub(crate) fn run_tail(
 
 /// The system's `curl`, to take its settings on stdin. They hold keys and sign-in details, so never
 /// one that a folder in `PATH` puts before it.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn system_curl() -> Result<Command> {
     let mut cmd = Command::new(bunshn_update::system_program("curl")?);
     cmd.args(["-K", "-"]);
@@ -877,6 +879,7 @@ impl Checkpoints {
     }
 
     /// The project's shadow repository, created on first use.
+    #[allow(clippy::disallowed_methods)]
     fn repo(&self, target: &Target) -> Result<Repo> {
         let git_dir = self.root.join(format!("{}.git", target.project_id));
         let repo = Repo {

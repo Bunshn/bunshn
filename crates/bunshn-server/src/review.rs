@@ -121,6 +121,7 @@ fn turn(have: &[u8], other: &[u8], hunks: &[Hunk], way: Turn) -> Result<Vec<u8>>
 
 /// What the work tree gets for `now` when `hunk` of the diff from `old` to `new` is undone, with
 /// what changed after `new` kept. An error where that is not clear.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn undo(now: &[u8], old: &[u8], new: &[u8], hunk: &Hunk) -> Result<Vec<u8>> {
     let want = turn(new, old, std::slice::from_ref(hunk), Turn::Back)?;
     if now == new {

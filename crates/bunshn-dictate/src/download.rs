@@ -22,6 +22,7 @@ pub fn start(path: &Path) -> Result<Child, Error> {
 }
 
 /// `start` for any file: `url`, `bytes` long, saved as `path`. Then call `finish_file`.
+#[allow(clippy::disallowed_methods)]
 pub fn start_url(url: &str, path: &Path, bytes: u64) -> Result<Child, Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;

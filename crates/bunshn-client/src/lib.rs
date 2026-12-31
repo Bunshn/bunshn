@@ -2,6 +2,8 @@
 //! byte stream (e.g. `ssh host bunshn-server --stdio`), carrying framed messages.
 //! Enable the `smol` or `tokio` feature to match the host runtime.
 
+#![forbid(unsafe_code)]
+
 pub mod aloud;
 pub mod asks;
 pub mod choices;

@@ -15,6 +15,7 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn detect(provider: Provider, bin: OsString) -> HarnessInfo {
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--version")

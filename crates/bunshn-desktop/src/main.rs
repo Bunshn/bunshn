@@ -1,5 +1,6 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 mod actions;
 mod active;

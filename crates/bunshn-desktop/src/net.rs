@@ -130,6 +130,7 @@ fn ssh_bin() -> std::ffi::OsString {
     std::env::var_os("BUNSHN_SSH_BIN").unwrap_or_else(|| "ssh".into())
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn open(kind: &Kind, data_dir: &Path) -> Result<Open> {
     let quic = |p: Pairing| async move {
         let (tx, rx) = open_quic(&p).await?;
@@ -328,6 +329,7 @@ fn why_it_ended(log: &str) -> Option<String> {
 }
 
 /// Start the bundled server unless ours is still running. False when there is none to start.
+#[allow(clippy::disallowed_methods)]
 fn start_local_server(data_dir: &Path) -> Result<bool> {
     let mut slot = LOCAL_SERVER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(child) = slot.as_mut()

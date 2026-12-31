@@ -1,5 +1,7 @@
 //! Bunshn server: QUIC listener, SQLite state, event log with broadcast.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod acp;
 mod acp_adapter;
 mod actions;

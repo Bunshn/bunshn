@@ -116,6 +116,7 @@ impl Program {
         }
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn start(&self, t: &Target) -> Result<(), String> {
         if !self.exe.is_absolute() {
             return Err("not a full path".into());
