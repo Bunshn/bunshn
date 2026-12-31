@@ -6,7 +6,7 @@
 //! its own repository, its object store is added as an alternate so snapshots share blobs.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -116,9 +116,15 @@ impl Unread {
             a.strip_prefix(b)
                 .is_some_and(|r| r.is_empty() || r.starts_with('/'))
         };
+        // Where the disk does not tell case apart, the names are one file.
+        let fold = |p: &str| match cfg!(any(windows, target_os = "macos")) {
+            true => p.to_lowercase(),
+            false => p.to_owned(),
+        };
+        let path = fold(path);
         self.0.iter().any(|u| {
-            let u = u.trim_end_matches('/');
-            below(path, u) || below(u, path)
+            let u = fold(u.trim_end_matches('/'));
+            below(&path, &u) || below(&u, &path)
         })
     }
 
@@ -402,13 +408,15 @@ impl Repo {
     }
 
     /// Whether the file at `path` is on disk but not in the snapshot `tree` of now, so that what
-    /// it holds would be lost: ignored, or git passed over it without a word.
-    fn unkept(&self, tree: &str, path: &str) -> Result<bool> {
+    /// it holds would be lost: ignored, or git passed over it without a word. In the snapshot
+    /// under another case, it counts only if `goes` says that one may be written over.
+    fn unkept(&self, tree: &str, path: &str, goes: impl Fn(&str) -> bool) -> Result<bool> {
         let at = std::fs::symlink_metadata(self.work_tree.join(path));
         if !at.is_ok_and(|m| !m.is_dir()) {
             return Ok(false);
         }
-        Ok(self.name_in(tree, path)?.is_none())
+        let name = self.name_in(tree, path)?;
+        Ok(!name.is_some_and(|n| n == path || goes(&n)))
     }
 
     /// What the snapshots `commits` could not read, and whether all of them noted it.
@@ -1326,7 +1334,8 @@ impl Checkpoints {
         not_through_link(&repo.work_tree, &path)?;
         let (now, unread) = repo.keep(thread_id, n)?;
         readable(&unread, &path)?;
-        if repo.unkept(&now, &path)? {
+        // What is there may differ in case: a revert of the one file may write over it.
+        if repo.unkept(&now, &path, |_| true)? {
             bail!("{path} is not in a checkpoint as it is now, so it is left as it is");
         }
         if !was {
@@ -1669,7 +1678,7 @@ impl Checkpoints {
             }
             // Before `unkept`, which would look through the link, and before anything is changed.
             not_through_link(&repo.work_tree, &name)?;
-            if absent.contains(&path) && repo.unkept(now_tree, &name)? {
+            if absent.contains(&path) && repo.unkept(now_tree, &name, |n| gone.contains(n))? {
                 left.push(name);
             } else {
                 back.push(path);
@@ -1744,7 +1753,7 @@ fn same_file(root: &Path, a: &str, b: &str) -> bool {
 /// Whether restoring the file `path` would remove a file that is not in `gone` anyway: one in a
 /// folder at its place, or one where a folder of it has to be. Git does that without asking, also
 /// to files that no snapshot holds.
-fn in_the_way(root: &Path, path: &str, gone: &std::collections::HashSet<String>) -> bool {
+fn in_the_way(root: &Path, path: &str, gone: &HashSet<String>) -> bool {
     let kind = |p: &str| std::fs::symlink_metadata(root.join(p)).map(|m| m.file_type());
     let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
     if above.any(|a| !gone.contains(a) && kind(a).is_ok_and(|t| !t.is_dir())) {
@@ -3605,6 +3614,47 @@ mod tests {
             let done = cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[]);
             assert!(done.is_err());
             assert_eq!(read_to_string(&proj, "f"), "v2\n");
+        }
+    }
+
+    /// `foo.txt` is not the kept copy of `Foo.txt` when it is not one that goes anyway.
+    #[test]
+    fn a_name_in_another_case_is_not_written_over() {
+        let th = ThreadId("th".into());
+        let project = || {
+            let (data, proj) = (tmp("data"), tmp("proj"));
+            let (cp, t) = (Checkpoints::new(&data), target(&proj));
+            write(&proj, "Foo.txt", "v1\n");
+            let a = snap(&cp, &t, "a");
+            std::fs::remove_file(proj.join("Foo.txt")).unwrap();
+            let b = snap(&cp, &t, "b");
+            write(&proj, "foo.txt", "not the turn's\n");
+            (cp, t, proj, a, b)
+        };
+
+        // Made since by the user or another thread, no work of the turn.
+        let (cp, t, proj, a, b) = project();
+        cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
+            .unwrap();
+        assert_eq!(read_to_string(&proj, "foo.txt"), "not the turn's\n");
+
+        // Writable, but not readable: no snapshot has what it holds.
+        #[cfg(windows)]
+        for how in ["rewind", "Foo.txt", "foo.txt"] {
+            let (cp, t, proj, a, b) = project();
+            icacls(&proj.join("foo.txt"), &["/deny", "*S-1-1-0:(RD)"]);
+            let _ = match how {
+                "rewind" => cp
+                    .rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
+                    .map(drop),
+                path => cp.revert_file(&t, &th, from_ref(&a), path),
+            };
+            icacls(&proj.join("foo.txt"), &["/remove:d", "*S-1-1-0"]);
+            assert_eq!(
+                read_to_string(&proj, "foo.txt"),
+                "not the turn's\n",
+                "{how}"
+            );
         }
     }
 
