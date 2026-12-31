@@ -14,8 +14,6 @@ use bunshn_protocol::{DirtyFile, DirtyStatus, GitStatus, MergeOutcome, PrState};
 use crate::{
     checkpoint::{Output, run_with, system_curl},
     git_trust,
-    marketplaces::elsewhere,
-    skill_check::git_folders,
 };
 
 pub(crate) const LOCAL: Duration = Duration::from_secs(60);
@@ -46,9 +44,15 @@ pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
         "core.longpaths=true",
         "-c",
         "core.fsmonitor=false",
+        // A repository could have Git for Windows drop what carries these to the programs git
+        // starts. This is git's own list.
+        "-c",
+        "core.unsetenvvars=PERL5LIB",
     ])
     .args(args)
     .current_dir(cwd)
+    // `git config` would read this file and not the settings that hold.
+    .env_remove("GIT_CONFIG")
     // Fail instead of asking: no terminal prompt, no credential-manager UI, no index refresh.
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never")
@@ -135,73 +139,276 @@ fn reads_symbolic_ref(args: &[&str]) -> bool {
             .all(|o| ["-q", "--quiet", "--short", "--no-recurse"].contains(o))
 }
 
-fn push_urls(cwd: &Path, remote: &str) -> Result<Vec<String>> {
-    let args = ["remote", "get-url", "--push", "--all", remote];
-    Ok(ok(cwd, &args)?.lines().map(str::to_owned).collect())
-}
-
-/// What a push to an address runs on this computer.
-enum Runs {
-    Nothing,
-    /// Hooks or other programs of the repository in this folder.
-    In(PathBuf),
-    Unknown,
-}
-
-/// Git turns off none of what the repository that takes a push names, so it is looked at here.
-/// `top` is where git reads a relative address from.
-fn runs_on_push(top: &Path, url: &str) -> Result<Runs> {
-    let path = url.strip_prefix("file://");
-    // Another computer, or a helper's address.
-    if path.is_none() && (url.contains("://") || url.contains("::")) {
-        return Ok(Runs::Nothing);
-    }
-    let mut path = path.unwrap_or(url);
-    if cfg!(windows) && path.get(2..3) == Some(":") {
-        path = path.trim_start_matches('/');
-    }
-    if url.starts_with("file:") && path.contains('%') {
-        return Ok(Runs::Unknown);
-    }
-    // Not looked at: that would sign the user in there.
-    if elsewhere(path) {
-        return Ok(Runs::In(path.into()));
-    }
-    for dir in [top.join(path), top.join(format!("{path}.git"))] {
-        let common = git_folders(&dir).map(|(_, common)| common);
-        let dirs = common.into_iter().chain([dir.join(".git"), dir]);
-        let Some(there) = dirs.into_iter().find(|d| d.join("HEAD").is_file()) else {
-            continue;
+/// Whether git reads `url` as a place in the file system, and if so which. `Err`: it is one, but
+/// not one that can be followed here.
+fn local_path(url: &str) -> Result<Option<&str>, ()> {
+    // As git tells them apart.
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+    };
+    if let Some(path) = url.strip_prefix("file://") {
+        let drive = |p: &str| cfg!(windows) && p.get(1..2) == Some(":");
+        let path = match path.strip_prefix('/') {
+            Some(rest) if drive(rest) => rest,
+            Some(_) => path,
+            // `file://host/…`
+            None if drive(path) => path,
+            None => return Err(()),
         };
-        let named = git_trust::settings(&there)?.into_iter().any(|s| {
-            let program = match s.key.as_str() {
-                "core.hookspath" => true,
-                // `true` and `false` name git's own.
-                "core.fsmonitor" => !["true", "false"].contains(&s.value.as_str()),
-                key => key.starts_with("hook.") || key.starts_with("include"),
-            };
-            s.own && (program || git_trust::starts(&s.key, &s.value))
-        });
-        let hooks = std::fs::read_dir(there.join("hooks")).into_iter().flatten();
-        let hooked = hooks
-            .flatten()
-            .any(|h| h.path().extension() != Some("sample".as_ref()));
-        if named || hooked {
-            return Ok(Runs::In(there));
-        }
+        return if path.contains('%') {
+            Err(())
+        } else {
+            followed(path).map(Some)
+        };
     }
-    Ok(Runs::Nothing)
+    let other = |mark| url.split_once(mark).is_some_and(|(head, _)| name(head));
+    if other("://") || other("::") {
+        return Ok(None);
+    }
+    // Git takes any one character before a colon for a drive.
+    let drive = cfg!(windows) && url.chars().nth(1) == Some(':');
+    // `host:path`, over ssh.
+    let ssh = url
+        .split_once(':')
+        .is_some_and(|(host, _)| !host.contains('/'));
+    if ssh && !drive {
+        return Ok(None);
+    }
+    followed(url).map(Some)
 }
 
-/// Whether a push to `remote` would run a program on this computer.
-pub(crate) fn push_would_run(cwd: &Path, remote: &str) -> Result<bool> {
-    let top = PathBuf::from(ok(cwd, &["rev-parse", "--show-toplevel"])?);
-    for url in push_urls(cwd, remote)? {
-        if !matches!(runs_on_push(&top, &url)?, Runs::Nothing) {
-            return Ok(true);
+/// `path`, unless git reads it as another one than the file system does: it puts a home folder in
+/// place of `~`, drops what is in brackets, and on Windows has a shell that rewrites a path from
+/// the root.
+fn followed(path: &str) -> Result<&str, ()> {
+    let rooted = cfg!(windows) && path.starts_with('/') && !path.starts_with("//");
+    if rooted || path.starts_with(['~', '[']) || path.contains("@[") {
+        return Err(());
+    }
+    Ok(path)
+}
+
+/// Git's answer to `rev-parse` with `args`, which runs nothing: `None` if it has none.
+fn told(cwd: &Path, git_dir: Option<&Path>, args: &[&str]) -> Result<Option<String>> {
+    let mut cmd = command(cwd, &[&["rev-parse"], args].concat());
+    if let Some(dir) = git_dir {
+        cmd.env("GIT_DIR", dir);
+    }
+    let out = run_with(cmd, None, LOCAL)?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    Ok(out
+        .ok
+        .then(|| said.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+/// The repository that takes a push to `path`, looked for as git's receiving side does.
+fn receiving(base: &Path, path: &str) -> Result<Option<PathBuf>> {
+    let path = match path.trim_end_matches('/') {
+        "" => "/",
+        path => path,
+    };
+    for end in ["/.git", "", ".git/.git", ".git"] {
+        let at = format!("{path}{end}");
+        let file = base.join(&at).is_file();
+        if let Some(dir) = told(base, None, &["--resolve-git-dir", &at])? {
+            return Ok(Some(base.join(dir)));
+        }
+        // Git goes no further than a file.
+        if file {
+            break;
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+/// The common folder of the repository in `git_dir`, as git writes it: it does not take the `\\?\`
+/// form that comparing paths needs.
+fn common_of(base: &Path, git_dir: &Path) -> Result<PathBuf> {
+    let args = ["--path-format=absolute", "--git-common-dir"];
+    let Some(common) = told(base, Some(git_dir), &args)? else {
+        bail!("git cannot read the repository in {}", git_dir.display());
+    };
+    Ok(PathBuf::from(common))
+}
+
+/// An error if taking a push would have the repository in `git_dir` run a program that the user
+/// has not been asked about. `own`: it is the project's, whose hooks the user's push runs.
+fn check_receiving(cwd: &Path, git_dir: &Path, common: &Path, own: bool) -> Result<()> {
+    let of = |dir: &Path| git_trust::settings_in(dir, &[("GIT_DIR", dir)]);
+    let mut settings = of(git_dir)?;
+    // A push can write into a worktree, which may have settings of its own.
+    if settings
+        .iter()
+        .any(|s| s.key == "extensions.worktreeconfig")
+    {
+        for tree in std::fs::read_dir(common.join("worktrees"))
+            .into_iter()
+            .flatten()
+        {
+            settings.extend(of(&tree?.path())?);
+        }
+    }
+    let refused = |what: String| {
+        anyhow!(
+            "the push goes into a repository on this computer ({}) that {what}, so Bunshn does \
+             not push. Change the remote's address, or push from a terminal",
+            git_dir.display()
+        )
+    };
+    if own {
+        return git_trust::check(cwd, &settings);
+    }
+    if let Some(s) = settings.iter().find(|s| {
+        let program =
+            ["hook.", "include"].iter().any(|p| s.key.starts_with(p)) || s.key == "core.hookspath";
+        s.own && (program || git_trust::unknown(&s.key, &s.value))
+    }) {
+        return Err(refused(format!("has settings of its own ({})", s.key)));
+    }
+    // A folder the user's own settings name by its full path holds the user's hooks.
+    let named = settings.iter().rev().find(|s| s.key == "core.hookspath");
+    let hooks = match named.map(|s| s.value.as_str()) {
+        Some(path) if path.starts_with('~') || Path::new(path).has_root() => return Ok(()),
+        Some(path) => git_dir.join(path),
+        None => common.join("hooks"),
+    };
+    let entries = match std::fs::read_dir(hooks) {
+        Ok(entries) => Some(entries),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(refused(format!("has hooks that cannot be read: {e}"))),
+    };
+    for entry in entries.into_iter().flatten() {
+        if entry?.path().extension() != Some("sample".as_ref()) {
+            return Err(refused("has hooks".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+/// How the command line of a push to `remote` from `cwd` begins, after an error if it cannot be told where
+/// it goes, or if a repository on this computer that takes it would run a program. `hooked`: the
+/// hooks of the project's own repository may run, as for the user's push.
+pub(crate) fn push_args(cwd: &Path, remote: &str, hooked: bool) -> Result<Vec<String>> {
+    let unknown = |what: &str| {
+        anyhow!(
+            "Bunshn cannot tell where a push to {what} goes, so it does not push. Push from a \
+             terminal"
+        )
+    };
+    let settings = git_trust::settings(cwd)?;
+    // Git prints one address a line: one with a line break would read as two.
+    let broken = |text: &str| text.contains(['\n', '\r']);
+    if settings.iter().any(|s| {
+        (s.key.starts_with("remote.") || s.key.starts_with("url."))
+            && (broken(&s.key) || broken(&s.value))
+    }) {
+        return Err(unknown(remote));
+    }
+    // A group of this name is pushed to in place of the remote.
+    if settings.iter().any(|s| {
+        let group = s.key.strip_prefix("remotes.");
+        group.is_some_and(|g| g.eq_ignore_ascii_case(remote))
+    }) {
+        return Err(unknown(remote));
+    }
+    let has = |end: &str| {
+        let key = format!("remote.{remote}.{end}");
+        settings.iter().any(|s| s.key == key)
+    };
+    let dirs = ["--path-format=absolute", "--git-common-dir"];
+    let Some(here) = told(cwd, None, &dirs)? else {
+        return Err(unknown(remote));
+    };
+    let here = std::fs::canonicalize(here)?;
+    let asked = |args: &[&str]| -> Result<String> {
+        let out = run_git(cwd, args, LOCAL)?;
+        if !out.ok {
+            return Err(unknown(remote));
+        }
+        // Not trimmed: a space is part of an address.
+        String::from_utf8(out.stdout).map_err(|_| unknown(remote))
+    };
+    let urls = if has("url") || has("pushurl") {
+        asked(&["remote", "get-url", "--push", "--all", "--", remote])?
+    } else {
+        // A name with no address in the settings is the address itself, unless an old file of
+        // git's gives it one.
+        let old = ["remotes", "branches"];
+        if old.iter().any(|d| here.join(d).join(remote).is_file()) || broken(remote) {
+            return Err(unknown(remote));
+        }
+        // As git rewrites one for a push: by the longest `pushInsteadOf`, else by `insteadOf`.
+        let rewrites = settings.iter().filter_map(|s| {
+            let base = s.key.strip_prefix("url.")?.strip_suffix(".pushinsteadof")?;
+            let rest = remote.strip_prefix(s.value.as_str())?;
+            Some((s.value.len(), format!("{base}{rest}")))
+        });
+        let rewrites: Vec<_> = rewrites.collect();
+        match rewrites.iter().map(|(length, _)| *length).max() {
+            Some(longest) => {
+                let all = rewrites.iter().filter(|(length, _)| *length == longest);
+                all.map(|(_, url)| format!("{url}\n")).collect()
+            }
+            None => asked(&["ls-remote", "--get-url", "--", remote])?,
+        }
+    };
+
+    // Git reads a relative address from the top of the checkout, if it is in it.
+    let top = told(cwd, None, &["--show-toplevel"])?.map(PathBuf::from);
+    let top = top.filter(|top| {
+        let real = |p: &Path| std::fs::canonicalize(p).ok();
+        real(cwd)
+            .zip(real(top))
+            .is_some_and(|(c, t)| c.starts_with(t))
+    });
+    let base = top.unwrap_or_else(|| cwd.to_path_buf());
+
+    let (mut all_here, mut any_here, mut any_own) = (true, false, false);
+    for url in urls.split('\n').map(|u| u.trim_end_matches('\r')) {
+        if url.is_empty() {
+            continue;
+        }
+        let path = match local_path(url) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                all_here = false;
+                continue;
+            }
+            Err(()) => return Err(unknown(url)),
+        };
+        let Some(git_dir) = receiving(&base, path)? else {
+            bail!(
+                "Bunshn finds no repository at {url}, so it does not push. Change the remote's \
+                 address, or push from a terminal"
+            );
+        };
+        any_here = true;
+        let common = common_of(&base, &git_dir)?;
+        let own = std::fs::canonicalize(&common)? == here && hooked;
+        any_own |= own;
+        check_receiving(cwd, &git_dir, &common, own)?;
+    }
+    let mut args = Vec::new();
+    // Should git take an address for a folder here that was not read as one, it does not go on.
+    if !any_here {
+        args.extend(["-c".to_owned(), "protocol.file.allow=never".to_owned()]);
+    }
+    args.extend(["push".to_owned(), "--no-recurse-submodules".to_owned()]);
+    // Over ssh this would name the program to run there.
+    if any_here && all_here && !has("receivepack") {
+        let mut receive = "git -c core.fsmonitor=false -c core.unsetenvvars=PERL5LIB".to_owned();
+        // Also against a hook put there after the look. Those of the project's own repository
+        // run for the user's push.
+        if !any_own {
+            let none = format!("{}/none", std::env::current_exe()?.display());
+            let none = crate::files::slashed(&none).replace('\'', "'\\''");
+            receive += &format!(" -c 'core.hooksPath={none}'");
+        }
+        args.push(format!("--receive-pack={receive} receive-pack"));
+    }
+    Ok(args)
 }
 
 /// Run git with the user's hooks.
@@ -689,6 +896,10 @@ pub fn remove_worktree_within(
         args.push("--force");
     }
     args.push(&path);
+    // Without force git first looks at what has changed there, under the settings of that folder.
+    if !force && worktree.join(".git").is_file() {
+        Quiet::of(worktree)?;
+    }
     let mut start = Instant::now();
     let mut attempts = 0;
     let mut undeleted = None;
@@ -766,7 +977,14 @@ pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let git_dir = PathBuf::from(ok(project, &args)?);
     let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
-    let quiet = Quiet::of(project)?;
+    Quiet::of(project)?;
+    // As git reads them for this folder: not all of the project's hold here, and others may.
+    let env = [("GIT_DIR", git_dir.as_path()), ("GIT_WORK_TREE", folder)];
+    let there = git_trust::settings_in(folder, &env)?;
+    let instead = "Look at the folder in a terminal, or";
+    git_trust::check_made(project, &there, "the folder looked at", instead)?;
+    // From the same settings: the hooks named there are turned off too.
+    let quiet = Quiet::with(&there)?;
     let run = |args: &[&str], stdin: Option<&[u8]>| -> Result<Output> {
         let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
         quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
@@ -941,7 +1159,7 @@ impl Quiet {
         Self::with(&git_trust::settings(cwd)?)
     }
 
-    fn with(settings: &[git_trust::Setting]) -> Result<Self> {
+    pub(crate) fn with(settings: &[git_trust::Setting]) -> Result<Self> {
         // A path below a file exists on no system. An empty value would mean the root folder,
         // and `/dev/null` is an ordinary path on Windows.
         let exe = std::env::current_exe()?;
@@ -1146,12 +1364,32 @@ pub fn push(cwd: &Path) -> Result<()> {
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
     )
     .is_ok();
-    let args: Vec<&str> = if has_upstream {
-        vec!["push"]
-    } else {
-        vec!["push", "-u", remote, &branch]
-    };
     may_push(cwd)?;
+    // With an upstream git chooses the remote. It is named here as git would, so that the one
+    // looked at is the one pushed to.
+    let chosen;
+    let new = [branch.as_str()];
+    let (to, what): (&str, &[&str]) = if has_upstream {
+        let settings = git_trust::settings(cwd)?;
+        let value = |key: String| {
+            let found = settings.iter().rev().find(|s| s.key == key);
+            found.map(|s| s.value.clone())
+        };
+        chosen = value(format!("branch.{branch}.pushremote"))
+            .or_else(|| value("remote.pushdefault".to_owned()))
+            .or_else(|| value(format!("branch.{branch}.remote")))
+            .unwrap_or_else(|| remote.to_owned());
+        (&chosen, &[])
+    } else {
+        (remote, &new)
+    };
+    let start = push_args(cwd, to, true)?;
+    let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+    if !has_upstream {
+        args.push("-u");
+    }
+    args.extend(["--", to]);
+    args.extend(what);
     let out = run_hooked(cwd, &args, NETWORK).map_err(|e| anyhow!("git push: {e:#}"))?;
     if !out.ok {
         bail!("git push: {}", out.stderr.trim());
@@ -1159,57 +1397,11 @@ pub fn push(cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// An error where a push would start a program that the user has not said yes to. It can go into the
-/// repositories inside.
+/// An error where a push would start a program that the user has not said yes to, before git looks
+/// at where it goes ([`push_args`]).
 fn may_push(cwd: &Path) -> Result<()> {
     Quiet::of(cwd)?;
-    git_trust::check_inside(cwd)?;
-    check_targets(cwd)
-}
-
-/// An error where a push may go into a folder that came with the project and would run programs
-/// there. A folder elsewhere on this computer is the user's own, and pushes there stay as they were.
-fn check_targets(cwd: &Path) -> Result<()> {
-    let top = PathBuf::from(ok(cwd, &["rev-parse", "--show-toplevel"])?);
-    let dirs = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = std::fs::canonicalize(ok(cwd, &dirs)?)?;
-    let main = common
-        .parent()
-        .filter(|_| common.file_name() == Some(".git".as_ref()));
-    let project = [
-        std::fs::canonicalize(&top)?,
-        main.unwrap_or(&common).to_path_buf(),
-    ];
-
-    let remotes = ok(cwd, &["remote"])?;
-    let mut urls = Vec::new();
-    for remote in remotes.lines() {
-        urls.extend(push_urls(cwd, remote)?);
-    }
-    // A branch can be pushed to an address that is no remote's name.
-    let named = r"^(branch\..*\.(push)?remote|remote\.pushdefault)$";
-    let named = run_git(cwd, &["config", "--get-regexp", named], LOCAL)?.text();
-    for value in named.lines().filter_map(|l| Some(l.split_once(' ')?.1)) {
-        if !remotes.lines().any(|r| r == value) {
-            urls.push(ok(cwd, &["ls-remote", "--get-url", "--", value])?);
-        }
-    }
-
-    for url in urls {
-        let there = match runs_on_push(&top, &url)? {
-            Runs::Nothing => continue,
-            Runs::In(there) => std::fs::canonicalize(there).ok(),
-            Runs::Unknown => bail!("Bunshn cannot tell what a push to {url} would run"),
-        };
-        // The repository itself has the check of its own.
-        if there.is_some_and(|t| t != common && project.iter().any(|p| t.starts_with(p))) {
-            bail!(
-                "the push goes into a folder in this project that would run programs of its own, \
-                 so Bunshn does not push. Change the remote's address, or push from a terminal"
-            );
-        }
-    }
-    Ok(())
+    git_trust::check_inside(cwd)
 }
 
 /// Put `head` on the branch `theirs` (its full name) of `remote`, in place of the commit `expect`
@@ -1225,7 +1417,11 @@ pub(crate) fn push_over(
     let lease = format!("--force-with-lease={theirs}:{expect}");
     let what = format!("{head}:{theirs}");
     may_push(cwd)?;
-    run_hooked(cwd, &["push", &lease, "--", remote, &what], timeout)
+    let start = push_args(cwd, remote, true)?;
+    let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+    args.push(&lease);
+    args.extend(["--", remote, &what]);
+    run_hooked(cwd, &args, timeout)
 }
 
 /// The diff to describe in a commit message: tracked changes plus the names of new files,
@@ -1568,7 +1764,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     }
 
     #[test]
-    fn a_new_worktree_goes_through_the_same_check() {
+    fn a_conditional_include_of_the_repository_is_refused() {
         let (dir, repo) = repo();
         std::fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").unwrap();
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
@@ -1591,12 +1787,14 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let tree = dir.join("tree");
         let added = add_at(&repo, &tree, "b", "HEAD", WORKTREE_ADD);
         assert!(!marker.exists());
-        // No question comes for these, so none is promised.
+        // No yes opens it, so none is asked for and none is promised.
         let why = added.unwrap_err().to_string();
         assert!(
-            why.contains("in the project folder") && !why.contains("asks"),
+            why.contains("under a condition") && !why.contains("asks"),
             "{why}"
         );
+        let settings = git_trust::settings(&repo).unwrap();
+        assert!(git_trust::check(&repo, &settings).is_err());
         assert!(!tree.exists() && !has_branch(&repo, "b"));
     }
 
@@ -1661,57 +1859,353 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert!(!marker.exists() && merged.is_err(), "{merged:?}");
     }
 
+    /// A hook in the folder `hooks` that leaves `marker` when a push arrives.
+    fn hook(hooks: &Path, marker: &Path) {
+        std::fs::create_dir_all(hooks).unwrap();
+        let hook = hooks.join("pre-receive");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+    }
+
+    fn set(repo: &Path, settings: &[(&str, &str)]) {
+        for (key, value) in settings {
+            ok(repo, &["config", key, value]).unwrap();
+        }
+    }
+
+    /// A repository that takes pushes, at `at` under `repo`, with a hook.
+    fn taking(repo: &Path, at: &str, marker: &Path) {
+        ok(repo, &["init", "-q", "--bare", at]).unwrap();
+        hook(&repo.join(at).join("hooks"), marker);
+    }
+
+    fn origin(repo: &Path, url: &str) {
+        let fetch = "+refs/heads/*:refs/remotes/origin/*";
+        set(
+            repo,
+            &[("remote.origin.url", url), ("remote.origin.fetch", fetch)],
+        );
+    }
+
+    /// The branch follows `origin`, so that a push goes where git chooses.
+    fn follows(repo: &Path) {
+        let branch = current_branch(repo).unwrap();
+        let tracked = format!("refs/remotes/origin/{branch}");
+        ok(repo, &["update-ref", &tracked, "HEAD"]).unwrap();
+        set(
+            repo,
+            &[
+                (&format!("branch.{branch}.remote"), "origin"),
+                (
+                    &format!("branch.{branch}.merge"),
+                    &format!("refs/heads/{branch}"),
+                ),
+                ("push.default", "current"),
+            ],
+        );
+    }
+
+    fn linked(repo: &Path) -> PathBuf {
+        ok(repo, &["init", "-q", "inner"]).unwrap();
+        let inner = repo.join("inner");
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "x"];
+        ok(&inner, &[&me[..], &commit, &["--allow-empty"]].concat()).unwrap();
+        ok(&inner, &["worktree", "add", "-q", "-b", "z", "../wt"]).unwrap();
+        // A branch the other one has not, so that a push of it is taken.
+        ok(repo, &["switch", "-q", "-c", "fresh"]).unwrap();
+        inner
+    }
+
+    /// Sets a case up in the repository, with what leaves the marker.
+    type Case = fn(&Path, &Path);
+
     #[test]
-    fn a_push_into_the_project_folder_goes_through_the_check() {
+    fn a_push_looks_at_the_repository_that_really_takes_it() {
+        let cases: [(&str, Case); 14] = [
+            ("plain", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                origin(repo, "./inner.git");
+            }),
+            ("elsewhere on the computer", |repo, marker| {
+                taking(repo, "../outer.git", marker);
+                origin(repo, "../outer.git");
+            }),
+            ("without its ending", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                origin(repo, "inner");
+            }),
+            ("another work tree", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                std::fs::create_dir(repo.join("sub")).unwrap();
+                origin(repo, "./inner.git");
+                set(repo, &[("core.worktree", "../sub")]);
+            }),
+            ("a link with no common folder", |repo, marker| {
+                ok(repo, &["init", "-q", "--separate-git-dir=real", "inner"]).unwrap();
+                std::fs::write(repo.join("inner/.git"), "gitdir: ../real\n").unwrap();
+                hook(&repo.join("real/hooks"), marker);
+                origin(repo, "./inner");
+            }),
+            ("a worktree's own settings", |repo, marker| {
+                let inner = linked(repo);
+                hook(&repo.join("wt/h"), marker);
+                set(&inner, &[("extensions.worktreeConfig", "true")]);
+                let hooks = repo.join("wt/h").to_string_lossy().replace('\\', "/");
+                let args = ["config", "--worktree", "core.hooksPath", &hooks];
+                ok(&repo.join("wt"), &args).unwrap();
+                origin(repo, "./wt");
+            }),
+            ("a main folder with no HEAD", |repo, marker| {
+                linked(repo);
+                hook(&repo.join("inner/.git/hooks"), marker);
+                std::fs::remove_file(repo.join("inner/.git/HEAD")).unwrap();
+                origin(repo, "./wt");
+            }),
+            ("an unfit folder inside", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                std::fs::create_dir(repo.join("inner.git/.git")).unwrap();
+                std::fs::write(repo.join("inner.git/.git/HEAD"), "x").unwrap();
+                origin(repo, "./inner.git");
+            }),
+            ("a space first", |repo, marker| {
+                taking(repo, " inner.git", marker);
+                origin(repo, " inner.git");
+            }),
+            ("rewritten for pushes only", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                origin(repo, "https://example.invalid/x");
+                follows(repo);
+                let branch = current_branch(repo).unwrap();
+                set(
+                    repo,
+                    &[
+                        (&format!("branch.{branch}.pushRemote"), "safe:inner.git"),
+                        ("url../.pushInsteadOf", "safe:"),
+                    ],
+                );
+            }),
+            ("an old file with two addresses", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                ok(repo, &["init", "-q", "--bare", "ok.git"]).unwrap();
+                std::fs::create_dir_all(repo.join(".git/remotes")).unwrap();
+                let two = "URL: ./ok.git\nURL: ./inner.git\n";
+                std::fs::write(repo.join(".git/remotes/old"), two).unwrap();
+                origin(repo, "https://example.invalid/x");
+                follows(repo);
+                let branch = current_branch(repo).unwrap();
+                set(repo, &[(&format!("branch.{branch}.pushRemote"), "old")]);
+            }),
+            ("a group of remotes", |repo, marker| {
+                ok(repo, &["init", "-q", "--bare", "ok.git"]).unwrap();
+                taking(repo, "inner.git", marker);
+                origin(repo, "./ok.git");
+                set(
+                    repo,
+                    &[("remote.a.url", "./inner.git"), ("remotes.origin", "a")],
+                );
+            }),
+            ("an empty program to receive with", |repo, marker| {
+                taking(repo, "inner.git", marker);
+                origin(repo, "./inner.git");
+                set(repo, &[("remote.origin.receivepack", "")]);
+            }),
+            ("a second address", |repo, marker| {
+                ok(repo, &["init", "-q", "--bare", "ok.git"]).unwrap();
+                taking(repo, "inner.git", marker);
+                origin(repo, "./ok.git");
+                for url in ["./ok.git", "./inner.git"] {
+                    ok(repo, &["config", "--add", "remote.origin.pushurl", url]).unwrap();
+                }
+            }),
+        ];
+        for (name, case) in cases {
+            let (dir, repo) = repo();
+            let marker = dir.join("ran");
+            case(&repo, &marker);
+            let pushed = push(&repo);
+            assert!(!marker.exists(), "{name}: ran");
+            let why = format!("{:#}", pushed.expect_err(name));
+            let said = [
+                "has hooks",
+                "settings",
+                "cannot tell",
+                "no repository",
+                "may start a program",
+            ];
+            assert!(said.iter().any(|w| why.contains(w)), "{name}: {why}");
+        }
+    }
+
+    /// Also after a yes to the project's settings: the receiving side starts no file watcher.
+    #[test]
+    fn a_push_into_the_project_itself_starts_no_file_watcher() {
         let (dir, repo) = repo();
         let marker = dir.join("ran");
+        let watcher = repo.join(".git/watch.sh");
         let to = marker.to_string_lossy().replace('\\', "/");
-        let hooked = |bare: &Path| {
-            let hook = bare.join("hooks/pre-receive");
-            std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::Permissions::from_mode(0o755);
-                std::fs::set_permissions(&hook, mode).unwrap();
-            }
-        };
-        ok(&repo, &["init", "-q", "--bare", "inner.git"]).unwrap();
-        ok(&repo, &["remote", "add", "origin", "./inner.git"]).unwrap();
-        hooked(&repo.join("inner.git"));
-        assert!(push(&repo).is_err() && !marker.exists());
-        // A program that its settings name counts too.
-        std::fs::remove_file(repo.join("inner.git/hooks/pre-receive")).unwrap();
-        ok(&repo.join("inner.git"), &["config", "core.fsmonitor", "x"]).unwrap();
-        assert!(push(&repo).is_err());
-        // By the branch's own address as well.
-        ok(
-            &repo,
-            &["remote", "set-url", "origin", "https://example.invalid/x"],
+        std::fs::write(&watcher, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &watcher,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
         )
         .unwrap();
         let branch = current_branch(&repo).unwrap();
+        ok(&repo, &["switch", "-q", "-c", "other"]).unwrap();
+        std::fs::write(repo.join("b"), "b").unwrap();
+        ok(&repo, &["add", "b"]).unwrap();
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "b"];
+        ok(&repo, &[&me[..], &commit].concat()).unwrap();
+        ok(&repo, &["switch", "-q", &branch]).unwrap();
+        origin(&repo, ".");
+        follows(&repo);
+        set(
+            &repo,
+            &[
+                (
+                    "remote.origin.push",
+                    &format!("refs/heads/other:refs/heads/{branch}"),
+                ),
+                ("receive.denyCurrentBranch", "updateInstead"),
+                ("core.fsmonitor", ".git/watch.sh"),
+            ],
+        );
+        say_yes(&repo);
+        let _ = std::fs::remove_file(&marker);
+        push(&repo).unwrap();
+        assert!(!marker.exists());
+        assert!(repo.join("b").exists(), "the push arrived");
+    }
+
+    #[test]
+    fn a_push_leaves_the_repositories_inside_alone() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        taking(&repo, "../inner.git", &marker);
+        ok(&repo, &["init", "-q", "sub"]).unwrap();
+        let sub = repo.join("sub");
+        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
+        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "x"];
+        let commit = [&me[..], &commit, &["--allow-empty"]].concat();
+        ok(&sub, &commit).unwrap();
+        origin(&sub, "../../inner.git");
+        let branch = current_branch(&sub).unwrap();
+        let old = format!("refs/remotes/origin/{branch}-old");
+        ok(&sub, &["update-ref", &old, "HEAD"]).unwrap();
+        ok(&sub, &commit).unwrap();
+        std::fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n",
+        )
+        .unwrap();
+        ok(&repo, &["add", "sub", ".gitmodules"]).unwrap();
         ok(
             &repo,
             &[
-                "config",
-                &format!("branch.{branch}.pushRemote"),
-                "./inner.git",
-            ],
+                &me[..],
+                &["-c", "commit.gpgsign=false", "commit", "-qm", "sub"],
+            ]
+            .concat(),
         )
         .unwrap();
-        assert!(may_push(&repo).is_err());
-        // One elsewhere on this computer is the user's own: its hooks run as before.
-        ok(
+        ok(&repo, &["init", "-q", "--bare", "../out.git"]).unwrap();
+        origin(&repo, "../out.git");
+        set(
             &repo,
-            &["config", "--unset", &format!("branch.{branch}.pushRemote")],
-        )
-        .unwrap();
-        ok(&dir, &["init", "-q", "--bare", "outer.git"]).unwrap();
-        ok(&repo, &["remote", "set-url", "origin", "../outer.git"]).unwrap();
-        hooked(&dir.join("outer.git"));
+            &[
+                ("submodule.sub.url", "./sub"),
+                ("submodule.sub.active", "true"),
+                ("push.recurseSubmodules", "on-demand"),
+            ],
+        );
         push(&repo).unwrap();
-        assert!(marker.exists());
+        assert!(!marker.exists());
+    }
+
+    /// As when one is put there between the look and the push.
+    #[test]
+    fn the_receiving_side_of_another_repository_runs_no_hook() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        ok(&repo, &["init", "-q", "--bare", "../out.git"]).unwrap();
+        ok(&repo, &["remote", "add", "origin", "../out.git"]).unwrap();
+        let start = push_args(&repo, "origin", true).unwrap();
+        hook(&dir.join("out.git/hooks"), &marker);
+        let mut args: Vec<&str> = start.iter().map(String::as_str).collect();
+        args.extend(["origin", "HEAD:refs/heads/late"]);
+        let out = run_hooked(&repo, &args, LOCAL).unwrap();
+        assert!(out.ok && !marker.exists(), "{}", out.stderr);
+    }
+
+    #[test]
+    fn ordinary_pushes_still_work() {
+        let (dir, repo) = repo();
+        ok(&repo, &["init", "-q", "--bare", "../out.git"]).unwrap();
+        let out = dir.join("out.git");
+        let branch = current_branch(&repo).unwrap();
+        let tip = |at: &Path| {
+            let rev = format!("refs/heads/{branch}");
+            ok(at, &["rev-parse", &rev]).unwrap()
+        };
+        // The first push, then one with an upstream, then over what is there.
+        ok(&repo, &["remote", "add", "origin", "../out.git"]).unwrap();
+        push(&repo).unwrap();
+        assert_eq!(tip(&out), tip(&repo));
+        push(&repo).unwrap();
+        let there = tip(&out);
+        let theirs = format!("refs/heads/{branch}");
+        let pushed = push_over(&repo, "origin", &theirs, "HEAD", &there, LOCAL).unwrap();
+        assert!(pushed.ok, "{}", pushed.stderr);
+        // By an address with a name for its start, and to two at once.
+        set(&repo, &[("url.../.insteadOf", "up:")]);
+        set(&repo, &[("remote.origin.url", "up:out.git")]);
+        push(&repo).unwrap();
+        ok(&repo, &["init", "-q", "--bare", "../copy.git"]).unwrap();
+        for url in ["../out.git", "../copy.git"] {
+            ok(&repo, &["config", "--add", "remote.origin.pushurl", url]).unwrap();
+        }
+        push(&repo).unwrap();
+        assert_eq!(tip(&dir.join("copy.git")), tip(&repo));
+        // Over the network nothing is looked for here, and nothing names a program there.
+        for url in [
+            "https://github.com/o/r.git",
+            "git@github.com:o/r.git",
+            "ssh://git@example.com/r",
+            "host:path/r",
+        ] {
+            set(&repo, &[("remote.net.url", url)]);
+            let args = push_args(&repo, "net", true).unwrap();
+            let network = [
+                "-c",
+                "protocol.file.allow=never",
+                "push",
+                "--no-recurse-submodules",
+            ];
+            assert_eq!(args, network, "{url}");
+        }
+        // The address itself in place of a name, as `gh` writes it.
+        push_args(&repo, "https://github.com/o/r.git", true).unwrap();
+        let mut refused = vec![
+            "~/r.git",
+            "file://host/r",
+            "../nowhere",
+            "file:///a%20b",
+            "[x]../out.git",
+            "a@[x]../out.git",
+        ];
+        // A shell rewrites these, and a drive need not be a letter.
+        if cfg!(windows) {
+            refused.extend(["/tmp/r.git", "file:///tmp/r.git", "1:/nowhere"]);
+        }
+        for url in refused {
+            set(&repo, &[("remote.net.url", url)]);
+            assert!(push_args(&repo, "net", true).is_err(), "{url}");
+        }
     }
 
     #[test]
@@ -2149,6 +2643,225 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         half_gone();
         remove_worktree(&repo, &tree, "b", false, false).unwrap();
         assert!(!tree.exists());
+    }
+
+    /// Settings as `git`, `git lfs`, `gh`, editors and git gui write them.
+    #[test]
+    fn ordinary_setups_are_not_asked_about() {
+        let (dir, repo) = repo();
+        let written = [
+            // Clone, partial and sparse clone, submodules, worktrees.
+            ("core.autocrlf", "true"),
+            ("core.ignorecase", "true"),
+            ("core.symlinks", "false"),
+            ("core.protectNTFS", "false"),
+            ("remote.origin.url", "https://example.com/a.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+            ("remote.upstream.url", "git@example.com:b.git"),
+            ("remote.pushDefault", "origin"),
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+            ("branch.main.rebase", "true"),
+            ("extensions.worktreeConfig", "true"),
+            ("core.sparseCheckout", "true"),
+            ("core.sparseCheckoutCone", "true"),
+            ("index.sparse", "true"),
+            ("submodule.lib.url", "https://example.com/lib.git"),
+            ("submodule.lib.active", "true"),
+            ("submodule.lib.update", "rebase"),
+            ("core.worktree", ".."),
+            // LFS.
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+            ("lfs.repositoryformatversion", "0"),
+            (
+                "lfs.https://example.com/a.git/info/lfs.locksverify",
+                "false",
+            ),
+            ("lfs.https://example.com/a.git/info/lfs.access", "basic"),
+            // Hooks in a folder, signing.
+            ("core.hooksPath", ".husky/_"),
+            ("commit.gpgSign", "true"),
+            ("tag.gpgSign", "true"),
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.allowedSignersFile", "signers"),
+            ("user.signingKey", "~/.ssh/id.pub"),
+            // gh, editors, git gui, maintenance.
+            ("remote.origin.gh-resolved", "base"),
+            ("branch.main.gh-merge-base", "main"),
+            ("branch.main.vscode-merge-base", "origin/main"),
+            ("branch.main.github-pr-owner-number", "a#b#1"),
+            ("gui.wmstate", "normal"),
+            ("gui.geometry", "887x427+78+78 189 193"),
+            ("difftool.sourcetree.cmd", "tool \"$LOCAL\""),
+            ("maintenance.auto", "false"),
+            ("maintenance.strategy", "incremental"),
+            ("gc.auto", "0"),
+            ("credential.https://dev.azure.com.useHttpPath", "true"),
+            ("gitflow.branch.master", "main"),
+            ("core.fsmonitor", "true"),
+            ("core.untrackedCache", "true"),
+            ("feature.manyFiles", "true"),
+            ("http.sslBackend", "schannel"),
+            ("http.sslVerify", "True"),
+            ("http.postBuffer", "524288000"),
+            (
+                "http.https://github.com/.extraheader",
+                "AUTHORIZATION: basic x",
+            ),
+            ("oh-my-zsh.hide-dirty", "1"),
+            ("bash.showDirtyState", "false"),
+            ("github.user", "a"),
+            ("lfs.setlockablereadonly", "false"),
+            ("gc.bigPackThreshold", "1g"),
+        ];
+        for (key, value) in written {
+            ok(&repo, &["config", key, value]).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        let settings = git_trust::settings(&repo).unwrap();
+        let asked = git_trust::named(&repo, &settings).map(|n| n.lines);
+        assert_eq!(asked, None, "in {}", dir.display());
+    }
+
+    #[test]
+    fn a_setting_that_is_not_known_is_asked_about() {
+        let (_dir, repo) = repo();
+        for key in [
+            "core.somethingnew",
+            "newsection.command",
+            "lfs.customtransfer.x.path",
+            "tar.x.command",
+            "diff.x.command",
+            "branch.main.newkey",
+            "core.unsetenvvars",
+            "http.proxy",
+            "http.cookieFile",
+            "http.sslVerify",
+            "http.https://example.com.proxy",
+            "remote.origin.proxy",
+            "core.fsmonitor",
+        ] {
+            ok(&repo, &["config", key, "program"]).unwrap();
+            let e = ok(&repo, &["status"]).unwrap_err().to_string();
+            // Git says the section and the name in small letters.
+            let said = e.to_lowercase();
+            assert!(
+                said.contains(&format!("({})", key.to_lowercase())),
+                "{key}: {e}"
+            );
+            ok(&repo, &["config", "--unset", key]).unwrap();
+        }
+        for (key, value) in [
+            ("http.sslVerify", ""),
+            ("http.schannelCheckRevoke", ""),
+            ("core.sshCommand", " "),
+            ("remote.origin.uploadpack", ""),
+            ("diff.x.textconv", " "),
+            ("filter.x.clean", " "),
+        ] {
+            ok(&repo, &["config", key, value]).unwrap();
+            assert!(ok(&repo, &["status"]).is_err(), "{key}");
+            ok(&repo, &["config", "--unset", key]).unwrap();
+        }
+        ok(&repo, &["config", "filter.x.clean", ""]).unwrap();
+        ok(&repo, &["status"]).unwrap();
+    }
+
+    #[test]
+    fn git_config_does_not_read_a_file_the_environment_names() {
+        let cmd = command(Path::new("."), &["config", "--list"]);
+        let mut envs = cmd.get_envs();
+        assert!(envs.any(|(name, value)| name == "GIT_CONFIG" && value.is_none()));
+    }
+
+    #[test]
+    fn a_look_at_what_is_left_runs_no_hook_of_those_settings() {
+        let (dir, repo) = repo();
+        let project = dir.join("project");
+        let add = ["worktree", "add", "-q", "-b", "p"];
+        ok(&repo, &[&add[..], &[&project.to_string_lossy()]].concat()).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let command = format!("echo ran > '{to}'");
+        for (key, value) in [
+            ("hook.x.command", command.as_str()),
+            ("hook.x.event", "post-index-change"),
+        ] {
+            ok(&repo, &["config", "--worktree", key, value]).unwrap();
+        }
+        let left = dir.join("left");
+        std::fs::create_dir(&left).unwrap();
+        let _ = std::fs::remove_file(&marker);
+        holds_only(&project, &left, "HEAD").unwrap();
+        assert!(!marker.exists());
+    }
+
+    /// Also after a yes to it: what turns hooks off must reach git's own child processes.
+    #[test]
+    fn a_setting_cannot_drop_what_turns_hooks_off() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let hook = repo.join(".git/hooks/reference-transaction");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let drop = "GIT_CONFIG_PARAMETERS,GIT_CONFIG_COUNT";
+        ok(&repo, &["config", "core.unsetenvvars", drop]).unwrap();
+        say_yes(&repo);
+        // A branch made by a child process of git's, which has only what was passed on.
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
+        assert!(!marker.exists());
+    }
+
+    /// The settings of one worktree are not listed from the project folder.
+    #[test]
+    fn a_worktree_is_checked_before_it_is_removed() {
+        let (dir, repo) = repo();
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        std::fs::write(tree.join(".gitattributes"), "* filter=x\n").unwrap();
+        let clean = format!("echo ran > '{to}'; cat");
+        ok(&tree, &["config", "--worktree", "filter.x.clean", &clean]).unwrap();
+        std::fs::write(tree.join(".gitignore"), "*.tmp\n").unwrap();
+        let e = remove_worktree(&repo, &tree, "b", false, false).unwrap_err();
+        assert!(e.to_string().contains("(filter.x.clean)"), "{e}");
+        assert!(!marker.exists() && tree.join(".git").exists());
+    }
+
+    /// A project that is a worktree itself: what is left of another one is looked at with the
+    /// settings of the main one.
+    #[test]
+    fn what_is_left_is_looked_at_under_the_settings_that_hold_there() {
+        let (dir, repo) = repo();
+        let project = dir.join("project");
+        let add = ["worktree", "add", "-q", "-b", "p"];
+        ok(&repo, &[&add[..], &[&project.to_string_lossy()]].concat()).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let clean = format!("echo ran > '{to}'; cat");
+        ok(&repo, &["config", "--worktree", "filter.x.clean", &clean]).unwrap();
+        let left = dir.join("left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(left.join(".gitignore"), "changed\n").unwrap();
+        Quiet::of(&project).unwrap();
+        let e = holds_only(&project, &left, "HEAD").unwrap_err();
+        assert!(e.to_string().contains("(filter.x.clean)"), "{e}");
+        assert!(!marker.exists());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to

@@ -248,7 +248,7 @@ pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
         let name = String::from_utf8_lossy(key).into_owned();
         // A name that is changed in reading would not be the one turned off, or asked about.
         let changed = name.as_bytes() != key;
-        if changed && (name.starts_with("hook.") || starts(&name, &value)) {
+        if changed && (name.starts_with("hook.") || (own && unknown(&name, &value))) {
             bail!("a name in the git configuration is not UTF-8");
         }
         all.push(Setting {
@@ -260,14 +260,123 @@ pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
     Ok(all)
 }
 
-/// Whether git starts a program for this setting. Not the hooks: these are turned off, but for the
-/// user's own commit and push.
-pub(crate) fn starts(key: &str, value: &str) -> bool {
+/// Sections of git, and of tools that keep their notes there, in which no setting has git start a
+/// program that Bunshn's git comes to. Hooks are turned off, but for the user's own commit and push;
+/// the tools of `difftool`, `mergetool` and `guitool` start only from commands Bunshn does not run.
+const ANY: &str = "add advice am apply attr author bash blame branchless bugtraq bundle checkout clean clone color column \
+    commit commitgraph committer difftool gitbutler github help oh-my-zsh tgit extensions feature fetch format fsck git-town gitflow \
+    gitweb grep gui guitool hook i18n index init log mailmap maintenance mergetool notes pack \
+    pager pretty pull push rebase receive reftable remotes repack rerere revert showbranch \
+    sideband sparse splitindex stash status svn svn-remote tag transfer url user versionsort \
+    windows worktree";
+
+/// Elsewhere only these, from `git help config`, are known to be harmless: whatever else is there,
+/// or comes with a later git, is asked about.
+const NAMES: &[(&str, &str)] = &[
+    (
+        "core",
+        "abbrev alternaterefsprefixes attributesfile autocrlf bare bigfilethreshold \
+         checkroundtripencoding checkstat commentchar commentstring commitgraph compression \
+         configlocktimeout createobject deltabasecachelimit eol excludesfile filemode \
+         filesreflocktimeout fscache fsmonitorhookversion fsync fsyncmethod \
+         fsyncobjectfiles hidedotfiles hookspath ignorecase ignorestat lockfilepid \
+         logallrefupdates longpaths loosecompression maxtreedepth multipackindex notesref \
+         packedgitlimit packedgitwindowsize packedrefstimeout pager precomposeunicode \
+         prefersymlinkrefs preloadindex protecthfs protectntfs quotepath repositoryformatversion \
+         safecrlf sha1dcbackend sharedrepository sparsecheckout sparsecheckoutcone splitindex \
+         symlinks trustctime untrackedcache usereplacerefs warnambiguousrefs \
+         whitespace worktree wslcompat",
+    ),
+    (
+        "branch",
+        "autosetupmerge autosetuprebase deletemerged description merge mergeoptions pushremote \
+         rebase remote sort",
+    ),
+    (
+        "remote",
+        "advertisedas fetch followremotehead lfsdefault lfspushdefault lfspushurl lfsurl mirror \
+         negotiationinclude negotiationrestrict partialclonefilter promisor \
+         prune prunetags push pushdefault pushurl puttykeyfile serveroption skipdefaultupdate \
+         skipfetchall tagopt url",
+    ),
+    (
+        "submodule",
+        "active alternateerrorstrategy alternatelocation branch fetchjobs \
+         fetchrecursesubmodules gitdir ignore path propagatebranches recurse shallow url",
+    ),
+    (
+        "diff",
+        "algorithm autorefreshindex binary cachetextconv colormoved colormovedws context dirstat \
+         dstprefix funcname guitool ignoresubmodules indentheuristic interhunkcontext \
+         mnemonicprefix noprefix orderfile relative renamelimit renames srcprefix statgraphwidth \
+         statnamewidth submodule suppressblankempty tool trustexitcode wordregex wserrorhighlight \
+         xfuncname",
+    ),
+    (
+        "merge",
+        "autostash branchdesc conflictstyle defaulttoupstream directoryrenames ff guitool log \
+         name recursive renamelimit renames renormalize stat suppressdest tool verbosity \
+         verifysignatures",
+    ),
+    ("filter", "required"),
+    (
+        "credential",
+        "azreposcredentialtype githubaccountfiltering githubauthmodes gitlabauthmodes guiprompt \
+         interactive protectprotocol provider sanitizeprompt usehttppath username",
+    ),
+    ("credentialcache", "ignoresighup"),
+    // Not a proxy, cookies, certificates or sign-in: these send what the user has elsewhere.
+    (
+        "http",
+        "extraheader keepalivecount keepaliveidle keepaliveinterval lowspeedlimit lowspeedtime \
+         maxrequests maxretries maxretrytime minsessions noepsv postbuffer retryafter sslbackend \
+         useragent version",
+    ),
+    ("credentialstore", "locktimeoutms"),
+    (
+        "gpg",
+        "allowedsignersfile format mintrustlevel revocationfile",
+    ),
+    (
+        "lfs",
+        "access allowincompletepush concurrenttransfers fetchexclude fetchinclude fetchrecentcommitsdays \
+         fetchrecentrefsdays locksverify pruneoffsetdays pushurl repositoryformatversion setlockablereadonly storage \
+         url",
+    ),
+    (
+        "gc",
+        "aggressivedepth aggressivewindow auto autodetach autopacklimit bigpackthreshold cruftpacks \
+         logexpiry rerereresolved rerereunresolved \
+         packrefs pruneexpire reflogexpire reflogexpireunreachable worktreepruneexpire \
+         writecommitgraph",
+    ),
+    ("interactive", "singlekey"),
+    ("protocol", "version"),
+    ("sendemail", "cc suppresscc thread to"),
+    ("trailer", "ifexists ifmissing key separators where"),
+    ("uploadpack", "allowanysha1inwant allowfilter hiderefs"),
+];
+
+/// Whether a setting of a repository itself is not known to be harmless.
+pub(crate) fn unknown(key: &str, value: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
-    match (section, name) {
-        _ if value.trim().is_empty() => false,
-        ("filter", "clean" | "smudge" | "process") => ![
+    let harmless = match (section, name) {
+        ("http", "sslverify") => {
+            ["true", "yes", "on", "1"].contains(&value.to_ascii_lowercase().as_str())
+        }
+        // Exactly empty, these name nothing. Elsewhere git can start something for an empty or
+        // blank value, or read it as no.
+        ("credential", "helper") | ("filter", "clean" | "smudge" | "process")
+            if value.is_empty() =>
+        {
+            true
+        }
+        // Git lists what an include brings in, so that is looked at like the rest.
+        ("include", "path") => true,
+        // Refused before this: `conditional`.
+        ("includeif", "path") => true,
+        ("filter", "clean" | "smudge" | "process") => [
             "git-lfs clean -- %f",
             "git-lfs clean %f",
             "git-lfs smudge -- %f",
@@ -278,41 +387,65 @@ pub(crate) fn starts(key: &str, value: &str) -> bool {
         ]
         .contains(&value),
         // Git's own helpers have a plain name.
-        ("credential", "helper") => {
-            !["manager", "manager-core", "store", "cache", "osxkeychain", "libsecret", "wincred"]
-                .contains(&value)
-        }
-        // Git can start these too.
-        ("alias", _) if ["credential-", "remote-", "merge-"]
+        ("credential", "helper") => [
+            "manager",
+            "manager-core",
+            "store",
+            "cache",
+            "osxkeychain",
+            "libsecret",
+            "wincred",
+        ]
+        .contains(&value),
+        // An alias does not stand in for a command of git's own, but git can start these too.
+        ("alias", _) => !["credential-", "remote-", "merge-"]
             .iter()
-            .any(|p| rest.starts_with(p)) =>
-        {
-            true
-        }
-        ("diff", "command" | "textconv" | "external")
-        | ("merge", "driver")
-        | ("core", "sshcommand" | "gitproxy" | "askpass" | "alternaterefscommand" | "editor")
-        | ("sequence", "editor")
-        | ("gpg", "program" | "defaultkeycommand")
-        | ("trailer", "command" | "cmd")
-        | ("remote", "uploadpack" | "receivepack" | "vcs")
-        | ("gc", "recentobjectshook")
-        // What git-lfs starts.
-        | ("lfs", "path" | "clean" | "smudge") => true,
+            .any(|p| rest.starts_with(p)),
         // Addresses like `ext::program`.
-        ("protocol", "allow") => value != "never",
-        ("submodule", "update") => value.starts_with('!'),
-        _ => false,
-    }
+        ("protocol", "allow") => value == "never",
+        ("submodule", "update") => !value.starts_with('!'),
+        // Else it names a program. These are git's words for yes and no.
+        ("core", "fsmonitor") => ["true", "false", "yes", "no", "on", "off", "1", "0"]
+            .contains(&value.to_ascii_lowercase().as_str()),
+        // A tool's own note: git's names have no hyphen here.
+        ("branch" | "remote", _) if name.contains('-') => true,
+        _ => {
+            ANY.split_whitespace().any(|s| s == section)
+                || NAMES
+                    .iter()
+                    .any(|(s, names)| *s == section && names.split_whitespace().any(|n| n == name))
+        }
+    };
+    !harmless
 }
 
-/// The programs among `settings` of the repository of `cwd`. `None`: it names none.
+/// A setting by which the repository takes in a file only under a condition. What it then holds
+/// depends on where and on what git runs, so no check made beforehand covers it.
+fn conditional(settings: &[Setting]) -> Option<&str> {
+    let mut own = settings.iter().filter(|s| s.own);
+    own.find(|s| s.key.starts_with("includeif.") && s.key.ends_with(".path"))
+        .map(|s| s.key.as_str())
+}
+
+/// An error for [`conditional`]: there is nothing to ask.
+fn unconditional(settings: &[Setting]) -> Result<()> {
+    if let Some(key) = conditional(settings) {
+        bail!(
+            "this repository's own git settings take in another file only under a condition \
+             ({key}), which Bunshn cannot check, so it does not run git here. Take that setting \
+             out of the repository's git config, or work in a terminal"
+        );
+    }
+    Ok(())
+}
+
+/// Those of `settings` of the repository of `cwd` that need the user's yes. `None`: none does.
 pub fn named(cwd: &Path, settings: &[Setting]) -> Option<Named> {
     let own = || settings.iter().filter(|s| s.own);
     // With one alias that counts, show them all.
     let alias = |s: &Setting| s.key.starts_with("alias.");
-    let aliased = own().any(|s| alias(s) && starts(&s.key, &s.value));
-    let named = own().filter(|s| starts(&s.key, &s.value) || (aliased && alias(s)));
+    let aliased = own().any(|s| alias(s) && unknown(&s.key, &s.value));
+    let named = own().filter(|s| unknown(&s.key, &s.value) || (aliased && alias(s)));
     let lines: Vec<_> = named.map(|s| format!("{} = {}", s.key, s.value)).collect();
     if lines.is_empty() {
         return None;
@@ -355,11 +488,12 @@ pub fn forget(ids: &[String]) {
 
 /// An error if git would start a program here that the user has not said yes to.
 pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
+    unconditional(settings)?;
     match named(cwd, settings).filter(|n| !allowed(&n.id)) {
         None => Ok(()),
         Some(n) => bail!(
-            "this repository's own git settings start a program ({}), so Bunshn does not run git \
-             here yet. Send a message in this project: it asks you first. If you said no before, \
+            "this repository's own git settings may start a program ({}), so Bunshn does not run \
+             git here yet. Send a message in this project: it asks you first. If you said no before, \
              first press Ask again in Settings > Projects",
             n.lines[0].split(" = ").next().unwrap_or_default()
         ),
@@ -370,11 +504,12 @@ pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
 /// there. What is new holds only in such a folder: the question is asked in the project's, where it
 /// never comes up.
 pub fn check_made(repo: &Path, settings: &[Setting], made: &str, instead: &str) -> Result<()> {
+    unconditional(settings)?;
     match named(repo, settings).filter(|n| !allowed(&n.id)) {
         None => Ok(()),
         Some(n) => bail!(
-            "this repository's git settings start a program ({}) that holds only in {made}, so \
-             Bunshn does not go on. {instead} take that setting out of the repository's git config",
+            "this repository's git settings may start a program ({}) that holds only in {made}, \
+             so Bunshn does not go on. {instead} take that setting out of the repository's git config",
             n.lines[0].split(" = ").next().unwrap_or_default()
         ),
     }
@@ -441,7 +576,11 @@ pub fn check_inside(cwd: &Path) -> Result<()> {
 
 /// What git would start in `cwd` and in the repositories inside.
 fn find(cwd: &Path) -> Vec<Named> {
-    let of = |dir: &Path| named(dir, &settings(dir).ok()?);
+    // No yes opens a repository with a conditional include: it is not asked about.
+    let of = |dir: &Path| {
+        let settings = settings(dir).ok()?;
+        named(dir, &settings).filter(|_| conditional(&settings).is_none())
+    };
     let mut all: Vec<_> = of(cwd).into_iter().collect();
     // Those below one that has no yes yet come up after it.
     let _ = inside(cwd, &mut |dir| {
@@ -481,9 +620,10 @@ impl Core {
         let name = Path::new(&ctx.project_path).file_name();
         let card = json!({
             "Project": name.unwrap_or_default().to_string_lossy(),
-            "Git would start": new.lines.join("\n"),
-            "Good to know": "These are the repository's own git settings (.git/config). Git starts \
-                these programs as you, without asking, for example to show what has changed.\n\
+            "Settings": new.lines.join("\n"),
+            "Good to know": "These are the repository's own git settings (.git/config) that Bunshn \
+                does not know to be harmless. Git may start programs they name as you, without \
+                asking, for example to show what has changed.\n\
                 Trust: git runs here for good, with exactly these settings. Only on the server's \
                 own computer.\n\
                 Load once: until the server restarts.\n\
