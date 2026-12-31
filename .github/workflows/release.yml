@@ -491,26 +491,31 @@ jobs:
           COMMIT: ${{ steps.release.outputs.commit }}
           GH_TOKEN: ${{ github.token }}
 
-  # Started by hand without a version it builds too, as `build` does.
-  build-macos:
+  # GitHub has too few Macs: it cancels a job for which none was free three times in 15 minutes, and says
+  # "not acquired by Runner". About four in ten end so, at any hour, whatever else we run; minutes later
+  # there often is one. So the build asks up to five times within about six hours (`mac-1` to `mac-5`),
+  # and between two of them a `wait` sees whether the files are still wanted. Only a cancelled job is
+  # followed by another: a build that fails is not tried again.
+  # Started by hand without a version it builds too, as `build` does, and asks once.
+  mac-1:
     needs: macos-release
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (!inputs.macos || needs.macos-release.result == 'success') }}
     continue-on-error: ${{ !inputs.macos }}
     runs-on: macos-26
     # It takes about 13.
     timeout-minutes: 60
-    permissions:
+    permissions: &mac-permissions
       contents: read
-    outputs:
+    outputs: &mac-outputs
       app: ${{ steps.upload.outputs.artifact-id }}
-    env:
+    env: &mac-env
       # packaging/macos/package.sh checks it.
       MACOSX_DEPLOYMENT_TARGET: '12.0'
       VERSION: ${{ needs.macos-release.outputs.version || '0.0.0-test' }}
-    defaults:
+    defaults: &mac-defaults
       run:
         shell: bash
-    steps:
+    steps: &mac-steps
       # The commit of the release: dev may have moved on.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -536,10 +541,126 @@ jobs:
           path: bunshn-*-macos-aarch64.zip
           if-no-files-found: error
 
-  # Jobs of their own and artifacts by ID, for the reasons at `attest` and `sign`.
+  wait-2:
+    needs: [macos-release, mac-1]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: &wait-permissions
+      contents: read
+    outputs: &wait-outputs
+      again: ${{ steps.again.outputs.again }}
+    env:
+      MINUTES: 5
+    steps: &wait-steps
+      - run: sleep "${MINUTES}m"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Not if a newer test build is out, or this one was taken back or has its files.
+      - id: again
+        run: node packaging/release/macos-again.mjs "$VERSION"
+        env:
+          VERSION: ${{ needs.macos-release.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+  mac-2:
+    needs: [macos-release, wait-2]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-2.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-3:
+    needs: [macos-release, mac-2]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 30
+    steps: *wait-steps
+  mac-3:
+    needs: [macos-release, wait-3]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-3.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-4:
+    needs: [macos-release, mac-3]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 90
+    steps: *wait-steps
+  mac-4:
+    needs: [macos-release, wait-4]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-4.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-5:
+    needs: [macos-release, mac-4]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result == 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 180
+    steps: *wait-steps
+  mac-5:
+    needs: [macos-release, wait-5]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-5.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  # The one build there is, for the jobs below. It fails if there is none.
+  build-macos:
+    needs: [macos-release, mac-1, mac-2, mac-3, mac-4, mac-5]
+    if: ${{ !cancelled() && inputs.macos && needs.macos-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      app: ${{ steps.app.outputs.app }}
+    steps:
+      - id: app
+        run: |
+          [[ $APP =~ ^[0-9]+$ ]] || { echo "::error::no macOS files: the build failed, or GitHub had no Mac (docs/RELEASING.md \"macOS\")"; exit 1; }
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+        env:
+          APP: ${{ needs.mac-1.outputs.app || needs.mac-2.outputs.app || needs.mac-3.outputs.app || needs.mac-4.outputs.app || needs.mac-5.outputs.app }}
+
+  # Jobs of their own and artifacts by ID, for the reasons at `attest` and `sign`. Each names what must
+  # have succeeded: GitHub would otherwise skip it for a try above that was skipped or got no Mac.
   attest-macos:
     needs: [macos-release, build-macos]
-    if: inputs.macos
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -557,7 +678,9 @@ jobs:
   # the keys and the protocol number are those of the release's commit, which `macos-release` has proven.
   sign-macos:
     needs: [macos-release, build-macos, attest-macos]
-    if: inputs.macos
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success' && needs.attest-macos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -591,7 +714,9 @@ jobs:
   # re-run this job. This and the test are dev's newest, so that a mended script serves an older release.
   add-macos:
     needs: [macos-release, build-macos, sign-macos]
-    if: inputs.macos
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success' && needs.sign-macos.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -620,7 +745,9 @@ jobs:
   # As `update-test`, on a Mac.
   update-test-macos:
     needs: [macos-release, add-macos]
-    if: needs.add-macos.outputs.added == 'true'
+    if: >-
+      !cancelled() && needs.add-macos.outputs.added == 'true'
+      && needs.macos-release.result == 'success' && needs.add-macos.result == 'success'
     runs-on: macos-26
     timeout-minutes: 20
     # To read the releases and their attestations; nothing to write.

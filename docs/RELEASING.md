@@ -26,7 +26,7 @@ push ─┬─ CI (changes + protocol, lint, test, deps) ───────�
 On `dev` macOS follows in a run of its own, and no push waits for it ("macOS"):
 
 ```
-publish ─ start-macos ┄┄ macos-release ─ build-macos ─ attest-macos ─ sign-macos ─ add-macos ─ update-test-macos
+publish ─ start-macos ┄┄ macos-release ─ mac-1 to mac-5 ─ build-macos ─ attest-macos ─ sign-macos ─ add-macos ─ update-test-macos
 ```
 
 `publish` is one job: the phone app first, then the desktop. If anything before it fails, neither is
@@ -205,15 +205,23 @@ its signed list, `bunshn-X.Y.Z-dev.N-macos-update.txt` with its `.sig` (`packagi
 Bunshn on macOS takes only a release that has the list, so one without reads as "Up to date" there. Runs
 for two versions may go on at once.
 
+GitHub often has no Mac free: it cancels such a job after 15 minutes ("not acquired by Runner"). That was
+4 of 10 Mac jobs in the last days of December 2026, no fewer when nothing else of ours ran. So the run asks
+again by itself, 5, 30, 90 and 180 minutes after each refusal (`mac-2` to `mac-5`), and ends after about six
+hours. Before each it looks whether the build is still the newest, is out and has no files for macOS
+(`packaging/release/macos-again.mjs`); if not, it stops. `build-macos` passes on the one zip that was built. A
+refused try can leave the run marked as cancelled or failed although the files are out: the line below says which are.
+
 To see which test builds have no files for macOS:
 
 ```sh
 gh api 'repos/Bunshn/bunshn/releases?per_page=20' --jq '.[] | select(.prerelease and (.tag_name | startswith("v")) and (any(.assets[]; .name | endswith("-macos-update.txt")) | not)) | .tag_name'
 ```
 
-- **No run, or no Mac, or the build, its proof or its list fails:** the release has no files for macOS. Start
-  the run again with the line above, or `gh run rerun RUN --failed`; neither builds anything for another
-  system. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
+- **No run, or no Mac in five tries, or the build, its proof or its list fails:** the release has no files for
+  macOS. Start the run again with the line above, or `gh run rerun RUN --failed`; neither builds anything for
+  another system. While a run still waits for a Mac, a new one for the same version waits for it: cancel the
+  old one first. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
   computers until they have a build with it.
 - **`add-macos` fails:** the release may have the zip without its list. `gh run rerun RUN --failed` adds
   what is missing, and never replaces a file. A new run would build another zip, so it refuses a release
