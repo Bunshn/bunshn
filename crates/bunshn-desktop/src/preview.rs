@@ -47,6 +47,7 @@ impl BunshnApp {
 
     /// Opens `src` in the default browser, with its scripts on: where no webview fits in a tab.
     #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)]
     pub(crate) fn open_in_browser(
         &mut self,
         src: String,

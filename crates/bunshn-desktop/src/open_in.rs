@@ -1002,6 +1002,7 @@ impl BunshnApp {
         );
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn start(&mut self, how: How, t: Target, window: &mut Window, cx: &mut Context<Self>) {
         let program = match how {
             How::FileManager if t.file => return cx.reveal_path(&t.path),
