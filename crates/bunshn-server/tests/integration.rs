@@ -7064,7 +7064,7 @@ async fn git_requests_fail_cleanly() {
         .try_call(Request::Push { thread_id: t3 })
         .await
         .unwrap_err();
-    assert!(err.message.contains("git push"), "{err:?}");
+    assert!(err.message.contains("no repository"), "{err:?}");
     server.shutdown().await;
 }
 
@@ -23963,18 +23963,11 @@ async fn a_pushed_branch_is_rebased_after_a_question_and_pushed_with_force() {
     assert!(refused.contains("only a force-push"), "{refused}");
 
     // The host says no: undo is still there.
-    let hook = bare.join("hooks/update");
-    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, "#!/bin/sh\necho no force here >&2\nexit 1\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    git_in(&bare, &["config", "receive.denyNonFastForwards", "true"]);
     let refused = rig.force_push(&t, &old).await.unwrap_err();
-    assert!(refused.contains("no force here"), "{refused}");
+    assert!(refused.contains("non-fast-forward"), "{refused}");
     assert_eq!(there(), old);
-    std::fs::remove_file(&hook).unwrap();
+    git_in(&bare, &["config", "--unset", "receive.denyNonFastForwards"]);
     assert!(rig.rebased().await[0].undo);
     assert_eq!(rig.undo_rebase(&t, false).await, Ok(SyncOutcome::Done));
     assert_eq!(exactly(&wt), before);

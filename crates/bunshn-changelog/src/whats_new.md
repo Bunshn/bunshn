@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Push now goes to the repository Bunshn has checked and leaves submodules alone, and Bunshn asks you to use a terminal when a repository on the same computer would run hooks of its own on receiving it.
 - Bunshn now asks before using git in a project that has a git setting of its own that it does not know, and does not use git where the project's settings load another file only under a condition.
 - A project on two of your computers now shows a dot for each, and pointing at it tells you which branch is where and what is not pushed or committed; it stays listed while a computer is off. (computer)
 - Settings on your phone are now sorted into a few short pages, with a page for each computer, and you can name a computer when you pair it. (phone)

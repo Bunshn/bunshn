@@ -1323,12 +1323,10 @@ fn delete_remote(cwd: &Path, branch: &str, head: &str) -> anyhow::Result<()> {
     let full = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={full}:{head}");
     let gone = format!(":{full}");
-    if git::push_would_run(cwd, "origin")? {
-        anyhow::bail!(
-            "it is in a folder that would run programs of its own: delete it from a terminal"
-        );
-    }
-    let out = git::run_git(cwd, &["push", "--quiet", &lease, "origin", &gone], NETWORK)?;
+    let mut args = vec!["push", "--quiet", &lease];
+    args.extend(git::push_args(cwd, "origin", false)?);
+    args.extend(["origin", &gone]);
+    let out = git::run_git(cwd, &args, NETWORK)?;
     if out.ok {
         return Ok(());
     }
