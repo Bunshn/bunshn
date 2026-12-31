@@ -121,6 +121,7 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
                 { Text("Memory", style = MaterialTheme.typography.titleMedium) },
                 navigationIcon = { IconButton(onBack) { Icon(painterResource(R.drawable.arrow_left), "Back") } },
                 actions = {
+                    ComputerPicker(app, version)
                     IconButton({ fresh = true }, enabled = online && list != null) {
                         Icon(painterResource(R.drawable.plus), "New note")
                     }

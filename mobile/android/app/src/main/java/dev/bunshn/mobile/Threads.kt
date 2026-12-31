@@ -300,21 +300,25 @@ private fun BoxScope.Menu(
 
 /** `empty`: no name is an answer too. */
 @Composable
-fun Rename(old: String, onClose: () -> Unit, empty: Boolean = false, onRename: (String) -> Unit) {
-    var title by remember { mutableStateOf(old) }
+fun Rename(
+    old: String, onClose: () -> Unit, empty: Boolean = false, title: String = "", hint: String = "",
+    confirm: String = "Rename", cancel: String = "Cancel", onRename: (String) -> Unit,
+) {
+    var typed by remember { mutableStateOf(old) }
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     Holds(true)
     AlertDialog(
         onClose,
-        text = { Field(title, { title = it }, "", Modifier.fillMaxWidth().focusRequester(focus)) },
+        title = if (title.isEmpty()) null else ({ Text(title) }),
+        text = { Field(typed, { typed = it }, hint, Modifier.fillMaxWidth().focusRequester(focus)) },
         confirmButton = {
             TextButton({
                 onClose()
-                onRename(title)
-            }, enabled = empty || title.isNotBlank()) { Text("Rename") }
+                onRename(typed)
+            }, enabled = empty || typed.isNotBlank()) { Text(confirm) }
         },
-        dismissButton = { TextButton(onClose) { Text("Cancel") } },
+        dismissButton = { TextButton(onClose) { Text(cancel) } },
     )
 }
 

@@ -1,7 +1,8 @@
 //! The folders projects are made of, and choosing them on the computer.
 
-use bunshn_protocol::{FolderList, Project, ProjectId, Request, Response};
+use bunshn_protocol::{FolderList, ORCHESTRATOR_PROJECT, Project, ProjectId, Request, Response};
 
+use crate::memory::NoteProject;
 use crate::{Core, CoreError, failed, lock, model::State, setup::Part};
 
 /// A folder on the computer.
@@ -123,6 +124,18 @@ impl State {
 
 #[uniffi::export]
 impl Core {
+    /// The projects of the computer in use that have folders: those of the settings.
+    pub fn folder_projects(&self) -> Vec<NoteProject> {
+        let me = lock(&self.inner);
+        let projects = me.state.projects.iter();
+        let its = projects.filter(|p| p.main_thread().is_some() && p.id.0 != ORCHESTRATOR_PROJECT);
+        its.map(|p| NoteProject {
+            id: p.id.0.clone(),
+            name: p.name.clone(),
+        })
+        .collect()
+    }
+
     /// The folders of a project; `None` if it is gone, or cannot have any.
     pub fn project_folders(&self, project_id: String) -> Option<ProjectFolders> {
         let me = lock(&self.inner);

@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Settings on your phone are now sorted into a few short pages, with a page for each computer, and you can name a computer when you pair it. (phone)
 - Rewind no longer deletes or overwrites a file that could not be read for a checkpoint, such as one another program had locked, and tells you which files it left alone.
 - A repository that is on two of your computers now shows as one project, and you pick the computer for a new thread. (computer)
 - Your message no longer waits for a big project folder: the agent starts after 5 seconds at most, and that turn may then have no diff or rewind.
