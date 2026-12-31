@@ -1299,9 +1299,8 @@ impl Checkpoints {
                  {path} may have been there and is not deleted"
             );
         }
-        // An old checkpoint may have missed what is in a folder that is there now.
-        if !noted && repo.work_tree.join(&path).is_dir() {
-            bail!("{path} is a folder now, which the checkpoint may not know all of");
+        if !then.is_empty() && in_the_way(&repo.work_tree, &path, &Default::default()) {
+            bail!("something else is where {path} was, so nothing is restored over it");
         }
         not_through_link(&repo.work_tree, &path)?;
         let (now, unread) = repo.keep(thread_id, n)?;
@@ -1629,13 +1628,17 @@ impl Checkpoints {
             let names = delete.drain(..);
             kept.extend(names.map(|p| String::from_utf8_lossy(&p).into_owned()));
         }
-        // A file is not restored over a folder that holds what is kept, or below a kept file.
-        let in_the_way = Unread(kept.iter().cloned().collect());
+        let gone = delete
+            .iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let gone: std::collections::HashSet<_> = gone.collect();
         let mut back = Vec::new();
         for path in restore {
             let name = String::from_utf8_lossy(&path).into_owned();
             let unseen = absent.contains(&path) && !goes.contains(&lower(&path));
-            if in_the_way.covers(&name) || (unseen && repo.unkept(now_tree, &name)?) {
+            if in_the_way(&repo.work_tree, &name, &gone)
+                || (unseen && repo.unkept(now_tree, &name)?)
+            {
                 left.push(name);
             } else {
                 back.push(path);
@@ -1688,6 +1691,39 @@ impl Checkpoints {
         }
         Ok(())
     }
+}
+
+/// Whether restoring the file `path` would remove a file that is not in `gone` anyway: one in a
+/// folder at its place, or one where a folder of it has to be. Git does that without asking, also
+/// to files that no snapshot holds.
+fn in_the_way(root: &Path, path: &str, gone: &std::collections::HashSet<String>) -> bool {
+    let kind = |p: &str| std::fs::symlink_metadata(root.join(p)).map(|m| m.file_type());
+    let mut above = path.match_indices('/').map(|(at, _)| &path[..at]);
+    if above.any(|a| !gone.contains(a) && kind(a).is_ok_and(|t| !t.is_dir())) {
+        return true;
+    }
+    let mut folders = Vec::new();
+    if kind(path).is_ok_and(|t| t.is_dir()) {
+        folders.push(path.to_owned());
+    }
+    while let Some(folder) = folders.pop() {
+        // One that cannot be looked into may hold anything.
+        let Ok(entries) = std::fs::read_dir(root.join(&folder)) else {
+            return true;
+        };
+        for entry in entries {
+            let Ok((entry, kind)) = entry.and_then(|e| Ok((e.file_name(), e.file_type()?))) else {
+                return true;
+            };
+            let name = format!("{folder}/{}", entry.to_string_lossy());
+            if kind.is_dir() {
+                folders.push(name);
+            } else if !gone.contains(&name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// An error if a snapshot could not read `path`.
@@ -3109,7 +3145,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0)).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o0)).unwrap();
                 Self { path }
             }
         }
@@ -3283,6 +3319,22 @@ mod tests {
         cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[])
             .unwrap();
         assert!(proj.join("config/a.txt").exists());
+
+        // Ignored files where the restore would put a file, or a folder.
+        for (then, now) in [("config", "config/my.env"), ("d/y", "d")] {
+            let (cp, t, proj) = project();
+            write(&proj, then, "v1\n");
+            let a = snap(&cp, &t, "a");
+            std::fs::remove_file(proj.join(then)).unwrap();
+            let _ = std::fs::remove_dir(proj.join("d"));
+            write(&proj, ".gitignore", "*.env\nd\n");
+            write(&proj, now, "secret\n");
+            let b = snap(&cp, &t, "b");
+            assert!(cp.revert_file(&t, &th, from_ref(&a), then).is_err());
+            let left = cp.rewind(&t, &th, &a, &[(a.clone(), Some(b))], &[]);
+            assert!(left.unwrap().is_some_and(|l| l.contains(then)));
+            assert_eq!(read_to_string(&proj, now), "secret\n");
+        }
 
         // A folder that is ignored now and cannot be read: git says nothing about it.
         let (cp, t, proj) = project();
