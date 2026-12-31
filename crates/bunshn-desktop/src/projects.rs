@@ -5,12 +5,14 @@ use gpui_kit::component::{
     Disableable as _, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
+    menu::DropdownMenu as _,
     radio::{Radio, RadioGroup},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::join::{LINK_ON_EACH, Link, link_choices};
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::modelpick::PickTarget;
@@ -377,6 +379,29 @@ impl BunshnApp {
             app.below_sync(cx);
         });
         let (rename, folders, remove) = (p.id.clone(), p.id.clone(), p.id.clone());
+        let link = self.link_of(&p.id).map(|link| {
+            let button = Button::new("project-link").small();
+            match link {
+                Link::Unlink => {
+                    let id = p.id.clone();
+                    (button.icon(icon("unlink")).label("Unlink"))
+                        .on_click(cx.listener(move |app, _, _, cx| app.show_apart(&id, cx)))
+                        .into_any_element()
+                }
+                Link::Cannot(why) => button
+                    .icon(icon("link"))
+                    .label(format!("Link to another computer… ({why})"))
+                    .disabled(true)
+                    .into_any_element(),
+                Link::Pick(choices) => {
+                    let (app, id) = (cx.entity(), p.id.clone());
+                    (button.icon(icon("link")).label("Link to another computer…"))
+                        .tooltip(LINK_ON_EACH)
+                        .dropdown_menu(move |menu, _, _| link_choices(&app, &id, &choices, menu))
+                        .into_any_element()
+                }
+            }
+        });
         div()
             .pl(px(22.))
             .pb(px(8.))
@@ -457,6 +482,7 @@ impl BunshnApp {
                                 app.open_rename(Renamed::Project(rename.clone()), window, cx)
                             })),
                     )
+                    .children(link)
                     .child(
                         Button::new("project-folders")
                             .icon(icon("folder-git-2"))

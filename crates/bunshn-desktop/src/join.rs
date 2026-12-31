@@ -3,11 +3,91 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bunshn_protocol::{ProjectId, Request, Response, ThreadId};
+use bunshn_protocol::{ORCHESTRATOR_PROJECT, Project, ProjectId, Request, Response, ThreadId};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::env::{EnvId, LOCAL};
+use crate::sidebar::icon;
+
+/// Each app keeps its own links: said where one links.
+pub(crate) const LINK_ON_EACH: &str = "Link on each computer you use";
+
+/// What a project's menu has for linking it to one on another computer.
+pub(crate) enum Link {
+    Unlink,
+    /// The likely ones first, each with "name · computer".
+    Pick(Vec<(ProjectId, String)>),
+    /// Why there is nothing to pick.
+    Cannot(String),
+}
+
+/// Two projects that the user may want to link: the same name, and no remote settled it.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Offer {
+    /// Where the offer is shown.
+    pub at: ProjectId,
+    pub with: ProjectId,
+    /// The computer of `with`.
+    pub computer: String,
+}
+
+/// A project that can be linked: "No project" and the orchestrator cannot.
+fn real(p: &Project) -> bool {
+    p.main_thread().is_some() && p.id.0 != ORCHESTRATOR_PROJECT
+}
+
+/// "Link to another computer…" or "Unlink" for a project's menu; nothing with one computer.
+pub(crate) fn link_item(
+    app: &Entity<BunshnApp>,
+    id: &ProjectId,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    const LINK: &str = "Link to another computer…";
+    let Some(link) = app.read(cx).link_of(id) else {
+        return menu;
+    };
+    let (app, id) = (app.clone(), id.clone());
+    match link {
+        Link::Unlink => menu.item(
+            PopupMenuItem::new("Unlink")
+                .icon(icon("unlink"))
+                .on_click(move |_, _, cx| app.update(cx, |app, cx| app.show_apart(&id, cx))),
+        ),
+        Link::Cannot(why) => menu.item(
+            PopupMenuItem::new(format!("{LINK} ({why})"))
+                .icon(icon("link"))
+                .disabled(true),
+        ),
+        Link::Pick(choices) => {
+            menu.submenu_with_icon(Some(icon("link")), LINK, window, cx, move |menu, _, _| {
+                link_choices(&app, &id, &choices, menu)
+                    .separator()
+                    .item(PopupMenuItem::new(LINK_ON_EACH).disabled(true))
+            })
+        }
+    }
+}
+
+/// One entry for each project that can be picked.
+pub(crate) fn link_choices(
+    app: &Entity<BunshnApp>,
+    id: &ProjectId,
+    choices: &[(ProjectId, String)],
+    menu: PopupMenu,
+) -> PopupMenu {
+    choices
+        .iter()
+        .fold(menu.scrollable(true), |menu, (other, label)| {
+            let (app, id, other) = (app.clone(), id.clone(), other.clone());
+            menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
+                app.update(cx, |app, cx| app.join_by_hand(&id, &other, cx))
+            }))
+        })
+}
 
 /// A git remote as `host/path`, so the https and ssh forms of it match. `None` for a folder on
 /// this computer: the same path elsewhere is something else.
@@ -200,13 +280,21 @@ impl BunshnApp {
                     }
                     // Dropped with the connection: the next one asks again.
                     let Ok(answer) = rx.recv().await else { break };
-                    // An error says nothing: no git, or not just now. What was known stays.
-                    let Ok(Response::GitStatus(status)) = answer else {
-                        continue;
-                    };
-                    let key = status.remote_url.as_deref().and_then(remote_key);
                     let known = this.update(cx, |app, cx| {
-                        if app.remotes.insert(project, key.clone()) != Some(key) {
+                        let new = match answer {
+                            Ok(Response::GitStatus(status)) => {
+                                let key = status.remote_url.as_deref().and_then(remote_key);
+                                app.remotes.insert(project, key.clone()) != Some(key)
+                            }
+                            // An error says nothing: no git, or not just now. What was known
+                            // stays; that it was asked is what an offer waits for.
+                            _ => {
+                                let new = !app.remotes.contains_key(&project);
+                                app.remotes.entry(project).or_insert(None);
+                                new
+                            }
+                        };
+                        if new {
                             app.rejoin();
                             cx.notify();
                         }
@@ -270,9 +358,111 @@ impl BunshnApp {
         self.save_settings();
     }
 
-    /// "Show separately": take the entry of `p` apart, for good.
+    /// What the menu of `p` has for linking; `None` with one computer and for what is no
+    /// project of its own.
+    pub(crate) fn link_of(&self, p: &ProjectId) -> Option<Link> {
+        if self.envs.len() < 2 || !self.projects.iter().any(|q| &q.id == p && real(q)) {
+            return None;
+        }
+        // Also while the other computer is off and its project unknown.
+        if self.joined.is_joined(p) || self.saved_link(p) {
+            return Some(Link::Unlink);
+        }
+        let mine = &self.env_of_project(p).cfg.id;
+        let name = |p: &ProjectId| {
+            let found = self.projects.iter().find(|q| &q.id == p);
+            found.map(|q| q.name.to_lowercase())
+        };
+        let remote = |p: &ProjectId| self.remotes.get(p).and_then(Option::as_ref);
+        let mut choices = self.join_choices(p);
+        let here = |m: &ProjectId| self.env_of_project(m).connected();
+        choices.retain(|(q, _)| self.joined.members(q).iter().any(here));
+        // The same name or repository first; else as the list has them.
+        choices.sort_by_key(|(q, _)| {
+            let same_repo = remote(p).is_some() && remote(p) == remote(q);
+            !(same_repo || name(p) == name(q))
+        });
+        if !choices.is_empty() {
+            return Some(Link::Pick(choices));
+        }
+        let others = || self.envs.iter().filter(|e| &e.cfg.id != mine);
+        let there: Vec<_> = others().filter(|e| e.connected()).collect();
+        let names = |envs: Vec<&crate::env::Env>| {
+            let names: Vec<_> = envs.iter().map(|e| e.cfg.name.as_str()).collect();
+            names.join(", ")
+        };
+        let has_one = self.projects.iter().any(|q| {
+            let env = self.env_of_project(&q.id);
+            real(q) && &env.cfg.id != mine && env.connected()
+        });
+        Some(Link::Cannot(if there.is_empty() {
+            let off: Vec<_> = others().collect();
+            let is = if off.len() > 1 { "are" } else { "is" };
+            format!("{} {is} off", names(off))
+        } else if has_one {
+            format!("all on {} are linked", names(there))
+        } else {
+            format!("no project on {}", names(there))
+        }))
+    }
+
+    /// Whether the user linked `p` by hand, to a project that may not be known just now.
+    fn saved_link(&self, p: &ProjectId) -> bool {
+        self.settings.joined.iter().any(|g| g.contains(p))
+    }
+
+    /// Where a link is offered: exactly two projects have a name, on two computers that are
+    /// there, both asked for their remote, and neither linked, unlinked or dismissed before.
+    pub(crate) fn offers(&self) -> Vec<Offer> {
+        if self.envs.len() < 2 {
+            return Vec::new();
+        }
+        let mut names: HashMap<String, Vec<&ProjectId>> = HashMap::new();
+        for p in self.projects.iter().filter(|p| real(p)) {
+            names.entry(p.name.to_lowercase()).or_default().push(&p.id);
+        }
+        let s = &self.settings;
+        let free = |p: &ProjectId| {
+            !self.joined.is_joined(p)
+                && !self.saved_link(p)
+                && !s.apart.contains(p)
+                && !s.no_offer.contains(p)
+                && self.remotes.contains_key(p)
+                && self.env_of_project(p).connected()
+        };
+        let differ = |a: &ProjectId, b: &ProjectId| {
+            let remote = |p| self.remotes.get(p).and_then(Option::as_ref);
+            matches!((remote(a), remote(b)), (Some(a), Some(b)) if a != b)
+        };
+        // In the order of the list, so that the rows do not move.
+        (self.projects.iter())
+            .filter_map(|p| match names.get(&p.name.to_lowercase())?[..] {
+                [at, with] if at == &p.id && free(at) && free(with) && !differ(at, with) => {
+                    let (a, b) = (self.env_of_project(at), self.env_of_project(with));
+                    (a.cfg.id != b.cfg.id).then(|| Offer {
+                        at: at.clone(),
+                        with: with.clone(),
+                        computer: b.cfg.name.clone(),
+                    })
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The offer for these two is not wanted: never again.
+    pub(crate) fn dismiss_offer(&mut self, offer: &Offer, cx: &mut Context<Self>) {
+        let both = [offer.at.clone(), offer.with.clone()];
+        self.settings.no_offer.extend(both);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// "Unlink": take the entry of `p` apart, for good.
     pub(crate) fn show_apart(&mut self, p: &ProjectId, cx: &mut Context<Self>) {
-        let members = self.joined.members(p).to_vec();
+        let mut members = self.joined.members(p).to_vec();
+        let saved = self.settings.joined.iter().filter(|g| g.contains(p));
+        members.extend(saved.flatten().cloned());
         let s = &mut self.settings;
         for group in &mut s.joined {
             group.retain(|g| !members.contains(g));
@@ -284,11 +474,19 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// "Same project as…": one entry for both, by the user's word.
+    /// "Link to another computer…": one entry for both, by the user's word.
     pub(crate) fn join_by_hand(&mut self, a: &ProjectId, b: &ProjectId, cx: &mut Context<Self>) {
         let mut both = self.joined.members(a).to_vec();
         both.extend_from_slice(self.joined.members(b));
         let s = &mut self.settings;
+        // Also those linked before whose computer is off just now; the new ones first.
+        let before: Vec<_> = (s.joined.iter())
+            .filter(|g| g.iter().any(|m| both.contains(m)))
+            .flatten()
+            .filter(|m| !both.contains(m))
+            .cloned()
+            .collect();
+        both.extend(before);
         for group in &mut s.joined {
             group.retain(|g| !both.contains(g));
         }
@@ -330,7 +528,7 @@ impl BunshnApp {
         };
         let mine = envs(p);
         (self.projects.iter())
-            .filter(|q| q.main_thread().is_some() && self.joined.lead(&q.id) == &q.id)
+            .filter(|q| real(q) && self.joined.lead(&q.id) == &q.id)
             .filter(|q| envs(&q.id).is_disjoint(&mine))
             .map(|q| {
                 let env = &self.env_of_project(&q.id).cfg.name;
@@ -436,6 +634,7 @@ mod window_tests {
     use bunshn_protocol::{GitStatus, ThreadStatus};
     use gpui_kit::TestAppContext;
 
+    use crate::join::{Link, Offer};
     use crate::net::{Cmd, Status};
     use bunshn_protocol::{ProjectId, Request, Response};
 
@@ -458,6 +657,103 @@ mod window_tests {
             .filter(|c| matches!(c.req, Request::GetGitStatus { .. }))
             .map(|c| _ = c.reply.try_send(Ok(status(url))))
             .count()
+    }
+
+    /// Neither folder is a git repository: every question for a remote fails.
+    fn refuse(asked: &async_channel::Receiver<Cmd>) {
+        for c in std::iter::from_fn(|| asked.try_recv().ok()) {
+            _ = c.reply.try_send(Err("not a git repository".into()));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn folders_without_git_are_offered_and_stay_linked(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        let (mine, asked) = async_channel::unbounded();
+        let (theirs, their_asked) = async_channel::unbounded();
+        let (shop, far) = (ProjectId("shop".into()), ProjectId("far".into()));
+        let project = |id: &str, thread: &str| {
+            let mut p = crate::drawn::project(id, thread);
+            p.name = "Shop".into();
+            p
+        };
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = mine;
+            app.envs[0].status = Status::Connected;
+            let local = app.envs[0].cfg.id.clone();
+            app.put_project(local, project("shop", "t1"));
+            assert!(app.link_of(&shop).is_none(), "one computer");
+
+            let server = crate::remote::window_tests::server("aa", "1");
+            app.add_environment(server, "devbox", window, cx);
+            app.envs[1].status = Status::Disconnected("gone".into());
+            assert!(matches!(
+                app.link_of(&shop),
+                Some(Link::Cannot(why)) if why == "devbox is off"
+            ));
+            app.envs[1].cmds = theirs.clone();
+            app.envs[1].status = Status::Connected;
+            assert!(matches!(
+                app.link_of(&shop),
+                Some(Link::Cannot(why)) if why == "no project on devbox"
+            ));
+            let devbox = app.envs[1].cfg.id.clone();
+            app.put_project(devbox, project("far", "t2"));
+            assert!(app.offers().is_empty(), "not before both have answered");
+            app.ask_remotes(cx);
+        });
+        cx.run_until_parked();
+        refuse(&asked);
+        refuse(&their_asked);
+        cx.run_until_parked();
+
+        app.update_in(cx, |app, _, cx| {
+            let offer = Offer {
+                at: shop.clone(),
+                with: far.clone(),
+                computer: "devbox".into(),
+            };
+            assert_eq!(app.offers(), std::slice::from_ref(&offer));
+            assert!(!app.joined.is_joined(&shop), "never by name alone");
+            assert!(matches!(app.link_of(&shop), Some(Link::Pick(c)) if c[0].0 == far));
+
+            app.dismiss_offer(&offer, cx);
+            assert!(app.offers().is_empty());
+            app.join_by_hand(&shop, &far, cx);
+            assert_eq!(app.joined.members(&far), [shop.clone(), far.clone()]);
+            assert!(matches!(app.link_of(&far), Some(Link::Unlink)));
+
+            // A reconnect, then a restart: only what was saved.
+            app.forget_asked(&app.envs[1].cfg.id.clone());
+            app.ask_remotes(cx);
+        });
+        cx.run_until_parked();
+        refuse(&their_asked);
+        cx.run_until_parked();
+        app.update_in(cx, |app, _, cx| {
+            assert!(app.joined.is_joined(&far), "after a reconnect");
+            let saved = serde_json::to_string(&app.settings).unwrap();
+            app.settings = serde_json::from_str(&saved).unwrap();
+            app.joined = Default::default();
+            app.remotes.clear();
+            app.rejoin();
+            assert_eq!(app.joined.members(&far), [shop.clone(), far.clone()]);
+            assert!(app.settings.no_offer.contains(&far));
+
+            // The other computer's project is not known yet: the link is still there.
+            let theirs = app.projects.pop().unwrap();
+            app.rejoin();
+            assert!(matches!(app.link_of(&shop), Some(Link::Unlink)));
+            app.settings.no_offer.clear();
+            assert!(app.offers().is_empty());
+            app.projects.push(theirs);
+            app.rejoin();
+            assert!(app.joined.is_joined(&shop));
+
+            app.show_apart(&far, cx);
+            assert!(!app.joined.is_joined(&shop) && app.offers().is_empty());
+        });
+        crate::drawn::quit(cx);
     }
 
     #[gpui_kit::test]
