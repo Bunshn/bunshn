@@ -366,6 +366,7 @@ fn start_failure(code: i32) -> Option<&'static str> {
 
 /// `command` in the shell that the user's terminal has, without their own settings for it: the
 /// harnesses run their commands like that too.
+#[allow(clippy::disallowed_methods)]
 fn in_shell(command: &str) -> CommandBuilder {
     let (shell, name) = shell();
     let mut cmd = CommandBuilder::new(shell);

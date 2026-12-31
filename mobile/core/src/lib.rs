@@ -1006,7 +1006,9 @@ fn saved_token(
     move || {
         let inner = inner.upgrade()?;
         let me = lock(&inner);
-        me.computers.get(&computer).map(|c| c.pairing.token.clone())
+        me.computers
+            .get(&computer)
+            .map(|c| c.pairing.token.0.clone())
     }
 }
 
@@ -1276,7 +1278,7 @@ fn on_net(
         if conn != me.conn {
             // A connection that was left says nothing more, but tokens rotate.
             if let NetMsg::Paired(p) = msg {
-                me.new_token(dir, computer, p.token, false);
+                me.new_token(dir, computer, p.token.0, false);
             }
             return;
         }
@@ -1884,7 +1886,7 @@ impl Core {
         };
         // A pairing code is not worth keeping: the computer is added when its token arrives
         // (`NetMsg::Paired`).
-        let code = p.token.starts_with(PAIR_CODE_PREFIX);
+        let code = p.token.0.starts_with(PAIR_CODE_PREFIX);
         {
             let mut me = lock(&self.inner);
             me.save();
@@ -2929,7 +2931,7 @@ pub(crate) mod tests {
         let e = parse_pairing("bunshn://pair?addr=a:1&fp=ab12&token=pair-x").unwrap_err();
         assert!(e.to_string().contains("64 hex"), "{e}");
         let json = r#"{"addr":"a:1","cert_sha256":"ab","token":"t"}"#;
-        assert_eq!(parse_pairing(json).unwrap().token, "t");
+        assert_eq!(parse_pairing(json).unwrap().token, "t".into());
     }
 
     #[test]
@@ -6212,7 +6214,7 @@ pub(crate) mod tests {
         let row = |c: &computers::Computer| {
             let id = id_of(&c.pairing);
             let current = all.current.as_deref() == Some(&*id);
-            (id[..2].to_owned(), c.pairing.token.clone(), current)
+            (id[..2].to_owned(), c.pairing.token.0.clone(), current)
         };
         all.list.iter().map(row).collect()
     }

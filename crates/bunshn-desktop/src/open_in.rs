@@ -116,6 +116,7 @@ impl Program {
         }
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn start(&self, t: &Target) -> Result<(), String> {
         if !self.exe.is_absolute() {
             return Err("not a full path".into());
@@ -1001,6 +1002,7 @@ impl BunshnApp {
         );
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn start(&mut self, how: How, t: Target, window: &mut Window, cx: &mut Context<Self>) {
         let program = match how {
             How::FileManager if t.file => return cx.reveal_path(&t.path),

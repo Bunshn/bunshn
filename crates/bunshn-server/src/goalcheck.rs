@@ -201,6 +201,7 @@ fn parse(said: &str) -> Option<Verdict> {
 }
 
 /// One call without tools, with `full` as all it gets.
+#[allow(clippy::disallowed_methods)]
 async fn ask(dir: &Path, judge: &Judge<'_>, full: &str) -> anyhow::Result<(String, Spent)> {
     let dir = polish::folder(dir)?;
     let file = dir.join(format!("goal-{}.txt", uuid::Uuid::new_v4().simple()));

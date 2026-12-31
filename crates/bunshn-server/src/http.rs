@@ -1,10 +1,11 @@
 //! A minimal HTTP/1.1 client for a local agent server on 127.0.0.1 (OpenCode's `serve`): JSON
 //! requests with `Connection: close`, and a Server-Sent Events stream. Plain TCP only.
 
+use crate::limited::{self, Lines};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
 };
 
@@ -81,8 +82,7 @@ impl Endpoint {
         }
         let mut r = BufReader::new(s);
         let (status, chunked) = read_head(&mut r).await?;
-        let mut raw = Vec::new();
-        r.read_to_end(&mut raw).await?;
+        let raw = limited::read_all(&mut r).await?;
         let raw = if chunked { dechunk(&raw) } else { raw };
         let text = String::from_utf8_lossy(&raw);
         if !(200..300).contains(&status) {
@@ -115,10 +115,9 @@ impl Endpoint {
         let mut sse = Sse::default();
         if chunked {
             loop {
-                let mut size = String::new();
-                if r.read_line(&mut size).await? == 0 {
+                let Some(size) = Lines::new(&mut r).next_line().await? else {
                     break;
-                }
+                };
                 let Ok(n) = usize::from_str_radix(size.trim().split(';').next().unwrap_or(""), 16)
                 else {
                     continue;
@@ -126,11 +125,10 @@ impl Endpoint {
                 if n == 0 {
                     break;
                 }
-                let mut buf = vec![0; n];
-                r.read_exact(&mut buf).await?;
+                let buf = read_chunk(&mut r, n).await?;
                 let mut crlf = [0; 2];
                 r.read_exact(&mut crlf).await?;
-                sse.feed(&buf, &mut on_event);
+                sse.feed(&buf, &mut on_event)?;
             }
         } else {
             let mut buf = [0u8; 8192];
@@ -139,7 +137,7 @@ impl Endpoint {
                 if n == 0 {
                     break;
                 }
-                sse.feed(&buf[..n], &mut on_event);
+                sse.feed(&buf[..n], &mut on_event)?;
             }
         }
         Ok(())
@@ -147,20 +145,16 @@ impl Endpoint {
 }
 
 /// The status code and whether the body is chunked.
-async fn read_head(r: &mut BufReader<TcpStream>) -> Result<(u16, bool)> {
-    let mut line = String::new();
-    r.read_line(&mut line).await?;
+async fn read_head(r: &mut (impl AsyncBufRead + Unpin)) -> Result<(u16, bool)> {
+    let mut lines = Lines::new(r);
+    let line = lines.next_line().await?.unwrap_or_default();
     let status = line
         .split_whitespace()
         .nth(1)
         .and_then(|s| s.parse().ok())
         .with_context(|| format!("bad status line: {}", line.trim()))?;
     let mut chunked = false;
-    loop {
-        line.clear();
-        if r.read_line(&mut line).await? == 0 {
-            break;
-        }
+    while let Some(line) = lines.next_line().await? {
         let l = line.trim_end();
         if l.is_empty() {
             break;
@@ -173,6 +167,16 @@ async fn read_head(r: &mut BufReader<TcpStream>) -> Result<(u16, bool)> {
         }
     }
     Ok((status, chunked))
+}
+
+/// A chunk of the `n` bytes that the other side names.
+async fn read_chunk(r: &mut (impl AsyncBufRead + Unpin), n: usize) -> Result<Vec<u8>> {
+    if n > limited::MAX {
+        return Err(limited::too_long(limited::MAX).into());
+    }
+    let mut buf = vec![0; n];
+    r.read_exact(&mut buf).await?;
+    Ok(buf)
 }
 
 /// Decode a complete chunked body.
@@ -201,7 +205,7 @@ struct Sse {
 }
 
 impl Sse {
-    fn feed(&mut self, bytes: &[u8], on_event: &mut impl FnMut(Value)) {
+    fn feed(&mut self, bytes: &[u8], on_event: &mut impl FnMut(Value)) -> Result<()> {
         self.partial.extend_from_slice(bytes);
         while let Some(pos) = self.partial.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = self.partial.drain(..=pos).collect();
@@ -222,6 +226,11 @@ impl Sse {
                 self.data.push_str(d.strip_prefix(' ').unwrap_or(d));
             }
         }
+        // An event may come as many lines, and a line in many pieces.
+        if self.partial.len() + self.data.len() > limited::MAX {
+            return Err(limited::too_long(limited::MAX).into());
+        }
+        Ok(())
     }
 }
 
@@ -290,11 +299,34 @@ mod tests {
         let mut sse = Sse::default();
         sse.feed(b"data: {\"a\":1}\n\n: heartbeat\n\nda", &mut |v| {
             got.push(v)
-        });
-        sse.feed(b"ta: {\"b\":2}\r\n\r\n", &mut |v| got.push(v));
+        })
+        .unwrap();
+        sse.feed(b"ta: {\"b\":2}\r\n\r\n", &mut |v| got.push(v))
+            .unwrap();
         assert_eq!(
             got,
             vec![serde_json::json!({"a":1}), serde_json::json!({"b":2})]
         );
+    }
+
+    fn endless() -> BufReader<tokio::io::Repeat> {
+        BufReader::new(tokio::io::repeat(b'x'))
+    }
+
+    #[tokio::test]
+    async fn a_head_line_and_a_chunk_have_a_limit() {
+        assert!(read_head(&mut endless()).await.is_err());
+        assert!(read_chunk(&mut endless(), usize::MAX).await.is_err());
+        assert_eq!(read_chunk(&mut endless(), 2).await.unwrap(), b"xx");
+    }
+
+    #[test]
+    fn an_event_has_a_limit() {
+        let line = [b"data: ".as_slice(), &vec![b'x'; 1 << 20], b"\n"].concat();
+        // As one line without end, and as many lines of one event.
+        for piece in [&vec![b'x'; 1 << 20], &line] {
+            let mut sse = Sse::default();
+            assert!((0..10).any(|_| sse.feed(piece, &mut |_| {}).is_err()));
+        }
     }
 }

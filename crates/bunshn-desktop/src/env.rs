@@ -4,6 +4,7 @@
 
 use async_channel::Sender;
 use bunshn_client::choices::{default_label, effort_word};
+use bunshn_protocol::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::net::{Cmd, Reply, Status};
@@ -21,7 +22,7 @@ pub enum Kind {
     Quic {
         addr: String,
         cert_sha256: String,
-        token: String,
+        token: Secret,
     },
     /// `ssh <host> <command>`; SSH does encryption and auth.
     Ssh {
@@ -276,6 +277,15 @@ mod tests {
             cert_sha256: cert.into(),
             token: token.into(),
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_token_is_saved_as_it_was_and_not_printed() {
+        let kind = quic("a:1", "ff", "s3cret");
+        let was = r#"{"kind":"quic","addr":"a:1","cert_sha256":"ff","token":"s3cret"}"#;
+        assert_eq!(serde_json::to_string(&kind).unwrap(), was);
+        assert_eq!(serde_json::from_str::<Kind>(was).unwrap(), kind);
+        assert!(!format!("{kind:?}").contains("s3cret"));
     }
 
     #[core::prelude::v1::test]

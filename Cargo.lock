@@ -1043,7 +1043,6 @@ dependencies = [
  "ratex-svg",
  "ratex-types",
  "raw-window-handle",
- "ring",
  "roxmltree 0.21.2",
  "serde",
  "serde_json",

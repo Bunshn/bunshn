@@ -251,6 +251,7 @@ impl AcpAdapter {
     }
 
     /// The models of the harness, from a session in `dir` that gets no prompt.
+    #[allow(clippy::disallowed_methods)]
     pub async fn harness_models(&self, dir: &Path) -> anyhow::Result<crate::models::List> {
         let spec = &self.0.spec;
         let mut cmd = Command::new(&spec.bin);
@@ -308,6 +309,7 @@ impl AcpAdapter {
     }
 
     /// Start the process, handshake, and open or resume the ACP session.
+    #[allow(clippy::disallowed_methods)]
     async fn start_session(&self, ctx: &ThreadCtx, look: Look) -> anyhow::Result<Arc<Session>> {
         let spec = &self.0.spec;
         if self.refuses(ctx, &look) {

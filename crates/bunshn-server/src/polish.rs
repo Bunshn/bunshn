@@ -261,6 +261,7 @@ pub fn folder(data: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// One tool-less harness call with `full` as the whole prompt; returns the cleaned reply.
+#[allow(clippy::disallowed_methods)]
 pub fn one_shot(
     dir: &Path,
     bin: &OsString,

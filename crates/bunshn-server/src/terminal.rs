@@ -221,6 +221,7 @@ impl Terminals {
 
     /// Attach to the thread's terminal, starting it in `cwd` if none runs. Returns the
     /// scrollback, its end offset, and whether the terminal is new.
+    #[allow(clippy::disallowed_methods)]
     pub fn open(
         &self,
         thread_id: &ThreadId,

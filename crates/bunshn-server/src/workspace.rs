@@ -70,7 +70,7 @@ pub(crate) fn github_access(
     api: &str,
     remote: &forge::Remote,
     acct: Option<forge::Account>,
-) -> Option<(String, String)> {
+) -> anyhow::Result<Option<(String, String)>> {
     let public = remote.host == "github.com";
     let api = if public {
         api.to_owned()
@@ -78,12 +78,14 @@ pub(crate) fn github_access(
         forge::api(ForgeKind::GitHub, &remote.host)
     };
     if api.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let token = acct
-        .map(|a| a.token)
-        .or_else(|| public.then(|| git::github_token(cwd)).flatten())?;
-    Some((api, token))
+    let token = match acct {
+        Some(a) => Some(a.token),
+        None if public => git::github_token(cwd)?,
+        None => None,
+    };
+    Ok(token.map(|token| (api, token)))
 }
 
 pub(crate) fn git_err(e: anyhow::Error) -> ProtoError {
@@ -1053,7 +1055,7 @@ fn create_pr(
     let Some(repo) = github_repo(&remote) else {
         return Err(bad("cannot read owner/repo from the remote's address"));
     };
-    if let Some((api, token)) = github_access(&cwd, api, &remote, acct) {
+    if let Some((api, token)) = github_access(&cwd, api, &remote, acct).map_err(git_err)? {
         let req = git::github_pr_request(&api, &repo, title, body, &head, &base, draft);
         match git::api_create_pr(&cwd, &req, &token) {
             ApiOutcome::Created { url, number } => return created(url, number),

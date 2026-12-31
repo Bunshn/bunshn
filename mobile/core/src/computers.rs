@@ -110,7 +110,9 @@ impl Computers {
 
     /// False if the computer is not in the list.
     pub fn set_token(&mut self, of: &str, token: String) -> bool {
-        self.get_mut(of).map(|c| c.pairing.token = token).is_some()
+        self.get_mut(of)
+            .map(|c| c.pairing.token = token.into())
+            .is_some()
     }
 
     /// An empty name is the address again.
@@ -220,12 +222,12 @@ pub mod tests {
         all.set_token(&"ab".repeat(32), "two".into());
         all.save(&dir).unwrap();
         let saved = || Computers::load(&dir).list[0].pairing.token.clone();
-        assert_eq!(saved(), "two");
+        assert_eq!(saved(), "two".into());
         // The next one cannot be written.
         fs::create_dir(dir.join("computers.new")).unwrap();
         all.set_token(&"ab".repeat(32), "three".into());
         all.save(&dir).unwrap_err();
-        assert_eq!(saved(), "two");
+        assert_eq!(saved(), "two".into());
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -32,6 +32,7 @@ impl Drop for File {
 
 impl Script {
     /// What runs `text`, with the file it reads, which must live as long as it does.
+    #[allow(clippy::disallowed_methods)]
     pub fn command(&self, text: &str) -> anyhow::Result<(CommandBuilder, File)> {
         let (ext, body) = match self.shell {
             ScriptShell::Bash | ScriptShell::Sh | ScriptShell::Zsh => ("sh", format!("{text}\n")),

@@ -1,3 +1,6 @@
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
@@ -292,7 +295,7 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     let server = start(&data).await;
     let good = server.pairing().clone();
     let with_code = Pairing {
-        token: bunshn_client::new_pair_code(&data).unwrap(),
+        token: bunshn_client::new_pair_code(&data).unwrap().into(),
         ..good.clone()
     };
 
@@ -301,9 +304,9 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
         panic!("expected a token")
     };
     // The device gets a token of its own, not the local one.
-    assert!(token != good.token && !token.starts_with("pair-"));
+    assert!(token != good.token.0 && !token.starts_with("pair-"));
     let device = Pairing {
-        token: token.clone(),
+        token: token.clone().into(),
         ..good.clone()
     };
     let (mut tx, mut rx, _) = welcome(&device, None).await;
@@ -319,7 +322,7 @@ async fn a_pairing_code_connects_once_and_yields_the_token() {
     assert!(result.is_err(), "{result:?}");
     let (mut tx, mut rx, _) = welcome(&good, None).await;
     let (local, _) = call(&mut tx, &mut rx, 1, Request::PairToken, 0).await;
-    assert_eq!(local, Response::Text(good.token.clone()));
+    assert_eq!(local, Response::Text(good.token.clone().0));
     // This client and the device, which is connected twice.
     let (Response::Clients(clients), _) = call(&mut tx, &mut rx, 2, Request::ListClients, 0).await
     else {
@@ -343,13 +346,13 @@ async fn a_removed_device_is_cut_off() {
     let good = server.pairing().clone();
     let pair = async || {
         let code = Pairing {
-            token: bunshn_client::new_pair_code(&data).unwrap(),
+            token: bunshn_client::new_pair_code(&data).unwrap().into(),
             ..good.clone()
         };
         let (mut tx, mut rx, _) = welcome(&code, None).await;
         let token = bunshn_client::pair_token(&mut tx, &mut rx).await.unwrap();
         let device = Pairing {
-            token,
+            token: token.into(),
             ..good.clone()
         };
         (device, tx, rx)
@@ -512,7 +515,7 @@ async fn a_late_first_message_is_told_from_a_wrong_one() {
     let (mut tx, mut rx) = bunshn_client::open_quic(p).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let ask = bunshn_protocol::UpdateAsk::Look;
-    let e = bunshn_client::ask_update(&mut tx, &mut rx, &p.token, ask).await;
+    let e = bunshn_client::ask_update(&mut tx, &mut rx, &p.token.0, ask).await;
     let e = e.unwrap_err();
     assert!(!e.is::<bunshn_client::TooOld>(), "{e:#}");
     assert_eq!(e.to_string(), "the connection was too slow");
@@ -579,7 +582,7 @@ async fn stdio_refuses_another_version_with_a_readable_reply() {
             .unwrap();
         let hello = bunshn_protocol::encode(&ClientMsg::Hello {
             protocol_version: p - 1,
-            token: String::new(),
+            token: String::new().into(),
             last_seq: None,
         })
         .unwrap();
@@ -7558,7 +7561,7 @@ async fn the_ssh_relay_ends_with_its_server() {
     let mut from = relay.stdout.take().unwrap();
     let hello = bunshn_protocol::encode(&ClientMsg::Hello {
         protocol_version: bunshn_protocol::PROTOCOL_VERSION,
-        token: String::new(),
+        token: String::new().into(),
         last_seq: None,
     });
     to.write_all(&hello.unwrap()).await.unwrap();
@@ -17029,7 +17032,7 @@ async fn only_the_local_token_or_a_paired_device_may_ask_for_an_update() {
     let data = temp_dir("update-auth");
     let server = start(&data).await;
     let p = server.pairing().clone();
-    let state = ask(&p, &p.token, Look).await.unwrap();
+    let state = ask(&p, &p.token.0, Look).await.unwrap();
     assert_eq!(state.protocol, bunshn_protocol::PROTOCOL_VERSION);
     assert_eq!(state.version, env!("CARGO_PKG_VERSION"));
 
@@ -17040,7 +17043,7 @@ async fn only_the_local_token_or_a_paired_device_may_ask_for_an_update() {
     }
     // None was spent by asking.
     let coded = Pairing {
-        token: code,
+        token: code.into(),
         ..p.clone()
     };
     let (mut tx, mut rx, _) = welcome(&coded, None).await;
@@ -17060,7 +17063,7 @@ async fn an_update_is_asked_over_ssh() {
             None
         };
         let frame = bunshn_protocol::encode(&ClientMsg::Update {
-            token: String::new(),
+            token: String::new().into(),
             ask: bunshn_protocol::UpdateAsk::Look,
         })
         .unwrap();
@@ -17172,7 +17175,7 @@ async fn wait_step(
 ) -> bunshn_protocol::UpdateState {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let state = ask(pairing, &pairing.token, bunshn_protocol::UpdateAsk::Look)
+        let state = ask(pairing, &pairing.token.0, bunshn_protocol::UpdateAsk::Look)
             .await
             .unwrap();
         if state.step == step {
@@ -17209,7 +17212,7 @@ async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
     };
     rig.call(open).await;
 
-    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
     assert_eq!(state.step, UpdateStep::Available);
     assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
     assert_eq!(state.next_protocol, Some(99));
@@ -17220,14 +17223,14 @@ async fn a_busy_server_waits_and_keeps_a_prompt_sent_during_the_restart() {
 
     // Asked twice: one job, one download.
     for _ in 0..2 {
-        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
     }
     let state = wait_step(&p, UpdateStep::Waiting).await;
     assert!(
         state.words.starts_with("a terminal is open in "),
         "{state:?}"
     );
-    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     rig.call(Request::CloseTerminal {
@@ -17264,9 +17267,9 @@ async fn an_app_that_does_not_restart_says_why_at_once() {
     // One of long ago says nothing about this time.
     std::fs::create_dir_all(folder.at("")).unwrap();
     folder.refuse("an old reason");
-    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    ask(&p, &p.token.0, UpdateAsk::Now).await.unwrap();
     wait_restart(&mut rig).await;
-    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
     assert_eq!(state.step, UpdateStep::Restarting);
     folder.refuse("a note is not saved");
     // `wait_step` gives up long before the 60 s.
@@ -17295,17 +17298,17 @@ async fn update_now_does_not_wait_and_cancel_forgets_the_download() {
     };
     rig.call(open).await;
 
-    ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+    ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
     wait_step(&p, UpdateStep::Waiting).await;
     assert!(app.join(".update/ready").exists());
-    let state = ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+    let state = ask(&p, &p.token.0, UpdateAsk::Cancel).await.unwrap();
     assert_eq!(state.step, UpdateStep::Available);
     assert!(
         !app.join(".update/ready").exists(),
         "not installed at the next start"
     );
 
-    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    ask(&p, &p.token.0, UpdateAsk::Now).await.unwrap();
     wait_restart(&mut rig).await;
     server.shutdown().await;
 }
@@ -17321,7 +17324,7 @@ async fn a_server_that_cannot_update_says_why() {
     server.set_up_updates(setup);
     let p = server.pairing().clone();
     for what in [UpdateAsk::Look, UpdateAsk::Now] {
-        let state = ask(&p, &p.token, what).await.unwrap();
+        let state = ask(&p, &p.token.0, what).await.unwrap();
         assert_eq!(state.step, UpdateStep::ByHand);
         assert_eq!(state.words, "why not");
         assert_eq!(state.next.as_deref(), Some("0.6.0-dev.2"));
@@ -17363,7 +17366,7 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
             }
         };
 
-        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
         // The thread and what it runs are named.
         let what = if provider == Provider::Codex {
             " left "
@@ -17375,11 +17378,11 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
             state.words.starts_with(['“', 'a']),
             "{provider:?}: {state:?}"
         );
-        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
         wait_step(&p, UpdateStep::Waiting).await;
         // Still waiting after several looks.
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
         assert_eq!(state.step, UpdateStep::Waiting, "{provider:?}");
         if crash {
             // In another thread: the one that left the command has no turn open.
@@ -17398,7 +17401,7 @@ async fn work_left_running_after_a_turn_holds_an_update_back() {
             rig.turn("[command ends]").await;
         } else {
             // "Update now" does not wait, and no longer says that it does.
-            let state = ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+            let state = ask(&p, &p.token.0, UpdateAsk::Now).await.unwrap();
             assert_eq!(state.step, UpdateStep::Restarting);
         }
         let restarted = wait_restart(&mut rig);
@@ -17426,7 +17429,7 @@ async fn only_this_machines_own_client_is_told_to_restart() {
     let p = server.pairing().clone();
     let mut rig = Rig::new(&p, &dir).await;
     let coded = Pairing {
-        token: bunshn_client::new_pair_code(&data).unwrap(),
+        token: bunshn_client::new_pair_code(&data).unwrap().into(),
         ..p.clone()
     };
     let (mut device_tx, mut device_rx, _) = welcome(&coded, None).await;
@@ -17459,7 +17462,7 @@ async fn only_this_machines_own_client_is_told_to_restart() {
     });
     attached_rx.await.unwrap();
 
-    ask(&p, &p.token, UpdateAsk::Now).await.unwrap();
+    ask(&p, &p.token.0, UpdateAsk::Now).await.unwrap();
     wait_restart(&mut rig).await;
     told_tx.send(()).unwrap();
     let restart = ServerMsg::Ephemeral(EphemeralEvent::RestartToUpdate);
@@ -17503,7 +17506,7 @@ async fn an_update_that_could_not_be_installed_says_why() {
     let p = server.pairing().clone();
     std::fs::create_dir_all(app.join(".update")).unwrap();
     std::fs::write(app.join(".update/stuck"), "0.6.0-dev.2\nno room").unwrap();
-    let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+    let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
     assert_eq!(state.step, UpdateStep::Failed);
     let want = "0.6.0-dev.2 could not be installed there";
     assert!(state.words.starts_with(want), "{state:?}");
@@ -17529,19 +17532,19 @@ async fn an_update_waits_for_a_wakeup_and_warns_of_crons() {
         let p = server.pairing().clone();
         let mut rig = Rig::new(&p, &dir).await;
         rig.turn(tag).await;
-        let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+        let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
         if tag == "[wakeup]" {
             assert!(state.words.ends_with(" waits for a wakeup"), "{state:?}");
-            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+            ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
             wait_step(&p, UpdateStep::Waiting).await;
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let state = ask(&p, &p.token, UpdateAsk::Look).await.unwrap();
+            let state = ask(&p, &p.token.0, UpdateAsk::Look).await.unwrap();
             assert_eq!(state.step, UpdateStep::Waiting);
             rig.turn("[wakeup off]").await;
         } else {
             assert!(state.words.starts_with("Timers in "), "{state:?}");
             assert!(state.words.ends_with("next prompt"), "{state:?}");
-            ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+            ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
         }
         wait_restart(&mut rig).await;
         server.shutdown().await;
@@ -17575,12 +17578,12 @@ async fn cancel_leaves_the_desktops_own_download() {
             rows: 24,
         };
         rig.call(open).await;
-        ask(&p, &p.token, UpdateAsk::WhenIdle).await.unwrap();
+        ask(&p, &p.token.0, UpdateAsk::WhenIdle).await.unwrap();
         wait_step(&p, UpdateStep::Waiting).await;
         if desktop == "offers it" {
             folder.claim();
         }
-        ask(&p, &p.token, UpdateAsk::Cancel).await.unwrap();
+        ask(&p, &p.token.0, UpdateAsk::Cancel).await.unwrap();
         assert!(app.join(".update/ready").exists(), "{desktop}");
         assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
         server.shutdown().await;
@@ -21074,7 +21077,7 @@ async fn a_repositorys_commands_run_only_as_they_were_trusted() {
 
     // A paired device sees them, and that it cannot trust them.
     let paired = Pairing {
-        token: bunshn_client::new_pair_code(&data).unwrap(),
+        token: bunshn_client::new_pair_code(&data).unwrap().into(),
         ..server.pairing().clone()
     };
     let mut phone = Rig::new_existing(&paired, &dir, me.clone()).await;
@@ -24721,7 +24724,7 @@ async fn a_paired_device_allows_a_skill_once_only() {
     trust_settings(&mut rig).await;
     let me = rig.thread.clone();
     let code = Pairing {
-        token: bunshn_client::new_pair_code(&data).unwrap(),
+        token: bunshn_client::new_pair_code(&data).unwrap().into(),
         ..server.pairing().clone()
     };
     let (mut tx, mut rx, _) = welcome(&code, None).await;
@@ -25985,7 +25988,7 @@ async fn a_paired_device_loads_settings_once_only() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let me = rig.thread.clone();
     let code = Pairing {
-        token: bunshn_client::new_pair_code(&data).unwrap(),
+        token: bunshn_client::new_pair_code(&data).unwrap().into(),
         ..server.pairing().clone()
     };
     let (mut tx, mut rx, _) = welcome(&code, None).await;

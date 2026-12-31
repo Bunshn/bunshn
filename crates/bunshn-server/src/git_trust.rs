@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::{
     Core,
-    checkpoint::run_with,
+    checkpoint::{MAX_OUTPUT, run_with},
     git,
     marketplaces::elsewhere,
     near::{self, Near as _},
@@ -201,13 +201,18 @@ fn parsed(file: &Path) -> Option<Vec<(String, String)>> {
 
 /// All settings that hold in `cwd`. `config` itself starts none of the programs.
 pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
+    settings_in(cwd, &[])
+}
+
+/// [`settings`] as a git with `env` reads them: which of them hold can depend on it.
+pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
     if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {
         bail!("git does not run here: {}", near::WHY);
     }
     let list = |args: &[&str]| {
         let mut cmd = git::command(cwd, args);
         // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.
-        cmd.env("LC_ALL", "C");
+        cmd.env("LC_ALL", "C").envs(env.iter().copied());
         run_with(cmd, None, git::LOCAL)
     };
     let mut out = list(&["config", "--list", "-z", "--show-scope"])?;
@@ -218,6 +223,10 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
     }
     if !out.ok {
         bail!("git config: {}", out.stderr.trim());
+    }
+    // What is longer was cut off.
+    if out.stdout.len() >= MAX_OUTPUT {
+        bail!("git config: the settings are too long to read");
     }
     let mut parts = out.stdout.split(|b| *b == 0);
     let mut all = Vec::new();
@@ -253,7 +262,7 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
 
 /// Whether git starts a program for this setting. Not the hooks: these are turned off, but for the
 /// user's own commit and push.
-fn starts(key: &str, value: &str) -> bool {
+pub(crate) fn starts(key: &str, value: &str) -> bool {
     let (section, rest) = key.split_once('.').unwrap_or((key, ""));
     let name = rest.rsplit('.').next().unwrap_or_default();
     match (section, name) {
@@ -272,6 +281,13 @@ fn starts(key: &str, value: &str) -> bool {
         ("credential", "helper") => {
             !["manager", "manager-core", "store", "cache", "osxkeychain", "libsecret", "wincred"]
                 .contains(&value)
+        }
+        // Git can start these too.
+        ("alias", _) if ["credential-", "remote-", "merge-"]
+            .iter()
+            .any(|p| rest.starts_with(p)) =>
+        {
+            true
         }
         ("diff", "command" | "textconv" | "external")
         | ("merge", "driver")
@@ -292,10 +308,12 @@ fn starts(key: &str, value: &str) -> bool {
 
 /// The programs among `settings` of the repository of `cwd`. `None`: it names none.
 pub fn named(cwd: &Path, settings: &[Setting]) -> Option<Named> {
-    let own = settings
-        .iter()
-        .filter(|s| s.own && starts(&s.key, &s.value));
-    let lines: Vec<_> = own.map(|s| format!("{} = {}", s.key, s.value)).collect();
+    let own = || settings.iter().filter(|s| s.own);
+    // With one alias that counts, show them all.
+    let alias = |s: &Setting| s.key.starts_with("alias.");
+    let aliased = own().any(|s| alias(s) && starts(&s.key, &s.value));
+    let named = own().filter(|s| starts(&s.key, &s.value) || (aliased && alias(s)));
+    let lines: Vec<_> = named.map(|s| format!("{} = {}", s.key, s.value)).collect();
     if lines.is_empty() {
         return None;
     }
@@ -348,6 +366,20 @@ pub fn check(cwd: &Path, settings: &[Setting]) -> Result<()> {
     }
 }
 
+/// [`check`] for a step that git takes in a folder Bunshn makes, with `settings` as git reads them
+/// there. What is new holds only in such a folder: the question is asked in the project's, where it
+/// never comes up.
+pub fn check_made(repo: &Path, settings: &[Setting], made: &str, instead: &str) -> Result<()> {
+    match named(repo, settings).filter(|n| !allowed(&n.id)) {
+        None => Ok(()),
+        Some(n) => bail!(
+            "this repository's git settings start a program ({}) that holds only in {made}, so \
+             Bunshn does not go on. {instead} take that setting out of the repository's git config",
+            n.lines[0].split(" = ").next().unwrap_or_default()
+        ),
+    }
+}
+
 /// Of the repositories inside a checkout, more than these are not looked at one by one.
 const MOST: usize = 1000;
 
@@ -361,6 +393,9 @@ fn inside(cwd: &Path, see: &mut dyn FnMut(&Path) -> Result<bool>) -> Result<()> 
     let (mut next, mut seen) = (vec![PathBuf::from(top.text())], 0);
     while let Some(at) = next.pop() {
         let list = git::run_git(&at, &["ls-files", "-s", "-z"], git::LOCAL)?.stdout;
+        if list.len() >= MAX_OUTPUT {
+            bail!("git ls-files: too many files");
+        }
         for dir in links(&list).iter().map(|l| at.join(path_of(l))) {
             if near::symlink_metadata(dir.join(".git")).is_err() {
                 continue;

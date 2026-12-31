@@ -6,6 +6,9 @@
 //!
 //! `cargo run -p bunshn-client --example git_flow --features smol -- --data-dir DIR --work WORKDIR`
 
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
+
 use std::{path::Path, process::Command};
 
 use anyhow::{Result, bail};

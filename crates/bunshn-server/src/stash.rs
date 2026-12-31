@@ -105,7 +105,7 @@ fn plain(path: &Path) -> String {
     p.strip_prefix(r"\\?\").unwrap_or(&p).replace('\\', "/")
 }
 
-fn done(out: Output, what: &str) -> Result<Output> {
+pub(crate) fn done(out: Output, what: &str) -> Result<Output> {
     if !out.ok {
         bail!("git {what}: {}", out.stderr.trim());
     }
@@ -367,6 +367,7 @@ impl Vault {
         Ok(dir)
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn cmd(&self, cwd: &Path, args: &[&str], index: Option<&Path>) -> Result<Command> {
         let quiet = match self.quiet.get() {
             Some(quiet) => quiet,
@@ -404,6 +405,7 @@ impl Vault {
         Ok(done(out, args[0])?.text())
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn init(&self) -> Result<()> {
         if self.git_dir.join("HEAD").exists() {
             return Ok(());
@@ -759,6 +761,7 @@ impl Vault {
 
     /// Bring stash `id` back into the checkout. `begin` runs once it is clear that all of it can
     /// be, before the first file is written. The stash itself stays: see [`Self::forget`].
+    #[allow(clippy::disallowed_methods)]
     pub fn restore(
         &self,
         id: &str,
@@ -903,6 +906,7 @@ impl Vault {
     /// Put stash `id` into the checkout with its conflicts marked, for the user to solve. What the
     /// files were is in `before` first; `begin` runs after that, before the first file is written.
     /// An error after `begin` leaves the files to [`Copies::put_back`].
+    #[allow(clippy::disallowed_methods)]
     pub fn lay_out(
         &self,
         id: &str,
@@ -1124,6 +1128,11 @@ impl Vault {
             let git_dir = git::ok(&root, &["rev-parse", "--absolute-git-dir"])?;
             let add = ["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"];
             let quiet = Quiet::of(&root)?;
+            // Git reads the settings for this folder, not for the checkout.
+            let env = [("GIT_DIR", Path::new(&git_dir)), ("GIT_WORK_TREE", &files)];
+            let there = crate::git_trust::settings_in(&files, &env)?;
+            let made = "the folder this is done in";
+            crate::git_trust::check_made(&root, &there, made, "Do it in a terminal, or")?;
             let mut cmd = git::command(&files, &[&quiet.args()[..], &add].concat());
             quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
             cmd.env("GIT_DIR", git_dir)
@@ -1431,6 +1440,24 @@ mod tests {
             r.read("mod.txt").unwrap(),
             b"THEIRS\ntwo\nthree\nfour\nfive\nsix\nMINE\n"
         );
+    }
+
+    #[test]
+    fn a_branch_from_a_stash_goes_through_the_same_check() {
+        let r = rig("false");
+        r.write(".gitattributes", b"*.txt filter=x\n");
+        r.commit();
+        r.write("mod.txt", b"changed\n");
+        r.vault.save("s1", &r.repo).unwrap();
+        let marker = temp_dir("stash-marker");
+        std::fs::create_dir_all(&marker).unwrap();
+        let marker = marker.join("ran");
+        let clean = format!("echo ran > '{}'; cat", plain(&marker));
+        let more = format!("[filter \"x\"]\n\tclean = \"{clean}\"\n");
+        std::fs::write(r.repo.join(".git/more"), more).unwrap();
+        r.git(&["config", "includeIf.worktree:**/files.path", "more"]);
+        let made = r.vault.to_branch("s1", &r.repo, "kept", "main");
+        assert!(!marker.exists(), "{made:?}");
     }
 
     #[test]

@@ -70,7 +70,11 @@ impl Repo {
         let access = if kind == ForgeKind::GitHub {
             let repo = workspace::github_repo(&remote)
                 .ok_or_else(|| bad("cannot read owner/repo from the remote's address"))?;
-            workspace::github_access(&cwd, &hosts.github_api, &remote, acct).map(|(api, token)| {
+            let access = match workspace::github_access(&cwd, &hosts.github_api, &remote, acct) {
+                Ok(access) => access,
+                Err(why) => return Ok((pr, Err(format!("{why:#}")))),
+            };
+            access.map(|(api, token)| {
                 let acct = Account {
                     kind,
                     token,
@@ -1319,6 +1323,11 @@ fn delete_remote(cwd: &Path, branch: &str, head: &str) -> anyhow::Result<()> {
     let full = format!("refs/heads/{branch}");
     let lease = format!("--force-with-lease={full}:{head}");
     let gone = format!(":{full}");
+    if git::push_would_run(cwd, "origin")? {
+        anyhow::bail!(
+            "it is in a folder that would run programs of its own: delete it from a terminal"
+        );
+    }
     let out = git::run_git(cwd, &["push", "--quiet", &lease, "origin", &gone], NETWORK)?;
     if out.ok {
         return Ok(());
@@ -1615,6 +1624,48 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_is_not_deleted_where_that_would_run_hooks() {
+        let dir = crate::temp::temp_dir("pull");
+        let git = |at: &Path, args: &[&str]| {
+            let out = git::run_git(at, args, NETWORK).unwrap();
+            assert!(out.ok, "{args:?}: {}", out.stderr);
+            out.text()
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "--bare", "there.git"]);
+        git(&dir, &["init", "-q", "here"]);
+        let here = dir.join("here");
+        for set in [
+            ["user.name", "T"],
+            ["user.email", "t@example.com"],
+            ["commit.gpgsign", "false"],
+        ] {
+            git(&here, &["config", set[0], set[1]]);
+        }
+        git(&here, &["commit", "-qm", "x", "--allow-empty"]);
+        let head = git(&here, &["rev-parse", "HEAD"]);
+        git(&here, &["remote", "add", "origin", "../there.git"]);
+        let push = || git(&here, &["push", "-q", "origin", "HEAD:refs/heads/b"]);
+
+        push();
+        delete_remote(&here, "b", &head).unwrap();
+
+        push();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let hook = dir.join("there.git/hooks/pre-receive");
+        std::fs::write(&hook, format!("#!/bin/sh\necho ran > '{to}'\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&hook, mode).unwrap();
+        }
+        assert!(delete_remote(&here, "b", &head).is_err());
+        assert!(!marker.exists());
+    }
 
     #[test]
     fn a_log_is_plain_and_only_its_end() {
