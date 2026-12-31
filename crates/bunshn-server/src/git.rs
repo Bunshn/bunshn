@@ -1287,22 +1287,21 @@ pub fn parse_api_response(out: &str) -> ApiOutcome {
 }
 
 /// The user's GitHub token from their git credential helper, if any. Never prompts, never
-/// logged, never stored.
-pub fn github_token(cwd: &Path) -> Option<String> {
-    let out = run_with(
-        command(cwd, &["credential", "fill"]),
-        Some(b"protocol=https\nhost=github.com\n\n"),
-        Duration::from_secs(15),
-    )
-    .ok()?;
-    if !out.ok {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .find_map(|l| l.strip_prefix("password="))
-        .map(str::to_owned)
-        .filter(|t| !t.is_empty())
+/// logged, never stored. An error where git does not run here yet, as for every git call.
+pub fn github_token(cwd: &Path) -> Result<Option<String>> {
+    let quiet = Quiet::of(cwd)?;
+    let args = [&quiet.args()[..], &["credential", "fill"]].concat();
+    let mut cmd = command(cwd, &args);
+    quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
+    let ask = b"protocol=https\nhost=github.com\n\n";
+    let out = run_with(cmd, Some(ask), Duration::from_secs(15)).ok();
+    Ok(out.filter(|out| out.ok).and_then(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("password="))
+            .map(str::to_owned)
+            .filter(|t| !t.is_empty())
+    }))
 }
 
 /// Create the pull request through the REST API using `curl`.
@@ -1390,6 +1389,23 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
         ok(&repo, &[&me[..], &commit].concat()).unwrap();
         (dir, repo)
+    }
+
+    #[test]
+    fn the_sign_in_lookup_goes_through_the_same_check() {
+        let (dir, repo) = repo();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let helper = format!("!f() {{ echo ran > '{to}'; echo username=u; echo password=x; }}; f");
+        // The empty one keeps this computer's own helpers out of the test.
+        for value in ["", &helper] {
+            ok(&repo, &["config", "--add", "credential.helper", value]).unwrap();
+        }
+        let refused = github_token(&repo);
+        assert!(!marker.exists());
+        assert!(refused.is_err());
+        say_yes(&repo);
+        assert_eq!(github_token(&repo).unwrap().as_deref(), Some("x"));
     }
 
     #[test]

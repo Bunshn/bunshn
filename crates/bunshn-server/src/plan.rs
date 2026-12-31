@@ -4,6 +4,7 @@
 //! them runs a model. A harness that runs already is asked; else one is started for the question
 //! and stopped again. The credentials stay with the harness.
 
+use crate::limited::Lines;
 use std::{
     ffi::OsString,
     path::Path,
@@ -14,7 +15,7 @@ use std::{
 use bunshn_protocol::{AccountLimits, EphemeralEvent, LimitState, LimitWindow, Provider};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::{
     Core,
@@ -302,7 +303,7 @@ async fn new_claude(bin: &OsString, dir: &Path) -> anyhow::Result<Reading> {
     let mut child = cmd.spawn().map_err(|_| NOT_STARTED)?;
     let _tree = crate::job::contain(&child);
     let mut stdin = child.stdin.take().expect("piped");
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let until = Instant::now() + TIMEOUT;
     let res = tokio::time::timeout_at(until.into(), async {
         for (id, subtype) in [("init", "initialize"), ("usage", "get_usage")] {

@@ -8,6 +8,7 @@
 //! does. Keys and sign-ins (`oauth.rs`) live in `<data>/tools.json`, an owner-only file, encrypted
 //! (`vault.rs`). Neither agents nor clients get them: what goes to an agent is searched for them (`clean`). They go to `curl` on stdin, so they never show in a process list.
 
+use crate::limited::Lines;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -27,7 +28,7 @@ use bunshn_protocol::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
+    io::{AsyncWriteExt as _, BufReader},
     process::Command,
     sync::{Notify, mpsc, oneshot},
     time::timeout,
@@ -470,7 +471,7 @@ impl Link {
                 .map_err(|e| other(format!("{program} could not start: {e}")))?;
             let tree = job::contain(&child);
             let mut stdin = child.stdin.take().expect("piped");
-            let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+            let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
             let stderr = Arc::new(Mutex::new(String::new()));
             let told =
                 crate::acp::keep_stderr_tail(child.stderr.take().expect("piped"), stderr.clone());
@@ -491,11 +492,18 @@ impl Link {
             });
             let p = pipe.clone();
             tokio::spawn(async move {
-                while let Ok(Some(line)) = lines.next_line().await {
-                    p.heard(&line);
-                }
+                let refused = loop {
+                    match lines.next_line().await {
+                        Ok(Some(line)) => p.heard(&line),
+                        Ok(None) => break None,
+                        Err(e) => break Some(e.to_string()),
+                    }
+                };
                 // Let the last of stderr arrive: it says why the server ended.
                 let _ = timeout(Duration::from_millis(500), told).await;
+                if let Some(why) = refused {
+                    *lock(&p.stderr) = why;
+                }
                 let mut waiting = lock(&p.waiting);
                 p.ended.store(true, Ordering::SeqCst);
                 waiting.clear();

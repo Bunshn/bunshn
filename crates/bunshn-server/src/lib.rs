@@ -31,6 +31,7 @@ mod helpers;
 mod http;
 mod identity;
 mod job;
+mod limited;
 mod limits;
 mod lookup;
 mod lsp;

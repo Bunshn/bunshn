@@ -70,7 +70,11 @@ impl Repo {
         let access = if kind == ForgeKind::GitHub {
             let repo = workspace::github_repo(&remote)
                 .ok_or_else(|| bad("cannot read owner/repo from the remote's address"))?;
-            workspace::github_access(&cwd, &hosts.github_api, &remote, acct).map(|(api, token)| {
+            let access = match workspace::github_access(&cwd, &hosts.github_api, &remote, acct) {
+                Ok(access) => access,
+                Err(why) => return Ok((pr, Err(format!("{why:#}")))),
+            };
+            access.map(|(api, token)| {
                 let acct = Account {
                     kind,
                     token,
