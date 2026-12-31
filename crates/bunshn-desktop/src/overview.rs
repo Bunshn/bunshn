@@ -278,6 +278,8 @@ fn span_text(ms: i64) -> String {
 struct Lane {
     id: ThreadId,
     title: String,
+    /// Its computer, in a project on several.
+    host: Option<String>,
     provider: Provider,
     depth: usize,
     status: ThreadStatus,
@@ -590,10 +592,14 @@ impl BunshnApp {
             groups.push(("Orchestrator".into(), orch));
         }
         for p in &self.projects {
+            if self.joined.lead(&p.id) != &p.id {
+                continue;
+            }
+            let members = self.joined.members(&p.id);
             let ts: Vec<&Thread> = self
                 .threads
                 .iter()
-                .filter(|t| shown.contains(&t.id) && t.project_id == p.id)
+                .filter(|t| shown.contains(&t.id) && members.contains(&t.project_id))
                 .collect();
             if !ts.is_empty() {
                 groups.push((p.name.clone(), ts));
@@ -621,6 +627,7 @@ impl BunshnApp {
                 lanes.push(Lane {
                     id: t.id.clone(),
                     title: t.title.clone(),
+                    host: self.host_of(&t.project_id).map(|(name, _)| name.to_owned()),
                     provider: t.provider,
                     depth,
                     status: t.status,
@@ -1879,7 +1886,7 @@ impl BunshnApp {
             cur = p.parent_id.as_ref();
         }
         // A project's default thread carries the project's name: do not say it twice.
-        if let Some(p) = self.project(&t.project_id)
+        if let Some(p) = self.project(self.joined.lead(&t.project_id))
             && p.name != t.title
         {
             crumbs.push(p.name.clone());
@@ -2362,6 +2369,7 @@ fn lane_row(
                         .when(l.depth == 0 && !slim, |d| d.font_weight(FontWeight::MEDIUM))
                         .child(l.title.clone()),
                 )
+                .children(l.host.as_deref().map(|h| crate::sidebar::tag(pal, h)))
                 .when_some(dot, |d, col| {
                     d.child(div().flex_none().size(px(7.)).rounded_full().bg(col))
                 }),

@@ -370,11 +370,11 @@ impl BunshnApp {
                 let mut shown = 0;
                 for t in threads {
                     let project = self.project(&t.project_id);
-                    let pname = project.map(|p| p.name.as_str()).unwrap_or_default();
+                    let (named, env) = self.home_of(t);
+                    let pname = named.unwrap_or_default();
                     let main = project.is_some_and(|p| p.default_thread_id == t.id);
-                    let env = self.home_of(t).1;
                     let sub = [
-                        project.map(|p| p.name.as_str()),
+                        named,
                         env,
                         main.then_some("default"),
                         t.archived.then_some("archived"),
@@ -702,7 +702,8 @@ impl BunshnApp {
                     Right::None,
                     Act::Pick(Mode::Groups),
                 );
-                for p in &self.projects {
+                let entries = self.projects.iter();
+                for p in entries.filter(|p| self.joined.lead(&p.id) == &p.id) {
                     add(
                         "Projects",
                         self.score(
@@ -991,6 +992,7 @@ impl BunshnApp {
                 self.open_hit(thread, Some(id), &query, window, cx);
             }
             Act::Project(id) => {
+                let id = self.preferred(&id);
                 let main = self.projects.iter().find(|p| p.id == id);
                 match main.map(|p| p.main_thread().cloned()) {
                     Some(Some(t)) => self.open_thread(t, window, cx),

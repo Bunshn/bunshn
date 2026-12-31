@@ -101,6 +101,7 @@ What is built, in the order it was built: a feature-to-file index for finding co
 - One selector for harness, model and effort (no version bump: `RunDefaults` announces it; server `models.rs`, `stated.rs`, `limits.rs`; shared rules `bunshn_client::choices`; desktop `modelpick.rs`, `picks.rs`, `beyond.rs`; phone core `start.rs`, `beyond.rs`): the levels a model really has, in the composer, palette, settings, project settings, limit card and phone. A switch for the harness's extra mode (Claude Ultracode, Codex Ultra, OpenCode Persistent) where the model has one. New threads start from the project's or the harness's default, not from the last model used. `spawn_thread` takes `effort` and `extra_mode`; what goes beyond the parent asks with a card, but not a harness or model the user typed that they want, which the server decides ([Limits of a child](agent-tools.md#limits-of-a-child)). The phone does not yet say which text was pasted.
 
 - Phone: the "working" spinner (`mobile/android/.../Parts.kt` `Spinner`) turns 10 times a second instead of 60, all in the same frame, and stops while the app is off screen.
+- One project on several computers, step 1 of DCHALK-75 (no protocol change; desktop `join.rs`): projects with the same git remote (`GetGitStatus`, once per connection, only with two or more computers) show as one entry, others by hand; only what is shown is joined. The phone does not yet.
 
 ## Next
 

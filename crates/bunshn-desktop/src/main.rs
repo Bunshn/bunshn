@@ -41,6 +41,7 @@ mod html;
 mod image_gallery;
 mod image_view;
 mod image_zoom;
+mod join;
 mod keymap;
 mod keys;
 mod layout;
@@ -194,6 +195,12 @@ struct BunshnApp {
     envs: Vec<env::Env>,
     /// Which environment each project lives in.
     project_env: HashMap<ProjectId, env::EnvId>,
+    /// The projects on several computers that show as one (`join.rs`).
+    joined: join::Joined,
+    /// Each project's remote, once its computer said; asked only with several computers.
+    remotes: HashMap<ProjectId, Option<String>>,
+    /// The projects asked for on the present connection.
+    asked_remotes: HashSet<ProjectId>,
     /// Where each environment's network loop sends its updates.
     net_tx: Sender<(env::EnvId, NetEvent)>,
     /// Environment that "Add project" adds to.
@@ -728,6 +735,9 @@ impl BunshnApp {
             show_archived: false,
             envs,
             project_env: HashMap::new(),
+            joined: Default::default(),
+            remotes: HashMap::new(),
+            asked_remotes: HashSet::new(),
             net_tx,
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
@@ -919,7 +929,14 @@ impl BunshnApp {
             | Request::SuggestActions { project_id }
             | Request::ForgetActionsTrust { project_id }
             | Request::SetUpdateMethod { project_id, .. }
-            | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
+            | Request::SetProjectSingleThread { project_id, .. }
+            | Request::RemoveProjectStashed { project_id, .. } => Some(project_id.clone()),
+            // An automation can be for another computer than the open thread's.
+            Request::SaveAutomation(a) => Some(a.project_id.clone()),
+            Request::DeleteAutomation { id } | Request::RunAutomation { id } => {
+                let found = self.automations.iter().find(|a| &a.id == id);
+                found.map(|a| a.project_id.clone())
+            }
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
@@ -1149,6 +1166,24 @@ impl BunshnApp {
         // Only the projects of the thread's environment.
         let env = self.env_of_project(&v.project_id).cfg.id.clone();
         let names = opts(self.projects_on(&env).iter().map(|p| p.name.as_str()));
+        // A computer that is off cannot be picked for the project it has a part of.
+        let off: HashSet<&env::EnvId> = self
+            .envs
+            .iter()
+            .filter(|e| !e.connected() && self.joined.is_joined(&v.project_id))
+            .filter(|e| self.member_on(&v.project_id, &e.cfg.id).is_some())
+            .map(|e| &e.cfg.id)
+            .collect();
+        let hosts: Vec<composer::Opt> = self
+            .envs
+            .iter()
+            .map(|e| composer::Opt {
+                dot: e.connected(),
+                disabled: off.contains(&e.cfg.id),
+                ..composer::Opt::new(e.cfg.name.as_str())
+            })
+            .chain([composer::Opt::new(composer::ADD_HOST)])
+            .collect();
         self.project_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
             if let Some(p) = &project {
@@ -1161,15 +1196,6 @@ impl BunshnApp {
         self.fetch_commands(&Seat::Main, false, cx);
         self.sync_box_mode(&Seat::Main, window, cx);
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
-        let hosts: Vec<composer::Opt> = self
-            .envs
-            .iter()
-            .map(|e| composer::Opt {
-                dot: e.connected(),
-                ..composer::Opt::new(e.cfg.name.as_str())
-            })
-            .chain([composer::Opt::new(composer::ADD_HOST)])
-            .collect();
         self.host_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(hosts), window, cx);
             s.set_selected_value(&host, window, cx)
@@ -1347,6 +1373,9 @@ impl BunshnApp {
         }
         if self.attach_blocks(to, window, cx) {
             return;
+        }
+        if let Some(p) = self.project_of(to).cloned() {
+            self.note_used(&p);
         }
         // Before the message, on the same connection.
         self.tell_pasted(to, cx);
@@ -1599,7 +1628,9 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.forget_asked(&env_id);
                 }
+                self.ask_remotes(cx);
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.pads_back(&env_id, window, cx);
                     self.memory_changed(cx);
@@ -1755,6 +1786,7 @@ impl BunshnApp {
                 if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
                 self.put_project(env_id, p);
+                self.ask_remotes(cx);
                 self.sync_selects(window, cx);
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {

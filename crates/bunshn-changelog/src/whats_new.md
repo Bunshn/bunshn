@@ -3,6 +3,7 @@
      top: the apps count them to tell which ones you have seen. -->
 
 - Rewind no longer deletes or overwrites a file that could not be read for a checkpoint, such as one another program had locked, and tells you which files it left alone.
+- A repository that is on two of your computers now shows as one project, and you pick the computer for a new thread. (computer)
 - Your message no longer waits for a big project folder: the agent starts after 5 seconds at most, and that turn may then have no diff or rewind.
 - In a sub-thread, click the main thread's name in the header to open it. (computer)
 - The spinner that shows an agent is working now uses much less battery. (phone)

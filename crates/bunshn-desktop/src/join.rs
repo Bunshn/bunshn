@@ -1,0 +1,566 @@
+//! One entry for a repository that is on several computers. Only what is shown is joined: every
+//! project stays on its computer, and every request goes to one real project there.
+
+use std::collections::{HashMap, HashSet};
+
+use bunshn_protocol::{ProjectId, Request, Response, ThreadId};
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::env::{EnvId, LOCAL};
+
+/// A git remote as `host/path`, so the https and ssh forms of it match. `None` for a folder on
+/// this computer: the same path elsewhere is something else.
+pub(crate) fn remote_key(url: &str) -> Option<String> {
+    let url = url.trim();
+    let (host, path) = match url.split_once("://") {
+        Some(("file", _)) => return None,
+        Some((_, rest)) => rest.split_once('/')?,
+        None => {
+            // `user@host:path`; one letter is a drive, a slash before the colon is a folder.
+            let (host, path) = url.split_once(':')?;
+            if host.len() < 2 || host.contains(['/', '\\']) {
+                return None;
+            }
+            (host, path)
+        }
+    };
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let host = match host.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) => h,
+        _ => host,
+    };
+    let path = path.trim_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
+    (!host.is_empty() && !path.is_empty()).then(|| format!("{}/{path}", host.to_ascii_lowercase()))
+}
+
+/// A project that may be part of an entry.
+pub(crate) struct Candidate<'a> {
+    pub id: &'a ProjectId,
+    pub env: &'a str,
+    /// [`remote_key`] of its remote.
+    pub remote: Option<&'a str>,
+}
+
+/// Which projects show as one. A project that is alone is not in it.
+#[derive(Debug, Default)]
+pub(crate) struct Joined {
+    /// Each member's entry, named by the member that stands for it.
+    lead: HashMap<ProjectId, ProjectId>,
+    members: HashMap<ProjectId, Vec<ProjectId>>,
+}
+
+impl Joined {
+    /// The project that stands for the entry of `p`: itself when it is alone.
+    pub fn lead<'a>(&'a self, p: &'a ProjectId) -> &'a ProjectId {
+        self.lead.get(p).unwrap_or(p)
+    }
+
+    /// The projects of the entry of `p`, the lead first.
+    pub fn members<'a>(&'a self, p: &'a ProjectId) -> &'a [ProjectId] {
+        let found = self.lead.get(p).and_then(|l| self.members.get(l));
+        found.map_or(std::slice::from_ref(p), Vec::as_slice)
+    }
+
+    pub fn is_joined(&self, p: &ProjectId) -> bool {
+        self.lead.contains_key(p)
+    }
+}
+
+/// Join `projects`, given in the order of the list: the first of an entry stands for it.
+/// `by_hand` is what the user put together, `apart` what they took apart. Never two of one
+/// computer. A computer with two projects of one remote is not guessed about.
+pub(crate) fn join(
+    projects: &[Candidate],
+    by_hand: &[Vec<ProjectId>],
+    apart: &HashSet<ProjectId>,
+) -> Joined {
+    let has_env =
+        |group: &[usize], i: usize| group.iter().any(|g| projects[*g].env == projects[i].env);
+    let mut taken = HashSet::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for hand in by_hand {
+        let mut group = Vec::new();
+        for id in hand {
+            let found = projects.iter().position(|p| p.id == id);
+            if let Some(i) = found.filter(|i| !taken.contains(i) && !has_env(&group, *i)) {
+                group.push(i);
+            }
+        }
+        if group.len() > 1 {
+            taken.extend(group.iter().copied());
+            groups.push(group);
+        }
+    }
+    let mut seen = HashSet::new();
+    for key in projects.iter().filter_map(|p| p.remote) {
+        if !seen.insert(key) {
+            continue;
+        }
+        let same: Vec<usize> = (0..projects.len())
+            .filter(|i| projects[*i].remote == Some(key))
+            .collect();
+        let free: Vec<usize> = same
+            .iter()
+            .copied()
+            .filter(|&i| {
+                same.iter()
+                    .filter(|j| projects[**j].env == projects[i].env)
+                    .count()
+                    == 1
+            })
+            .filter(|&i| !taken.contains(&i) && !apart.contains(projects[i].id))
+            .collect();
+        let by_user: Vec<usize> = (0..groups.len())
+            .filter(|g| groups[*g].iter().any(|i| projects[*i].remote == Some(key)))
+            .collect();
+        match by_user[..] {
+            // A third computer with the same repository belongs to what the user joined.
+            [g] => {
+                for i in free {
+                    if !has_env(&groups[g], i) {
+                        groups[g].push(i);
+                        taken.insert(i);
+                    }
+                }
+            }
+            [] if free.len() > 1 => {
+                taken.extend(free.iter().copied());
+                groups.push(free);
+            }
+            _ => {}
+        }
+    }
+    let mut out = Joined::default();
+    for mut group in groups {
+        group.sort_unstable();
+        let ids: Vec<ProjectId> = group.iter().map(|i| projects[*i].id.clone()).collect();
+        for id in &ids {
+            out.lead.insert(id.clone(), ids[0].clone());
+        }
+        out.members.insert(ids[0].clone(), ids);
+    }
+    out
+}
+
+impl BunshnApp {
+    /// Work out the entries again: after the list, a remote or a choice of the user changed.
+    pub(crate) fn rejoin(&mut self) {
+        // With one computer there is nothing to join.
+        if self.envs.len() < 2 && self.joined.lead.is_empty() {
+            return;
+        }
+        let keys: Vec<_> = (self.projects.iter())
+            .filter(|p| p.main_thread().is_some())
+            .map(|p| {
+                let env = self.project_env.get(&p.id).map_or(LOCAL, String::as_str);
+                let remote = self.remotes.get(&p.id).and_then(Option::as_deref);
+                (&p.id, env, remote)
+            })
+            .collect();
+        let candidates: Vec<_> = keys
+            .into_iter()
+            .map(|(id, env, remote)| Candidate { id, env, remote })
+            .collect();
+        self.joined = join(&candidates, &self.settings.joined, &self.settings.apart);
+        self.overview.version += 1;
+    }
+
+    /// Ask each computer for the remotes it was not asked for on this connection, one project at
+    /// a time: `git status` can take long, and nothing waits for it.
+    pub(crate) fn ask_remotes(&mut self, cx: &mut Context<Self>) {
+        if self.envs.len() < 2 {
+            return;
+        }
+        for env in &self.envs {
+            if !env.connected() {
+                continue;
+            }
+            let ask: Vec<(ProjectId, ThreadId)> = (self.projects.iter())
+                .filter(|p| self.project_env.get(&p.id) == Some(&env.cfg.id))
+                .filter(|p| !self.asked_remotes.contains(&p.id))
+                .filter_map(|p| Some((p.id.clone(), p.main_thread()?.clone())))
+                .collect();
+            if ask.is_empty() {
+                continue;
+            }
+            self.asked_remotes
+                .extend(ask.iter().map(|(p, _)| p.clone()));
+            let cmds = env.cmds.clone();
+            cx.spawn(async move |this, cx| {
+                for (project, thread_id) in ask {
+                    let (reply, rx) = async_channel::bounded(1);
+                    let req = Request::GetGitStatus { thread_id };
+                    if cmds.try_send(crate::net::Cmd { req, reply }).is_err() {
+                        break;
+                    }
+                    // Dropped with the connection: the next one asks again.
+                    let Ok(answer) = rx.recv().await else { break };
+                    // An error says nothing: no git, or not just now. What was known stays.
+                    let Ok(Response::GitStatus(status)) = answer else {
+                        continue;
+                    };
+                    let key = status.remote_url.as_deref().and_then(remote_key);
+                    let known = this.update(cx, |app, cx| {
+                        if app.remotes.insert(project, key.clone()) != Some(key) {
+                            app.rejoin();
+                            cx.notify();
+                        }
+                    });
+                    if known.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// The connection to `env` is gone: ask again on the next one. What it said stays, so its
+    /// threads stay in their entries.
+    pub(crate) fn forget_asked(&mut self, env: &str) {
+        let envs = &self.project_env;
+        self.asked_remotes
+            .retain(|p| envs.get(p).is_some_and(|e| e != env));
+    }
+
+    /// The computer's name and whether it is there, for a project in a joined entry.
+    pub(crate) fn host_of(&self, p: &ProjectId) -> Option<(&str, bool)> {
+        let env = self.joined.is_joined(p).then(|| self.env_of_project(p))?;
+        Some((&env.cfg.name, env.connected()))
+    }
+
+    /// The project of the entry of `p` on `env`.
+    pub(crate) fn member_on(&self, p: &ProjectId, env: &str) -> Option<ProjectId> {
+        let members = self.joined.members(p);
+        let on = |m: &&ProjectId| self.env_of_project(m).cfg.id == env;
+        members.iter().find(on).cloned()
+    }
+
+    /// Where a new thread of the entry of `p` starts: the computer used last for it, else this
+    /// one, never one that is off while another is there.
+    pub(crate) fn preferred(&self, p: &ProjectId) -> ProjectId {
+        let members = self.joined.members(p);
+        let there = |m: &&ProjectId| self.env_of_project(m).connected();
+        let used = self.settings.last_used.iter().rev();
+        used.filter(|u| members.contains(u))
+            .find(there)
+            .or_else(|| {
+                let mine = |m: &&ProjectId| self.env_of_project(m).cfg.id == LOCAL;
+                members.iter().filter(mine).find(there)
+            })
+            .or_else(|| members.iter().find(there))
+            .unwrap_or(p)
+            .clone()
+    }
+
+    /// Something was sent to this project: its computer is the entry's first choice from now.
+    /// Also noted while it is alone: it may be joined later.
+    pub(crate) fn note_used(&mut self, p: &ProjectId) {
+        if self.envs.len() < 2 || self.settings.last_used.last() == Some(p) {
+            return;
+        }
+        let members = self.joined.members(p);
+        self.settings.last_used.retain(|u| !members.contains(u));
+        self.settings.last_used.push(p.clone());
+        self.save_settings();
+    }
+
+    /// "Show separately": take the entry of `p` apart, for good.
+    pub(crate) fn show_apart(&mut self, p: &ProjectId, cx: &mut Context<Self>) {
+        let members = self.joined.members(p).to_vec();
+        let s = &mut self.settings;
+        for group in &mut s.joined {
+            group.retain(|g| !members.contains(g));
+        }
+        s.joined.retain(|g| g.len() > 1);
+        s.apart.extend(members);
+        self.save_settings();
+        self.rejoin();
+        cx.notify();
+    }
+
+    /// "Same project as…": one entry for both, by the user's word.
+    pub(crate) fn join_by_hand(&mut self, a: &ProjectId, b: &ProjectId, cx: &mut Context<Self>) {
+        let mut both = self.joined.members(a).to_vec();
+        both.extend_from_slice(self.joined.members(b));
+        let s = &mut self.settings;
+        for group in &mut s.joined {
+            group.retain(|g| !both.contains(g));
+        }
+        s.joined.retain(|g| g.len() > 1);
+        s.apart.retain(|g| !both.contains(g));
+        s.joined.push(both);
+        self.save_settings();
+        self.rejoin();
+        cx.notify();
+    }
+
+    /// Rename the entry of `p`: on every computer of it that is there.
+    pub(crate) fn rename_project(&mut self, p: &ProjectId, name: &str, cx: &mut Context<Self>) {
+        let joined = self.joined.is_joined(p);
+        let mut missed = Vec::new();
+        for project_id in self.joined.members(p).to_vec() {
+            // Alone, the request goes as ever and says itself that it was lost.
+            let env = self.env_of_project(&project_id);
+            if joined && !env.connected() {
+                missed.push(env.cfg.name.clone());
+                continue;
+            }
+            let name = name.to_owned();
+            self.fire(Request::RenameProject { project_id, name }, cx);
+        }
+        if !missed.is_empty() {
+            let on = missed.join(", ");
+            self.error = Some(format!("Not renamed on {on}: not connected"));
+            cx.notify();
+        }
+    }
+
+    /// What the entry of `p` can be joined with: entries on other computers only, each as its
+    /// lead and "name · computer".
+    pub(crate) fn join_choices(&self, p: &ProjectId) -> Vec<(ProjectId, String)> {
+        let envs = |p: &ProjectId| -> HashSet<EnvId> {
+            let its = self.joined.members(p).iter();
+            its.map(|m| self.env_of_project(m).cfg.id.clone()).collect()
+        };
+        let mine = envs(p);
+        (self.projects.iter())
+            .filter(|q| q.main_thread().is_some() && self.joined.lead(&q.id) == &q.id)
+            .filter(|q| envs(&q.id).is_disjoint(&mine))
+            .map(|q| {
+                let env = &self.env_of_project(&q.id).cfg.name;
+                (q.id.clone(), format!("{} · {env}", q.name))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn both_forms_of_a_remote_match() {
+        let key = Some("example.com/team/shop".to_owned());
+        for url in [
+            "https://example.com/team/shop.git",
+            "https://Example.com/team/shop/",
+            "git@example.com:team/shop.git",
+            "ssh://git@example.com:2222/team/shop",
+        ] {
+            assert_eq!(remote_key(url), key, "{url}");
+        }
+        assert_ne!(remote_key("git@example.com:other/shop.git"), key, "a fork");
+        for url in [
+            "../shop",
+            "/srv/shop.git",
+            r"C:\repos\shop",
+            "C:/repos/shop",
+            "file:///srv/shop",
+        ] {
+            assert_eq!(remote_key(url), None, "{url}");
+        }
+    }
+
+    /// Projects as `id@env` with a remote; the entries as their ids.
+    fn entries(projects: &[(&str, &str)], by_hand: &[&[&str]], apart: &[&str]) -> Vec<String> {
+        let id = |s: &str| ProjectId(s.to_owned());
+        let ids: Vec<ProjectId> = projects.iter().map(|(p, _)| id(p)).collect();
+        let candidates: Vec<_> = projects
+            .iter()
+            .zip(&ids)
+            .map(|((p, remote), id)| Candidate {
+                id,
+                env: p.split_once('@').map_or("", |(_, e)| e),
+                remote: (!remote.is_empty()).then_some(*remote),
+            })
+            .collect();
+        let by_hand: Vec<Vec<_>> = by_hand
+            .iter()
+            .map(|g| g.iter().map(|p| id(p)).collect())
+            .collect();
+        let apart = apart.iter().map(|p| id(p)).collect();
+        let joined = join(&candidates, &by_hand, &apart);
+        let leads = ids
+            .iter()
+            .filter(|p| joined.is_joined(p) && joined.lead(p) == *p);
+        leads
+            .map(|p| {
+                let m: Vec<_> = joined.members(p).iter().map(|m| m.0.as_str()).collect();
+                m.join("+")
+            })
+            .collect()
+    }
+
+    #[core::prelude::v1::test]
+    fn which_projects_show_as_one() {
+        let two = [("s@a", "r"), ("t@b", "r"), ("u@a", "other"), ("v@b", "")];
+        assert_eq!(entries(&two, &[], &[]), ["s@a+t@b"]);
+        assert_eq!(
+            entries(&two, &[], &["s@a", "t@b"]),
+            [""; 0],
+            "shown separately"
+        );
+        assert_eq!(
+            entries(&two, &[&["u@a", "v@b"]], &[]),
+            ["s@a+t@b", "u@a+v@b"]
+        );
+        // One computer: two clones are two projects.
+        assert_eq!(entries(&[("s@a", "r"), ("t@a", "r")], &[], &[]), [""; 0]);
+        // Two clones on one computer: not guessed, while the others still join.
+        let clones = [("s@a", "r"), ("t@a", "r"), ("u@b", "r")];
+        assert_eq!(entries(&clones, &[], &[]), [""; 0]);
+        let three = [("s@a", "r"), ("t@a", "r"), ("u@b", "r"), ("v@c", "r")];
+        assert_eq!(entries(&three, &[], &[]), ["u@b+v@c"]);
+        assert_eq!(
+            entries(&three, &[&["t@a", "u@b"]], &[]),
+            ["t@a+u@b+v@c"],
+            "by hand settles which clone"
+        );
+        // By hand, but two of one computer, or one that is gone.
+        assert_eq!(entries(&two, &[&["s@a", "u@a"]], &[]), ["s@a+t@b"]);
+        assert_eq!(
+            entries(&[("s@a", ""), ("t@b", "")], &[&["s@a", "gone@c"]], &[]),
+            [""; 0]
+        );
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use bunshn_protocol::{GitStatus, ThreadStatus};
+    use gpui_kit::TestAppContext;
+
+    use crate::net::{Cmd, Status};
+    use bunshn_protocol::{ProjectId, Request, Response};
+
+    fn status(url: &str) -> Response {
+        Response::GitStatus(GitStatus {
+            branch: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            dirty_files: Vec::new(),
+            is_worktree: false,
+            remote_url: Some(url.to_owned()),
+            default_branch: None,
+        })
+    }
+
+    /// The remotes asked of a computer, answered with `url`; the others are dropped.
+    fn answer(asked: &async_channel::Receiver<Cmd>, url: &str) -> usize {
+        std::iter::from_fn(|| asked.try_recv().ok())
+            .filter(|c| matches!(c.req, Request::GetGitStatus { .. }))
+            .map(|c| _ = c.reply.try_send(Ok(status(url))))
+            .count()
+    }
+
+    #[gpui_kit::test]
+    fn a_second_computer_joins_and_the_first_alone_is_left_as_it_was(cx: &mut TestAppContext) {
+        let (app, cx) = crate::drawn::main_window(cx);
+        let (mine, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = mine;
+            app.envs[0].status = Status::Connected;
+            let local = app.envs[0].cfg.id.clone();
+            app.put_project(local.clone(), crate::drawn::project("shop", "t1"));
+            let mut main = crate::drawn::working(1);
+            (main.project_id.0, main.status) = ("shop".into(), ThreadStatus::Idle);
+            app.threads = vec![main];
+            // One computer: nothing is asked, joined or tagged.
+            app.ask_remotes(cx);
+            assert_eq!(answer(&asked, "git@example.com:team/shop"), 0);
+            assert!(app.host_of(&ProjectId("shop".into())).is_none());
+
+            app.add_environment(
+                crate::remote::window_tests::server("aa", "1"),
+                "devbox",
+                window,
+                cx,
+            );
+        });
+        let (theirs, their_asked) = async_channel::unbounded();
+        app.update_in(cx, |app, _, cx| {
+            let devbox = app.envs[1].cfg.id.clone();
+            app.envs[1].cmds = theirs;
+            app.envs[1].status = Status::Connected;
+            app.put_project(devbox.clone(), crate::drawn::project("far", "t2"));
+            let mut main = crate::drawn::working(2);
+            (main.project_id.0, main.status) = ("far".into(), ThreadStatus::Idle);
+            app.threads.push(main);
+            app.ask_remotes(cx);
+            app.ask_remotes(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(answer(&asked, "git@example.com:team/shop.git"), 1, "once");
+        assert_eq!(answer(&their_asked, "https://example.com/team/shop"), 1);
+        cx.run_until_parked();
+
+        let (shop, far) = (ProjectId("shop".into()), ProjectId("far".into()));
+        app.update_in(cx, |app, window, cx| {
+            assert_eq!(app.joined.members(&far), [shop.clone(), far.clone()]);
+            assert_eq!(app.host_of(&far), Some(("devbox", true)));
+            // The newly joined computer is not the first choice, until something is sent there.
+            assert_eq!(app.preferred(&far), shop);
+            // With no draft, a thread that is not the main one stays as it is.
+            let mut other = crate::drawn::working(3);
+            (other.project_id, other.status) = (shop.clone(), ThreadStatus::Idle);
+            app.threads.push(other);
+            app.selected = Some(bunshn_protocol::ThreadId("t3".into()));
+            app.set_host("devbox", window, cx);
+            assert_eq!(app.selected.as_ref().unwrap().0, "t3");
+
+            // Picking the computer in the message box takes what is typed along.
+            app.start_draft(shop.clone(), window, cx);
+            app.input
+                .update(cx, |i, cx| i.set_value("fix the till", window, cx));
+            app.set_host("devbox", window, cx);
+            assert_eq!(app.draft.as_ref().unwrap().project_id, far);
+            assert_eq!(app.input.read(cx).value(), "fix the till");
+            app.note_used(&far);
+            assert_eq!(app.preferred(&shop), far);
+
+            // It goes away: still in the entry, not to be picked, and nothing is lost.
+            app.set_host("Local", window, cx);
+            app.envs[1].status = Status::Disconnected("gone".into());
+            app.forget_asked(&app.envs[1].cfg.id.clone());
+            app.set_host("devbox", window, cx);
+            assert_eq!(app.draft.as_ref().unwrap().project_id, shop);
+            assert_eq!(app.input.read(cx).value(), "fix the till");
+            assert_eq!(app.host_of(&far), Some(("devbox", false)));
+            assert_eq!(app.preferred(&far), shop);
+
+            // Its automations go to its computer whatever is open.
+            app.envs[1].status = Status::Connected;
+            app.automations.clear();
+            // As is removing its project with the stashes.
+            let remove = Request::RemoveProjectStashed {
+                project_id: far.clone(),
+                stashes: bunshn_protocol::StashFate::KeepAsBranch,
+            };
+            assert_eq!(app.route(&remove).cfg.id, app.envs[1].cfg.id);
+            let run = Request::RunAutomation { id: "a".into() };
+            assert_eq!(app.route(&run).cfg.id, app.envs[0].cfg.id);
+
+            // Shown separately, also for the next answer; put together again by hand.
+            app.show_apart(&far, cx);
+            assert!(!app.joined.is_joined(&shop) && !app.joined.is_joined(&far));
+            assert_eq!(
+                app.join_choices(&shop),
+                [(far.clone(), "far · devbox".to_owned())]
+            );
+            app.join_by_hand(&shop, &far, cx);
+            assert_eq!(app.joined.members(&far), [shop.clone(), far.clone()]);
+
+            app.remove_environment(&app.envs[1].cfg.id.clone(), window, cx);
+            assert!(!app.joined.is_joined(&shop));
+            assert_eq!(app.projects.len(), 1);
+        });
+        crate::drawn::quit(cx);
+    }
+}

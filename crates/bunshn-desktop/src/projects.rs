@@ -2,7 +2,7 @@
 
 use bunshn_protocol::{Project, ProjectId, Request, UpdateMethod};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, Size,
+    Disableable as _, Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
     radio::{Radio, RadioGroup},
@@ -15,7 +15,7 @@ use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
 use crate::modelpick::PickTarget;
 use crate::prefs::{Page, card, heading, row};
-use crate::settings::NewOpens;
+use crate::settings::{Group, NewOpens};
 use crate::sidebar::{icon, project_tile};
 use crate::theme::{self, Palette};
 use crate::windows::KeepWindow as _;
@@ -110,8 +110,19 @@ impl BunshnApp {
     /// The place in the list of the project above or below this one, on the same computer.
     pub(crate) fn project_beside(&self, id: &ProjectId, up: bool) -> Option<usize> {
         let ix = self.projects.iter().position(|p| &p.id == id)?;
-        let beside = if up { ix.checked_sub(1)? } else { ix + 1 };
-        let p = self.projects.get(beside)?;
+        // One that is under another computer's entry has no row of its own to pass.
+        let row = |i: &usize| {
+            let p = &self.projects[*i];
+            self.settings.group == Group::Environment
+                || self.project_env.get(&p.id) != self.project_env.get(id)
+                || self.joined.lead(&p.id) == &p.id
+        };
+        let beside = if up {
+            (0..ix).rev().find(row)?
+        } else {
+            (ix + 1..self.projects.len()).find(row)?
+        };
+        let p = &self.projects[beside];
         let same = self.project_env.get(&p.id) == self.project_env.get(id);
         (same && p.main_thread().is_some()).then_some(beside)
     }
@@ -156,7 +167,10 @@ impl BunshnApp {
         );
         for env in &self.envs {
             let its = |p: &&Project| {
-                p.main_thread().is_some() && self.project_env.get(&p.id) == Some(&env.cfg.id)
+                p.main_thread().is_some()
+                    && self.project_env.get(&p.id) == Some(&env.cfg.id)
+                    // A joined entry is listed once, with its first computer.
+                    && self.joined.lead(&p.id) == &p.id
             };
             let rows: Vec<_> = (self.projects.iter().enumerate())
                 .filter(|(_, p)| its(p))
@@ -182,7 +196,11 @@ impl BunshnApp {
         p: &Project,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open = self.open_project.as_ref() == Some(&p.id);
+        // The one of a joined entry whose settings are open.
+        let shown = self.open_project.as_ref();
+        let shown = shown.filter(|o| self.joined.lead(o) == &p.id);
+        let open = shown.is_some();
+        let joined = self.joined.is_joined(&p.id);
         let shift = |up: bool, cx: &mut Context<Self>| {
             let id = p.id.clone();
             let (name, glyph, tip) = if up {
@@ -202,6 +220,12 @@ impl BunshnApp {
                 }))
         };
         let id = p.id.clone();
+        let computers = || {
+            let members = self.joined.members(&p.id).iter();
+            let names = members.map(|m| self.env_of_project(m).cfg.name.clone());
+            names.collect::<Vec<_>>().join(" · ")
+        };
+        let folder = |p: &Project| p.folder().unwrap_or(crate::picker::NO_FOLDER).to_owned();
         let line = div()
             .id(("project-line", ix))
             .flex()
@@ -211,7 +235,9 @@ impl BunshnApp {
             .py(px(8.))
             .cursor_pointer()
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.open_project = (app.open_project.as_ref() != Some(&id)).then(|| id.clone());
+                let was = app.open_project.as_ref();
+                let was = was.is_some_and(|o| app.joined.lead(o) == &id);
+                app.open_project = (!was).then(|| app.preferred(&id));
                 cx.notify();
             }))
             .child(
@@ -244,14 +270,50 @@ impl BunshnApp {
                             .font_family(theme::mono())
                             .text_size(px(theme::text::SM))
                             .text_color(pal.muted_fg)
-                            .child(p.folder().unwrap_or(crate::picker::NO_FOLDER).to_owned()),
+                            .child(if joined { computers() } else { folder(p) }),
                     ),
             )
             .child(shift(true, cx))
             .child(shift(false, cx));
+        // What each computer keeps for itself: pick whose.
+        let part = shown.and_then(|id| self.projects.iter().find(|q| &q.id == id));
+        let pick = part.filter(|_| joined).map(|part| {
+            let buttons = self.joined.members(&p.id).iter().enumerate().map(|(i, m)| {
+                let env = self.env_of_project(m);
+                let m = m.clone();
+                Button::new(("project-computer", i))
+                    .label(env.cfg.name.clone())
+                    .icon(icon(env.cfg.icon()))
+                    .small()
+                    .ghost()
+                    .selected(m == part.id)
+                    .disabled(!env.connected())
+                    .on_click(cx.listener(move |app, _, _, cx| {
+                        app.open_project = Some(m.clone());
+                        cx.notify();
+                    }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .pl(px(38.))
+                .pr(px(16.))
+                .pb(px(4.))
+                .child(div().flex().flex_wrap().gap(px(4.)).children(buttons))
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(theme::mono())
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(folder(part)),
+                )
+        });
         div()
             .child(line)
-            .when(open, |d| d.child(self.project_options(pal, p, cx)))
+            .children(pick)
+            .children(part.map(|part| self.project_options(pal, part, cx)))
             .into_any_element()
     }
 
