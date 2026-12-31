@@ -26,7 +26,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::facts::{Dot, dot_mark};
-use crate::join::{Joined, LINK_ON_EACH, Offer};
+use crate::join::{Joined, Offer};
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
@@ -912,7 +912,6 @@ impl BunshnApp {
                     .label("Link")
                     .ghost()
                     .xsmall()
-                    .tooltip(LINK_ON_EACH)
                     .on_click(
                         cx.listener(move |app, _, _, cx| {
                             app.join_by_hand(&link.at, &link.with, cx)

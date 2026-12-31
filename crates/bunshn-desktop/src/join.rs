@@ -14,9 +14,6 @@ use crate::sidebar::icon;
 /// How long a server has to say that it takes `ProjectFacts` before the older way is used.
 const OLDER: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Each app keeps its own links: said where one links.
-pub(crate) const LINK_ON_EACH: &str = "Link on each computer you use";
-
 /// What a project's menu has for linking it to one on another computer.
 pub(crate) enum Link {
     Unlink,
@@ -68,8 +65,6 @@ pub(crate) fn link_item(
         Link::Pick(choices) => {
             menu.submenu_with_icon(Some(icon("link")), LINK, window, cx, move |menu, _, _| {
                 link_choices(&app, &id, &choices, menu)
-                    .separator()
-                    .item(PopupMenuItem::new(LINK_ON_EACH).disabled(true))
             })
         }
     }
@@ -249,7 +244,10 @@ impl BunshnApp {
             .into_iter()
             .map(|(id, env, remote)| Candidate { id, env, remote })
             .collect();
-        self.joined = join(&candidates, &self.settings.joined, &self.settings.apart);
+        let mut apart = self.settings.apart.clone();
+        let ids = self.projects.iter().map(|p| &p.id);
+        apart.extend(ids.filter(|p| self.kept_apart(p)).cloned());
+        self.joined = join(&candidates, &self.linked_groups(), &apart);
         self.overview.version += 1;
     }
 
@@ -432,7 +430,12 @@ impl BunshnApp {
         let away = self.envs.iter().any(|e| !e.connected());
         let known = |m: &ProjectId| m != p && self.projects.iter().any(|q| &q.id == m);
         let groups = self.settings.joined.iter().filter(|g| g.contains(p));
-        groups.flatten().any(|m| known(m) || (m != p && away))
+        let here = groups.flatten().any(|m| known(m) || (m != p && away));
+        // By the computers' records: a partner that is there has to name `p` too.
+        let names_back = |m: &ProjectId| self.linked_of(m).is_some_and(|l| l.contains(p));
+        let kept = self.linked_of(p).unwrap_or_default();
+        // What a computer keeps of one this device does not know is no link here.
+        here || kept.iter().any(|m| known(m) && names_back(m))
     }
 
     /// A removed project is in no link any more.
@@ -470,6 +473,7 @@ impl BunshnApp {
             !self.joined.is_joined(p)
                 && !self.saved_link(p)
                 && !s.apart.contains(p)
+                && !self.kept_apart(p)
                 && !s.no_offer.contains(p)
                 && self.remotes.contains_key(p)
                 && self.env_of_project(p).connected()
@@ -524,28 +528,53 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// What the computers link to `p` and names it back.
+    fn named_back(&self, p: &ProjectId) -> Vec<ProjectId> {
+        let back = |o: &&ProjectId| self.linked_of(o).is_some_and(|l| l.contains(p));
+        let others = self.linked_of(p).unwrap_or_default().iter();
+        others.filter(back).cloned().collect()
+    }
+
     /// "Unlink": take the entry of `p` apart, for good.
     pub(crate) fn show_apart(&mut self, p: &ProjectId, cx: &mut Context<Self>) {
-        let mut members = self.joined.members(p).to_vec();
+        // What the computers link to `p` and names it back.
         // Saved with `p`, but not shown with it while others of that link are one entry: a
         // second project of one computer. Only it leaves.
-        let spare = !self.joined.is_joined(p)
-            && (self.settings.joined.iter().filter(|g| g.contains(p)))
+        let shown = |m: &ProjectId| self.joined.is_joined(m);
+        let spare = !shown(p)
+            && ((self.settings.joined.iter().filter(|g| g.contains(p)))
                 .flatten()
-                .any(|m| self.joined.is_joined(m));
+                .any(shown)
+                || self.named_back(p).iter().any(shown));
+        let mut members = self.joined.members(p).to_vec();
         if !spare {
+            for m in members.clone() {
+                let back = self.named_back(&m).into_iter();
+                let new: Vec<_> = back.filter(|o| !members.contains(o)).collect();
+                members.extend(new);
+            }
             // Every saved link with a part in the entry, also with computers that are off.
             let saved =
                 (self.settings.joined.iter()).filter(|g| g.iter().any(|m| members.contains(m)));
             let saved: Vec<_> = saved.flatten().cloned().collect();
             members.extend(saved);
         }
-        let s = &mut self.settings;
-        for group in &mut s.joined {
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        members.dedup();
+        for group in &mut self.settings.joined {
             group.retain(|g| !members.contains(g));
         }
-        s.joined.retain(|g| g.len() > 1);
-        s.apart.extend(members);
+        self.settings.joined.retain(|g| g.len() > 1);
+        // Said on the computers that keep links; this device remembers the others.
+        for m in members {
+            let env = &self.env_of_project(&m).cfg.id;
+            if self.projects.iter().any(|q| q.id == m) && self.keeps_links(env) {
+                self.settings.apart.remove(&m);
+                self.say_link(&m, Vec::new(), cx);
+            } else {
+                self.settings.apart.insert(m);
+            }
+        }
         self.save_settings();
         self.rejoin();
         cx.notify();
@@ -555,6 +584,14 @@ impl BunshnApp {
     pub(crate) fn join_by_hand(&mut self, a: &ProjectId, b: &ProjectId, cx: &mut Context<Self>) {
         let mut both = self.joined.members(a).to_vec();
         both.extend_from_slice(self.joined.members(b));
+        // And what the computers have linked to one of them, shown or not.
+        for m in both.clone() {
+            for other in self.linked_of(&m).unwrap_or_default() {
+                if !both.contains(other) && self.linked_of(other).is_some_and(|l| l.contains(&m)) {
+                    both.push(other.clone());
+                }
+            }
+        }
         let s = &mut self.settings;
         // Also those linked before whose computer is off just now; the new ones first.
         let before: Vec<_> = (s.joined.iter())
@@ -569,7 +606,26 @@ impl BunshnApp {
         }
         s.joined.retain(|g| g.len() > 1);
         s.apart.retain(|g| !both.contains(g));
-        s.joined.push(both);
+        let keeps = |m: &ProjectId| {
+            let known = self.projects.iter().any(|q| &q.id == m);
+            known && self.keeps_links(&self.env_of_project(m).cfg.id)
+        };
+        let keepers: Vec<_> = both.iter().filter(|m| keeps(m)).cloned().collect();
+        // A computer of an older version has no record: this device keeps the link too.
+        if keepers.len() < both.len() {
+            self.settings.joined.push(both.clone());
+        }
+        for m in keepers {
+            let mut others: Vec<_> = both.iter().filter(|o| **o != m).cloned().collect();
+            // Its links to computers this device does not have stay: the user's other devices
+            // made them.
+            let had = self.linked_of(&m).unwrap_or_default().iter();
+            let elsewhere = |o: &&ProjectId| !self.projects.iter().any(|q| &q.id == *o);
+            let kept: Vec<_> = had.filter(elsewhere).cloned().collect();
+            let new: Vec<_> = kept.into_iter().filter(|o| !others.contains(o)).collect();
+            others.extend(new);
+            self.say_link(&m, others, cx);
+        }
         self.save_settings();
         self.rejoin();
         cx.notify();
@@ -932,7 +988,9 @@ mod window_tests {
             app.show_apart(&id("shop"), cx);
             assert!(saved(app).is_empty());
             for p in ["shop", "lap", "far", "tow"] {
-                assert!(app.settings.apart.contains(&id(p)), "{p}");
+                // This computer's own go into its record, the others stay with the device.
+                let apart = app.settings.apart.contains(&id(p)) || app.kept_apart(&id(p));
+                assert!(apart, "{p}");
             }
         });
         crate::drawn::quit(cx);

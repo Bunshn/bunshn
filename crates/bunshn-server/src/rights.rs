@@ -220,7 +220,9 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::GetHelpers { .. }
         | Request::GetHelper { .. }
         | Request::RunScript { .. }
-        | Request::ProjectFacts { .. } => Right::Any,
+        | Request::ProjectFacts { .. }
+        // What is shown as one entry: it gives no computer a right over another.
+        | Request::SetProjectLink { .. } => Right::Any,
     }
 }
 
