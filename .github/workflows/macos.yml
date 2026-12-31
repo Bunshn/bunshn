@@ -1,7 +1,7 @@
 name: macOS
 # Whether Bunshn passes its tests on Apple Silicon and, where a push could break that, updates itself
 # and starts. A check of its own: nothing waits for it, and a release does not use it. It may be red.
-# The app to try by hand comes from a release (release.yml `build-macos`).
+# The app to try by hand comes from a release (release.yml `mac-1`).
 on:
   push:
     branches: [dev, 'parity/p2-macos-*']
