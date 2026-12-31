@@ -499,6 +499,7 @@ impl Place<'_> {
                     merge::named(more.iter().map(String::as_str))
                 );
             }
+            refuse_commands(&self.root)?;
             let ran = self.git_rebase(&["--continue"]);
             return self.went(m, ran);
         }
@@ -1056,6 +1057,32 @@ pub fn plan(
     })
 }
 
+/// An error where the list of what is left of the rebase in `root` has a step that runs a command.
+/// Bunshn's own rebase has none: it was written in, and git would run it unasked.
+fn refuse_commands(root: &Path) -> Result<()> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-path"];
+    let todo = git::ok(
+        root,
+        &[&args[..], &["rebase-merge/git-rebase-todo"]].concat(),
+    )?;
+    let list = match std::fs::read(todo) {
+        Ok(list) => list,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).context("the list of the rebase cannot be read"),
+    };
+    let runs = |line: &[u8]| {
+        let mut words = line.split(|b| b.is_ascii_whitespace());
+        matches!(words.find(|w| !w.is_empty()), Some(b"exec" | b"x"))
+    };
+    if list.split(|b| *b == b'\n').any(runs) {
+        bail!(
+            "the rebase has a step that runs a command (exec), so Bunshn does not go on. Finish \
+             it in a terminal, or abort it"
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1309,6 +1336,21 @@ mod tests {
         let names = rig.git(&["show", "--format=", "--name-only", "HEAD"]);
         assert_eq!(names, "a.txt");
         assert_eq!(rig.git(&["status", "--porcelain"]), "?? new.txt");
+    }
+
+    /// Bunshn's own rebase runs no command: a step that does was put in by hand.
+    #[test]
+    fn a_rebase_with_a_command_in_its_list_does_not_go_on() {
+        let rig = Rig::new();
+        rig.stop();
+        rig.write("a.txt", "both\n");
+        let todo = rig.repo.join(".git/rebase-merge/git-rebase-todo");
+        for step in ["exec echo > ran", "  x\techo > ran"] {
+            std::fs::write(&todo, format!("{step}\n")).unwrap();
+            let e = format!("{:#}", rig.place().finish_merge().unwrap_err());
+            assert!(e.contains("runs a command"), "{e}");
+            assert!(!rig.repo.join("ran").exists());
+        }
     }
 
     /// Windows has no executable bit on disk, and a file in conflict has it only in its sides.

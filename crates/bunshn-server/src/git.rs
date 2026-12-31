@@ -49,6 +49,8 @@ pub(crate) fn command(cwd: &Path, args: &[&str]) -> Command {
     ])
     .args(args)
     .current_dir(cwd)
+    // `git config` would read this file and not the settings that hold.
+    .env_remove("GIT_CONFIG")
     // Fail instead of asking: no terminal prompt, no credential-manager UI, no index refresh.
     .env("GIT_TERMINAL_PROMPT", "0")
     .env("GCM_INTERACTIVE", "never")
@@ -180,7 +182,7 @@ fn runs_on_push(top: &Path, url: &str) -> Result<Runs> {
                 "core.fsmonitor" => !["true", "false"].contains(&s.value.as_str()),
                 key => key.starts_with("hook.") || key.starts_with("include"),
             };
-            s.own && (program || git_trust::starts(&s.key, &s.value))
+            s.own && (program || git_trust::unknown(&s.key, &s.value))
         });
         let hooks = std::fs::read_dir(there.join("hooks")).into_iter().flatten();
         let hooked = hooks
@@ -689,6 +691,10 @@ pub fn remove_worktree_within(
         args.push("--force");
     }
     args.push(&path);
+    // Without force git first looks at what has changed there, under the settings of that folder.
+    if !force && worktree.join(".git").is_file() {
+        Quiet::of(worktree)?;
+    }
     let mut start = Instant::now();
     let mut attempts = 0;
     let mut undeleted = None;
@@ -767,6 +773,11 @@ pub fn holds_only(project: &Path, folder: &Path, rev: &str) -> Result<bool> {
     let git_dir = PathBuf::from(ok(project, &args)?);
     let index = git_dir.join(format!("bunshn-look-{}", uuid::Uuid::now_v7()));
     let quiet = Quiet::of(project)?;
+    // As git reads them for this folder: not all of the project's hold here, and others may.
+    let env = [("GIT_DIR", git_dir.as_path()), ("GIT_WORK_TREE", folder)];
+    let there = git_trust::settings_in(folder, &env)?;
+    let instead = "Look at the folder in a terminal, or";
+    git_trust::check_made(project, &there, "the folder looked at", instead)?;
     let run = |args: &[&str], stdin: Option<&[u8]>| -> Result<Output> {
         let mut cmd = command(folder, &[&quiet.args()[..], args].concat());
         quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
@@ -1568,7 +1579,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     }
 
     #[test]
-    fn a_new_worktree_goes_through_the_same_check() {
+    fn a_conditional_include_of_the_repository_is_refused() {
         let (dir, repo) = repo();
         std::fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").unwrap();
         std::fs::write(repo.join("a.txt"), "a\n").unwrap();
@@ -1591,12 +1602,14 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         let tree = dir.join("tree");
         let added = add_at(&repo, &tree, "b", "HEAD", WORKTREE_ADD);
         assert!(!marker.exists());
-        // No question comes for these, so none is promised.
+        // No yes opens it, so none is asked for and none is promised.
         let why = added.unwrap_err().to_string();
         assert!(
-            why.contains("in the project folder") && !why.contains("asks"),
+            why.contains("under a condition") && !why.contains("asks"),
             "{why}"
         );
+        let settings = git_trust::settings(&repo).unwrap();
+        assert!(git_trust::check(&repo, &settings).is_err());
         assert!(!tree.exists() && !has_branch(&repo, "b"));
     }
 
@@ -2149,6 +2162,145 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         half_gone();
         remove_worktree(&repo, &tree, "b", false, false).unwrap();
         assert!(!tree.exists());
+    }
+
+    /// Settings as `git`, `git lfs`, `gh`, editors and git gui write them.
+    #[test]
+    fn ordinary_setups_are_not_asked_about() {
+        let (dir, repo) = repo();
+        let written = [
+            // Clone, partial and sparse clone, submodules, worktrees.
+            ("core.autocrlf", "true"),
+            ("core.ignorecase", "true"),
+            ("core.symlinks", "false"),
+            ("core.protectNTFS", "false"),
+            ("remote.origin.url", "https://example.com/a.git"),
+            ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+            ("remote.origin.promisor", "true"),
+            ("remote.origin.partialclonefilter", "blob:none"),
+            ("remote.upstream.url", "git@example.com:b.git"),
+            ("remote.pushDefault", "origin"),
+            ("branch.main.remote", "origin"),
+            ("branch.main.merge", "refs/heads/main"),
+            ("branch.main.rebase", "true"),
+            ("extensions.worktreeConfig", "true"),
+            ("core.sparseCheckout", "true"),
+            ("core.sparseCheckoutCone", "true"),
+            ("index.sparse", "true"),
+            ("submodule.lib.url", "https://example.com/lib.git"),
+            ("submodule.lib.active", "true"),
+            ("submodule.lib.update", "rebase"),
+            ("core.worktree", ".."),
+            // LFS.
+            ("filter.lfs.clean", "git-lfs clean -- %f"),
+            ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+            ("filter.lfs.process", "git-lfs filter-process"),
+            ("filter.lfs.required", "true"),
+            ("lfs.repositoryformatversion", "0"),
+            (
+                "lfs.https://example.com/a.git/info/lfs.locksverify",
+                "false",
+            ),
+            ("lfs.https://example.com/a.git/info/lfs.access", "basic"),
+            // Hooks in a folder, signing.
+            ("core.hooksPath", ".husky/_"),
+            ("commit.gpgSign", "true"),
+            ("tag.gpgSign", "true"),
+            ("gpg.format", "ssh"),
+            ("gpg.ssh.allowedSignersFile", "signers"),
+            ("user.signingKey", "~/.ssh/id.pub"),
+            // gh, editors, git gui, maintenance.
+            ("remote.origin.gh-resolved", "base"),
+            ("branch.main.gh-merge-base", "main"),
+            ("branch.main.vscode-merge-base", "origin/main"),
+            ("branch.main.github-pr-owner-number", "a#b#1"),
+            ("gui.wmstate", "normal"),
+            ("gui.geometry", "887x427+78+78 189 193"),
+            ("difftool.sourcetree.cmd", "tool \"$LOCAL\""),
+            ("maintenance.auto", "false"),
+            ("maintenance.strategy", "incremental"),
+            ("gc.auto", "0"),
+            ("credential.https://dev.azure.com.useHttpPath", "true"),
+            ("gitflow.branch.master", "main"),
+            ("core.fsmonitor", "true"),
+            ("core.untrackedCache", "true"),
+            ("feature.manyFiles", "true"),
+            ("http.sslBackend", "schannel"),
+        ];
+        for (key, value) in written {
+            ok(&repo, &["config", key, value]).unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        let settings = git_trust::settings(&repo).unwrap();
+        let asked = git_trust::named(&repo, &settings).map(|n| n.lines);
+        assert_eq!(asked, None, "in {}", dir.display());
+    }
+
+    #[test]
+    fn a_setting_that_is_not_known_is_asked_about() {
+        let (_dir, repo) = repo();
+        for key in [
+            "core.somethingnew",
+            "newsection.command",
+            "lfs.customtransfer.x.path",
+            "tar.x.command",
+            "diff.x.command",
+            "branch.main.newkey",
+        ] {
+            ok(&repo, &["config", key, "program"]).unwrap();
+            let e = ok(&repo, &["status"]).unwrap_err().to_string();
+            assert!(e.contains(&format!("({key})")), "{key}: {e}");
+            ok(&repo, &["config", "--unset", key]).unwrap();
+        }
+        ok(&repo, &["status"]).unwrap();
+    }
+
+    #[test]
+    fn git_config_does_not_read_a_file_the_environment_names() {
+        let cmd = command(Path::new("."), &["config", "--list"]);
+        let mut envs = cmd.get_envs();
+        assert!(envs.any(|(name, value)| name == "GIT_CONFIG" && value.is_none()));
+    }
+
+    /// The settings of one worktree are not listed from the project folder.
+    #[test]
+    fn a_worktree_is_checked_before_it_is_removed() {
+        let (dir, repo) = repo();
+        let tree = dir.join("tree");
+        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
+        ok(&repo, &add).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        std::fs::write(tree.join(".gitattributes"), "* filter=x\n").unwrap();
+        let clean = format!("echo ran > '{to}'; cat");
+        ok(&tree, &["config", "--worktree", "filter.x.clean", &clean]).unwrap();
+        std::fs::write(tree.join(".gitignore"), "*.tmp\n").unwrap();
+        let e = remove_worktree(&repo, &tree, "b", false, false).unwrap_err();
+        assert!(e.to_string().contains("(filter.x.clean)"), "{e}");
+        assert!(!marker.exists() && tree.join(".git").exists());
+    }
+
+    /// A project that is a worktree itself: what is left of another one is looked at with the
+    /// settings of the main one.
+    #[test]
+    fn what_is_left_is_looked_at_under_the_settings_that_hold_there() {
+        let (dir, repo) = repo();
+        let project = dir.join("project");
+        let add = ["worktree", "add", "-q", "-b", "p"];
+        ok(&repo, &[&add[..], &[&project.to_string_lossy()]].concat()).unwrap();
+        ok(&repo, &["config", "extensions.worktreeConfig", "true"]).unwrap();
+        let marker = dir.join("ran");
+        let to = marker.to_string_lossy().replace('\\', "/");
+        let clean = format!("echo ran > '{to}'; cat");
+        ok(&repo, &["config", "--worktree", "filter.x.clean", &clean]).unwrap();
+        let left = dir.join("left");
+        std::fs::create_dir(&left).unwrap();
+        std::fs::write(left.join(".gitattributes"), "* filter=x\n").unwrap();
+        std::fs::write(left.join(".gitignore"), "changed\n").unwrap();
+        Quiet::of(&project).unwrap();
+        let e = holds_only(&project, &left, "HEAD").unwrap_err();
+        assert!(e.to_string().contains("(filter.x.clean)"), "{e}");
+        assert!(!marker.exists());
     }
 
     /// Git takes the worktree off its list, then stops at the open file. A later attempt has to
