@@ -10,7 +10,7 @@ use gpui_kit::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::BunshnApp;
-use crate::env::EnvId;
+use crate::env::{EnvId, LOCAL};
 use crate::net::Cmd;
 
 #[derive(Default)]
@@ -27,7 +27,6 @@ pub(crate) struct Waiting {
     pub env: EnvId,
     pub project: ProjectId,
     pub linked: Vec<ProjectId>,
-    pub alone: bool,
     /// The record's revision when this was said: anything newer there holds.
     pub rev: u32,
     /// Handed over from what this device kept itself.
@@ -38,36 +37,28 @@ pub(crate) struct Waiting {
 }
 
 impl BunshnApp {
-    /// Whether the computer `env` keeps links: it said so, or did when it was last there.
+    /// Whether the computer `env` keeps links: it said so, or did when it was last there. This
+    /// computer's server is the app's own and always does.
     pub(crate) fn keeps_links(&self, env: &str) -> bool {
+        if env == LOCAL {
+            return true;
+        }
         let there = self.env(env).is_some_and(|e| e.connected());
         let before = || (self.settings.seen.iter()).any(|s| s.env == env && s.keeps_links);
         self.links.keepers.contains(env) || !there && before()
     }
 
-    /// What `p` is linked to by its computer's record, and whether it is kept apart; what waits
-    /// for that computer counts already.
-    fn record(&self, p: &ProjectId) -> Option<(&[ProjectId], bool)> {
-        let waiting = self.settings.waiting.iter().find(|w| &w.project == p);
-        let waiting = waiting.map(|w| (w.linked.as_slice(), w.alone));
-        let said = || self.links.said.get(p);
-        waiting.or_else(|| said().map(|l| (l.linked.as_slice(), l.alone)))
-    }
-
+    /// What `p` is linked to by its computer's record; what waits for that computer counts
+    /// already.
     pub(crate) fn linked_of(&self, p: &ProjectId) -> Option<&[ProjectId]> {
-        self.record(p).map(|(linked, _)| linked)
+        let waiting = self.settings.waiting.iter().find(|w| &w.project == p);
+        let waiting = waiting.map(|w| w.linked.as_slice());
+        waiting.or_else(|| self.links.said.get(p).map(|l| l.linked.as_slice()))
     }
 
+    /// Whether the record keeps `p` apart: the user unlinked it.
     pub(crate) fn kept_apart(&self, p: &ProjectId) -> bool {
-        self.record(p).is_some_and(|(_, alone)| alone)
-    }
-
-    /// What `p` is linked to that this device knows nothing of: the links of the user's other
-    /// devices to computers this one does not have. Nothing said here takes them away.
-    pub(crate) fn linked_elsewhere(&self, p: &ProjectId) -> Vec<ProjectId> {
-        let known = |m: &ProjectId| self.projects.iter().any(|q| &q.id == m);
-        let linked = self.linked_of(p).unwrap_or_default().iter();
-        linked.filter(|m| !known(m)).cloned().collect()
+        self.linked_of(p).is_some_and(<[_]>::is_empty)
     }
 
     /// The groups the user made: those this device still keeps and those of the computers, one
@@ -100,26 +91,25 @@ impl BunshnApp {
         groups
     }
 
-    /// The user said what `p` is linked to: tell its computer, now or when it is back.
+    /// The user said what `p` is linked to (nothing: keep it apart): tell its computer, now or
+    /// when it is back.
     pub(crate) fn say_link(
         &mut self,
         p: &ProjectId,
         linked: Vec<ProjectId>,
-        alone: bool,
         cx: &mut Context<Self>,
     ) {
-        self.wait_link(p, linked, alone, false);
+        self.wait_link(p, linked, false);
         // Of two presses the later holds, so this one asks no revision.
         self.send_waiting(p, None, cx);
     }
 
-    fn wait_link(&mut self, p: &ProjectId, mut linked: Vec<ProjectId>, alone: bool, carried: bool) {
+    fn wait_link(&mut self, p: &ProjectId, mut linked: Vec<ProjectId>, carried: bool) {
         linked.truncate(LINKED);
         let entry = Waiting {
             env: self.env_of_project(p).cfg.id.clone(),
             project: p.clone(),
             linked,
-            alone,
             rev: self.links.said.get(p).map_or(0, |l| l.rev),
             carried,
             sent: false,
@@ -141,7 +131,6 @@ impl BunshnApp {
         let req = Request::SetProjectLink {
             project_id: w.project.clone(),
             linked: w.linked.clone(),
-            alone: w.alone,
             rev,
             carried: w.carried,
         };
@@ -211,8 +200,9 @@ impl BunshnApp {
     }
 
     /// Hand the links this device kept itself to the computers, where all of one link are there.
-    /// They are added to what the computers have; only an unlink goes before them. Whether the
-    /// settings changed.
+    /// They are added to what the computers have; only an unlink goes before them. This device
+    /// forgets one only when the computers say it back, so a write that lost a race is made
+    /// again. Whether the settings changed.
     fn carry_over(&mut self, cx: &mut Context<Self>) -> bool {
         let before = (self.settings.joined.clone(), self.settings.apart.len());
         let away = self.envs.iter().any(|e| !e.connected());
@@ -242,34 +232,43 @@ impl BunshnApp {
                 self.settings.joined.push(group);
                 continue;
             }
+            let mut said_all = true;
             for p in &there {
-                let had = self.linked_of(p);
-                let mut linked = had.unwrap_or_default().to_vec();
-                let new: Vec<_> = (there.iter())
-                    .filter(|o| *o != p && !linked.contains(o))
-                    .cloned()
-                    .collect();
-                if had.is_some() && new.is_empty() {
+                let others = there.iter().filter(|o| *o != p);
+                let said = self.links.said.get(p);
+                if said.is_some_and(|l| others.clone().all(|o| l.linked.contains(o))) {
                     continue;
                 }
+                said_all = false;
+                if self.settings.waiting.iter().any(|w| &w.project == p) {
+                    continue;
+                }
+                let mut linked = said.map(|l| l.linked.clone()).unwrap_or_default();
+                let new: Vec<_> = others.filter(|o| !linked.contains(o)).cloned().collect();
                 linked.extend(new);
+                // Too many for a record: it stays this device's.
+                if linked.len() > LINKED {
+                    continue;
+                }
                 // Added to what the user said since, it stays theirs.
-                let old = self.links.said.get(p).is_none_or(|l| l.carried);
-                self.wait_link(p, linked, false, old);
+                let old = said.is_none_or(|l| l.carried);
+                self.wait_link(p, linked, old);
                 send.push(p.clone());
+            }
+            if !said_all {
+                self.settings.joined.push(group);
             }
         }
         let apart: Vec<_> = self.settings.apart.iter().cloned().collect();
         for p in apart.iter().filter(|p| here.contains(p)) {
-            // What the user said on a computer since stays.
-            let theirs =
-                self.record(p).is_some() && !self.links.said.get(p).is_some_and(|l| l.carried);
-            if !theirs && !self.kept_apart(p) {
-                let elsewhere = self.linked_elsewhere(p);
-                self.wait_link(p, elsewhere, true, true);
+            // Forgotten once the computer says it, or has what the user said on it since.
+            let said = self.links.said.get(p);
+            if said.is_some_and(|l| l.linked.is_empty() || !l.carried) {
+                self.settings.apart.remove(p);
+            } else if !self.settings.waiting.iter().any(|w| &w.project == p) {
+                self.wait_link(p, Vec::new(), true);
                 send.push(p.clone());
             }
-            self.settings.apart.remove(p);
         }
         for p in send {
             let rev = self.links.said.get(&p).map_or(0, |l| l.rev);
@@ -308,7 +307,6 @@ mod tests {
                 let Request::SetProjectLink {
                     project_id,
                     linked,
-                    alone,
                     rev,
                     carried,
                 } = cmd.req
@@ -322,7 +320,6 @@ mod tests {
                     let record = ProjectLink {
                         project_id: project_id.clone(),
                         linked,
-                        alone,
                         rev: now + 1,
                         carried,
                     };
@@ -412,17 +409,15 @@ mod tests {
         ids
     }
 
-    fn record(computers: &[Computer], i: usize, p: &str) -> (Vec<String>, bool) {
+    fn record(computers: &[Computer], i: usize, p: &str) -> Vec<String> {
         let record = &computers[i].records[&id(p)];
-        let linked = record.linked.iter().map(|l| l.0.clone()).collect();
-        (linked, record.alone)
+        record.linked.iter().map(|l| l.0.clone()).collect()
     }
 
-    fn told(p: &str, linked: &[&str], alone: bool, carried: bool) -> ProjectLink {
+    fn told(p: &str, linked: &[&str], carried: bool) -> ProjectLink {
         ProjectLink {
             project_id: id(p),
             linked: linked.iter().map(|l| id(l)).collect(),
-            alone,
             rev: 1,
             carried,
         }
@@ -467,23 +462,23 @@ mod tests {
     fn links_to_computers_this_device_does_not_have_stay(cx: &mut TestAppContext) {
         let (app, cx, mut computers) = three(cx);
         // Another device linked "port" to a project of a computer that is its own.
-        let there = told("port", &["laptop"], false, false);
+        let there = told("port", &["laptop"], false);
         computers[1].records.insert(id("port"), there);
         settle(&app, &mut computers, cx);
         app.update_in(cx, |app, _, cx| {
             app.join_by_hand(&id("harbour"), &id("port"), cx)
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port").0, ["harbour", "laptop"]);
+        assert_eq!(record(&computers, 1, "port"), ["harbour", "laptop"]);
         app.update_in(cx, |app, _, cx| app.show_apart(&id("harbour"), cx));
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port"), (vec!["laptop".into()], true));
+        assert!(record(&computers, 1, "port").is_empty());
         app.update_in(cx, |app, _, _| assert_eq!(entry(app, "port"), ["port"]));
 
         // Its link from before this version is added, not dropped, though one is there.
         computers[1]
             .records
-            .insert(id("port"), told("port", &["laptop"], false, true));
+            .insert(id("port"), told("port", &["laptop"], true));
         computers[0].records.clear();
         settle(&app, &mut computers, cx);
         app.update_in(cx, |app, _, cx| {
@@ -491,7 +486,7 @@ mod tests {
             app.links_told(app.envs[0].cfg.id.clone(), Vec::new(), cx);
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port").0, ["laptop", "harbour"]);
+        assert_eq!(record(&computers, 1, "port"), ["laptop", "harbour"]);
         app.update_in(cx, |app, _, _| {
             assert_eq!(entry(app, "port"), ["harbour", "port"])
         });
@@ -514,7 +509,7 @@ mod tests {
             off(app, 1, false);
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port").0, ["harbour"]);
+        assert_eq!(record(&computers, 1, "port"), ["harbour"]);
 
         // Said there meanwhile, from another device: that holds, what waited is dropped.
         app.update_in(cx, |app, _, cx| {
@@ -526,10 +521,7 @@ mod tests {
         computers[1].records.get_mut(&id("port")).unwrap().rev += 1;
         app.update_in(cx, |app, _, _| off(app, 1, false));
         settle(&app, &mut computers, cx);
-        assert_eq!(
-            record(&computers, 1, "port"),
-            (vec!["harbour".into()], false)
-        );
+        assert_eq!(record(&computers, 1, "port"), ["harbour"]);
         app.update_in(cx, |app, _, _| {
             assert!(app.settings.waiting.is_empty());
             // The other end said apart, so they are not joined.
@@ -554,7 +546,7 @@ mod tests {
             off(app, 1, false);
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port").0, ["harbour"]);
+        assert_eq!(record(&computers, 1, "port"), ["harbour"]);
         app.update_in(cx, |app, _, _| assert!(app.settings.waiting.is_empty()));
         crate::drawn::quit(cx);
     }
@@ -570,14 +562,14 @@ mod tests {
         });
         settle(&app, &mut computers, cx);
         assert!(computers[0].records.is_empty());
-        assert_eq!(record(&computers, 2, "kiln"), (Vec::new(), true));
+        assert!(record(&computers, 2, "kiln").is_empty());
         app.update_in(cx, |app, _, _| {
             assert_eq!(app.settings.joined.len(), 1);
             off(app, 1, false);
         });
         settle(&app, &mut computers, cx);
         assert!(computers[0].records[&id("harbour")].carried);
-        assert_eq!(record(&computers, 1, "port").0, ["harbour"]);
+        assert_eq!(record(&computers, 1, "port"), ["harbour"]);
         app.update_in(cx, |app, _, _| {
             assert!(app.settings.joined.is_empty() && app.settings.apart.is_empty());
             assert_eq!(entry(app, "port"), ["harbour", "port"]);
@@ -586,7 +578,7 @@ mod tests {
             app.settings.apart.insert(id("port"));
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port"), (Vec::new(), true));
+        assert!(record(&computers, 1, "port").is_empty());
         app.update_in(cx, |app, _, _| {
             assert_eq!(entry(app, "port"), ["port"]);
             // A third with the old link: the unlink holds.
@@ -594,8 +586,32 @@ mod tests {
             app.settings.joined = vec![vec![id("harbour"), id("port")]];
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 1, "port"), (Vec::new(), true));
+        assert!(record(&computers, 1, "port").is_empty());
         app.update_in(cx, |app, _, _| assert!(app.settings.joined.is_empty()));
+        crate::drawn::quit(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_handover_that_another_device_got_in_before_is_made_again(cx: &mut TestAppContext) {
+        let (app, cx, mut computers) = three(cx);
+        app.update_in(cx, |app, _, cx| {
+            app.settings.joined = vec![vec![id("harbour"), id("port")]];
+            hear(app, &mut computers, cx);
+        });
+        cx.run_until_parked();
+        // Another device handed over its own link of "harbour" first.
+        computers[0]
+            .records
+            .insert(id("harbour"), told("harbour", &["kiln"], true));
+        computers[2]
+            .records
+            .insert(id("kiln"), told("kiln", &["harbour"], true));
+        settle(&app, &mut computers, cx);
+        assert_eq!(record(&computers, 0, "harbour"), ["kiln", "port"]);
+        app.update_in(cx, |app, _, _| {
+            assert!(app.settings.joined.is_empty() && app.settings.waiting.is_empty());
+            assert_eq!(entry(app, "port"), ["harbour", "kiln", "port"]);
+        });
         crate::drawn::quit(cx);
     }
 
@@ -615,7 +631,7 @@ mod tests {
         });
         // attic is updated: the link moves to the computers whole.
         settle(&app, &mut computers, cx);
-        assert_eq!(record(&computers, 2, "kiln").0, ["harbour"]);
+        assert_eq!(record(&computers, 2, "kiln"), ["harbour"]);
         app.update_in(cx, |app, _, cx| {
             assert!(app.settings.joined.is_empty());
             assert_eq!(entry(app, "kiln"), ["harbour", "kiln"]);
@@ -640,10 +656,10 @@ mod tests {
         // attic claims to be in the link, and speaks for devbox's project.
         computers[2]
             .records
-            .insert(id("kiln"), told("kiln", &["harbour", "port"], false, false));
+            .insert(id("kiln"), told("kiln", &["harbour", "port"], false));
         computers[2]
             .records
-            .insert(id("port"), told("port", &[], true, false));
+            .insert(id("port"), told("port", &[], false));
         settle(&app, &mut computers, cx);
         app.update_in(cx, |app, _, cx| {
             assert_eq!(entry(app, "harbour"), ["harbour", "port"]);
@@ -652,10 +668,7 @@ mod tests {
             app.show_apart(&id("kiln"), cx);
         });
         settle(&app, &mut computers, cx);
-        assert_eq!(
-            record(&computers, 0, "harbour"),
-            (vec!["port".into()], false)
-        );
+        assert_eq!(record(&computers, 0, "harbour"), ["port"]);
 
         app.update_in(cx, |app, window, cx| {
             // A computer that is removed takes what waited for it along.

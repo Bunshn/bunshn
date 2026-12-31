@@ -434,10 +434,8 @@ impl BunshnApp {
         // By the computers' records: a partner that is there has to name `p` too.
         let names_back = |m: &ProjectId| self.linked_of(m).is_some_and(|l| l.contains(p));
         let kept = self.linked_of(p).unwrap_or_default();
-        here || kept.iter().any(|m| match known(m) {
-            true => names_back(m),
-            false => away,
-        })
+        // What a computer keeps of one this device does not know is no link here.
+        here || kept.iter().any(|m| known(m) && names_back(m))
     }
 
     /// A removed project is in no link any more.
@@ -530,31 +528,39 @@ impl BunshnApp {
         cx.notify();
     }
 
+    /// What the computers link to `p` and names it back.
+    fn named_back(&self, p: &ProjectId) -> Vec<ProjectId> {
+        let back = |o: &&ProjectId| self.linked_of(o).is_some_and(|l| l.contains(p));
+        let others = self.linked_of(p).unwrap_or_default().iter();
+        others.filter(back).cloned().collect()
+    }
+
     /// "Unlink": take the entry of `p` apart, for good.
     pub(crate) fn show_apart(&mut self, p: &ProjectId, cx: &mut Context<Self>) {
-        let mut members = self.joined.members(p).to_vec();
-        for m in members.clone() {
-            let others = self.linked_of(&m).unwrap_or_default().iter();
-            let back = |o: &&ProjectId| self.linked_of(o).is_some_and(|l| l.contains(&m));
-            let new: Vec<_> = others
-                .filter(|o| !members.contains(o) && back(o))
-                .cloned()
-                .collect();
-            members.extend(new);
-        }
+        // What the computers link to `p` and names it back.
         // Saved with `p`, but not shown with it while others of that link are one entry: a
         // second project of one computer. Only it leaves.
-        let spare = !self.joined.is_joined(p)
-            && (self.settings.joined.iter().filter(|g| g.contains(p)))
+        let shown = |m: &ProjectId| self.joined.is_joined(m);
+        let spare = !shown(p)
+            && ((self.settings.joined.iter().filter(|g| g.contains(p)))
                 .flatten()
-                .any(|m| self.joined.is_joined(m));
+                .any(shown)
+                || self.named_back(p).iter().any(shown));
+        let mut members = self.joined.members(p).to_vec();
         if !spare {
+            for m in members.clone() {
+                let back = self.named_back(&m).into_iter();
+                let new: Vec<_> = back.filter(|o| !members.contains(o)).collect();
+                members.extend(new);
+            }
             // Every saved link with a part in the entry, also with computers that are off.
             let saved =
                 (self.settings.joined.iter()).filter(|g| g.iter().any(|m| members.contains(m)));
             let saved: Vec<_> = saved.flatten().cloned().collect();
             members.extend(saved);
         }
+        members.sort_by(|a, b| a.0.cmp(&b.0));
+        members.dedup();
         for group in &mut self.settings.joined {
             group.retain(|g| !members.contains(g));
         }
@@ -564,8 +570,7 @@ impl BunshnApp {
             let env = &self.env_of_project(&m).cfg.id;
             if self.projects.iter().any(|q| q.id == m) && self.keeps_links(env) {
                 self.settings.apart.remove(&m);
-                let elsewhere = self.linked_elsewhere(&m);
-                self.say_link(&m, elsewhere, true, cx);
+                self.say_link(&m, Vec::new(), cx);
             } else {
                 self.settings.apart.insert(m);
             }
@@ -612,10 +617,14 @@ impl BunshnApp {
         }
         for m in keepers {
             let mut others: Vec<_> = both.iter().filter(|o| **o != m).cloned().collect();
-            let elsewhere = self.linked_elsewhere(&m).into_iter();
-            let elsewhere: Vec<_> = elsewhere.filter(|o| !others.contains(o)).collect();
-            others.extend(elsewhere);
-            self.say_link(&m, others, false, cx);
+            // Its links to computers this device does not have stay: the user's other devices
+            // made them.
+            let had = self.linked_of(&m).unwrap_or_default().iter();
+            let elsewhere = |o: &&ProjectId| !self.projects.iter().any(|q| &q.id == *o);
+            let kept: Vec<_> = had.filter(elsewhere).cloned().collect();
+            let new: Vec<_> = kept.into_iter().filter(|o| !others.contains(o)).collect();
+            others.extend(new);
+            self.say_link(&m, others, cx);
         }
         self.save_settings();
         self.rejoin();
@@ -979,7 +988,9 @@ mod window_tests {
             app.show_apart(&id("shop"), cx);
             assert!(saved(app).is_empty());
             for p in ["shop", "lap", "far", "tow"] {
-                assert!(app.settings.apart.contains(&id(p)), "{p}");
+                // This computer's own go into its record, the others stay with the device.
+                let apart = app.settings.apart.contains(&id(p)) || app.kept_apart(&id(p));
+                assert!(apart, "{p}");
             }
         });
         crate::drawn::quit(cx);

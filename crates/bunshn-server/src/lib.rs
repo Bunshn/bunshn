@@ -2953,6 +2953,19 @@ async fn serve_connection(
         if !catch_up(&mut live, &mut last_sent, &mut send, &conn).await? {
             return Ok(());
         }
+        // Those that no client may miss are part of it too.
+        loop {
+            match kept.try_recv() {
+                Ok(EphemeralEvent::RestartToUpdate) if !matches!(who, Who::Local) => {}
+                Ok(event) if !wants(&follows, &event) => {}
+                Ok(event) => write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?,
+                Err(TryRecvError::Empty) => break,
+                Err(_) => {
+                    conn.close(close::LAGGED.into(), b"lagged");
+                    return Ok(());
+                }
+            }
+        }
         send.write_all(&response_frame(id, result)?).await?;
     }
 }

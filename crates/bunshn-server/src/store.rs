@@ -344,8 +344,8 @@ CREATE TABLE IF NOT EXISTS limit_readings(
 CREATE TABLE IF NOT EXISTS project_runs(project_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS thread_extra(thread_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS project_links(
-    project_id TEXT PRIMARY KEY, linked TEXT NOT NULL, alone INTEGER NOT NULL,
-    rev INTEGER NOT NULL, carried INTEGER NOT NULL);
+    project_id TEXT PRIMARY KEY, linked TEXT NOT NULL, rev INTEGER NOT NULL,
+    carried INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS offered(
     id INTEGER PRIMARY KEY AUTOINCREMENT, pasted INTEGER NOT NULL, text TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS judged(
@@ -1663,10 +1663,9 @@ impl Store {
             Request::SetProjectLink {
                 project_id,
                 linked,
-                alone,
                 rev,
                 carried,
-            } => self.set_project_link(&project_id, (linked, alone), rev, carried),
+            } => self.set_project_link(&project_id, linked, rev, carried),
             Request::SetProjectSteering { project_id, text } => {
                 self.set_steering(&project_id, &text)
             }
@@ -6093,8 +6092,7 @@ impl Store {
 
     /// What `EphemeralEvent::ProjectLinks` says.
     pub fn project_links(&self) -> Result<Vec<ProjectLink>, ProtoError> {
-        let sql =
-            "SELECT project_id, linked, rev, carried, alone FROM project_links ORDER BY project_id";
+        let sql = "SELECT project_id, linked, rev, carried FROM project_links ORDER BY project_id";
         let mut stmt = self.db.prepare(sql).map_err(internal)?;
         let rows = stmt.query_map([], |r| {
             let linked: String = r.get(1)?;
@@ -6103,7 +6101,6 @@ impl Store {
                 linked: serde_json::from_str(&linked).unwrap_or_default(),
                 rev: r.get(2)?,
                 carried: r.get(3)?,
-                alone: r.get(4)?,
             })
         });
         let rows = rows.map_err(internal)?.collect::<rusqlite::Result<_>>();
@@ -6120,7 +6117,7 @@ impl Store {
     fn set_project_link(
         &mut self,
         project_id: &ProjectId,
-        (linked, alone): (Vec<ProjectId>, bool),
+        linked: Vec<ProjectId>,
         rev: Option<u32>,
         carried: bool,
     ) -> Result<Response, ProtoError> {
@@ -6145,9 +6142,9 @@ impl Store {
         let linked = serde_json::to_string(&linked).map_err(internal)?;
         self.db
             .execute(
-                "INSERT OR REPLACE INTO project_links(project_id, linked, alone, rev, carried)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![project_id.0, linked, alone, now.saturating_add(1), carried],
+                "INSERT OR REPLACE INTO project_links(project_id, linked, rev, carried)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![project_id.0, linked, now.saturating_add(1), carried],
             )
             .map_err(internal)?;
         self.tell_links();
@@ -8728,7 +8725,6 @@ mod tests {
         let set = |linked: &[&ProjectId], rev, carried| Request::SetProjectLink {
             project_id: a.clone(),
             linked: linked.iter().map(|p| (*p).clone()).collect(),
-            alone: linked.is_empty(),
             rev,
             carried,
         };

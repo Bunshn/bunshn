@@ -2694,7 +2694,6 @@ pub enum Request {
     SetProjectLink {
         project_id: ProjectId,
         linked: Vec<ProjectId>,
-        alone: bool,
         rev: Option<u32>,
         carried: bool,
     },
@@ -2711,9 +2710,6 @@ pub const LINKED_ID: usize = 64;
 pub struct ProjectLink {
     pub project_id: ProjectId,
     pub linked: Vec<ProjectId>,
-    /// The user took it apart: it is not joined by its remote. What `linked` still holds are
-    /// links to computers that the client which said so did not know.
-    pub alone: bool,
     /// Counts up with every change.
     pub rev: u32,
     /// Taken over from the links one device kept itself, not said since.

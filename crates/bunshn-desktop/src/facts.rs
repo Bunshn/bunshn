@@ -59,7 +59,6 @@ pub(crate) struct SeenProject {
     pub remote: String,
     /// Its computer's record of what it is linked to, if it has one.
     pub linked: Option<Vec<ProjectId>>,
-    pub alone: bool,
     pub rev: u32,
     pub carried: bool,
 }
@@ -403,7 +402,6 @@ impl BunshnApp {
                     .flatten()
                     .unwrap_or_default(),
                 linked: self.links.said.get(&p.id).map(|l| l.linked.clone()),
-                alone: self.links.said.get(&p.id).is_some_and(|l| l.alone),
                 rev: self.links.said.get(&p.id).map_or(0, |l| l.rev),
                 carried: self.links.said.get(&p.id).is_some_and(|l| l.carried),
             })
@@ -446,7 +444,6 @@ impl BunshnApp {
                     let record = ProjectLink {
                         project_id: ProjectId(p.id.clone()),
                         linked,
-                        alone: p.alone,
                         rev: p.rev,
                         carried: p.carried,
                     };
@@ -788,7 +785,6 @@ mod tests {
             main_thread: String::new(),
             remote: String::new(),
             linked: None,
-            alone: false,
             rev: 0,
             carried: false,
         };
