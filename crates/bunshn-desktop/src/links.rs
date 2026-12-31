@@ -625,6 +625,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_link_and_an_unlink_that_crossed_leave_the_projects_apart(cx: &mut TestAppContext) {
+        let (app, cx, mut computers) = three(cx);
+        // One device's link reached "harbour" last, another's unlink reached "port" last.
+        computers[0]
+            .records
+            .insert(id("harbour"), told("harbour", &["port"], false));
+        computers[1]
+            .records
+            .insert(id("port"), told("port", &[], false));
+        settle(&app, &mut computers, cx);
+        app.update_in(cx, |app, _, _| {
+            assert_eq!(entry(app, "harbour"), ["harbour"]);
+            assert_eq!(entry(app, "port"), ["port"]);
+        });
+        crate::drawn::quit(cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_removed_computer_takes_what_waited_for_it(cx: &mut TestAppContext) {
+        let (app, cx, mut computers) = three(cx);
+        settle(&app, &mut computers, cx);
+        app.update_in(cx, |app, window, cx| {
+            off(app, 1, true);
+            app.join_by_hand(&id("harbour"), &id("port"), cx);
+            let env = app.envs[1].cfg.id.clone();
+            app.remove_environment(&env, window, cx);
+            assert!(app.settings.waiting.iter().all(|w| w.env != env));
+            // What "harbour" still says of its project joins nothing.
+            assert_eq!(entry(app, "harbour"), ["harbour"]);
+        });
+        cx.run_until_parked();
+        crate::drawn::quit(cx);
+    }
+
+    #[gpui_kit::test]
     fn an_older_computers_link_stays_on_the_device(cx: &mut TestAppContext) {
         let (app, cx, mut computers) = three(cx);
         // attic never says what it keeps.
