@@ -95,17 +95,35 @@ pub(crate) fn own(cwd: &Path) -> Option<Own> {
 fn read_own(cwd: &Path) -> Option<Own> {
     let mut dots = cwd.ancestors().map(|d| d.join(".git"));
     let dot = dots.find(|g| near::symlink_metadata(g).is_ok())?;
+    // Before the `.git`, git takes each folder for a repository of its own if it looks like one.
+    let bare = |d: &Path| {
+        ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|n| near::symlink_metadata(d.join(n)).is_ok())
+    };
+    if cwd
+        .ancestors()
+        .take_while(|d| !dot.starts_with(d) || d.join(".git") != dot)
+        .any(bare)
+    {
+        return None;
+    }
     // Only a file that is not there is empty: one that cannot be read says anything.
     let text = |file: &Path| match near::read_to_string(file) {
-        Ok(text) => Some(text.trim().to_owned()),
+        Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(_) => None,
     };
+    // As git reads a path: only the line's end comes off. One with more space around it is odd.
+    let named = |said: &str| {
+        let path = said.trim_end_matches(['\r', '\n']);
+        (path == path.trim()).then(|| path.to_owned())
+    };
     let git = match dot.is_a_file() {
-        true => dot.with_file_name(text(&dot)?.trim_start_matches("gitdir:").trim()),
+        true => dot.with_file_name(named(text(&dot)?.strip_prefix("gitdir: ")?)?),
         false => dot,
     };
-    let common = git.join(text(&git.join("commondir"))?);
+    let common = git.join(named(&text(&git.join("commondir"))?)?);
     let objects = common.join("objects");
     let alternates = objects.join("info").join("alternates");
     let configs = [
@@ -128,9 +146,12 @@ fn read_own(cwd: &Path) -> Option<Own> {
     }
     // A `.git` that is none makes git look further up, or at the folder itself.
     let head = text(&git.join("HEAD"))?;
-    let is_head = head.starts_with("ref:") || head.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_head = match head.strip_prefix("ref:") {
+        Some(to) => to.trim_start().starts_with("refs/"),
+        None => head.len() >= 40 && head.bytes().take(40).all(|b| b.is_ascii_hexdigit()),
+    };
     let whole = near::metadata(&objects).is_ok() && near::metadata(common.join("refs")).is_ok();
-    if head.is_empty() || !is_head || !whole || !text(&alternates)?.is_empty() {
+    if !is_head || !whole || !text(&alternates)?.trim().is_empty() {
         return None;
     }
     let mut own = Own {
@@ -144,10 +165,11 @@ fn read_own(cwd: &Path) -> Option<Own> {
                 key.as_str(),
                 "core.worktree" | "core.excludesfile" | "core.attributesfile"
             );
-            if key.starts_with("include")
-                || key == "extensions.refstorage"
-                || path && value.replace('\\', "/").contains("//")
-            {
+            let odd = key == "extensions.refstorage" && value != "files" && value != "reftable";
+            let slashed = value.replace('\\', "/");
+            // `//host`, and Windows' `\??\UNC\host`.
+            let away = path && (slashed.contains("//") || slashed.contains("/??/"));
+            if key.starts_with("include") || odd || away {
                 return None;
             }
             own.counts &= key != "extensions.partialclone" && !key.ends_with(".promisor");

@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn a_repository_whose_settings_name_others_is_not_read() {
         let dir = crate::temp::temp_dir("facts");
-        let cases: [(&str, &str, &[u8]); 6] = [
+        let cases: [(&str, &str, &[u8]); 8] = [
             ("borrowed", "objects/info/alternates", b"../../x/objects\n"),
             ("included", "config", b"# \xff\n[include]\n\tpath = other\n"),
             (
@@ -256,14 +256,20 @@ mod tests {
                 "config",
                 b"[remote \"origin\"]\n\turl = //nowhere.invalid/x.git\n",
             ),
-            ("unfit", "HEAD", b"not a head\n"),
+            ("spaced", "commondir", b" .\n"),
+            (
+                "unc",
+                "config",
+                b"[core]\n\texcludesFile = \\\\??\\\\UNC\\\\nowhere.invalid\\\\x\n",
+            ),
+            ("unfit", "HEAD", b"ref: nope\n"),
         ];
         for (name, file, text) in cases {
             let at = dir.join("top").join(name);
             repository(&at, "https://example.com/t/x");
             let file = at.join(".git").join(file);
             let mut old = std::fs::read(&file).unwrap_or_default();
-            if name == "unfit" {
+            if file.ends_with("HEAD") {
                 old.clear();
             }
             old.extend_from_slice(text);
@@ -284,6 +290,8 @@ mod tests {
                 ("partial", false, false),
                 ("quoted", true, false),
                 ("remote-on-a-share", false, true),
+                ("spaced", true, false),
+                ("unc", true, false),
                 ("unfit", true, false),
             ]
         );
@@ -295,6 +303,12 @@ mod tests {
         let top = dir.join("shop");
         repository(&top, "https://example.com/t/shop");
         repository(&top.join("inner"), "https://example.com/t/inner");
+        let bare = top.join("bare");
+        for folder in ["objects", "refs"] {
+            std::fs::create_dir_all(bare.join(folder)).unwrap();
+        }
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(facts(&bare, &[], true).repos[0].unread);
         std::fs::create_dir(top.join("src")).unwrap();
         for folder in [top.clone(), top.join("src")] {
             let told = facts(&folder, &[], false);
