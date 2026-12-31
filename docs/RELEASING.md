@@ -220,14 +220,23 @@ gh api 'repos/Bunshn/bunshn/releases?per_page=20' --jq '.[] | select(.prerelease
 
 - **No run, or no Mac in five tries, or the build, its proof or its list fails:** the release has no files for
   macOS. Start the run again with the line above, or `gh run rerun RUN --failed`; neither builds anything for
-  another system. While a run still waits for a Mac, a new one for the same version waits for it: cancel the
-  old one first. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
+  another system. Not `--failed` once the release has a macOS file: see the next point. While a run still waits for a Mac, a new one for the same version waits for it: cancel the
+  old one first. For a build that is no longer the newest it asks only once. Or leave it to the next build. If the protocol changed, Macs cannot talk to phones and other
   computers until they have a build with it.
-- **`add-macos` fails:** the release may have the zip without its list. `gh run rerun RUN --failed` adds
-  what is missing, and never replaces a file. A new run would build another zip, so it refuses a release
+- **`add-macos` fails:** the release may have the zip without its list. Re-run that one job, which adds what is
+  missing and never replaces a file. `--failed` would also repeat a try that got no Mac, and so build another
+  zip, which `add-macos` refuses. A new run would build another zip, so it refuses a release
   that has any macOS file. After a damaged upload `add-macos` refuses too, and names the file: delete that by
   hand first, `gh release delete-asset TAG FILE`, then re-run.
-- **`update-test-macos` fails:** see "The update test".
+- **`update-test-macos` fails:** see "The update test". It asks for a Mac only once; if there was none, re-run
+  that one job. The files are out either way.
+
+To re-run one job, and those after it:
+
+```sh
+gh run view RUN --json jobs --jq '.jobs[] | "\(.databaseId) \(.name)"'
+gh run rerun --job ID
+```
 
 **What may be built.** Whoever may write to the repository can start this run, and make a tag and a release
 of any name. So `macos-release` believes neither: the release must have its list for Windows and Linux,

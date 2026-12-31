@@ -494,8 +494,8 @@ jobs:
   # GitHub has too few Macs: it cancels a job for which none was free three times in 15 minutes, and says
   # "not acquired by Runner". About four in ten end so, at any hour, whatever else we run; minutes later
   # there often is one. So the build asks up to five times within about six hours (`mac-1` to `mac-5`),
-  # and between two of them a `wait` sees whether the files are still wanted. Only a cancelled job is
-  # followed by another: a build that fails is not tried again.
+  # and between two of them a `wait` sees whether the files are still wanted. Only a job that never began is
+  # followed by another: a build that fails, or runs out of its time (also "cancelled"), is not tried again.
   # Started by hand without a version it builds too, as `build` does, and asks once.
   mac-1:
     needs: macos-release
@@ -507,6 +507,7 @@ jobs:
     permissions: &mac-permissions
       contents: read
     outputs: &mac-outputs
+      began: ${{ steps.began.outputs.began }}
       app: ${{ steps.upload.outputs.artifact-id }}
     env: &mac-env
       # packaging/macos/package.sh checks it.
@@ -516,6 +517,8 @@ jobs:
       run:
         shell: bash
     steps: &mac-steps
+      - id: began
+        run: echo began=true >> "$GITHUB_OUTPUT"
       # The commit of the release: dev may have moved on.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -543,7 +546,7 @@ jobs:
 
   wait-2:
     needs: [macos-release, mac-1]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result == 'cancelled' }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result == 'cancelled' && !needs.mac-1.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions: &wait-permissions
@@ -576,7 +579,7 @@ jobs:
 
   wait-3:
     needs: [macos-release, mac-2]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result == 'cancelled' }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result == 'cancelled' && !needs.mac-2.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions: *wait-permissions
@@ -597,7 +600,7 @@ jobs:
 
   wait-4:
     needs: [macos-release, mac-3]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result == 'cancelled' }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result == 'cancelled' && !needs.mac-3.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 100
     permissions: *wait-permissions
@@ -618,7 +621,7 @@ jobs:
 
   wait-5:
     needs: [macos-release, mac-4]
-    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result == 'cancelled' }}
+    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result == 'cancelled' && !needs.mac-4.outputs.began }}
     runs-on: ubuntu-latest
     timeout-minutes: 190
     permissions: *wait-permissions
@@ -652,7 +655,12 @@ jobs:
           [[ $APP =~ ^[0-9]+$ ]] || { echo "::error::no macOS files: the build failed, or GitHub had no Mac (docs/RELEASING.md \"macOS\")"; exit 1; }
           echo "app=$APP" >> "$GITHUB_OUTPUT"
         env:
-          APP: ${{ needs.mac-1.outputs.app || needs.mac-2.outputs.app || needs.mac-3.outputs.app || needs.mac-4.outputs.app || needs.mac-5.outputs.app }}
+          APP: >-
+            ${{ needs.mac-1.result == 'success' && needs.mac-1.outputs.app
+            || needs.mac-2.result == 'success' && needs.mac-2.outputs.app
+            || needs.mac-3.result == 'success' && needs.mac-3.outputs.app
+            || needs.mac-4.result == 'success' && needs.mac-4.outputs.app
+            || needs.mac-5.result == 'success' && needs.mac-5.outputs.app }}
 
   # Jobs of their own and artifacts by ID, for the reasons at `attest` and `sign`. Each names what must
   # have succeeded: GitHub would otherwise skip it for a try above that was skipped or got no Mac.
