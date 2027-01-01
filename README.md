@@ -54,6 +54,10 @@ too, but is not tested.
    Windows says "Windows protected your PC": choose **More info**, then **Run anyway**.
 3. Start Bunshn from the Start menu.
 
+**Coming from 0.4.0:** it does not update itself. First quit Bunshn from its tray icon, then install as
+above. Your threads, settings and pairings are kept. Update your other computers and phones too: they
+cannot connect until all have the new version.
+
 Without installing: unpack the zip of the release and start `bunshn-desktop.exe` in the folder
 (Windows warns the same way).
 

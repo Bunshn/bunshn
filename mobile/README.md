@@ -10,6 +10,10 @@ android/  Kotlin + Jetpack Compose screens ──┐
 
 The Rust core holds everything but the screens, so the wire format has one implementation. No webview and no JS. Plan and what is left: [docs/PLAN.md](docs/PLAN.md).
 
+## Install
+
+On an Android phone, download `bunshn-mobile-<version>-arm64.apk` from the [latest release](https://github.com/Bunshn/bunshn/releases/latest), open it and allow the install. Then pair it with your computer. The phone app has its own version number.
+
 ## What works
 
 - Pair by scanning the QR code in the desktop's Settings > This computer (Environments on an older desktop) (or from `bunshn-server pair`), by opening a `bunshn://pair` link, or by pasting it. Pairing a computer again replaces its token.
@@ -54,7 +58,7 @@ The Rust core holds everything but the screens, so the wire format has one imple
 
 The pairing link holds a code or token: treat it like a password and only use networks you trust (LAN, Tailscale or similar).
 
-The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 36: it needs a Bunshn with that protocol, built from this repository. If they differ, the app says which side to update.
+The phone and the computer must speak the same version of Bunshn's protocol. This one speaks 40: it needs Bunshn 0.5.0 or later with that protocol. If they differ, the app says which side to update.
 
 ## Build for Android
 
