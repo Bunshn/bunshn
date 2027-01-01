@@ -420,6 +420,8 @@ struct Inner {
     lists_skills: Option<u64>,
     /// The connection whose server announced `RunsScripts`.
     runs_scripts: Option<u64>,
+    /// The connection whose server announced `TracksAutomations`.
+    tracks_automations: Option<u64>,
     /// A pairing code is not swapped for a token yet.
     trying: bool,
     /// The computer just paired for the first time, until the user has named it.
@@ -1328,6 +1330,7 @@ fn on_net(
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
                 me.runs_scripts = None;
+                me.tracks_automations = None;
                 me.state.helpers.offline();
                 me.state.commands.pause();
                 me.pads_away();
@@ -1417,6 +1420,9 @@ fn on_net(
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::TracksAutomations) => {
+                me.tracks_automations = Some(conn)
+            }
             NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 me.state.helpers.shows = Some(conn);
                 me.ask_helper();
@@ -2144,6 +2150,7 @@ impl Core {
 
     pub fn settle(&self, thread_id: String, settled: bool) {
         let thread_id = ThreadId(thread_id);
+        self.note_gone(&thread_id, settled);
         self.change(Request::SettleThread { thread_id, settled });
     }
 

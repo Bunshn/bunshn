@@ -336,3 +336,75 @@ fn a_computer_that_is_not_in_use_keeps_no_automations() {
     ))));
     assert!(lock(&core.inner).watches[&b].state.automations.is_empty());
 }
+
+#[test]
+fn runs_show_once_the_computer_keeps_them_and_settling_says_what_it_deleted() {
+    use crate::automations::AutoResult;
+    use bunshn_protocol::{AutomationLog, AutomationOptions, AutomationRun, RunState};
+
+    let inside = Automation {
+        target: AutomationTarget::Thread(tid("m")),
+        ..auto("in", daily(8, 0), None)
+    };
+    let phone = with(vec![auto("a", daily(8, 0), None), inside.clone()]);
+    let core = &phone.core;
+    phone.asked();
+    // An older computer is asked nothing.
+    smol::block_on(core.load_automations());
+    assert!(phone.asked().0.is_empty());
+    phone.hear(NetMsg::Ephemeral(EphemeralEvent::TracksAutomations));
+
+    let run = |state, said: &str| AutomationRun {
+        at: now_ms(),
+        thread_id: Some(tid("m")),
+        state,
+        said: said.into(),
+    };
+    let log = AutomationLog {
+        automation_id: "a".into(),
+        options: AutomationOptions::default(),
+        runs: vec![run(RunState::Well, "2 packages updated")],
+    };
+    std::thread::scope(|s| {
+        let loading = s.spawn(|| smol::block_on(core.load_automations()));
+        let (id, req) = phone.requests.recv_blocking().unwrap();
+        assert_eq!(req, Request::GetAutomationLogs);
+        let logs = Response::AutomationLogs(vec![log.clone()]);
+        phone.hear(NetMsg::Response(id, Ok(logs)));
+        loading.join().unwrap();
+    });
+    let row = &core.automations()[0];
+    assert!(row.last.ends_with("2 packages updated"), "{}", row.last);
+    let info = core.automation("a".into()).unwrap();
+    assert_eq!(info.settles, Some(false));
+    assert_eq!(
+        (info.runs[0].result, &*info.runs[0].thread),
+        (AutoResult::Well, "m")
+    );
+
+    core.set_automation_settles("a".into(), true);
+    let options = AutomationOptions {
+        settles: true,
+        ..Default::default()
+    };
+    let set = Request::SetAutomationOptions {
+        id: "a".into(),
+        options,
+    };
+    assert_eq!(phone.asked().0, [set]);
+
+    assert_eq!(core.automations_gone(), "");
+    core.settle("m".into(), true);
+    assert!(core.automations_gone().contains("“in”"));
+    phone.asked();
+    core.undo_settle();
+    let reopen = Request::SettleThread {
+        thread_id: tid("m"),
+        settled: false,
+    };
+    assert_eq!(
+        phone.asked().0,
+        [reopen, Request::SaveAutomation(Box::new(inside))]
+    );
+    assert_eq!(core.automations_gone(), "");
+}

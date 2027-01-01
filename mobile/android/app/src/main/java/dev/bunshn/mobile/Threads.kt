@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
@@ -136,6 +137,14 @@ fun ThreadsScreen(
                 app.news.Notice()
                 if (link != Link.OldApp) app.update.Notice()
                 ErrorNote(error)
+                val gone = app.core.automationsGone()
+                if (gone.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(gone, Modifier.weight(1f).padding(start = 8.dp), muted, fontSize = 14.sp, lineHeight = 19.sp)
+                    TextButton({ app.core.undoSettle() }) { Text("Undo") }
+                    IconButton({ app.core.dismissGone() }, Modifier.size(32.dp)) {
+                        Icon(painterResource(R.drawable.x), "Dismiss", Modifier.size(16.dp), tint = muted)
+                    }
+                }
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,

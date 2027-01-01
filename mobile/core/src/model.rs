@@ -56,6 +56,10 @@ pub struct State {
     /// The messages that wait for the end of their thread's turn, oldest first.
     pub queued: Vec<QueuedPrompt>,
     pub automations: Vec<Automation>,
+    /// Their runs and options, by automation, as the computer last said.
+    pub auto_logs: HashMap<String, bunshn_protocol::AutomationLog>,
+    /// What the last settle deleted, until Undo or dismissed.
+    pub auto_gone: Option<(ThreadId, Vec<Automation>)>,
     /// Those of all threads, as far as the working line needs them (`goal_is`).
     pub goals: HashMap<ThreadId, Goal>,
     /// The usage limits that stop threads.
