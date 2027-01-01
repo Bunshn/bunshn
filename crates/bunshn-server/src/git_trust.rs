@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::{
     Core,
-    checkpoint::{MAX_OUTPUT, run_with},
+    checkpoint::{MAX_OUTPUT, Output, run_with},
     git,
     marketplaces::elsewhere,
     near::{self, Near as _},
@@ -204,6 +204,27 @@ pub fn settings(cwd: &Path) -> Result<Vec<Setting>> {
     settings_in(cwd, &[])
 }
 
+/// The list of settings, and whether it says whose each one is.
+fn listed(mut list: impl FnMut(&[&str]) -> Result<Output>) -> Result<(Output, bool)> {
+    let scoped_args = ["config", "--list", "-z", "--show-scope"];
+    // A git before 2.26 does not know the option and ends with this, as for any wrong usage.
+    const USAGE: Option<i32> = Some(129);
+    let mut out = list(&scoped_args)?;
+    // Any other failure says nothing about git's age: once more, then it is an error. Without the
+    // scopes every setting counts as the repository's, the user's own too.
+    if !out.ok && out.code != USAGE {
+        out = list(&scoped_args)?;
+    }
+    let scoped = out.code != USAGE;
+    if !scoped {
+        out = list(&["config", "--list", "-z"])?;
+    }
+    if !out.ok {
+        bail!("the git settings could not be read: {}", out.stderr.trim());
+    }
+    Ok((out, scoped))
+}
+
 /// [`settings`] as a git with `env` reads them: which of them hold can depend on it.
 pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
     if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {
@@ -215,15 +236,7 @@ pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
         cmd.env("LC_ALL", "C").envs(env.iter().copied());
         run_with(cmd, None, git::LOCAL)
     };
-    let mut out = list(&["config", "--list", "-z", "--show-scope"])?;
-    // Before 2.26 it does not say whose a setting is: all count as the repository's.
-    let scoped = out.ok;
-    if !scoped {
-        out = list(&["config", "--list", "-z"])?;
-    }
-    if !out.ok {
-        bail!("git config: {}", out.stderr.trim());
-    }
+    let (out, scoped) = listed(list)?;
     // What is longer was cut off.
     if out.stdout.len() >= MAX_OUTPUT {
         bail!("git config: the settings are too long to read");
@@ -660,5 +673,40 @@ impl Store {
                    AND (?1 IS NULL OR project_id = ?1)";
         let mut find = self.db().prepare(sql)?;
         find.query_map([project], |r| r.get(0))?.collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `listed` makes of a git that ends each call with the next of `codes`.
+    fn read(codes: &[i32]) -> Result<bool> {
+        let mut codes = codes.iter();
+        let (out, scoped) = listed(|_| {
+            let code = *codes.next().expect("one call too many");
+            Ok(Output {
+                ok: code == 0,
+                code: Some(code),
+                stdout: Vec::new(),
+                stderr: "no".to_owned(),
+            })
+        })?;
+        assert!(out.ok);
+        Ok(scoped)
+    }
+
+    #[test]
+    fn a_failed_read_of_the_settings_is_not_taken_for_an_old_git() {
+        assert!(read(&[0]).unwrap());
+        // Tried again.
+        assert!(read(&[128, 0]).unwrap());
+        // Failing twice, it says so.
+        let failed = read(&[128, 128, 0]).unwrap_err().to_string();
+        assert!(failed.contains("could not be read"), "{failed}");
+        // Only a git that does not know the option is asked without it.
+        assert!(!read(&[129, 0]).unwrap());
+        assert!(!read(&[128, 129, 0]).unwrap());
+        assert!(read(&[129, 128]).is_err());
     }
 }

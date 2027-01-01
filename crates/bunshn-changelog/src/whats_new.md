@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Bunshn no longer sometimes refuses to use git because of your own git settings after one failed attempt to read them.
 - Linking or unlinking projects now counts on all your devices, so you no longer do it on each one. (computer)
 - Push now goes to the repository Bunshn has checked and leaves submodules alone, and Bunshn does not push into a repository on this computer that has hooks of its own or settings it does not know; use a terminal there.
 - Bunshn now asks before using git in a project that has a git setting of its own that it does not know, and does not use git where the project's settings load another file only under a condition.

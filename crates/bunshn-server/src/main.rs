@@ -1,3 +1,6 @@
+// The lint on starting programs is for what ships (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 #[cfg(target_os = "macos")]
 mod shell_path;
 
