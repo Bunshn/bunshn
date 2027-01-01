@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- In a question such as "Delete?", Enter now presses the button you moved to with Tab, so on Cancel it cancels; and on a page such as Automations only that page is highlighted in the thread list. (computer)
 - The pull request beside the chat is now a card like Plan, so your phone has it too: you can read its checks there, push, update and merge.
 - Overview is now Observability: open a thread, a turn or a single step to see what took the time and what it cost, also on your phone; it replaces the Activity tab.
 - Settling a thread while it or a sub-thread still works now asks first and then stops them; forks of a main thread are left alone.

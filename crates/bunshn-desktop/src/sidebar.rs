@@ -1584,9 +1584,11 @@ impl BunshnApp {
             && !child
             && (show_project_chip(t) || t.branch.is_some() || t.pr.is_some());
         let (row_h, pad) = if two_lines { (44., 5.) } else { (30., 6.) };
-        let selected = self.selected.as_ref() == Some(&t.id) || t.holds_selected;
+        let open = self.selected.as_ref() == Some(&t.id) || t.holds_selected;
+        // On a page, its own row is the lit one.
+        let selected = open && self.view == crate::View::Chat;
         // The open thread cannot be changed while dictating.
-        let held = self.dictating_main() && !selected;
+        let held = self.dictating_main() && !open;
         let lp = t.base_lp + INDENT * indent_levels(t.depth) as f32;
         let id = t.id.clone();
         let cid = t.id.clone();
@@ -1919,7 +1921,9 @@ impl BunshnApp {
                 .pr_2()
                 .pl(px(lp))
                 .rounded(px(6.))
-                .when(selected, |d| d.bg(pal.accent))
+                .when(selected, |d| {
+                    d.bg(pal.accent).debug_selector(|| "row-lit".into())
+                })
                 .when(!selected, |d| d.hover(move |s| s.bg(hover)))
                 .child(line1)
                 .when(two_lines, |d| d.child(line2)),
@@ -1992,7 +1996,8 @@ impl BunshnApp {
         lp: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self.unsent.to.as_ref() == Some(&u.to);
+        let open = self.unsent.to.as_ref() == Some(&u.to);
+        let selected = open && self.view == crate::View::Chat;
         let hover = pal.accent.opacity(0.5);
         let line = u.text.lines().map(str::trim).find(|l| !l.is_empty());
         let title = line.map_or_else(|| crate::attach::names(&u.files), str::to_owned);
@@ -2011,7 +2016,7 @@ impl BunshnApp {
             .w_full()
             .h(px(31.))
             .cursor_pointer()
-            .when(self.dictating_main() && !selected, |d| {
+            .when(self.dictating_main() && !open, |d| {
                 d.cursor_not_allowed().opacity(0.4)
             })
             .tooltip(crate::panel::tip(format!("New {what}, not sent yet")))
@@ -2264,6 +2269,38 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
                 .child(count.to_string()),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod lit_tests {
+    use bunshn_protocol::ThreadId;
+    use gpui_kit::TestAppContext;
+
+    use crate::View;
+    use crate::drawn::{main_window, project, working};
+
+    /// A page's row is the only one that looks selected while the page is open.
+    #[gpui_kit::test]
+    fn the_open_thread_is_lit_only_in_the_chat(cx: &mut TestAppContext) {
+        let (app, cx) = main_window(cx);
+        app.update(cx, |app, _| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "main"));
+            app.threads = vec![working(1)];
+            app.selected = Some(ThreadId("t1".into()));
+        });
+        let views = [View::Chat, View::Automations, View::Overview, View::Chat];
+        let lit = views.map(|view| {
+            app.update(cx, |app, cx| {
+                app.view = view;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("row-lit").is_some()
+        });
+        assert_eq!(lit, [true, false, false, true]);
+    }
 }
 
 #[cfg(test)]
