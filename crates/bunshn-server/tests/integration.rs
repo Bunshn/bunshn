@@ -942,6 +942,11 @@ async fn streamed_text_turn() {
         runs,
         ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))
     ));
+    let takes = r.recv().await.unwrap();
+    assert!(matches!(
+        takes,
+        ServerMsg::Ephemeral(EphemeralEvent::TakesMessages { .. })
+    ));
     while late.len() < w.seq as usize {
         match r.recv().await.unwrap() {
             ServerMsg::Event { seq, event } => late.push((seq, event)),
@@ -8771,6 +8776,14 @@ async fn the_run_defaults_come_right_after_the_welcome() {
     assert!(
         matches!(first, ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(_))),
         "{first:?}"
+    );
+    let second = rx.recv().await.unwrap();
+    assert!(
+        matches!(
+            second,
+            ServerMsg::Ephemeral(EphemeralEvent::TakesMessages { .. })
+        ),
+        "{second:?}"
     );
     assert!(matches!(rx.recv().await.unwrap(), ServerMsg::Event { .. }));
     server.shutdown().await;

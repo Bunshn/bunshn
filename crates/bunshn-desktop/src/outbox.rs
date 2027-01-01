@@ -299,7 +299,7 @@ impl BunshnApp {
 
     /// The list, at once: the app ends.
     pub(crate) fn outbox_write_now(&mut self) {
-        self.outbox.leaving.extend(self.outbox.unsaved.drain(..));
+        self.outbox.leaving.append(&mut self.outbox.unsaved);
         let list = self.outbox.all();
         self.outbox.leaving.clear();
         self.outbox.writes.clear();
