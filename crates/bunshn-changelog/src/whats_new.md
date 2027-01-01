@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- The thread list is now grouped by state, also if you had the plain list; you can change it back under Group, after pressing Search. (computer)
 - Threads stay in the list until you settle them: "Finished" has all of them, above "Working", and one line at the end holds the settled ones. (computer)
 - Finished sub-threads stay in the thread list until you settle them.
 - Settle a thread with `/settle` in the message box, or with the button under its last answer. (computer)

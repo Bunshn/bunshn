@@ -1077,8 +1077,9 @@ fn a_working_agent_does_not_rebuild_the_window(cx: &mut TestAppContext) {
     assert_eq!(asked, 0, "something asks for frame after frame");
     app.read_with(cx, |app, _| {
         let built = |ix| app.side_list.bounds_for_item(ix).is_some();
-        assert_eq!(app.side_list.item_count(), 500);
-        assert!(built(0) && !built(499), "only the rows in sight are built");
+        // The heading and its threads.
+        assert_eq!(app.side_list.item_count(), 501);
+        assert!(built(0) && !built(500), "only the rows in sight are built");
     });
 }
 
@@ -1138,8 +1139,8 @@ fn a_threads_menu_works_on_its_own_row(cx: &mut TestAppContext) {
         app.selected = Some(app.threads[1].id.clone());
         cx.notify();
     });
-    // The newest is on top. "Rename…", "Pin to top", then "New sub-thread".
-    choose(&app, 1, "down down down enter", cx);
+    // Under the heading the newest is on top. "Rename…", "Pin to top", then "New sub-thread".
+    choose(&app, 2, "down down down enter", cx);
     app.read_with(cx, |app, _| {
         let child = app.draft.as_ref().and_then(|d| d.child.clone());
         let first = ThreadId("t1".into());
