@@ -721,18 +721,17 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                 let mut rows = Vec::new();
                 let all = mk(&pass, &muted, Chip::Name, 8., roots.clone(), &mut rows);
                 if all > 0 {
-                    // The heading counts its own state, not all that is listed with it.
-                    let own = |t: &Thread| t.status == status && base(t);
-                    let counted = match status {
-                        ThreadStatus::Idle => all,
-                        _ => mk(&own, &muted, Chip::Name, 8., roots, &mut Vec::new()),
-                    };
+                    // The heading counts the threads with its state, not those listed for
+                    // context.
+                    let count = (roots.iter())
+                        .flat_map(|r| std::iter::once(*r).chain(forest.desc(r)))
+                        .filter(|t| t.status == status && base(t))
+                        .count();
                     gap(&mut out);
                     out.push(Row::Label {
                         text: label,
                         dot,
-                        // A filter can leave a tree with none of that state.
-                        count: if counted > 0 { counted } else { all },
+                        count,
                     });
                     out.append(&mut rows);
                 }
@@ -2201,7 +2200,8 @@ fn label_row(pal: &Palette, text: &str, dot: Option<Hsla>, count: usize) -> AnyE
         .when_some(dot, |d, c| d.child(div().size(px(6.)).rounded_full().bg(c)))
         .child(div().font_weight(FontWeight::MEDIUM).child(text.to_owned()))
         .child(div().flex_1())
-        .child(count.to_string())
+        // A filter can leave a section with none of its state.
+        .when(count > 0, |d| d.child(count.to_string()))
         .into_any_element()
 }
 
@@ -2582,7 +2582,7 @@ mod tests {
             [
                 "d",
                 "-",
-                "# Needs you 2",
+                "# Needs you 1",
                 "a (1)",
                 "  a1",
                 "-",
@@ -2604,7 +2604,7 @@ mod tests {
             [
                 "d",
                 "-",
-                "# Needs you 2",
+                "# Needs you 1",
                 "a (1)",
                 "  a1",
                 "-",
@@ -2622,7 +2622,7 @@ mod tests {
     fn inbox_mutes_idle_context_rows() {
         let mut c = inbox_case();
         c.threads[1].status = Idle;
-        assert_eq!(c.lines()[2..5], ["# Needs you 2", "a (1) muted", "  a1"]);
+        assert_eq!(c.lines()[2..5], ["# Needs you 1", "a (1) muted", "  a1"]);
     }
 
     #[core::prelude::v1::test]
@@ -2654,7 +2654,7 @@ mod tests {
     fn collapsed_parent_shows_its_most_urgent_descendant() {
         let mut c = inbox_case();
         c.collapsed.insert(ThreadId("a".into()));
-        assert_eq!(c.lines()[2..4], ["# Needs you 2", "a +1 Working (1)"]);
+        assert_eq!(c.lines()[2..4], ["# Needs you 1", "a +1 Working (1)"]);
         // A parent without visible children is never collapsed.
         c.collapsed = HashSet::from([ThreadId("b".into())]);
         assert!(c.lines().contains(&"b".to_owned()));
@@ -2857,7 +2857,7 @@ mod tests {
         let mut c = inbox_case();
         // The main thread of p1, and a pinned one that works.
         c.threads[4].pinned_at = Some(1);
-        assert_eq!(c.lines()[..4], ["d", "c", "-", "# Needs you 2"]);
+        assert_eq!(c.lines()[..4], ["d", "c", "-", "# Needs you 1"]);
         assert!(!c.lines().iter().any(|l| l.starts_with("# Finished 2")));
     }
 
@@ -2991,7 +2991,7 @@ mod tests {
         // `a` works above `a1`, which needs you; `done` under it is finished.
         c.threads.push(th("done", "p1", Some("a"), Idle, 25));
         let lines = c.lines();
-        assert_eq!(lines[2..6], ["# Needs you 2", "a (1)", "  a1", "  done"]);
+        assert_eq!(lines[2..6], ["# Needs you 1", "a (1)", "  a1", "  done"]);
         c.inbox_mode = InboxMode::Every;
         let lines = c.lines();
         let at = lines
@@ -3003,6 +3003,8 @@ mod tests {
             ["a (1) muted", "  done"],
             "{lines:?}"
         );
+        // `done` and `b` are finished; `a`, listed above `done`, works.
+        assert_eq!(lines[at], "# Finished 2", "{lines:?}");
     }
 
     /// A new install: the one thread there is has never been used.
