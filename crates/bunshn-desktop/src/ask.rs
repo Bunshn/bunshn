@@ -199,8 +199,9 @@ impl BunshnApp {
     pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
         let last = self.asked.enter.replace(now);
-        // A side question answers nothing here.
-        if crate::flow::side_question(&self.input.read(cx).value()).is_some() {
+        // A side question and `/settle` answer nothing here.
+        let typed = self.input.read(cx).value();
+        if crate::flow::side_question(&typed).is_some() || typed.trim() == "/settle" {
             return self.send(window, cx);
         }
         let Some((id, question)) = self
@@ -926,6 +927,35 @@ mod tests {
             }
         }
         assert_eq!(answered, cases[4..], "only without a dialog");
+    }
+
+    #[gpui_kit::test]
+    fn slash_settle_and_enter_settles_and_answers_nothing(cx: &mut TestAppContext) {
+        let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
+        app.update_in(cx, |app, window, cx| {
+            app.projects[0].default_thread_id = bunshn_protocol::ThreadId("main".into());
+            app.input.update(cx, |i, cx| {
+                i.set_value("/settle", window, cx);
+                i.focus(window, cx);
+            });
+        });
+        draw(cx);
+        app.update(cx, |app, _| {
+            let since = Instant::now().checked_sub(super::SEEN * 2).unwrap();
+            let (key, _) = app.asked.card.get().expect("the card is in view");
+            app.asked.card.set(Some((key, since)));
+        });
+        app.update_in(cx, |app, window, cx| app.enter(window, cx));
+        let mut sent = Vec::new();
+        while let Ok(cmd) = asked.try_recv() {
+            match cmd.req {
+                Request::AnswerApproval { .. } => sent.push("answer"),
+                Request::SettleThread { .. } => sent.push("settle"),
+                _ => {}
+            }
+            std::mem::forget(cmd.reply);
+        }
+        assert_eq!(sent, ["settle"]);
     }
 
     /// What the server never loads is not offered.

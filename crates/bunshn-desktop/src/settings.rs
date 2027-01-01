@@ -183,11 +183,12 @@ pub enum ScratchView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Group {
+    /// By state: what needs the user, what is finished, what works.
+    #[default]
     Inbox,
     Projects,
     Environment,
     /// A flat list by recency.
-    #[default]
     None,
 }
 
@@ -545,8 +546,8 @@ pub struct Settings {
 }
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
-/// 1: the calm UI (Ai, flat sidebar, one-line rows).
-pub const SETTINGS_VERSION: u32 = 1;
+/// 1: the calm UI (Ai, flat sidebar, one-line rows). 2: the Inbox instead of the flat list.
+pub const SETTINGS_VERSION: u32 = 2;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -714,6 +715,10 @@ impl Settings {
             (s.palette, s.group, s.density) = (d.palette, d.group, d.density);
             s.look_reset = true;
         }
+        // 1 -> 2: the plain list was the default, and was saved whether picked or not.
+        if s.version < 2 && s.group == Group::None {
+            s.group = Group::Inbox;
+        }
         s.version = SETTINGS_VERSION;
         if let Some(old) = s.notifications.take() {
             s.notify = crate::notify::Notify::from_old(old);
@@ -830,7 +835,7 @@ mod tests {
         assert!(s.look_reset && s.version == SETTINGS_VERSION);
         assert_eq!(
             (s.palette, s.group, s.density),
-            (PaletteChoice::Ai, Group::None, Density::Compact)
+            (PaletteChoice::Ai, Group::Inbox, Density::Compact)
         );
         assert_eq!((s.theme, s.zoom), (ThemeChoice::Mocha, 1.5));
         // Saved at the new version, a later choice sticks.
@@ -839,6 +844,29 @@ mod tests {
         s.save(&dir).unwrap();
         let again = Settings::load(&dir);
         assert!(!again.look_reset && again.palette == PaletteChoice::Catppuccin);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The plain list was the default, and every save wrote it down: it moves to the Inbox once.
+    #[core::prelude::v1::test]
+    fn the_plain_list_moves_to_the_inbox_once() {
+        let dir = std::env::temp_dir().join(format!("bunshn-inbox-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |file: &str| {
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            Settings::load(&dir)
+        };
+        assert_eq!(Settings::default().group, Group::Inbox);
+        assert_eq!(load(r#"{"version":1,"group":"none"}"#).group, Group::Inbox);
+        // Another grouping was a choice.
+        let kept = load(r#"{"version":1,"group":"projects"}"#);
+        assert_eq!(kept.group, Group::Projects);
+        // Chosen after the move, the plain list stays.
+        let mut s = load(r#"{"version":1,"group":"none"}"#);
+        s.group = Group::None;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir).group, Group::None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -937,7 +965,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("desktop.json"), BEFORE).unwrap();
         let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
-        let before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
+        let mut before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
+        before["version"] = SETTINGS_VERSION.into();
         assert_eq!(loaded, before);
         assert!(!dir.join("desktop.json.bad").exists());
         std::fs::remove_dir_all(&dir).ok();

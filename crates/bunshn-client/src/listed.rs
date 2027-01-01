@@ -1,9 +1,9 @@
-//! Which sub-threads the thread list shows, the same in every Bunshn app: what goes on, and what
-//! the user may have missed. The others are behind one row, which opens the Work list.
+//! Which sub-threads the thread list shows, the same in every Bunshn app: all that are not settled,
+//! and what goes on. The settled ones are behind one row, which opens the Work list.
 
 use std::collections::{HashMap, HashSet};
 
-use bunshn_protocol::{Thread, ThreadId, ThreadOrigin, ThreadStatus};
+use bunshn_protocol::{Thread, ThreadId, ThreadStatus};
 
 use crate::workers::is_worker;
 
@@ -16,11 +16,7 @@ pub struct Listed<'a> {
 
 /// Whether a sub-thread has a reason of its own to be listed.
 fn matters(t: &Thread, open: Option<&ThreadId>) -> bool {
-    // The user may be talking to one that is not an agent's.
-    let own = t.origin != Some(ThreadOrigin::Agent);
-    t.status != ThreadStatus::Idle
-        || open == Some(&t.id)
-        || t.settled_at.is_none() && (own || t.unread_at.is_some())
+    t.status != ThreadStatus::Idle || open == Some(&t.id) || t.settled_at.is_none()
 }
 
 impl<'a> Listed<'a> {
@@ -79,11 +75,11 @@ pub fn has_row(t: &Thread, root: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{PermissionMode, ProjectId, Provider, Workspace};
+    use bunshn_protocol::{PermissionMode, ProjectId, Provider, ThreadOrigin, Workspace};
 
     use super::*;
 
-    /// A sub-thread of `up` that an agent started: finished, read and not settled.
+    /// A sub-thread of `up` that an agent started: finished, read and settled.
     fn kid(id: &str, up: &str) -> Thread {
         Thread {
             id: ThreadId(id.into()),
@@ -106,7 +102,7 @@ mod tests {
             agent_access: None,
             auto_continue: false,
             archived: false,
-            settled_at: None,
+            settled_at: (!up.is_empty()).then_some(1),
             effort: None,
             tools: None,
             handoff: None,
@@ -133,35 +129,25 @@ mod tests {
     }
 
     #[test]
-    fn what_works_needs_the_user_or_is_new_shows() {
+    fn what_is_not_settled_or_goes_on_shows() {
         assert!(!one(|_| {}));
-        assert!(one(|t| t.unread_at = Some(1)));
+        assert!(one(|t| t.settled_at = None));
         for status in [ThreadStatus::Working, ThreadStatus::NeedsYou] {
-            assert!(one(|t| t.status = status));
             // A new turn brings a settled one back, and so does a question after the turn.
-            assert!(one(|t| (t.status, t.settled_at) = (status, Some(1))));
+            assert!(one(|t| t.status = status));
         }
-    }
-
-    #[test]
-    fn a_settled_one_leaves_unread() {
-        assert!(!one(|t| (t.unread_at, t.settled_at) = (Some(1), Some(2))));
-    }
-
-    #[test]
-    fn what_the_user_may_be_talking_to_stays_until_it_is_settled() {
-        assert!(one(|t| t.origin = Some(ThreadOrigin::Spawn)));
-        let settled = Some(1);
-        assert!(!one(
-            |t| (t.origin, t.settled_at) = (Some(ThreadOrigin::Spawn), settled)
-        ));
-        for origin in [ThreadOrigin::Fork, ThreadOrigin::Side] {
+        // Unread does not bring a settled one back.
+        assert!(!one(|t| t.unread_at = Some(1)));
+        // Whoever started it.
+        for origin in [ThreadOrigin::Spawn, ThreadOrigin::Fork, ThreadOrigin::Side] {
             let mut t = kid("a", "main");
             t.origin = Some(origin);
+            t.settled_at = None;
             assert_eq!(list(vec![t.clone()], None), (vec!["a".into()], 0));
-            // The Work list has none of these: the row must not promise it.
-            t.settled_at = settled;
-            assert_eq!(list(vec![t], None), (vec![], 0));
+            // The Work list has no fork or side chat: the row must not promise it.
+            t.settled_at = Some(1);
+            let behind = usize::from(origin == ThreadOrigin::Spawn);
+            assert_eq!(list(vec![t], None), (vec![], behind));
         }
     }
 

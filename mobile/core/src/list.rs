@@ -400,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_threads_are_listed_while_one_of_them_is_busy() {
+    fn sub_threads_are_listed_until_they_are_settled() {
         let threads = vec![
             thread("a", "p", 9),
             under("a", thread("a1", "p", 2)),
@@ -414,11 +414,11 @@ mod tests {
             under("old", thread("left", "p", 7)),
         ];
         let mut s = state(vec![project("p", "P")], threads);
-        assert_eq!(lines(&s, false), ["a +3", "left", "[archived]"]);
-        // One of them needs the user: it shows with what is above it, and the others are counted.
-        let mut asks = under("a1", thread("deep", "p", 1));
-        asks.status = ThreadStatus::NeedsYou;
-        s.apply_event(Event::ThreadUpdated(asks));
+        let all = ["a", "  a2", "  a1", "    deep", "left", "[archived]"];
+        assert_eq!(lines(&s, false), all);
+        // A settled one is counted.
+        let done = settled(under("a", thread("a2", "p", 3)));
+        s.apply_event(Event::ThreadUpdated(done));
         let open = [
             "a",
             "  a1",
@@ -427,13 +427,6 @@ mod tests {
             "left",
             "[archived]",
         ];
-        assert_eq!(lines(&s, false), open);
-        // One with a reply that is not read shows too, until it is settled.
-        let mut new = under("a", thread("a2", "p", 3));
-        new.unread_at = Some(3);
-        s.apply_event(Event::ThreadUpdated(new.clone()));
-        assert_eq!(lines(&s, false)[1..4], ["  a2", "  a1", "    deep"]);
-        s.apply_event(Event::ThreadUpdated(settled(new)));
         assert_eq!(lines(&s, false), open);
         // Its place is that row, not the settled ones at the end.
         assert_eq!(words(s.list(false, true, false)), open);
@@ -509,7 +502,8 @@ mod tests {
                 settled(under("a", thread("a2", "p", 3))),
             ],
         );
-        assert_eq!(lines(&s, false), ["a +2"]);
+        let shown = ["a", "  a1", "    deep", "  1 finished"];
+        assert_eq!(lines(&s, false), shown);
     }
 
     #[test]

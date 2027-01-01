@@ -2,6 +2,11 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Pointing at a thread in the list no longer puts Settle where the number of its sub-threads was. (computer)
+- The thread list is now grouped by state, also if you had the plain list; you can change it back under Group, after pressing Search. (computer)
+- Threads stay in the list until you settle them: "Finished" has all of them, above "Working", and one line at the end holds the settled ones. (computer)
+- Finished sub-threads stay in the thread list until you settle them.
+- Settle a thread with `/settle` in the message box, or with the button under its last answer. (computer)
 - The notification and tray library Bunshn uses on Linux was updated, which closes known flaws. (computer)
 - The phone app's build tools and libraries were updated, which closes a known flaw. (phone)
 - Desktop settings are now sorted into four groups with plainer names, and each computer has a page of its own. (computer)

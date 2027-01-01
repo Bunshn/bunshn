@@ -121,6 +121,13 @@ impl BunshnApp {
             let own = matches(std::slice::from_ref(goal), c.sigil, &c.query);
             hits.splice(0..0, own.into_iter().map(Hit::command));
         }
+        // Ours too, where there is a thread to settle.
+        if self.seat_thread(seat).is_some() {
+            let settle = crate::settle::command();
+            hits.retain(|h| h.text != settle.text);
+            let own = matches(std::slice::from_ref(settle), c.sigil, &c.query);
+            hits.splice(0..0, own.into_iter().map(Hit::command));
+        }
         if c.sigil == '@'
             && let Some(found) = &b.found
             && self.seat_to(seat).as_ref() == Some(&found.to)

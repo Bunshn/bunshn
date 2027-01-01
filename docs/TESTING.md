@@ -149,7 +149,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - [ ] Appearance: Latte / Mocha / System, font size, reduce motion. Chats: density.
 - [ ] Appearance › Palette: Ai, Sumi or Catppuccin; all follow Light / Dark / System.
-- [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is None (a flat list).
+- [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is Inbox (by state).
 - [ ] Chats › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat. Chat only takes them out of the sidebar and leaves the cards in the chat.
 - [ ] A thread with sub-threads shows one card per sub-thread in its chat, where the sub-thread was started: a spinner and its current step while it works, its approval or question when it needs you (without the Enter and Esc hints), the start of its last reply when done, a red cross and the reason when its turn failed. The arrows button opens the sub-thread.
 - [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. No step says "Waiting on…", "Starting sub-thread…" or "Updated the plan" beside the card that shows the same. The cards stay above the reply while it streams in.

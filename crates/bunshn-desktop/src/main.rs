@@ -94,6 +94,7 @@ mod serverupdate;
 mod session;
 mod settings;
 mod settings_window;
+mod settle;
 mod setup;
 mod shell;
 mod sidebar;
@@ -300,6 +301,8 @@ struct BunshnApp {
     find: find::Find,
     /// The sidebar also lists archived threads.
     show_archived: bool,
+    /// The settled threads of the Inbox show.
+    settled_open: bool,
     /// The chat list and the rows it was last given (`timeline.rs`).
     tl_list: ListState,
     side_list: ListState,
@@ -748,6 +751,7 @@ impl BunshnApp {
             lookups: Default::default(),
             find,
             show_archived: false,
+            settled_open: false,
             envs,
             project_env: HashMap::new(),
             joined: Default::default(),
@@ -1412,6 +1416,9 @@ impl BunshnApp {
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
         self.pad_seen(cx);
+        if self.send_settle(&u, window, cx) {
+            return;
+        }
         if self.send_aside(&u, window, cx) {
             return;
         }
