@@ -1015,7 +1015,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-channel",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bunshn-brand",
  "bunshn-changelog",
  "bunshn-client",
