@@ -15,7 +15,7 @@ hosts = ["dep:if-addrs"]
 [dependencies]
 anyhow = "1.0.105"
 futures-lite = "2.6.1"
-if-addrs = { version = "0.14", optional = true }
+if-addrs = { version = "0.16", optional = true }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "futures-io"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0.154"
