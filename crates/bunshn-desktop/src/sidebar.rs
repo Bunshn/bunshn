@@ -162,6 +162,11 @@ enum Row {
         text: Snippet,
     },
     Note(&'static str),
+    /// The one line of the settled threads in the Inbox; a click shows them below it.
+    Settled {
+        count: usize,
+        open: bool,
+    },
     /// "Also on <computer>? Link", under a project that may be the same as one elsewhere. A
     /// list without project headings names the project.
     Offer(Offer, Option<String>),
@@ -424,6 +429,8 @@ struct RowsIn<'a> {
     /// The global orchestrator, when it is switched on.
     orchestrator: Option<ThreadId>,
     show_archived: bool,
+    /// The settled threads of the Inbox show.
+    settled_open: bool,
     collapsed: &'a HashSet<ThreadId>,
     collapsed_projects: &'a HashSet<ProjectId>,
     filter: Filter,
@@ -476,6 +483,7 @@ impl BunshnApp {
             unsent,
             orchestrator: self.orchestrator().map(|t| t.id.clone()),
             show_archived: self.show_archived,
+            settled_open: self.settled_open,
             collapsed: &self.collapsed,
             collapsed_projects: &self.settings.collapsed_projects,
             filter: self.filter,
@@ -654,58 +662,82 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let above = out.len();
     match i.group {
         Group::Inbox => {
-            let act = |t: &Thread| t.status != ThreadStatus::Idle;
-            let sections: [(&'static str, Option<Hsla>, ThreadStatus); 2] = [
+            // The projects' main threads keep their place on top, then the pinned ones. An unused
+            // main thread is not listed.
+            let used = |t: &Thread| {
+                t.updated_at > t.created_at
+                    || t.status != ThreadStatus::Idle
+                    || !forest.kids(t).is_empty()
+            };
+            let main = |p: &Project| {
+                let found = forest.roots.iter().copied();
+                found.into_iter().find(|t| t.id == p.default_thread_id)
+            };
+            let mut top: Vec<_> = i.projects.iter().filter_map(main).collect();
+            top.retain(|t| used(t));
+            let (pinned, rest): (Vec<&Thread>, Vec<&Thread>) = (forest.roots.iter().copied())
+                .filter(|t| !defaults.contains(&t.id))
+                .partition(|t| t.pinned_at.is_some());
+            top.extend(pinned);
+            mk(&base, &|_| false, Chip::Name, 8., top, &mut out);
+            out.extend(unsent(None).into_iter().map(|u| Row::Unsent(u.clone(), 8.)));
+            // A gap between what is listed, not before the first.
+            let gap = |out: &mut Vec<Row>| {
+                if out.len() > above {
+                    out.push(Row::Gap);
+                }
+            };
+            // What wants something from the user comes first.
+            let sections: [(&'static str, Option<Hsla>, ThreadStatus); 3] = [
                 ("Needs you", Some(i.dots.0), ThreadStatus::NeedsYou),
+                ("Finished", None, ThreadStatus::Idle),
                 ("Working", Some(i.dots.1), ThreadStatus::Working),
             ];
-            // By default each tree lives in its most urgent section only; with "every matching
-            // section" it is listed wherever one of its threads has that status.
+            // By default each tree lives in its most urgent section only, with all of it; with
+            // "every matching section" it is listed wherever one of its threads has that status.
             let every = i.inbox_mode == InboxMode::Every;
             for (label, dot, status) in sections {
-                let roots = forest.roots.iter().copied();
-                let roots: Vec<_> = roots
+                let roots: Vec<_> = (rest.iter().copied())
                     .filter(|t| every || forest.tree_status(t) == status)
                     .collect();
                 let mut rows = Vec::new();
                 let n = mk(
-                    &|t| t.status == status && base(t),
-                    &|t| !act(t),
+                    &|t| (!every || t.status == status) && base(t),
+                    // Idle and above something that goes on: context.
+                    &|t| {
+                        t.status == ThreadStatus::Idle
+                            && status != ThreadStatus::Idle
+                            && forest.tree_status(t) != ThreadStatus::Idle
+                    },
                     Chip::Name,
                     8.,
                     roots,
                     &mut rows,
                 );
                 if n > 0 {
+                    gap(&mut out);
                     out.push(Row::Label {
                         text: label,
                         dot,
                         count: n,
                     });
                     out.append(&mut rows);
-                    out.push(Row::Gap);
                 }
             }
-            // Idle trees; an unused default thread is not "recent".
-            let roots = forest.roots.iter().copied();
-            let roots: Vec<_> = roots
-                .filter(|t| {
-                    forest.tree_status(t) == ThreadStatus::Idle
-                        // Settled trees take none of the places below.
-                        && std::iter::once(*t).chain(forest.desc(t)).any(&base)
-                        && !(defaults.contains(&t.id) && t.updated_at <= t.created_at)
-                })
-                .take(15)
-                .collect();
-            let mut rows = Vec::new();
-            let n = with_unsent(None, Chip::Name, 8., roots, &mut rows);
-            if n > 0 {
-                out.push(Row::Label {
-                    text: "Recent",
-                    dot: None,
-                    count: n,
-                });
-                out.append(&mut rows);
+            if !searches && filter == Filter::All {
+                let listed = |t: &Thread| base(t) || forest.desc(t).into_iter().any(&base);
+                let settled: Vec<_> = (forest.roots.iter().copied())
+                    .filter(|t| t.settled_at.is_some() && !listed(t))
+                    .collect();
+                if !settled.is_empty() {
+                    gap(&mut out);
+                    let (count, open) = (settled.len(), i.settled_open);
+                    out.push(Row::Settled { count, open });
+                    if open {
+                        let pass = |t: &Thread| t.settled_at.is_some();
+                        mk(&pass, &|_| false, Chip::Name, 8., settled, &mut out);
+                    }
+                }
             }
         }
         Group::Projects | Group::Environment => {
@@ -879,8 +911,50 @@ impl BunshnApp {
                 base_lp,
                 depth,
             } => self.finished_row(&pal, (ix, of, *count), *base_lp, *depth, cx),
+            Row::Settled { count, open } => self.settled_row(&pal, *count, *open, cx),
             Row::Gap => div().h(px(6.)).into_any_element(),
         }
+    }
+
+    fn settled_row(
+        &self,
+        pal: &Palette,
+        count: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chevron = if open {
+            "chevron-down"
+        } else {
+            "chevron-right"
+        };
+        let hover = pal.accent.opacity(0.5);
+        div()
+            .id("settled")
+            .debug_selector(|| "settled-line".into())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(24.))
+            .px_2()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .text_size(px(crate::theme::text::XS))
+            .text_color(pal.muted_fg)
+            .child(div().font_weight(FontWeight::MEDIUM).child("Settled"))
+            .child(
+                icon(chevron)
+                    .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                    .text_color(pal.muted_fg),
+            )
+            .child(div().flex_1())
+            .child(count.to_string())
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.settled_open = !app.settled_open;
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn offer_row(
@@ -2206,6 +2280,7 @@ mod tests {
         unsent: Vec<(ProjectId, Unsent)>,
         orchestrator: Option<ThreadId>,
         show_archived: bool,
+        settled_open: bool,
         collapsed: HashSet<ThreadId>,
         collapsed_projects: HashSet<ProjectId>,
         filter: Filter,
@@ -2229,6 +2304,7 @@ mod tests {
                 unsent: Vec::new(),
                 orchestrator: None,
                 show_archived: false,
+                settled_open: false,
                 collapsed: HashSet::new(),
                 collapsed_projects: HashSet::new(),
                 filter: Filter::All,
@@ -2259,6 +2335,7 @@ mod tests {
                 unsent: self.unsent.clone(),
                 orchestrator: self.orchestrator.clone(),
                 show_archived: self.show_archived,
+                settled_open: self.settled_open,
                 collapsed: &self.collapsed,
                 collapsed_projects: &self.collapsed_projects,
                 filter: self.filter,
@@ -2313,6 +2390,7 @@ mod tests {
                 let name = name.as_deref().unwrap_or_default();
                 format!("+{name} {}", o.computer)
             }
+            Row::Settled { count, .. } => format!("> Settled {count}"),
             Row::Gap => "-".into(),
             Row::Finished { count, depth, .. } => {
                 format!("{}{}", "  ".repeat(*depth), listed::row(*count))
@@ -2469,11 +2547,11 @@ mod tests {
                 "a (1)",
                 "  a1",
                 "-",
-                "# Working 1",
-                "c",
+                "# Finished 1",
+                "b",
                 "-",
-                "# Recent 1",
-                "b"
+                "# Working 1",
+                "c"
             ]
         );
     }
@@ -2489,12 +2567,12 @@ mod tests {
                 "a (1)",
                 "  a1",
                 "-",
+                "# Finished 1",
+                "b",
+                "-",
                 "# Working 2",
                 "a (1)",
-                "c",
-                "-",
-                "# Recent 1",
-                "b"
+                "c"
             ]
         );
     }
@@ -2634,13 +2712,13 @@ mod tests {
                 "[p1 4]", "d1", "~Fix it", "x", "  x1", "[p2 3]", "d2", "~Test it", "y"
             ]
         );
-        // Alone, one still has its section.
+        // In the Inbox they are above the sections.
         c.group = Group::Inbox;
         c.threads.clear();
-        assert_eq!(c.lines(), ["# Recent 2", "~Fix it", "~Test it"]);
+        assert_eq!(c.lines(), ["~Fix it", "~Test it"]);
         // Searching finds them; a filter is about what threads do.
         c.query = "test".into();
-        assert_eq!(c.lines(), ["# Recent 1", "~Test it"]);
+        assert_eq!(c.lines(), ["~Test it"]);
         c.filter = Filter::Idle;
         assert!(c.lines().is_empty());
     }
@@ -2718,17 +2796,29 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn settled_threads_leave_the_list_but_search_finds_them() {
+    fn settled_threads_are_behind_one_line_and_search_finds_them() {
         let mut c = inbox_case();
-        // Newer than `b`, and more of them than Recent has places.
-        for n in 0..15 {
+        for n in 0..3 {
             let mut t = th(&format!("s{n}"), "p1", None, Idle, 100 + n);
             t.settled_at = Some(5);
             c.threads.push(t);
         }
-        assert_eq!(c.lines()[c.lines().len() - 2..], ["# Recent 1", "b"]);
-        c.query = "s14".into();
-        assert_eq!(c.lines(), ["# Recent 1", "s14"]);
+        let tail = |c: &Case, n: usize| c.lines().split_off(c.lines().len() - n);
+        assert_eq!(tail(&c, 3), ["c", "-", "> Settled 3"]);
+        c.settled_open = true;
+        assert_eq!(tail(&c, 4), ["> Settled 3", "s2", "s1", "s0"]);
+        c.query = "s2".into();
+        assert_eq!(c.lines(), ["# Finished 1", "s2"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn main_and_pinned_threads_keep_their_place_above_the_sections() {
+        let mut c = inbox_case();
+        // The used main thread of p1, and a pinned one that works.
+        c.threads[0].updated_at = 1;
+        c.threads[4].pinned_at = Some(1);
+        assert_eq!(c.lines()[..4], ["d", "c", "-", "# Needs you 2"]);
+        assert!(!c.lines().iter().any(|l| l.starts_with("# Finished 2")));
     }
 
     #[core::prelude::v1::test]
@@ -2800,12 +2890,20 @@ mod tests {
         let mut c = Case::new(Group::None, threads, vec![proj("p1", "m")]);
         c.threads[3].id = ThreadId("gone".into());
         c.threads.push(new);
-        let shown = ["m (1)", "  works", "  asks", "  new", "  3 finished"];
+        // Read and not settled stays; only the settled ones are behind the row.
+        let shown = [
+            "m (1)",
+            "  works",
+            "  asks",
+            "  new",
+            "  read",
+            "  2 finished",
+        ];
         assert_eq!(c.lines(), shown);
         // The open one has its place, also a settled one.
         c.selected = Some(ThreadId("old".into()));
         let open = c.lines();
-        assert_eq!(open[4..], ["  old", "  2 finished"]);
+        assert_eq!(open[4..], ["  read", "  old", "  1 finished"]);
         // Folded, it keeps its number, of those that are not settled.
         c.selected = None;
         c.subs = SubThreads::Folded;
@@ -2822,6 +2920,29 @@ mod tests {
         c.query.clear();
         c.threads.retain(|t| t.status != Idle || t.id.0 == "m");
         assert_eq!(c.lines(), ["m (1)", "  works", "  asks"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn no_unsettled_thread_is_left_out_by_state() {
+        // 20 finished ones, and a finished sub-thread beside a working one.
+        let mut threads: Vec<Thread> = (0..20)
+            .map(|n| th(&format!("f{n}"), "p1", None, Idle, 100 + n))
+            .collect();
+        threads.push(th("m", "p1", None, Idle, 90));
+        threads.push(th("w", "p1", Some("m"), Working, 50));
+        threads.push(th("done", "p1", Some("m"), Idle, 40));
+        let mut c = Case::new(Group::Inbox, threads, vec![proj("p1", "d")]);
+        for mode in [InboxMode::Urgent, InboxMode::Every] {
+            c.inbox_mode = mode;
+            let lines = c.lines();
+            let has = |id: &str| {
+                lines
+                    .iter()
+                    .any(|l| l.split_whitespace().next() == Some(id))
+            };
+            assert!((0..20).all(|n| has(&format!("f{n}"))), "{mode:?} {lines:?}");
+            assert!(has("done"), "{mode:?} {lines:?}");
+        }
     }
 
     #[core::prelude::v1::test]

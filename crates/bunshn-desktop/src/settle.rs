@@ -1,0 +1,251 @@
+//! Settling the open thread: `/settle` in the message box, and the button under its last answer.
+
+use bunshn_protocol::{CommandInfo, CommandKind, MessageTo, Role, Thread, ThreadStatus, Unsent};
+use gpui_kit::component::{
+    Sizable as _, WindowExt as _, button::Button, notification::Notification,
+};
+use gpui_kit::*;
+
+use crate::BunshnApp;
+use crate::sidebar::icon;
+use crate::timeline::Item;
+
+/// `/settle` as the popup of commands lists it.
+pub(crate) fn command() -> &'static CommandInfo {
+    static SETTLE: std::sync::LazyLock<CommandInfo> = std::sync::LazyLock::new(|| CommandInfo {
+        name: "settle".into(),
+        description: Some("Done with this thread".into()),
+        kind: CommandKind::Command,
+        text: "/settle".into(),
+    });
+    &SETTLE
+}
+
+/// Why `t` cannot be settled, in one line. The same threads have no check mark on their row.
+fn refusal(t: &Thread, main: bool) -> Option<&'static str> {
+    if main {
+        Some("A project's main thread cannot be settled")
+    } else if t.projectless() && t.parent_id.is_none() {
+        Some("The orchestrator cannot be settled")
+    } else if t.archived {
+        Some("An archived thread cannot be settled")
+    } else if t.settled_at.is_some() {
+        Some("This thread is settled already")
+    } else {
+        None
+    }
+}
+
+impl BunshnApp {
+    fn settle_refusal(&self, t: &Thread) -> Option<&'static str> {
+        let main = self.projects.iter().any(|p| p.default_thread_id == t.id);
+        refusal(t, main)
+    }
+
+    /// `/settle` typed in a box. False when it goes the way of every message.
+    pub(crate) fn send_settle(
+        &mut self,
+        u: &Unsent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if u.text != "/settle" || !u.files.is_empty() {
+            return false;
+        }
+        let thread = match &u.to {
+            MessageTo::Thread(id) | MessageTo::Answer(id, _) => {
+                self.threads.iter().find(|t| &t.id == id)
+            }
+            _ => None,
+        };
+        let why = match thread {
+            Some(t) => self.settle_refusal(t),
+            None => Some("Nothing to settle: this thread has not started"),
+        };
+        match (why, thread.map(|t| t.id.clone())) {
+            (None, Some(id)) => {
+                self.put_typed(Unsent::nothing(u.to.clone()), window, cx);
+                self.settle(id, true, cx);
+            }
+            (why, _) => {
+                let why = why.unwrap_or_default();
+                window.push_notification(Notification::info(why), cx);
+            }
+        }
+        true
+    }
+
+    /// The open thread is finished, with all below it, has answered and can be settled.
+    pub(crate) fn offers_settle(&self) -> bool {
+        let Some(t) = self.selected_thread().filter(|_| self.draft.is_none()) else {
+            return false;
+        };
+        let answered = |i: &Item| matches!(i, Item::Msg { role, .. } if *role == Role::Assistant);
+        self.settle_refusal(t).is_none()
+            && t.status == ThreadStatus::Idle
+            && !self.works_below(t)
+            && self.tl.items.iter().any(answered)
+    }
+
+    /// A thread below `t` works or asks.
+    fn works_below(&self, t: &Thread) -> bool {
+        let mut seen = std::collections::HashSet::from([&t.id]);
+        let mut next = vec![&t.id];
+        while let Some(up) = next.pop() {
+            for k in &self.threads {
+                if k.parent_id.as_ref() == Some(up) && seen.insert(&k.id) {
+                    if !k.archived && k.status != ThreadStatus::Idle {
+                        return true;
+                    }
+                    next.push(&k.id);
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn render_settle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let button = Button::new("settle-here")
+            .outline()
+            .small()
+            .icon(icon("check"))
+            .label("Settle")
+            .on_click(cx.listener(|app, _, _, cx| {
+                if let Some(id) = app.selected.clone() {
+                    app.settle(id, true, cx);
+                }
+            }));
+        // A block around it, so it is only as wide as it says.
+        div()
+            .flex()
+            .child(div().debug_selector(|| "settle-here".into()).child(button))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::{MessageTo, Request, Role, ThreadId, ThreadStatus};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::refusal;
+    use crate::BunshnApp;
+    use crate::drawn;
+    use crate::timeline::Item;
+    use crate::timeline::{Row, TimelineState};
+
+    type Sent = async_channel::Receiver<crate::net::Cmd>;
+
+    /// The app with the finished thread t1 open, which has answered, in a project whose main
+    /// thread is another one.
+    fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, Sent, &mut VisualTestContext) {
+        let (app, cx) = drawn::app(cx);
+        let (net, sent) = async_channel::unbounded();
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "main"));
+            app.threads = vec![drawn::working(1)];
+            app.threads[0].status = ThreadStatus::Idle;
+            app.selected = Some(ThreadId("t1".into()));
+            app.tl = TimelineState::default();
+            let answer = Item::message(Role::Assistant, "Done.".into(), 1);
+            app.tl.items.push(answer);
+            app.envs[0].cmds = net;
+            app.envs[0].status = crate::net::Status::Connected;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (app, sent, cx)
+    }
+
+    /// The threads that the app asked the server to settle.
+    fn settled(sent: &Sent) -> Vec<String> {
+        let all = std::iter::from_fn(|| sent.try_recv().ok());
+        all.filter_map(|c| {
+            let found = match &c.req {
+                Request::SettleThread {
+                    thread_id,
+                    settled: true,
+                } => Some(thread_id.0.clone()),
+                _ => None,
+            };
+            // Never answered, but not lost.
+            std::mem::forget(c.reply);
+            found
+        })
+        .collect()
+    }
+
+    fn button(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        app.update(cx, |app, _| {
+            app.sync_timeline(false);
+            app.tl_rows.iter().any(|r| r.row == Row::Settle)
+        })
+    }
+
+    #[test]
+    fn what_cannot_be_settled_says_why() {
+        let t = drawn::working(1);
+        assert_eq!(refusal(&t, false), None);
+        assert!(refusal(&t, true).unwrap().contains("main thread"));
+        let mut c = t.clone();
+        c.settled_at = Some(1);
+        assert!(refusal(&c, false).unwrap().contains("settled already"));
+        c.archived = true;
+        assert!(refusal(&c, false).unwrap().contains("archived"));
+    }
+
+    #[gpui_kit::test]
+    fn slash_settle_settles_the_open_thread_and_sends_no_message(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        app.update_in(cx, |app, window, cx| {
+            app.unsent.to = Some(MessageTo::Thread(ThreadId("t1".into())));
+            app.input
+                .update(cx, |i, cx| i.set_value("/settle", window, cx));
+            app.send(window, cx);
+        });
+        assert_eq!(settled(&sent), ["t1"]);
+        let left = app.update(cx, |app, cx| app.input.read(cx).value().to_string());
+        assert_eq!(left, "");
+    }
+
+    #[gpui_kit::test]
+    fn the_button_is_under_the_answer_of_a_finished_thread_only(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        assert!(button(&app, cx));
+        let mut kid = drawn::working(2);
+        kid.parent_id = Some(ThreadId("t1".into()));
+        type Change = Box<dyn Fn(&mut BunshnApp)>;
+        let not: [(&str, Change); 4] = [
+            (
+                "working",
+                Box::new(|a| a.threads[0].status = ThreadStatus::Working),
+            ),
+            ("settled", Box::new(|a| a.threads[0].settled_at = Some(1))),
+            (
+                "works below",
+                Box::new(move |a| a.threads.push(kid.clone())),
+            ),
+            ("no answer", Box::new(|a| a.tl.items.clear())),
+        ];
+        let before = app.update(cx, |app, _| app.threads[0].clone());
+        for (why, change) in not {
+            app.update(cx, |app, _| change(app));
+            assert!(!button(&app, cx), "{why}");
+            app.update(cx, |app, _| {
+                app.threads = vec![before.clone()];
+                if app.tl.items.is_empty() {
+                    let answer = Item::message(Role::Assistant, "Done.".into(), 1);
+                    app.tl.items.push(answer);
+                }
+            });
+        }
+        assert!(button(&app, cx));
+        app.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        let at = cx.debug_bounds("settle-here").expect("drawn").center();
+        cx.simulate_click(at, Default::default());
+        assert_eq!(settled(&sent), ["t1"]);
+    }
+}

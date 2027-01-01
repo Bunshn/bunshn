@@ -282,6 +282,8 @@ pub enum Row {
     Live,
     /// What can be done about a turn that did not end well.
     Error,
+    /// The Settle button under the last answer of a finished thread (`settle.rs`).
+    Settle,
     /// What works below this chat (`crate::workers::key`).
     Worker(u64, Edge),
     /// A sub-thread that has asked the user, on a card of its own (`crate::reports`).
@@ -1304,6 +1306,12 @@ impl BunshnApp {
         }
         let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
         let mut rows = self.setup_rows(rows);
+        if self.offers_settle() {
+            rows.push(TlRow {
+                row: Row::Settle,
+                muted: false,
+            });
+        }
         rows.extend(self.failed_actions().into_iter().map(|id| TlRow {
             row: Row::Failed(id),
             muted: false,
@@ -1611,6 +1619,7 @@ impl BunshnApp {
                 None => div().into_any_element(),
             },
             Row::Error => self.render_turn_error(cx),
+            Row::Settle => self.render_settle(cx),
             Row::Worker(key, edge) => self.render_worker(key, edge, cx),
             Row::Asking(key) => self.render_asking(key, cx),
             Row::Older(key, n, open) => self.render_older(key, n, open, cx),
@@ -2181,6 +2190,7 @@ mod tests {
                     Row::Changed(t) => format!("changed{t}"),
                     Row::Live => "live".to_owned(),
                     Row::Error => "error".to_owned(),
+                    Row::Settle => "settle".to_owned(),
                     Row::Failed(_) => "failed".into(),
                     Row::Waiting => "waiting".into(),
                     Row::Setup => "setup".into(),
