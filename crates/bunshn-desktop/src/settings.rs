@@ -548,6 +548,9 @@ pub struct Settings {
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
 /// 1: the calm UI (Ai, flat sidebar, one-line rows). 2: the Inbox instead of the flat list.
 pub const SETTINGS_VERSION: u32 = 2;
+/// There once this data folder's settings were saved by a build that has made the move from the
+/// plain list.
+const LIST_MOVED: &str = "desktop.list-moved";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -715,8 +718,9 @@ impl Settings {
             (s.palette, s.group, s.density) = (d.palette, d.group, d.density);
             s.look_reset = true;
         }
-        // 1 -> 2: the plain list was the default, and was saved whether picked or not.
-        if s.version < 2 && s.group == Group::None {
+        // 1 -> 2: the plain list was the default, and was saved whether picked or not. Once only:
+        // an older build saves version 1 again.
+        if s.version < 2 && s.group == Group::None && !dir.join(LIST_MOVED).exists() {
             s.group = Group::Inbox;
         }
         s.version = SETTINGS_VERSION;
@@ -744,7 +748,10 @@ impl Settings {
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
         std::io::Write::write_all(&mut opts.open(&tmp)?, &b)?;
-        std::fs::rename(&tmp, Self::path(dir))
+        std::fs::rename(&tmp, Self::path(dir))?;
+        // Beside the file, where an older build leaves it. Without it the move only runs again.
+        let _ = std::fs::write(dir.join(LIST_MOVED), "");
+        Ok(())
     }
 }
 
@@ -867,6 +874,8 @@ mod tests {
         s.group = Group::None;
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir).group, Group::None);
+        // An older build writes its own number again, and knows nothing of the move.
+        assert_eq!(load(r#"{"version":1,"group":"none"}"#).group, Group::None);
         std::fs::remove_dir_all(&dir).ok();
     }
 
