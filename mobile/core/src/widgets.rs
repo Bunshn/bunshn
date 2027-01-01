@@ -1,0 +1,475 @@
+//! Widgets (`bunshn_client::widgets` reads them): Plan over the message box, the others in the
+//! sheet of the work. Of a server without them Plan is drawn here, from the thread's own.
+
+use std::collections::{HashMap, HashSet};
+
+use bunshn_client::unsent::{all, both};
+use bunshn_client::widgets::{self as form, Board, Held, Kind, Line, Press, View};
+use bunshn_protocol::{
+    EphemeralEvent, MessageTo, PlanEntry, PlanStatus, Request, ThreadId, Unsent, WidgetPressed,
+};
+use serde_json::{Value, json};
+
+use crate::model::State;
+use crate::places::Spot;
+use crate::{Core, CoreError, Inner, Pending, Reply, Response, failed, lock, now_ms};
+
+/// Lines of an open widget, until the user asks for the rest: each is drawn, on screen or not.
+const FIRST: usize = 100;
+/// Among the turned groups: the user asked for the rest.
+const ALL: &str = "*";
+
+#[derive(Default)]
+pub struct Widgets {
+    board: Board,
+    /// By widget, the groups that the user folded or unfolded.
+    turned: HashMap<String, HashSet<String>>,
+    /// A fold that the computer has not sent back yet, and the revision it was made on.
+    folds: HashMap<String, (u64, bool)>,
+    /// Plan is open here, where the computer does not keep that.
+    plan_open: bool,
+}
+
+/// A widget, ready to be drawn.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct Widget {
+    /// "" for a plan that is no widget on the computer.
+    pub id: String,
+    pub title: String,
+    pub state: WidgetMark,
+    pub press: Option<WidgetPress>,
+    /// One of Lucide's, such as "list-checks".
+    pub icon: String,
+    /// The key fact, "" if there is none now: one that only stands in for the lines is left out
+    /// while they show.
+    pub fact: String,
+    /// What is in hand, for while it is folded.
+    pub now: String,
+    /// "made by Claude, 2h ago"; "" for Bunshn's own.
+    pub by: String,
+    pub open: bool,
+    pub hidden: bool,
+    /// Why its buttons do nothing now.
+    pub off: String,
+    /// None while it is folded.
+    pub lines: Vec<WidgetLine>,
+    /// Lines that `turn_widget` with "*" shows too.
+    pub more: u32,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum WidgetMark {
+    Nothing,
+    Current,
+    Working,
+    Done,
+    Skipped,
+    Warning,
+    Failed,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
+pub enum LineIs {
+    Text,
+    /// `title` is the name, `note` the value.
+    Fact,
+    Row,
+    Step,
+    Notice,
+    Group,
+    Button,
+    /// Something this app cannot do; `title` says so.
+    Update,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct WidgetLine {
+    pub kind: LineIs,
+    pub depth: u32,
+    /// For `turn_widget`.
+    pub key: String,
+    pub title: String,
+    /// With its time: "SHOP-91 · 4m".
+    pub note: String,
+    pub state: WidgetMark,
+    pub press: Option<WidgetPress>,
+    /// Of a group.
+    pub open: bool,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct WidgetPress {
+    pub part: String,
+    pub act: u64,
+    /// "" for a row that is pressed as a whole.
+    pub label: String,
+    pub warning: String,
+    /// Why it cannot be pressed now.
+    pub disabled: String,
+}
+
+/// What is left to do for the app after a press.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq)]
+pub enum WidgetDid {
+    Done,
+    /// A message is in the box of the chat now, for the user to send.
+    Written,
+    /// Ask the user, and press again with `confirm`.
+    Ask {
+        text: String,
+        confirm: String,
+    },
+    Place {
+        spot: Spot,
+    },
+    Changes,
+    Commands,
+    Scratchpad,
+    Thread {
+        id: String,
+    },
+    Web {
+        url: String,
+    },
+}
+
+impl From<form::State> for WidgetMark {
+    fn from(s: form::State) -> Self {
+        match s {
+            form::State::None => Self::Nothing,
+            form::State::Current => Self::Current,
+            form::State::Working => Self::Working,
+            form::State::Done => Self::Done,
+            form::State::Skipped => Self::Skipped,
+            form::State::Warning => Self::Warning,
+            form::State::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<&Press> for WidgetPress {
+    fn from(p: &Press) -> Self {
+        Self {
+            part: p.part.clone(),
+            act: p.act,
+            label: p.label.clone(),
+            warning: p.warning.clone(),
+            disabled: p.disabled.clone(),
+        }
+    }
+}
+
+fn line(l: &Line, open: bool, now: i64) -> WidgetLine {
+    let time = form::took(l.since, l.until, now);
+    let note = Some(l.note.clone()).filter(|n| !n.is_empty());
+    let note: Vec<String> = note.into_iter().chain(time).collect();
+    WidgetLine {
+        kind: match l.kind {
+            Kind::Text => LineIs::Text,
+            Kind::Fact => LineIs::Fact,
+            Kind::Row => LineIs::Row,
+            Kind::Step => LineIs::Step,
+            Kind::Notice => LineIs::Notice,
+            Kind::Group => LineIs::Group,
+            Kind::Button => LineIs::Button,
+            Kind::Update => LineIs::Update,
+        },
+        depth: l.depth.into(),
+        key: l.key.clone(),
+        title: l.title.clone(),
+        note: note.join(" \u{b7} "),
+        state: l.state.into(),
+        press: l.press.as_ref().map(WidgetPress::from),
+        open,
+    }
+}
+
+fn widget(id: &str, v: &View, open: bool, turned: Option<&HashSet<String>>) -> Widget {
+    let none = HashSet::new();
+    let turned = turned.unwrap_or(&none);
+    let mut lines = form::shown(&v.lines, turned);
+    let first = match (open, turned.contains(ALL)) {
+        (false, _) => 0,
+        (true, true) => lines.len(),
+        (true, false) => lines.len().min(FIRST),
+    };
+    let more = if open { lines.len() - first } else { 0 };
+    lines.truncate(first);
+    let fact = if open && !v.fact_always { "" } else { &v.fact };
+    Widget {
+        id: id.to_owned(),
+        title: v.title.clone(),
+        state: v.state.into(),
+        press: v.press.as_ref().map(WidgetPress::from),
+        icon: v.icon.clone(),
+        fact: fact.to_owned(),
+        now: if open { String::new() } else { v.now.clone() },
+        by: String::new(),
+        open,
+        hidden: false,
+        off: String::new(),
+        lines: lines.iter().map(|(l, o)| line(l, *o, now_ms())).collect(),
+        more: more as u32,
+    }
+}
+
+/// As the computer makes it, for one that does not.
+fn own_plan(plan: &[PlanEntry], open: bool) -> Option<Widget> {
+    let state = |s| match s {
+        PlanStatus::Completed => "done",
+        PlanStatus::InProgress => "current",
+        PlanStatus::Pending => "none",
+    };
+    let is = |s: PlanStatus| plan.iter().find(move |e| e.status == s);
+    let now = is(PlanStatus::InProgress).or_else(|| is(PlanStatus::Pending))?;
+    let done = plan.iter().filter(|e| e.status == PlanStatus::Completed);
+    let rows = plan
+        .iter()
+        .map(|e| json!({"title": e.content, "state": state(e.status)}));
+    let content = json!({
+        "schema": 1,
+        "title": {"text": "Plan"},
+        "icon": "list-checks",
+        "fact": format!("{} of {}", done.count(), plan.len()),
+        "fact_always": true,
+        "now": now.content,
+        "parts": [{"part": "steps", "rows": rows.collect::<Vec<_>>()}],
+    });
+    Some(widget("", &form::read(&content.to_string()), open, None))
+}
+
+impl State {
+    fn drawn(&self, w: &Held) -> Widget {
+        let of = &self.widgets;
+        let fold = of.folds.get(&w.id).filter(|(rev, _)| *rev == w.rev);
+        let open = !fold.map_or(w.about.folded.1, |(_, fold)| *fold);
+        Widget {
+            by: form::made_by(&w.about, now_ms()).unwrap_or_default(),
+            hidden: w.about.hidden,
+            off: w.about.off.clone(),
+            ..widget(&w.id, &w.view, open, of.turned.get(&w.id))
+        }
+    }
+}
+
+impl Inner {
+    /// Whether what is held is what the computer says of the open thread, or last said.
+    fn has_widgets(&self) -> bool {
+        let board = &self.state.widgets.board;
+        let known = |t: &bunshn_protocol::Thread| board.knows(&form::of_thread(&t.id));
+        (board.shows() || !self.online()) && self.state.open_thread().is_some_and(known)
+    }
+
+    /// Plan, while something of it is left.
+    pub fn plan(&self) -> Option<Widget> {
+        if !self.has_widgets() {
+            let plan = self.state.log()?.open_plan();
+            return own_plan(plan, self.state.widgets.plan_open);
+        }
+        let all = self.state.widgets.board.all();
+        let w = all.into_iter().find(|w| w.is_plan())?;
+        if w.view.finished || w.about.hidden {
+            return None;
+        }
+        let mut plan = self.state.drawn(w);
+        // The line above it turns already.
+        for l in &mut plan.lines {
+            if l.state == WidgetMark::Working {
+                l.state = WidgetMark::Current;
+            }
+        }
+        Some(plan)
+    }
+
+    /// Look at the widgets of the open chat, and at no others.
+    pub fn see_widgets(&mut self) {
+        let scopes = self.state.open_thread().map_or(Vec::new(), |t| {
+            vec![form::of_thread(&t.id), form::of_project(&t.project_id)]
+        });
+        let ask = self.state.widgets.board.look(scopes);
+        self.ask_widgets(ask);
+    }
+
+    fn ask_widgets(&mut self, ask: Option<Request>) {
+        if let Some(req) = ask {
+            self.request(req, Pending::Widgets);
+        }
+    }
+
+    /// The app goes off the screen, or comes back.
+    pub fn widgets_seen(&mut self, on: bool) {
+        let board = &mut self.state.widgets.board;
+        if on {
+            let ask = board.resume();
+            self.ask_widgets(ask);
+        } else if let Some(req) = board.pause() {
+            self.request(req, Pending::Other);
+        }
+    }
+
+    /// Whether what is on the screen can have changed; `None` if it is not about widgets.
+    pub fn widget_event(&mut self, e: &EphemeralEvent) -> Option<bool> {
+        if !matches!(
+            e,
+            EphemeralEvent::ShowsWidgets { .. }
+                | EphemeralEvent::WidgetChanged { .. }
+                | EphemeralEvent::WidgetGone { .. }
+        ) {
+            return None;
+        }
+        let (news, ask) = self.state.widgets.board.heard(e);
+        self.ask_widgets(ask);
+        Some(news)
+    }
+
+    pub fn came_widgets(&mut self, reply: Reply) {
+        let answer = match reply {
+            Ok(Response::Widgets(w)) => Some(w),
+            _ => None,
+        };
+        let (_, ask) = self.state.widgets.board.answered(answer);
+        self.ask_widgets(ask);
+    }
+
+    /// The computer's word on a change of the widget `id`.
+    pub fn widget_set(&mut self, id: &str, reply: Reply) {
+        if let Err(e) = reply {
+            self.state.widgets.folds.remove(id);
+            self.error = e.message;
+        }
+    }
+}
+
+impl Widgets {
+    pub fn offline(&mut self) {
+        self.board.lost();
+    }
+}
+
+fn target(json: &str) -> Result<WidgetDid, CoreError> {
+    let to: Value = serde_json::from_str(json).unwrap_or_default();
+    let text = |name: &str| to[name].as_str().map(str::to_owned);
+    if let Some(url) = text("web") {
+        return Ok(WidgetDid::Web { url });
+    }
+    if let Some(id) = text("thread") {
+        return Ok(WidgetDid::Thread { id });
+    }
+    if let Some(path) = text("file") {
+        let line = to["line"].as_u64().and_then(|n| u32::try_from(n).ok());
+        let spot = Spot::File { path, line };
+        return Ok(WidgetDid::Place { spot });
+    }
+    match text("tool").as_deref() {
+        Some("changes") => Ok(WidgetDid::Changes),
+        Some("terminal") => Ok(WidgetDid::Commands),
+        Some("scratchpad") => Ok(WidgetDid::Scratchpad),
+        Some("files") => Err(failed("The files open on your computer only")),
+        _ => Err(failed(form::UPDATE)),
+    }
+}
+
+#[uniffi::export]
+impl Core {
+    /// Those of the open chat but Plan, hidden ones too, in their order.
+    pub fn widgets(&self) -> Vec<Widget> {
+        let me = lock(&self.inner);
+        if !me.has_widgets() {
+            return Vec::new();
+        }
+        let all = me.state.widgets.board.all().into_iter();
+        // A hidden Plan is brought back from here too.
+        let all = all.filter(|w| !w.is_plan() || w.about.hidden);
+        all.map(|w| me.state.drawn(w)).collect()
+    }
+
+    /// Fold a widget, or open it. The computer keeps it, for phones.
+    pub fn fold_widget(&self, id: String, fold: bool) {
+        let mut me = lock(&self.inner);
+        if id.is_empty() {
+            me.state.widgets.plan_open = !fold;
+        } else {
+            let rev = me.state.widgets.board.get(&id).map_or(0, |w| w.rev);
+            me.state.widgets.folds.insert(id.clone(), (rev, fold));
+            let change = json!({"fold": fold, "on": "phone"});
+            set(&mut me, id, &change);
+        }
+        drop(me);
+        self.listener.changed();
+    }
+
+    pub fn hide_widget(&self, id: String, hide: bool) {
+        set(&mut lock(&self.inner), id, &json!({"hide": hide}));
+    }
+
+    /// Only one that an agent made.
+    pub fn remove_widget(&self, id: String) {
+        set(&mut lock(&self.inner), id, &json!({"remove": true}));
+    }
+
+    /// Fold or unfold a group by its key, on this phone; "*" shows all lines.
+    pub fn turn_widget(&self, id: String, key: String) {
+        let mut me = lock(&self.inner);
+        let turned = me.state.widgets.turned.entry(id).or_default();
+        if !turned.remove(&key) {
+            turned.insert(key);
+        }
+        drop(me);
+        self.listener.changed();
+    }
+
+    /// Press a part of a widget in the chat `thread_id`. `confirm` is the one of `WidgetDid::Ask`.
+    pub async fn press_widget(
+        &self,
+        thread_id: String,
+        id: String,
+        part: String,
+        act: u64,
+        confirm: Option<String>,
+    ) -> Result<WidgetDid, CoreError> {
+        let on = lock(&self.inner).computer.clone();
+        let thread = ThreadId(thread_id);
+        let req = Request::PressWidget {
+            id,
+            part,
+            act,
+            values: "{}".into(),
+            confirm,
+            thread: Some(thread.clone()),
+        };
+        let Response::WidgetPressed(did) = self.ask_of(Some(&on), req).await? else {
+            return Err(failed("Unexpected answer"));
+        };
+        let (text, files) = match did {
+            WidgetPressed::Done => return Ok(WidgetDid::Done),
+            WidgetPressed::Ask { text, confirm } => return Ok(WidgetDid::Ask { text, confirm }),
+            WidgetPressed::Open { target: to } => return target(&to),
+            WidgetPressed::Put { text, files } => (text, files),
+        };
+        let mut me = lock(&self.inner);
+        if me.computer != on || me.state.thread(&thread).is_none() {
+            return Err(failed("That thread is not there any more"));
+        }
+        let now = me.state.typed(&MessageTo::Thread(thread));
+        me.state.put(Unsent {
+            text: both(&now.text, &text),
+            files: all(&now.files, &files),
+            ..now
+        });
+        me.save();
+        drop(me);
+        self.listener.changed();
+        Ok(WidgetDid::Written)
+    }
+}
+
+fn set(me: &mut Inner, id: String, change: &Value) {
+    let req = Request::SetWidget {
+        id: id.clone(),
+        change: change.to_string(),
+    };
+    me.request(req, Pending::SetWidget(id));
+}
+
+#[cfg(test)]
+mod tests;

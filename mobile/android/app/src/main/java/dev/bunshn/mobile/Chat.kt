@@ -109,6 +109,7 @@ import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Voice
+import uniffi.bunshn_mobile_core.WidgetDid
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
 import uniffi.bunshn_mobile_core.WorkerState
@@ -311,7 +312,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         }
     }
     pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
-    if (work) WorkSheet(app, version, open) { work = false }
+    if (work) WorkSheet(app, chat.threadId, version, online, open, {
+        when (it) {
+            is WidgetDid.Place -> go(it.spot)
+            is WidgetDid.Thread -> if (!app.held()) core.open(it.id)
+            is WidgetDid.Changes -> diff = ALL
+            is WidgetDid.Commands -> commands = ANY
+            is WidgetDid.Scratchpad -> pad = ANY
+            else -> {}
+        }
+    }) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }

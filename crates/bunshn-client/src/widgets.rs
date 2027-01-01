@@ -1024,6 +1024,13 @@ pub struct Held {
     pub view: View,
 }
 
+impl Held {
+    /// The agent's plan, made by Bunshn. An agent that names its own so is its maker still.
+    pub fn is_plan(&self) -> bool {
+        self.about.maker.is_empty() && self.view.title == "Plan"
+    }
+}
+
 /// The widgets of the scopes that an app looks at, of one server. Each call gives the request to
 /// send, if one is due: there is never more than one under way.
 #[derive(Debug, Default)]
@@ -1040,6 +1047,8 @@ pub struct Board {
     answered: Vec<WidgetScope>,
     /// Of the ask under way.
     for_scopes: Vec<WidgetScope>,
+    /// Nobody looks at the app.
+    paused: bool,
 }
 
 pub fn of_thread(id: &ThreadId) -> WidgetScope {
@@ -1082,7 +1091,7 @@ impl Board {
         if !self.shows {
             return None;
         }
-        if self.asked {
+        if self.asked || self.paused {
             self.again = true;
             return None;
         }
@@ -1160,6 +1169,20 @@ impl Board {
         }
         let again = (more || self.again).then(|| self.ask()).flatten();
         (changed, again)
+    }
+
+    /// Nobody looks at the app: the server is to send no news. The answer is for nobody.
+    pub fn pause(&mut self) -> Option<Request> {
+        self.paused = true;
+        (self.shows && !self.scopes.is_empty()).then(|| Request::GetWidgets {
+            scopes: Vec::new(),
+            have: Vec::new(),
+        })
+    }
+
+    pub fn resume(&mut self) -> Option<Request> {
+        self.paused = false;
+        (!self.scopes.is_empty()).then(|| self.ask()).flatten()
     }
 
     /// The connection ended. What is held stays on show.
@@ -1586,6 +1609,11 @@ mod tests {
         let (_, ask) = b.answered(answer(vec![widget("w1", 7, SIDE)], &[], false));
         assert!(b.all().is_empty() && !b.knows(&scope("b")));
         assert_eq!(asks(&ask), Some((1, 0)));
+        b.answered(answer(vec![], &[], false));
+        // Nobody looks: the watch ends, and what is held stays for the way back.
+        assert_eq!(asks(&b.pause()), Some((0, 0)));
+        assert!(b.heard(&changed("w1", 8)).1.is_none());
+        assert_eq!(asks(&b.resume()), Some((1, 0)));
         b.lost();
         assert!(b.look(vec![]).is_none());
     }

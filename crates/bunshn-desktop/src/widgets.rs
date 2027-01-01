@@ -149,8 +149,7 @@ impl BunshnApp {
             return;
         };
         let all = self.widgets.boards.get(env).map(Board::all);
-        let plan = |w: &&Held| w.about.maker.is_empty() && w.view.title == "Plan";
-        let Some(w) = all.and_then(|all| all.into_iter().find(plan)) else {
+        let Some(w) = all.and_then(|all| all.into_iter().find(|w| w.is_plan())) else {
             return;
         };
         let (id, rev) = (w.id.clone(), w.rev);

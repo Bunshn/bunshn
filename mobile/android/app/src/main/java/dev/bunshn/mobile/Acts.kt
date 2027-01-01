@@ -155,7 +155,12 @@ fun ThreadSheet(
         }
     }
     val work = remember(version) { app.core.work(0u) }
-    if (work.rows.isNotEmpty()) SheetLine(R.drawable.split, "Work", opens = true, note = work.headline) {
+    val widgets = remember(version) { app.core.widgets() }
+    val shown = widgets.count { !it.hidden }
+    val has = listOf(work.headline, if (shown == 1) "1 widget" else if (shown > 1) "$shown widgets" else "")
+    if (work.rows.isNotEmpty() || widgets.isNotEmpty()) SheetLine(
+        R.drawable.split, "Work", opens = true, note = has.filter { it.isNotEmpty() }.joinToString(" · "),
+    ) {
         onWork()
         close()
     }

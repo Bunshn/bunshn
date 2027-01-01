@@ -6,8 +6,8 @@ use bunshn_client::words::{
 };
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
-    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
-    ThreadOrigin, TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, QueuedPrompt, Secret, Thread, ThreadOrigin,
+    TurnInfo, Workspace,
 };
 
 use crate::attach::{self, Attached};
@@ -21,6 +21,7 @@ use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::turns;
 use crate::usage::Used;
+use crate::widgets::Widget;
 use crate::work::{Worker, WorkerState};
 use crate::{Hold, Inner, Link, Status, key};
 
@@ -327,7 +328,7 @@ pub struct Chat {
     /// What was said, in any chat, waits for this.
     pub hold: Option<Hold>,
     /// The agent's plan while some of it is left.
-    pub tasks: Vec<Task>,
+    pub plan: Option<Widget>,
     /// Messages that wait for the end of the turn, oldest first.
     pub queued: Vec<Queued>,
     /// What it has used so far.
@@ -351,20 +352,6 @@ pub struct Chat {
 pub struct Queued {
     pub id: i64,
     pub text: String,
-}
-
-/// One task of the agent's plan.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Task {
-    pub text: String,
-    pub state: TaskState,
-}
-
-#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
-pub enum TaskState {
-    Pending,
-    Active,
-    Done,
 }
 
 /// It has a card of its own, with an amber edge.
@@ -468,14 +455,6 @@ impl Inner {
             id: p.id,
             text: shown(&p.text),
         };
-        let task = |e: &bunshn_protocol::PlanEntry| Task {
-            text: e.content.clone(),
-            state: match e.status {
-                PlanStatus::Pending => TaskState::Pending,
-                PlanStatus::InProgress => TaskState::Active,
-                PlanStatus::Completed => TaskState::Done,
-            },
-        };
         Some(Chat {
             key: key(to),
             thread_id: t.map_or(String::new(), |t| t.id.0.clone()),
@@ -493,7 +472,7 @@ impl Inner {
             items,
             error: self.error.clone(),
             hold: self.hold.clone(),
-            tasks: live.open_plan().iter().map(task).collect(),
+            plan: self.plan(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
             used: live.used(),
             changes: live
