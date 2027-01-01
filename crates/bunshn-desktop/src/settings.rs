@@ -546,7 +546,7 @@ pub struct Settings {
 }
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
-/// 1: the calm UI (Ai, flat sidebar, one-line rows).
+/// 1: the calm UI (Ai, flat sidebar, one-line rows). 2: the Inbox instead of the flat list.
 pub const SETTINGS_VERSION: u32 = 2;
 
 impl Default for Settings {

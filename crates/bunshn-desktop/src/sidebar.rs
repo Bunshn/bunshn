@@ -662,19 +662,12 @@ fn rows(i: &RowsIn) -> Vec<Row> {
     let above = out.len();
     match i.group {
         Group::Inbox => {
-            // The projects' main threads keep their place on top, then the pinned ones. An unused
-            // main thread is not listed.
-            let used = |t: &Thread| {
-                t.updated_at > t.created_at
-                    || t.status != ThreadStatus::Idle
-                    || !forest.kids(t).is_empty()
-            };
+            // The projects' main threads keep their place on top, then the pinned ones.
             let main = |p: &Project| {
-                let found = forest.roots.iter().copied();
-                found.into_iter().find(|t| t.id == p.default_thread_id)
+                let mut roots = forest.roots.iter().copied();
+                roots.find(|t| t.id == p.default_thread_id)
             };
             let mut top: Vec<_> = i.projects.iter().filter_map(main).collect();
-            top.retain(|t| used(t));
             let (pinned, rest): (Vec<&Thread>, Vec<&Thread>) = (forest.roots.iter().copied())
                 .filter(|t| !defaults.contains(&t.id))
                 .partition(|t| t.pinned_at.is_some());
@@ -2549,6 +2542,8 @@ mod tests {
         assert_eq!(
             inbox_case().lines(),
             [
+                "d",
+                "-",
                 "# Needs you 2",
                 "a (1)",
                 "  a1",
@@ -2569,6 +2564,8 @@ mod tests {
         assert_eq!(
             c.lines(),
             [
+                "d",
+                "-",
                 "# Needs you 2",
                 "a (1)",
                 "  a1",
@@ -2587,7 +2584,7 @@ mod tests {
     fn inbox_mutes_idle_context_rows() {
         let mut c = inbox_case();
         c.threads[1].status = Idle;
-        assert_eq!(c.lines()[..3], ["# Needs you 2", "a (1) muted", "  a1"]);
+        assert_eq!(c.lines()[2..5], ["# Needs you 2", "a (1) muted", "  a1"]);
     }
 
     #[core::prelude::v1::test]
@@ -2619,7 +2616,7 @@ mod tests {
     fn collapsed_parent_shows_its_most_urgent_descendant() {
         let mut c = inbox_case();
         c.collapsed.insert(ThreadId("a".into()));
-        assert_eq!(c.lines()[..2], ["# Needs you 2", "a +1 Working (1)"]);
+        assert_eq!(c.lines()[2..4], ["# Needs you 2", "a +1 Working (1)"]);
         // A parent without visible children is never collapsed.
         c.collapsed = HashSet::from([ThreadId("b".into())]);
         assert!(c.lines().contains(&"b".to_owned()));
@@ -2820,8 +2817,7 @@ mod tests {
     #[core::prelude::v1::test]
     fn main_and_pinned_threads_keep_their_place_above_the_sections() {
         let mut c = inbox_case();
-        // The used main thread of p1, and a pinned one that works.
-        c.threads[0].updated_at = 1;
+        // The main thread of p1, and a pinned one that works.
         c.threads[4].pinned_at = Some(1);
         assert_eq!(c.lines()[..4], ["d", "c", "-", "# Needs you 2"]);
         assert!(!c.lines().iter().any(|l| l.starts_with("# Finished 2")));
@@ -2957,7 +2953,7 @@ mod tests {
         // `a` works above `a1`, which needs you; `done` under it is finished.
         c.threads.push(th("done", "p1", Some("a"), Idle, 25));
         let lines = c.lines();
-        assert_eq!(lines[..4], ["# Needs you 2", "a (1)", "  a1", "  done"]);
+        assert_eq!(lines[2..6], ["# Needs you 2", "a (1)", "  a1", "  done"]);
         c.inbox_mode = InboxMode::Every;
         let lines = c.lines();
         let at = lines
@@ -2969,6 +2965,14 @@ mod tests {
             ["a (1) muted", "  done"],
             "{lines:?}"
         );
+    }
+
+    /// A new install: the one thread there is has never been used.
+    #[core::prelude::v1::test]
+    fn an_unused_main_thread_is_listed() {
+        let threads = vec![th("d", "p1", None, Idle, 0)];
+        let c = Case::new(Group::Inbox, threads, vec![proj("p1", "d")]);
+        assert_eq!(c.lines(), ["d"]);
     }
 
     #[core::prelude::v1::test]
