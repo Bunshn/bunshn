@@ -7,8 +7,8 @@
 use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Provider, Response, Role, STEERED,
-    Thread, ThreadId, ThreadOrigin, split_attachments,
+    DiffLineKind, DiffScope, EventAsk, EventCursor, EventFilter, FileDiff, Message, ProtoError,
+    Provider, Response, Role, STEERED, Thread, ThreadId, ThreadOrigin, split_attachments,
 };
 use serde_json::Value;
 
@@ -260,9 +260,88 @@ pub(crate) fn call(
     match name {
         "read_thread" => read(&lock(store), scope, t, args),
         "read_changes" => changes(store, scope, t, args),
+        "read_figures" => figures(&lock(store), scope, t, args),
+        "read_events" => events(&lock(store), scope, t, args),
         "get_attachment" => attachment(store, scope, t, args, attachments::bring),
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// A thread's totals and figures, the turns and sub-threads with their titles.
+fn figures(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<String, String> {
+    let subs = args["sub_threads"].as_bool() == Some(true);
+    let mut f = store.figures(&t.id, subs).map_err(|e| e.message)?;
+    // The latest turns are enough for an agent, and keep the answer short.
+    let earlier = f.turns.len().saturating_sub(30);
+    f.turns.drain(..earlier);
+    f.tools.truncate(30);
+    f.sub_threads.truncate(30);
+    let mut body = serde_json::to_value(&f).map_err(|e| e.to_string())?;
+    body["earlier_turns"] = earlier.into();
+    let secrets = store.shared_secrets();
+    let mut body = body.to_string();
+    clean_text(&mut body, &secrets);
+    Ok(answer(scope, store, t, "its figures", &no_entry(&body), ""))
+}
+
+/// One page of a thread's events, or with `id` one event's input and output.
+fn events(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<String, String> {
+    if let Some(id) = args["id"].as_str() {
+        let d = store.event_detail(&t.id, id).map_err(|e| e.message)?;
+        let (input, next_in) = page(&d.input, 0, ROOM / 3);
+        let (output, next) = page(&d.output, offset(args), ROOM * 2 / 3);
+        let cut = next_in.map_or("", |_| " (cut)");
+        let body = format!("input{cut}: {input}\noutput: {output}");
+        let next = next.map_or_else(String::new, |n| format!("more of the output: offset {n}"));
+        return Ok(answer(scope, store, t, "1 event", &no_entry(&body), &next));
+    }
+    let turn = match number(args, "turn") {
+        None => None,
+        Some(n) => {
+            let turns = store.turns(&t.id).map_err(|e| e.message)?;
+            let found = usize::try_from(n - 1).ok().and_then(|i| turns.get(i));
+            Some(found.ok_or("that thread has no such turn")?.turn_id.clone())
+        }
+    };
+    let filter = match args["kind"].as_str().unwrap_or("all") {
+        "all" => EventFilter::All,
+        "tools" => EventFilter::Tools,
+        "model" => EventFilter::Model,
+        "thinking" => EventFilter::Thinking,
+        "questions" => EventFilter::Questions,
+        "sub_threads" => EventFilter::SubThreads,
+        "errors" => EventFilter::Errors,
+        other => return Err(format!("unknown kind {other}")),
+    };
+    // "<key> <id>", as `next` gave it.
+    let after = match args["after"].as_str() {
+        None => None,
+        Some(a) => {
+            let (key, id) = a.split_once(' ').ok_or("`after` is what `next` said")?;
+            let key = key.parse().map_err(|_| "`after` is what `next` said")?;
+            Some(EventCursor {
+                key,
+                id: id.to_owned(),
+            })
+        }
+    };
+    let ask = EventAsk {
+        subs: args["sub_threads"].as_bool() == Some(true),
+        turn,
+        filter,
+        slowest: args["slowest"].as_bool() == Some(true),
+        after,
+        limit: number(args, "limit").unwrap_or(50).clamp(1, 100) as u32,
+    };
+    let found = store.events(&t.id, &ask).map_err(|e| e.message)?;
+    let secrets = store.shared_secrets();
+    let mut body = serde_json::to_string(&found.events).map_err(|e| e.to_string())?;
+    clean_text(&mut body, &secrets);
+    let next = found.next.map_or_else(String::new, |c| {
+        format!("next: after \"{} {}\"", c.key, c.id)
+    });
+    let what = count(found.total as usize, "event");
+    Ok(answer(scope, store, t, &what, &no_entry(&body), &next))
 }
 
 /// What `wait_thread` gives of the last reply of `thread`.

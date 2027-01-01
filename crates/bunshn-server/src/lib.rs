@@ -22,6 +22,7 @@ mod devices;
 #[path = "../tests/support/direct_git.rs"]
 mod direct_git;
 mod facts;
+mod figures;
 mod files;
 mod folders;
 mod forge;
@@ -2867,6 +2868,8 @@ async fn serve_connection(
     write_frame(&mut send, &projects).await?;
     let times = ServerMsg::Ephemeral(EphemeralEvent::TimesTurns);
     write_frame(&mut send, &times).await?;
+    let figures = ServerMsg::Ephemeral(EphemeralEvent::ShowsFigures);
+    write_frame(&mut send, &figures).await?;
     let widgets = ServerMsg::Ephemeral(EphemeralEvent::ShowsWidgets {
         schema: bunshn_protocol::WIDGET_SCHEMA,
     });
@@ -3123,6 +3126,7 @@ impl Follows {
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            | EphemeralEvent::ShowsFigures
             // Sent by the connection itself, for what it asked about (`widgets.rs`).
             | EphemeralEvent::ShowsWidgets { .. }
             | EphemeralEvent::WidgetChanged { .. }

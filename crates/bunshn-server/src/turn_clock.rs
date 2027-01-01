@@ -22,6 +22,22 @@ pub struct Times {
     pub thinking: Option<i64>,
 }
 
+/// The most that is kept of one thought, in bytes.
+const THOUGHT: usize = 4096;
+
+/// A thought or a reply of the turn, for the events of observability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub reply: bool,
+    /// Unix ms it began.
+    pub at: i64,
+    pub ms: i64,
+    /// A reply's message id; empty for a thought.
+    pub key: String,
+    /// A thought's words, as far as they are passed on; empty for a reply, which is a message.
+    pub text: String,
+}
+
 /// A stretch of thinking that goes on.
 #[derive(Debug)]
 struct Stretch {
@@ -29,6 +45,17 @@ struct Stretch {
     last: Instant,
     /// The harness tells when it ends.
     told: bool,
+    at: i64,
+    text: String,
+}
+
+/// A reply that is streaming.
+#[derive(Debug)]
+struct Said {
+    key: String,
+    at: i64,
+    from: Instant,
+    last: Instant,
 }
 
 #[derive(Debug)]
@@ -39,6 +66,8 @@ struct Clock {
     begin: Option<Duration>,
     open: Option<Stretch>,
     thought: Option<Duration>,
+    said: Option<Said>,
+    spans: Vec<Span>,
     /// The turn has ended; only its snapshot is still taken.
     over: bool,
 }
@@ -51,6 +80,8 @@ impl Clock {
             begin: None,
             open: None,
             thought: None,
+            said: None,
+            spans: Vec::new(),
             over: false,
         }
     }
@@ -79,10 +110,13 @@ impl Clock {
             // The last one never ended: the model was cut off and begins again.
             _ => {
                 self.close(None);
+                self.said_all();
                 self.open = Some(Stretch {
                     from: now,
                     last: now,
                     told,
+                    at: crate::store::now_ms(),
+                    text: String::new(),
                 });
             }
         }
@@ -93,11 +127,46 @@ impl Clock {
         if let Some(s) = self.open.take() {
             let end = at.filter(|_| s.told).unwrap_or(s.last);
             *self.thought.get_or_insert_default() += end - s.from;
+            self.spans.push(Span {
+                reply: false,
+                at: s.at,
+                ms: ((end - s.from).as_millis() as i64).max(1),
+                key: String::new(),
+                text: s.text,
+            });
         }
     }
 
-    fn times(mut self, now: Instant) -> Times {
+    /// Words of the reply `key` arrive.
+    fn says(&mut self, now: Instant, key: &str) {
+        self.answers(now);
+        match &mut self.said {
+            Some(s) if s.key == key => s.last = now,
+            _ => {
+                self.said_all();
+                self.said = Some(Said {
+                    key: key.to_owned(),
+                    at: crate::store::now_ms(),
+                    from: now,
+                    last: now,
+                });
+            }
+        }
+    }
+
+    fn said_all(&mut self) {
+        self.spans.extend(self.said.take().map(|s| Span {
+            reply: true,
+            at: s.at,
+            ms: (s.last - s.from).as_millis() as i64,
+            key: s.key,
+            text: String::new(),
+        }));
+    }
+
+    fn times(&mut self, now: Instant) -> Times {
         self.close(Some(now));
+        self.said_all();
         let ms = |d: Duration| d.as_millis() as i64;
         Times {
             begin: self.begin.map(ms),
@@ -157,10 +226,23 @@ impl Clocks {
     /// What every harness streams.
     pub fn streamed(&self, event: &EphemeralEvent) {
         match event {
-            EphemeralEvent::TextDelta { thread_id, .. } => self.answers(thread_id),
-            EphemeralEvent::ReasoningDelta { thread_id, .. } => {
-                self.with(thread_id, |c, now| c.thinks(now, false));
-            }
+            EphemeralEvent::TextDelta {
+                thread_id,
+                message_id,
+                ..
+            } => self.with(thread_id, |c, now| c.says(now, message_id)),
+            EphemeralEvent::ReasoningDelta {
+                thread_id, text, ..
+            } => self.with(thread_id, |c, now| {
+                c.thinks(now, false);
+                if let Some(s) = &mut c.open {
+                    let mut end = text.len().min(THOUGHT.saturating_sub(s.text.len()));
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    s.text.push_str(&text[..end]);
+                }
+            }),
             _ => {}
         }
     }
@@ -173,11 +255,21 @@ impl Clocks {
         });
     }
 
-    /// The times of `turn`, if it was watched from its beginning.
-    pub fn take(&self, thread: &ThreadId, turn: &TurnId) -> Option<Times> {
+    /// The times of `turn`, if it was watched from its beginning, and what it thought and said.
+    pub fn take(&self, thread: &ThreadId, turn: &TurnId) -> Option<(Times, Vec<Span>)> {
         let mut clocks = self.0.borrow_mut();
         clocks.get(thread).filter(|c| c.turn == *turn)?;
-        Some(clocks.remove(thread)?.times(Instant::now()))
+        let mut clock = clocks.remove(thread)?;
+        let times = clock.times(Instant::now());
+        Some((times, clock.spans))
+    }
+
+    /// What the turn that runs has thought and said so far, what still goes on not included.
+    pub fn spans(&self, thread: &ThreadId) -> Vec<Span> {
+        let clocks = self.0.borrow();
+        clocks
+            .get(thread)
+            .map_or_else(Vec::new, |c| c.spans.clone())
     }
 }
 
@@ -351,13 +443,13 @@ mod tests {
         clocks.handed(&b);
         clocks.over(&a);
         clocks.answers(&a);
-        assert_eq!(clocks.take(&a, &two), None);
-        assert_eq!(clocks.take(&b, &one), None);
+        assert_eq!(clocks.take(&a, &two).map(|w| w.0), None);
+        assert_eq!(clocks.take(&b, &one).map(|w| w.0), None);
         let none = Times {
             begin: None,
             thinking: None,
         };
-        assert_eq!(clocks.take(&a, &one), Some(none));
-        assert_eq!(clocks.take(&a, &one), None);
+        assert_eq!(clocks.take(&a, &one).map(|w| w.0), Some(none));
+        assert_eq!(clocks.take(&a, &one).map(|w| w.0), None);
     }
 }

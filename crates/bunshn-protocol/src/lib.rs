@@ -2814,6 +2814,24 @@ pub enum Request {
         project_id: ProjectId,
         text: String,
     },
+    // Observability (appended together, v40). Send these only to a server that announced
+    // `EphemeralEvent::ShowsFigures`.
+    /// The totals and figures of a whole thread. With `subs` its sub-threads, at any depth, are
+    /// added in. Responds `Figures`.
+    GetFigures {
+        thread_id: ThreadId,
+        subs: bool,
+    },
+    /// One page of a thread's events, as `EventAsk` says. Responds `Events`.
+    GetEvents {
+        thread_id: ThreadId,
+        ask: EventAsk,
+    },
+    /// The input and output of the event `id` of this thread. Responds `EventDetail`.
+    GetEventDetail {
+        thread_id: ThreadId,
+        id: String,
+    },
 }
 
 /// The version of a widget's content (`Widget::content`) that this build knows. It rises only when
@@ -2930,6 +2948,194 @@ pub struct TurnTimes {
     /// Milliseconds the model thought, summed over the turn; never 0. `None`: not reported, the
     /// harness passed on no thinking.
     pub thinking_ms: Option<u64>,
+}
+
+/// A page of events holds no more than this.
+pub const EVENT_PAGE: u32 = 200;
+
+/// A thread's totals and figures (`Response::Figures`), worked out by the server over the whole
+/// thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Figures {
+    pub thread_id: ThreadId,
+    /// Whether the sub-threads are added in.
+    pub subs: bool,
+    pub totals: Totals,
+    /// This thread's own turns, oldest first.
+    pub turns: Vec<TurnFigures>,
+    /// Most calls first.
+    pub tools: Vec<ToolFigures>,
+    /// Every sub-thread, whether or not it is added in.
+    pub sub_threads: Vec<SubFigures>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Totals {
+    /// Time in turns; work done side by side counts once. It is the sum of the four below.
+    pub worked_ms: u64,
+    /// For an approval or an answer.
+    pub waited_ms: u64,
+    pub tools_ms: u64,
+    pub thinking_ms: u64,
+    /// The rest.
+    pub model_ms: u64,
+    pub calls: u32,
+    pub failed: u32,
+    /// `None`: no turn reported what it cost.
+    pub cost_usd: Option<f64>,
+    pub tokens: Option<u64>,
+    /// Of this thread's latest turn that said.
+    pub context_used: Option<u64>,
+    pub context_window: Option<u64>,
+    pub files_changed: u32,
+    pub additions: u32,
+    pub deletions: u32,
+    pub commands: u32,
+    pub web_calls: u32,
+    pub allowed: u32,
+    pub denied: u32,
+    pub waiting: u32,
+    pub started: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnFigures {
+    pub turn_id: TurnId,
+    /// From 1.
+    pub number: u32,
+    pub started_at: i64,
+    pub ms: u64,
+    pub running: bool,
+    pub failed: bool,
+    /// The first line of the message that began it; empty if the agent began it by itself.
+    pub prompt: String,
+    /// The id of that message, to find the turn in the chat.
+    pub message: Option<i64>,
+    pub calls: u32,
+    pub cost_usd: Option<f64>,
+    pub tokens: Option<u64>,
+    /// Tokens in the model's context after the turn.
+    pub context: Option<u64>,
+    /// `None`: not recorded (an older turn, or one that still runs).
+    pub times: Option<TurnTimes>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFigures {
+    /// As the harness names it.
+    pub name: String,
+    pub calls: u32,
+    pub failed: u32,
+    /// The median.
+    pub usual_ms: u64,
+    pub slowest_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubFigures {
+    pub thread_id: ThreadId,
+    pub calls: u32,
+    pub ms: u64,
+    pub cost_usd: Option<f64>,
+}
+
+/// Which events of a thread to give (`Request::GetEvents`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventAsk {
+    /// With the sub-threads' events.
+    pub subs: bool,
+    /// Of this turn alone.
+    pub turn: Option<TurnId>,
+    pub filter: EventFilter,
+    /// Longest first, else newest first.
+    pub slowest: bool,
+    /// `Events::next` of the page before.
+    pub after: Option<EventCursor>,
+    /// At most `EVENT_PAGE`.
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventFilter {
+    #[default]
+    All,
+    Tools,
+    /// Replies.
+    Model,
+    Thinking,
+    /// Approvals and questions.
+    Questions,
+    SubThreads,
+    /// Calls that failed.
+    Errors,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventCursor {
+    pub key: i64,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Events {
+    pub events: Vec<ThreadEvent>,
+    /// `None`: there are no more.
+    pub next: Option<EventCursor>,
+    /// All that the ask matches, over every page.
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventKind {
+    Thought,
+    Reply,
+    Tool,
+    /// An approval or a question.
+    Ask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EventResult {
+    Done,
+    Failed,
+    Running,
+    Allowed,
+    Denied,
+    /// Not answered yet.
+    Waiting,
+    /// The turn ended without an answer.
+    Dropped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadEvent {
+    /// For `GetEventDetail`, with `thread_id`.
+    pub id: String,
+    pub thread_id: ThreadId,
+    pub kind: EventKind,
+    /// When it began.
+    pub at: i64,
+    /// `None`: not recorded.
+    pub ms: Option<u64>,
+    /// The tool's name; empty for a thought or a reply.
+    pub name: String,
+    /// One line about it.
+    pub line: String,
+    pub result: EventResult,
+    /// The number of the turn of its thread that it is in.
+    pub turn: Option<u32>,
+    /// A tool call's id, to find it in the chat.
+    pub call_id: Option<String>,
+    /// A reply's message id, likewise.
+    pub message: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventDetail {
+    pub id: String,
+    pub input: String,
+    pub output: String,
 }
 
 /// The most projects that one can be linked to, and the longest of their ids.
@@ -3645,7 +3851,10 @@ impl Request {
             | Request::GetHelpers { thread_id }
             | Request::GetHelper { thread_id, .. }
             | Request::RunScript { thread_id, .. }
-            | Request::GetTurnTimes { thread_id, .. } => Some(thread_id),
+            | Request::GetTurnTimes { thread_id, .. }
+            | Request::GetFigures { thread_id, .. }
+            | Request::GetEvents { thread_id, .. }
+            | Request::GetEventDetail { thread_id, .. } => Some(thread_id),
             Request::PressWidget { thread, .. } => thread.as_ref(),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -3914,6 +4123,12 @@ pub enum Response {
     Allowed(Vec<AllowedLine>),
     /// Appended, v40. Only answers `Request::GetAutomationLogs`.
     AutomationLogs(Vec<AutomationLog>),
+    /// Appended, v40. Only answers `Request::GetFigures`.
+    Figures(Box<Figures>),
+    /// Appended, v40. Only answers `Request::GetEvents`.
+    Events(Events),
+    /// Appended, v40. Only answers `Request::GetEventDetail`.
+    EventDetail(EventDetail),
 }
 
 /// What one file of a project offers as actions.
@@ -4469,6 +4684,9 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetAutomationLogs`,
     /// `SetAutomationOptions` and `DraftAutomation`. Older clients skip it (appended, v40).
     TracksAutomations,
+    /// Sent once on each connection: this server answers `Request::GetFigures`, `GetEvents` and
+    /// `GetEventDetail`. Older clients skip it (appended, v40).
+    ShowsFigures,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).
