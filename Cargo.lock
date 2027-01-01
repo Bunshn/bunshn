@@ -1054,7 +1054,7 @@ dependencies = [
  "windows-sys 0.101.0",
  "wry",
  "x11rb",
- "zbus 5.19.3",
+ "zbus 6.8.0",
 ]
 
 [[package]]
@@ -5688,7 +5688,7 @@ dependencies = [
  "mac-notification-sys",
  "serde",
  "tauri-winrt-notification",
- "zbus 6.12.0",
+ "zbus 6.8.0",
 ]
 
 [[package]]
@@ -8958,6 +8958,7 @@ dependencies = [
  "signal-hook-registry",
  "socket2",
  "tokio-macros",
+ "tracing",
  "windows-link 0.101.0",
 ]
 
@@ -10955,9 +10956,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "6.12.0"
+version = "6.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd203c4e2f4b1ab4d0f23aa334d6efccbddb6d2b749602c57cf8a851a8fdc28f"
+checksum = "9aefdaeb64fd23280fd64bb0a13426ee68489806517c05b2702156b0c7199882"
 dependencies = [
  "async-trait",
  "bitflags 2.13.2",
@@ -10968,6 +10969,8 @@ dependencies = [
  "ordered-stream",
  "serde",
  "serde_repr",
+ "tokio",
+ "tracing",
  "uds_windows",
  "uuid",
  "windows-sys 0.101.0",
@@ -10975,7 +10978,8 @@ dependencies = [
  "zbus_macros 6.12.0",
  "zbus_utils",
  "zcheapstr",
- "zocket",
+ "zocket 0.2.3",
+ "zoter",
  "zruntime",
 ]
 
@@ -11281,6 +11285,16 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zocket"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23027b21d353bf1a7f8cad440bd361e40c1c408d240053e94aafb6fc44a45102"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "zocket"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be8eafa6d56f6eb4297814ce6df32f8a08a4f48a045e6afcc64704ef7c5cb291"
@@ -11290,16 +11304,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "zruntime"
+name = "zoter"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e2cd8a3fd6e3ebdf7f59450972a15f22d86fb97c6e6b07b574f9c7391ec20e4f"
+checksum = "b726c9307cab4f40398255f35c4fcab7388ab2a842a1833cef0c33d25c7e35b8"
+dependencies = [
+ "libc",
+ "tracing",
+ "zocket 0.3.0",
+]
+
+[[package]]
+name = "zruntime"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48c0667dd8e1db295f4b839a567215743351653ab1668026f47bf8ebc848eb23"
 dependencies = [
  "futures-core",
  "futures-io",
  "libc",
- "windows-sys 0.101.0",
- "zocket",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zocket 0.2.3",
 ]
 
 [[package]]
