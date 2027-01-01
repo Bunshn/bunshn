@@ -527,6 +527,15 @@ impl BunshnApp {
         let Some((thread, gone)) = self.autos.gone.take() else {
             return;
         };
+        // What cannot be sent would be lost: keep the line.
+        if gone
+            .iter()
+            .any(|a| !self.env_of_project(&a.project_id).connected())
+        {
+            self.autos.gone = Some((thread, gone));
+            self.error = Some("That computer is not connected.".into());
+            return cx.notify();
+        }
         self.settle(thread, false, cx);
         for a in gone {
             self.save_auto(a, cx);
@@ -663,7 +672,9 @@ impl BunshnApp {
 
     /// Open the form, for a new automation or for `of`.
     fn open_form(&mut self, of: Option<Automation>, window: &mut Window, cx: &mut Context<Self>) {
-        let open = self.selected_thread().map(|t| t.project_id.clone());
+        // The orchestrator's is not a project that a thread can start in.
+        let open = (self.selected_thread().map(|t| t.project_id.clone()))
+            .filter(|p| self.projects.iter().any(|x| &x.id == p));
         let first = self.projects.first().map(|p| p.id.clone());
         let Some(project) = self.autos.only.clone().or(open).or(first) else {
             self.error = Some("Add a project first.".into());
@@ -776,8 +787,24 @@ impl BunshnApp {
         cx.notify();
     }
 
+    pub(crate) fn automation_deleted(&mut self, id: &str) {
+        self.automations.retain(|a| a.id != id);
+        // Saving an open form would bring it back.
+        let editing = |f: &mut Form| f.of.as_ref().is_some_and(|a| a.id == id);
+        self.autos.form.take_if(editing);
+    }
+
+    /// A server without the ability says nothing again.
+    pub(crate) fn forget_automations_server(&mut self, env: &env::EnvId) {
+        self.autos.tracking.remove(env);
+        self.autos.asking.remove(env);
+    }
+
     fn project_name(&self, id: &ProjectId) -> String {
-        let name = self.project(id).map_or("", |p| p.name.as_str()).to_owned();
+        let name = self
+            .project(id)
+            .map_or("No project", |p| p.name.as_str())
+            .to_owned();
         match self.host_of(id) {
             Some((host, _)) => format!("{name} ({host})"),
             None => name,
@@ -968,7 +995,8 @@ impl BunshnApp {
         let first_thread = projects.len();
         for (i, a) in projects.into_iter().chain(threads).enumerate() {
             if i == first_thread {
-                let note = Some("· deleted when the thread is settled");
+                let tracked = !self.autos.tracking.is_empty();
+                let note = tracked.then_some("· deleted when the thread is settled");
                 list = list.child(group("Threads", note));
             }
             list = list.child(self.render_auto_row(i, a, now, pal, cx));
@@ -1198,7 +1226,9 @@ impl BunshnApp {
             .children(fact("Made by", made_by));
         let env = &self.env_of_project(&a.project_id).cfg.id;
         // Only a thread that it made may settle itself.
+        // Not before its options are here: switching would overwrite them.
         let settles = (self.autos.tracking.contains(env)
+            && log.is_some()
             && !matches!(a.target, AutomationTarget::Thread(_)))
         .then(|| {
             let (id, options) = (a.id.clone(), options.clone());

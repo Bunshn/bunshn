@@ -72,6 +72,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.sp
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
@@ -103,8 +104,13 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
     // Those that work inside a thread come apart, after the others.
     val (inside, own) = rows.partition { it.thread.isNotEmpty() }
     val sorted = own + inside
-    // The runs: when the list changes, and while one is looked at.
-    LaunchedEffect(online, rows, if (shown == null) 0 else version) { core.loadAutomations() }
+    // A run's end changes no row, so ask now and then while the screen is open.
+    LaunchedEffect(online, rows, shown) {
+        while (true) {
+            core.loadAutomations()
+            delay(5_000)
+        }
+    }
     LocalView.current.keepScreenOn = dictation.listening
     val add = { said: String ->
         if (said.isNotBlank()) words = listOf(words.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")

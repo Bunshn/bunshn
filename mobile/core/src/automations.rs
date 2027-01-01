@@ -746,7 +746,14 @@ impl Core {
 
     /// The thread and the automations that went with it come back.
     pub fn undo_settle(&self) {
-        let gone = lock(&self.inner).state.auto_gone.take();
+        let gone = {
+            let mut me = lock(&self.inner);
+            // What cannot be sent would be lost: keep the line.
+            if me.state.conn != Link::Online {
+                return;
+            }
+            me.state.auto_gone.take()
+        };
         let Some((thread, automations)) = gone else {
             return;
         };

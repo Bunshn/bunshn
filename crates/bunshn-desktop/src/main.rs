@@ -1659,6 +1659,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.forget_automations_server(&env_id);
                 self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
@@ -1689,6 +1690,7 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.forget_automations_server(&env_id);
                     self.forget_asked(&env_id);
                 }
                 self.ask_remotes(cx);
@@ -1898,7 +1900,7 @@ impl BunshnApp {
                 self.await_logs(cx);
             }
             NetEvent::Event(Event::AutomationDeleted { id }) => {
-                self.automations.retain(|a| a.id != id);
+                self.automation_deleted(&id);
             }
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
                 self.edits_of_gone(&thread_id);

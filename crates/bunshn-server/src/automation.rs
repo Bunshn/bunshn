@@ -350,6 +350,8 @@ impl Core {
         let target = {
             // Under one lock: what was checked is what is made.
             let mut st = lock(&self.store);
+            // Settling may have deleted it since it was read.
+            st.automation(&a.id)?;
             st.automation_exceeds(a).map_err(bad)?;
             // The user's choice of agent; agents have no way to set it.
             let options = st.automation_options(&a.id)?;
@@ -646,8 +648,20 @@ impl Core {
         if !lock(&self.store).asks(thread_id) {
             self.report_turn(&threads, t, turn_id, ok, more).await;
         }
-        self.run_ended(thread_id, turn_id, ok, error.as_deref())
-            .await;
+        // As in `report_turn`: with work in the background, Claude's next reply is the outcome.
+        let waits = ok
+            && self.claude.has_background(thread_id)
+            && lock(&self.store).open_turn(thread_id).is_none();
+        if waits {
+            let (core, thread, turn) = (self.clone(), thread_id.clone(), turn_id.clone());
+            tokio::spawn(async move {
+                if core.background_over(&thread, &turn).await {
+                    Box::pin(core.run_ended(&thread, &turn, ok, None)).await;
+                }
+            });
+        } else {
+            Box::pin(self.run_ended(thread_id, turn_id, ok, error.as_deref())).await;
+        }
         for a in autos.into_iter().filter(|a| a.enabled) {
             let Trigger::TurnEnded {
                 source,

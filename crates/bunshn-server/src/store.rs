@@ -971,6 +971,13 @@ impl Store {
                 [now_ms()],
             )
             .map_err(internal)?;
+            // Nor may a later turn of the user's end the run that it was.
+            tx.execute(
+                "UPDATE automation_runs SET state = 3, said = 'Bunshn restarted'
+                 WHERE state IS NULL",
+                [],
+            )
+            .map_err(internal)?;
             // The counter of the queue starts above what an older version put there.
             next_queue_seq(tx).map_err(internal)?;
             for (project_id, name) in missing {

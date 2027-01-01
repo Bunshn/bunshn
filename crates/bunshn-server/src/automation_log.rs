@@ -23,12 +23,13 @@ const SAID: usize = 120;
 const SENTENCE: usize = 4000;
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The first line of `reply` as plain text, and whether the reply ends with a question.
+/// The first line of `reply` as plain text, and whether one of its last lines is a question:
+/// a hint or a list of choices can follow it.
 fn outcome(reply: &str) -> (String, bool) {
-    let mut lines = reply.lines().map(str::trim).filter(|l| !l.is_empty());
-    let first = lines.next().unwrap_or_default();
-    let last = lines.next_back().unwrap_or(first);
-    let asks = last.trim_end_matches(['*', '_', ')', '"']).ends_with('?');
+    let lines = reply.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next().unwrap_or_default();
+    let question = |l: &str| l.trim_end_matches(['*', '_', ')', '"']).ends_with('?');
+    let asks = lines.rev().take(4).any(question);
     let plain = first.trim_start_matches(['#', '*', '-', '>', ' ']);
     (clip(&plain.replace("**", "").replace('`', ""), SAID), asks)
 }
@@ -147,7 +148,7 @@ impl Store {
         turn: &TurnId,
         ok: bool,
         error: Option<&str>,
-    ) -> Result<Vec<(String, RunState)>, ProtoError> {
+    ) -> Result<Vec<(String, i64, RunState)>, ProtoError> {
         // Not the turn that was running when the run's prompt was queued.
         let mut stmt = self
             .db()
@@ -183,7 +184,7 @@ impl Store {
                     params![id, at, state_to_i(state), said],
                 )
                 .map_err(internal)?;
-            out.push((id, state));
+            out.push((id, at, state));
         }
         Ok(out)
     }
@@ -320,7 +321,7 @@ impl Store {
 
 impl Core {
     /// A request of a client, which is to say of the user.
-    pub(crate) async fn from_client(&self, req: Request) -> Result<Response, ProtoError> {
+    pub(crate) async fn client_asks(&self, req: Request) -> Result<Response, ProtoError> {
         let settled = match &req {
             Request::SettleThread {
                 thread_id,
@@ -328,7 +329,8 @@ impl Core {
             } => Some(thread_id.clone()),
             _ => None,
         };
-        let res = self.handle(req).await;
+        // Boxed: a worker's stack is small for one more level of this future.
+        let res = Box::pin(self.handle(req)).await;
         if let (Some(id), Ok(_)) = (settled, &res)
             && let Err(e) = lock(&self.store).delete_settled_automations(&id)
         {
@@ -351,9 +353,11 @@ impl Core {
                 Ok(ended) => ended,
                 Err(e) => return eprintln!("automation: recording a run: {}", e.message),
             };
-            let wants = |(id, state): &(String, RunState)| {
-                // Only a thread that the automation made: any other is the user's.
+            let made = st.ctx(thread).map_or(i64::MAX, |c| c.thread.created_at);
+            let wants = |(id, at, state): &(String, i64, RunState)| {
+                // Only a thread that this run made: any other is the user's.
                 *state == RunState::Well
+                    && made >= *at
                     && st
                         .automation(id)
                         .is_ok_and(|a| !matches!(a.target, AutomationTarget::Thread(_)))
@@ -496,6 +500,12 @@ mod tests {
                 true,
             ),
             ("Why? Because.\nFixed.", "Why? Because.", false),
+            (
+                "Shall I update it?\nReply yes or no.",
+                "Shall I update it?",
+                true,
+            ),
+            ("Which one?\n1. A\n2. B", "Which one?", true),
             ("", "", false),
         ] {
             assert_eq!(outcome(reply), (said.to_owned(), asks), "{reply:?}");

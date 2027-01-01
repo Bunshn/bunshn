@@ -1012,7 +1012,7 @@ impl Core {
                 lock(&self.store).set_automation_options(&id, options)
             }
             Request::DraftAutomation { project_id, text } => {
-                self.draft_automation(project_id, text).await
+                Box::pin(self.draft_automation(project_id, text)).await
             }
             Request::CancelResume { thread_id } => {
                 self.cancel_resume(&thread_id);
@@ -2874,7 +2874,7 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let mut result = core.from_client(req).await;
+                        let mut result = core.client_asks(req).await;
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
                         }
@@ -2895,7 +2895,7 @@ async fn serve_connection(
                         Ok(Response::Ok)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
-                    req => core.from_client(req).await,
+                    req => core.client_asks(req).await,
                 };
                 (id, result)
             }
