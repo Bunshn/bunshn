@@ -259,12 +259,17 @@ impl BunshnApp {
             let text = div()
                 .text_size(px(theme::text::XS))
                 .text_color(pal.muted_fg);
-            text.truncate().child(by)
+            // Under the title, beside the icon.
+            text.pl(px(theme::glyph::MD + 8.))
+                .font_weight(FontWeight::NORMAL)
+                .truncate()
+                .child(by)
         });
         let name = div()
             .min_w_0()
             .flex()
             .flex_col()
+            .when(!own, |d| d.py(px(8.)).gap(px(2.)))
             .child(
                 div()
                     .flex()
@@ -470,7 +475,7 @@ impl BunshnApp {
                 .into_any_element(),
             Kind::Fact => base
                 .flex()
-                .items_start()
+                .items_center()
                 .gap(px(8.))
                 .py(px(4.))
                 .child(
