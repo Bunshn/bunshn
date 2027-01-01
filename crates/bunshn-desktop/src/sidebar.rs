@@ -700,26 +700,32 @@ fn rows(i: &RowsIn) -> Vec<Row> {
                 let roots: Vec<_> = (rest.iter().copied())
                     .filter(|t| every || forest.tree_status(t) == status)
                     .collect();
-                let mut rows = Vec::new();
-                let n = mk(
-                    &|t| (!every || t.status == status) && base(t),
-                    // Idle and above something that goes on: context.
-                    &|t| {
-                        t.status == ThreadStatus::Idle
-                            && status != ThreadStatus::Idle
+                // Listed for what is below or beside it: context.
+                let muted = |t: &Thread| match every {
+                    true if status == ThreadStatus::Idle => t.status != status,
+                    true => t.status == ThreadStatus::Idle,
+                    false => {
+                        status != ThreadStatus::Idle
+                            && t.status == ThreadStatus::Idle
                             && forest.tree_status(t) != ThreadStatus::Idle
-                    },
-                    Chip::Name,
-                    8.,
-                    roots,
-                    &mut rows,
-                );
-                if n > 0 {
+                    }
+                };
+                let pass = |t: &Thread| (!every || t.status == status) && base(t);
+                let mut rows = Vec::new();
+                let all = mk(&pass, &muted, Chip::Name, 8., roots.clone(), &mut rows);
+                if all > 0 {
+                    // The heading counts its own state, not all that is listed with it.
+                    let own = |t: &Thread| t.status == status && base(t);
+                    let counted = match status {
+                        ThreadStatus::Idle => all,
+                        _ => mk(&own, &muted, Chip::Name, 8., roots, &mut Vec::new()),
+                    };
                     gap(&mut out);
                     out.push(Row::Label {
                         text: label,
                         dot,
-                        count: n,
+                        // A filter can leave a tree with none of that state.
+                        count: if counted > 0 { counted } else { all },
                     });
                     out.append(&mut rows);
                 }
@@ -2943,6 +2949,26 @@ mod tests {
             assert!((0..20).all(|n| has(&format!("f{n}"))), "{mode:?} {lines:?}");
             assert!(has("done"), "{mode:?} {lines:?}");
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_heading_counts_its_own_state_and_context_is_muted() {
+        let mut c = inbox_case();
+        // `a` works above `a1`, which needs you; `done` under it is finished.
+        c.threads.push(th("done", "p1", Some("a"), Idle, 25));
+        let lines = c.lines();
+        assert_eq!(lines[..4], ["# Needs you 2", "a (1)", "  a1", "  done"]);
+        c.inbox_mode = InboxMode::Every;
+        let lines = c.lines();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with("# Finished"))
+            .unwrap();
+        assert_eq!(
+            lines[at + 1..at + 3],
+            ["a (1) muted", "  done"],
+            "{lines:?}"
+        );
     }
 
     #[core::prelude::v1::test]

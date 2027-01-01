@@ -49,7 +49,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if u.text != "/settle" || !u.files.is_empty() {
+        // The box alone: comments on lines are part of `u.text`.
+        let typed = self.box_for(&u.to).map(|b| b.read(cx).value());
+        if typed.is_none_or(|t| t.trim() != "/settle") {
             return false;
         }
         let thread = match &u.to {
@@ -59,6 +61,9 @@ impl BunshnApp {
             _ => None,
         };
         let why = match thread {
+            _ if u.text != "/settle" || !u.files.is_empty() => {
+                Some("Send or remove what is attached first")
+            }
             Some(t) => self.settle_refusal(t),
             None => Some("Nothing to settle: this thread has not started"),
         };
@@ -87,21 +92,24 @@ impl BunshnApp {
             && self.tl.items.iter().any(answered)
     }
 
-    /// A thread below `t` works or asks.
+    /// A thread below `t` works or asks. From those up: few go on at once.
     fn works_below(&self, t: &Thread) -> bool {
-        let mut seen = std::collections::HashSet::from([&t.id]);
-        let mut next = vec![&t.id];
-        while let Some(up) = next.pop() {
-            for k in &self.threads {
-                if k.parent_id.as_ref() == Some(up) && seen.insert(&k.id) {
-                    if !k.archived && k.status != ThreadStatus::Idle {
-                        return true;
+        let goes_on = |k: &&Thread| !k.archived && k.status != ThreadStatus::Idle;
+        self.threads.iter().filter(goes_on).any(|k| {
+            let mut up = k.parent_id.as_ref();
+            // A server may say anything, also a circle.
+            for _ in 0..16 {
+                match up {
+                    Some(id) if id == &t.id => return true,
+                    Some(id) => {
+                        let above = self.threads.iter().find(|p| &p.id == id);
+                        up = above.and_then(|p| p.parent_id.as_ref());
                     }
-                    next.push(&k.id);
+                    None => break,
                 }
             }
-        }
-        false
+            false
+        })
     }
 
     pub(crate) fn render_settle(&self, cx: &mut Context<Self>) -> AnyElement {

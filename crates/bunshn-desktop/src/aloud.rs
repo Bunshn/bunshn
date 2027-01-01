@@ -266,7 +266,8 @@ impl BunshnApp {
     fn reveal_ask(&self, key: u64) {
         let is_it = |row: &crate::timeline::Row| matches!(row, crate::timeline::Row::Item(a) if a.key == key);
         if let Some(row) = self.tl_rows.iter().position(|r| is_it(&r.row))
-            && row + 1 == self.tl_rows.len()
+            // The Settle button may stand below it.
+            && self.tl_rows[row + 1..].iter().all(|r| r.row == crate::timeline::Row::Settle)
         {
             self.tl_list.scroll_to_end();
         }

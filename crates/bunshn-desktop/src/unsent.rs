@@ -63,7 +63,7 @@ pub(crate) fn message(id: ThreadId, text: String) -> Unsent {
 
 impl BunshnApp {
     /// The message box that writes to `to`: the main one, or a sub-thread's in the side panel.
-    fn box_for(&self, to: &MessageTo) -> Option<&Entity<TextareaState>> {
+    pub(crate) fn box_for(&self, to: &MessageTo) -> Option<&Entity<TextareaState>> {
         Some(&self.msg_box(&self.seat_of(to)?)?.input)
     }
 
