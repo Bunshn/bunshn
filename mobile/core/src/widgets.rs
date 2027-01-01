@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use bunshn_client::unsent::{all, both};
 use bunshn_client::widgets::{self as form, Board, Held, Kind, Line, Press, View};
 use bunshn_protocol::{
-    EphemeralEvent, MessageTo, PlanEntry, PlanStatus, Request, ThreadId, Unsent, WidgetPressed,
+    EphemeralEvent, MessageTo, PlanEntry, PlanStatus, Request, ThreadId, ThreadStatus, Unsent,
+    WidgetPressed,
 };
 use serde_json::{Value, json};
 
@@ -214,7 +215,7 @@ fn widget(id: &str, v: &View, open: bool, turned: Option<&HashSet<String>>) -> W
 }
 
 /// As the computer makes it, for one that does not.
-fn own_plan(plan: &[PlanEntry], open: bool) -> Option<Widget> {
+fn own_plan(plan: &[PlanEntry], open: bool, turned: Option<&HashSet<String>>) -> Option<Widget> {
     let state = |s| match s {
         PlanStatus::Completed => "done",
         PlanStatus::InProgress => "current",
@@ -235,7 +236,7 @@ fn own_plan(plan: &[PlanEntry], open: bool) -> Option<Widget> {
         "now": now.content,
         "parts": [{"part": "steps", "rows": rows.collect::<Vec<_>>()}],
     });
-    Some(widget("", &form::read(&content.to_string()), open, None))
+    Some(widget("", &form::read(&content.to_string()), open, turned))
 }
 
 impl State {
@@ -243,11 +244,24 @@ impl State {
         let of = &self.widgets;
         let fold = of.folds.get(&w.id).filter(|(rev, _)| *rev == w.rev);
         let open = !fold.map_or(w.about.folded.1, |(_, fold)| *fold);
+        let mut drawn = widget(&w.id, &w.view, open, of.turned.get(&w.id));
+        // What an agent said is at work does not turn for ever: only while the open chat works.
+        let works = self
+            .open_thread()
+            .is_some_and(|t| t.status == ThreadStatus::Working);
+        if w.about.source.is_empty() && !works {
+            let marks = drawn.lines.iter_mut().map(|l| &mut l.state);
+            for mark in marks.chain([&mut drawn.state]) {
+                if *mark == WidgetMark::Working {
+                    *mark = WidgetMark::Current;
+                }
+            }
+        }
         Widget {
             by: form::made_by(&w.about, now_ms()).unwrap_or_default(),
             hidden: w.about.hidden,
             off: w.about.off.clone(),
-            ..widget(&w.id, &w.view, open, of.turned.get(&w.id))
+            ..drawn
         }
     }
 }
@@ -264,7 +278,12 @@ impl Inner {
     pub fn plan(&self) -> Option<Widget> {
         if !self.has_widgets() {
             let plan = self.state.log()?.open_plan();
-            return own_plan(plan, self.state.widgets.plan_open);
+            // The answer is on its way: the user may have hidden it.
+            if self.state.widgets.board.waits() {
+                return None;
+            }
+            let of = &self.state.widgets;
+            return own_plan(plan, of.plan_open, of.turned.get(""));
         }
         let all = self.state.widgets.board.all();
         let w = all.into_iter().find(|w| w.is_plan())?;

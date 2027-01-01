@@ -746,7 +746,8 @@ pub fn read(content: &str) -> View {
         return out;
     }
     if !newer {
-        match press(&v["title"], TITLE) {
+        // A title has no place for a warning.
+        match press(&v["title"], TITLE, &[]) {
             Ok(press) => out.press = press,
             Err(()) => out.lines.push(update(0, TITLE.into())),
         }
@@ -777,8 +778,9 @@ fn must(v: &Value, known: &[&str]) -> bool {
 }
 
 /// What a press on it does: `Ok(None)` nothing, `Err` something that this app does not know.
-fn press(v: &Value, id: &str) -> Result<Option<Press>, ()> {
-    if must(v, MUST) {
+/// `known`: what the apps show of it, which a `must` can name.
+fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
+    if must(v, known) || must(&v["do"], &[]) {
         return Err(());
     }
     let act = &v["do"];
@@ -865,7 +867,7 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
                 };
                 for (j, row) in rows(part) {
                     let id = row["id"].as_str().unwrap_or_default();
-                    let does = press(row, id);
+                    let does = press(row, id, MUST);
                     let key = match id {
                         "" => format!("{key}.{j}"),
                         id => format!("{key}:{id}"),
@@ -893,7 +895,7 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
             }
             "button" => {
                 let id = part["id"].as_str().unwrap_or_default();
-                out.push(match press(part, id) {
+                out.push(match press(part, id, MUST) {
                     Ok(Some(press)) => Line {
                         press: Some(press.clone()),
                         ..blank(Kind::Button, depth, key, press.label)
@@ -964,6 +966,8 @@ fn span(ms: i64) -> Option<String> {
 pub struct About {
     /// The name of the agent that made it; empty for one of Bunshn's own.
     pub maker: String,
+    /// What of Bunshn's data it shows; empty for a content that was put in.
+    pub source: String,
     /// Folded on computers, on phones.
     pub folded: (bool, bool),
     pub hidden: bool,
@@ -989,6 +993,7 @@ pub fn about(json: &str) -> About {
     };
     About {
         maker,
+        source: words(&v, "source"),
         folded: (
             v["folded"]["computer"] == true,
             v["folded"]["phone"] == true,
@@ -1025,9 +1030,9 @@ pub struct Held {
 }
 
 impl Held {
-    /// The agent's plan, made by Bunshn. An agent that names its own so is its maker still.
+    /// The agent's plan, made by Bunshn.
     pub fn is_plan(&self) -> bool {
-        self.about.maker.is_empty() && self.view.title == "Plan"
+        self.about.maker.is_empty() && self.about.source == "plan"
     }
 }
 
@@ -1074,6 +1079,11 @@ impl Board {
     /// Whether what is held is the answer for these scopes, also if it is nothing.
     pub fn knows(&self, scope: &WidgetScope) -> bool {
         self.answered.contains(scope)
+    }
+
+    /// Whether an answer is on its way.
+    pub fn waits(&self) -> bool {
+        self.asked
     }
 
     /// The app looks at these from now on.
@@ -1126,7 +1136,11 @@ impl Board {
                     false => (false, None),
                 }
             }
-            EphemeralEvent::WidgetGone { id, .. } => (self.held.remove(id).is_some(), None),
+            EphemeralEvent::WidgetGone { id, .. } => {
+                // An answer that an app handles later can still have it.
+                self.again |= self.asked;
+                (self.held.remove(id).is_some(), None)
+            }
             _ => (false, None),
         }
     }
@@ -1322,6 +1336,7 @@ mod tests {
                 "0 Update None Update the app to use this | Roll back",
                 "0 Update None Update the app to use this",
                 "0 Button None Notes |  | notes#9 \"Notes\"",
+                "0 Update None Update the app to use this | Tell them",
             ]
         );
         assert_eq!(

@@ -43,7 +43,7 @@ fn plan(rev: u64, done: usize, folded: bool) -> Wire {
     let content = json!({"schema": 1, "title": {"text": "Plan"}, "icon": "list-checks",
         "fact": format!("{done} of 5"), "fact_always": true, "now": format!("Step {done}"),
         "finished": done == 5, "parts": [{"part": "steps", "rows": rows}]});
-    let about = json!({"maker": {"kind": "bunshn"}, "order": 1,
+    let about = json!({"maker": {"kind": "bunshn"}, "source": "plan", "order": 1,
         "folded": {"computer": false, "phone": folded}});
     wire("w1", rev, about, &content.to_string())
 }

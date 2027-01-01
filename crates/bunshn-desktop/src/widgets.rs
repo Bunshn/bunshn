@@ -8,7 +8,7 @@ use bunshn_client::widgets::{
     self as form, Board, Held, Kind, Line, Press, State, made_by, shown, took,
 };
 use bunshn_protocol::{
-    EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, WidgetPressed,
+    EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, ThreadStatus, WidgetPressed,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -35,17 +35,34 @@ const FIRST: usize = 100;
 /// Among the turned groups: the user asked for the rest.
 const ALL: &str = "*";
 
+/// A widget: two computers can give the same id.
+type At = (EnvId, String);
+
+fn at(env: &str, id: &str) -> At {
+    (env.to_owned(), id.to_owned())
+}
+
 #[derive(Default)]
 pub(crate) struct Widgets {
     boards: HashMap<EnvId, Board>,
     /// By widget, the groups that the user folded or unfolded.
-    turned: HashMap<String, HashSet<String>>,
+    turned: HashMap<At, HashSet<String>>,
     /// A fold that the server has not sent back yet, and the revision it was made on.
-    folds: HashMap<String, (u64, bool)>,
+    folds: HashMap<At, (u64, bool)>,
     /// The press under way: widget and part.
-    pressed: Option<(String, String)>,
+    pressed: Option<(At, String)>,
     /// A time on show will be counted again.
     counts: Cell<bool>,
+}
+
+/// What an agent said is at work does not turn for ever: only while the open thread works.
+fn seen(w: &Held, state: State, t: &Thread) -> State {
+    match state {
+        State::Working if w.about.source.is_empty() && t.status != ThreadStatus::Working => {
+            State::Current
+        }
+        other => other,
+    }
 }
 
 fn state_mark(state: State, step: bool, pal: &Palette) -> Option<AnyElement> {
@@ -139,27 +156,32 @@ impl BunshnApp {
         }
     }
 
-    /// Whether the card was folded was kept here, before its server kept it.
+    /// Whether the card was folded was kept here, before its server kept it. Each server is told
+    /// once; the setting stays for those that have no widgets.
     fn move_plan_fold(&mut self, env: &str, cx: &mut Context<Self>) {
-        if env != self.envs[0].cfg.id {
+        let told = format!("progress:{env}");
+        let flipped = &self.settings.cards_flipped;
+        if flipped.contains(&told) {
             return;
         }
-        let flipped = &self.settings.cards_flipped;
-        let Some(at) = flipped.iter().position(|k| k == "progress") else {
-            return;
-        };
+        let folded = flipped.iter().any(|k| k == "progress");
         let all = self.widgets.boards.get(env).map(Board::all);
         let Some(w) = all.and_then(|all| all.into_iter().find(|w| w.is_plan())) else {
             return;
         };
         let (id, rev) = (w.id.clone(), w.rev);
-        self.settings.cards_flipped.remove(at);
-        self.save_settings();
-        self.fold_widget(env, &id, rev, true, cx);
+        if !folded {
+            self.settings.cards_flipped.push(told);
+            return self.save_settings();
+        }
+        // Under way already.
+        if self.widgets.folds.get(&at(env, &id)) != Some(&(rev, true)) {
+            self.fold_widget(env, &id, rev, true, cx);
+        }
     }
 
     fn fold_widget(&mut self, env: &str, id: &str, rev: u64, fold: bool, cx: &mut Context<Self>) {
-        self.widgets.folds.insert(id.to_owned(), (rev, fold));
+        self.widgets.folds.insert(at(env, id), (rev, fold));
         self.set_widget(env, id, json!({"fold": fold, "on": "computer"}), cx);
     }
 
@@ -171,17 +193,29 @@ impl BunshnApp {
         let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
-        let id = id.to_owned();
+        let (at, folds) = (at(env, id), change["fold"].is_boolean());
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
             let _ = this.update(cx, |app, cx| {
                 if !matches!(reply, Some(Ok(_))) {
-                    app.widgets.folds.remove(&id);
+                    app.widgets.folds.remove(&at);
+                } else if folds && app.is_plan(&at) {
+                    // From now on its server knows better than the setting.
+                    let told = format!("progress:{}", at.0);
+                    if !app.settings.cards_flipped.contains(&told) {
+                        app.settings.cards_flipped.push(told);
+                        app.save_settings();
+                    }
                 }
                 app.on_reply(reply, cx);
             });
         })
         .detach();
+    }
+
+    fn is_plan(&self, (env, id): &At) -> bool {
+        let board = self.widgets.boards.get(env);
+        board.and_then(|b| b.get(id)).is_some_and(Held::is_plan)
     }
 
     /// The widgets of `t`, in their order, or `None` while its server has not said, or has none to
@@ -191,7 +225,9 @@ impl BunshnApp {
         let board = self.widgets.boards.get(&env.cfg.id)?;
         // Without a connection the last ones stay.
         let has = board.shows() || !env.connected();
-        (has && board.knows(&form::of_thread(&t.id))).then(|| (env.cfg.id.clone(), board.all()))
+        // While the answer is on its way, no card that the user may have hidden.
+        let knows = board.knows(&form::of_thread(&t.id)) || board.waits();
+        (has && knows).then(|| (env.cfg.id.clone(), board.all()))
     }
 
     pub(crate) fn render_widgets(
@@ -230,7 +266,7 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let own = w.about.maker.is_empty();
-        let fold = self.widgets.folds.get(&w.id);
+        let fold = self.widgets.folds.get(&at(env, &w.id));
         let fold = fold.filter(|(rev, _)| *rev == w.rev);
         let open = !fold.map_or(w.about.folded.0, |(_, fold)| *fold);
         let small = px(theme::text::SM);
@@ -240,15 +276,18 @@ impl BunshnApp {
             .min_w_0()
             .truncate()
             .child(w.view.title.clone())
-            .when_some(w.view.press.clone(), |d, press| {
-                let (env, id, thread) = (env.clone(), w.id.clone(), t.id.clone());
-                d.cursor_pointer()
-                    .hover(|s| s.underline())
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.press_widget(&env, &id, &press, None, &thread, window, cx)
-                    }))
-            });
+            .when_some(
+                w.view.press.clone().filter(|_| w.about.off.is_empty()),
+                |d, press| {
+                    let (env, id, thread) = (env.clone(), w.id.clone(), t.id.clone());
+                    d.cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            cx.stop_propagation();
+                            app.press_widget(&env, &id, &press, None, &thread, window, cx)
+                        }))
+                },
+            );
         let maker = made_by(&w.about, now_ms()).map(|by| {
             // A project's widget is on one of its computers.
             let host = (w.scope.kind == "project").then(|| self.host_of(&t.project_id));
@@ -281,10 +320,10 @@ impl BunshnApp {
                         d.child(glyph(&w.view.icon, theme::glyph::MD, pal.muted_fg))
                     })
                     .child(title)
-                    .children(state_mark(w.view.state, false, &pal)),
+                    .children(state_mark(seen(w, w.view.state, t), false, &pal)),
             )
             .children(maker);
-        let (at, id, rev) = (env.clone(), w.id.clone(), w.rev);
+        let (here, id, rev) = (env.clone(), w.id.clone(), w.rev);
         let head = CardHead {
             id: key("head"),
             title: name.into_any_element(),
@@ -295,7 +334,7 @@ impl BunshnApp {
         };
         let body = open.then(|| {
             let none = HashSet::new();
-            let turned = self.widgets.turned.get(&w.id).unwrap_or(&none);
+            let turned = self.widgets.turned.get(&at(env, &w.id)).unwrap_or(&none);
             let lines = shown(&w.view.lines, turned);
             let first = match turned.contains(ALL) {
                 true => lines.len(),
@@ -307,7 +346,7 @@ impl BunshnApp {
             for (line, open) in &lines[..first] {
                 rows = rows.child(self.widget_line(t, env, w, line, *open, counts, cx));
             }
-            let id = w.id.clone();
+            let widget = at(env, &w.id);
             rows.when(rest > 0, |d| {
                 d.child(
                     div().flex().pt(px(4.)).child(
@@ -316,7 +355,7 @@ impl BunshnApp {
                             .xsmall()
                             .label(format!("{rest} more"))
                             .on_click(cx.listener(move |app, _, _, cx| {
-                                app.turn_group(&id, ALL, cx);
+                                app.turn_group(&widget, ALL, cx);
                             })),
                     ),
                 )
@@ -331,7 +370,7 @@ impl BunshnApp {
             head,
             body,
             move |app, cx| {
-                app.fold_widget(&at, &id, rev, open, cx);
+                app.fold_widget(&here, &id, rev, open, cx);
                 cx.notify();
             },
             cx,
@@ -396,8 +435,8 @@ impl BunshnApp {
         (n > 0).then(|| div().flex().child(button).into_any_element())
     }
 
-    fn turn_group(&mut self, id: &str, key: &str, cx: &mut Context<Self>) {
-        let turned = self.widgets.turned.entry(id.to_owned()).or_default();
+    fn turn_group(&mut self, widget: &At, key: &str, cx: &mut Context<Self>) {
+        let turned = self.widgets.turned.entry(widget.clone()).or_default();
         if !turned.remove(key) {
             turned.insert(key.to_owned());
         }
@@ -430,7 +469,7 @@ impl BunshnApp {
         let button = |press: &Press| {
             let (env, widget, thread) = (env.clone(), w.id.clone(), t.id.clone());
             let busy = self.widgets.pressed.as_ref();
-            let busy = busy.is_some_and(|(w, p)| *w == widget && *p == press.part);
+            let busy = busy.is_some_and(|(w, p)| *w == at(&env, &widget) && *p == press.part);
             let off = busy || !w.about.off.is_empty() || !press.disabled.is_empty();
             let does = press.clone();
             let name = format!("{id}-press");
@@ -467,7 +506,7 @@ impl BunshnApp {
                 .gap(px(8.))
                 .py(px(4.))
                 .child(div().flex_none().w(px(14.)).pt(px(2.)).child(
-                    state_mark(line.state, false, &pal).unwrap_or_else(|| {
+                    state_mark(seen(w, line.state, t), false, &pal).unwrap_or_else(|| {
                         glyph("info", theme::glyph::MD, pal.muted_fg).into_any_element()
                     }),
                 ))
@@ -492,10 +531,10 @@ impl BunshnApp {
                         .text_right()
                         .child(line.note.clone()),
                 )
-                .children(state_mark(line.state, false, &pal))
+                .children(state_mark(seen(w, line.state, t), false, &pal))
                 .into_any_element(),
             Kind::Group => {
-                let (widget, key) = (w.id.clone(), line.key.clone());
+                let (widget, key) = (at(env, &w.id), line.key.clone());
                 let chevron = if open {
                     "chevron-down"
                 } else {
@@ -539,7 +578,7 @@ impl BunshnApp {
                 ];
                 let tail: Vec<String> = tail.into_iter().flatten().collect();
                 let dim = step && matches!(line.state, State::None | State::Done | State::Skipped);
-                let mark = state_mark(line.state, step, &pal);
+                let mark = state_mark(seen(w, line.state, t), step, &pal);
                 // A list with no states keeps no empty column for them.
                 let mark = mark.map(|m| div().flex_none().w(px(14.)).child(m));
                 let whole = line.press.clone().filter(|p| {
@@ -605,9 +644,9 @@ impl BunshnApp {
             confirm,
             thread: Some(thread.clone()),
         };
-        self.widgets.pressed = Some((id.to_owned(), press.part.clone()));
+        self.widgets.pressed = Some((at(env, id), press.part.clone()));
         cx.notify();
-        let (at, id, press, thread) =
+        let (here, id, press, thread) =
             (env.to_owned(), id.to_owned(), press.clone(), thread.clone());
         self.request_to(env, req, window, cx, move |app, reply, window, cx| {
             app.widgets.pressed = None;
@@ -632,19 +671,22 @@ impl BunshnApp {
                     let view = cx.entity();
                     app.open_beside(window, cx, move |window, cx| {
                         window.open_alert_dialog(cx, move |alert, _, _| {
-                            let (view, at, id) = (view.clone(), at.clone(), id.clone());
+                            let (view, here, id) = (view.clone(), here.clone(), id.clone());
                             let (press, thread) = (press.clone(), thread.clone());
-                            let (ok, confirm) = (ok_text(&press), confirm.clone());
+                            let confirm = confirm.clone();
                             alert
-                                .title(ok.clone())
+                                // Not the label, which an agent wrote.
+                                .title("Open")
                                 .description(text.clone())
                                 .confirm()
-                                .ok_text(ok)
+                                .ok_text("Open")
                                 .cancel_text("Cancel")
                                 .on_ok(move |_, window, cx| {
                                     view.update(cx, |app, cx| {
                                         let yes = Some(confirm.clone());
-                                        app.press_widget(&at, &id, &press, yes, &thread, window, cx)
+                                        app.press_widget(
+                                            &here, &id, &press, yes, &thread, window, cx,
+                                        )
                                     });
                                     true
                                 })
@@ -682,13 +724,6 @@ impl BunshnApp {
             }
             _ => window.push_notification(Notification::error(form::UPDATE), cx),
         }
-    }
-}
-
-fn ok_text(press: &Press) -> String {
-    match press.label.is_empty() {
-        true => "Open".into(),
-        false => press.label.clone(),
     }
 }
 
@@ -739,7 +774,9 @@ mod tests {
         let content = json!({"schema": 1, "title": {"text": "Plan"}, "fact": "1 of 2",
             "fact_always": true, "parts": [{"part": "steps", "rows": [
                 {"title": "One", "state": "done"}, {"title": "Two", "state": "working"}]}]});
-        widget("w1", json!({"kind": "bunshn"}), &content.to_string())
+        let mut plan = widget("w1", json!({"kind": "bunshn"}), &content.to_string());
+        plan.about = plan.about.replacen('{', r#"{"source":"plan","#, 1);
+        plan
     }
 
     fn of_agent(content: &str) -> Widget {
@@ -943,10 +980,18 @@ mod tests {
         let set = rig.set();
         assert_eq!(set.len(), 1);
         assert_eq!(set[0].1, json!({"fold": true, "on": "computer"}));
-        let left = rig
-            .app
-            .update(cx, |app, _| app.settings.cards_flipped.clone());
-        assert_eq!(left, ["usage"], "told once");
+        let kept = |rig: &Rig, cx: &mut VisualTestContext| {
+            let kept = |app: &mut BunshnApp| app.settings.cards_flipped.clone();
+            rig.app.update(cx, |app, _| kept(app))
+        };
+        assert_eq!(kept(&rig, cx), ["usage", "progress"], "not told yet");
+        set[0].2.reply.try_send(Ok(Response::Ok)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(kept(&rig, cx).len(), 3, "this server has been told");
+        rig.list[0].rev = 2;
+        let (scope, id) = (of_thread(&t1()), "w1".into());
+        rig.hear(cx, EphemeralEvent::WidgetChanged { scope, id, rev: 2 });
+        assert!(rig.set().is_empty(), "once");
     }
 
     #[gpui_kit::test]

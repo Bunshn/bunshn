@@ -56,6 +56,7 @@ import uniffi.bunshn_mobile_core.Branch
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.LineIs
 import uniffi.bunshn_mobile_core.LineMark
 import uniffi.bunshn_mobile_core.WidgetMark
 import uniffi.bunshn_mobile_core.Status
@@ -442,6 +443,11 @@ private fun Plan(app: App, plan: Widget) {
         }
         line(widgetIcon(plan.icon), plan.title, plan.now, false, plan.fact)
         for (step in plan.lines) {
+            // What a later computer may add to it.
+            if (step.kind != LineIs.STEP) {
+                Text(step.title, color = muted, style = body)
+                continue
+            }
             val icon = when (step.state) {
                 WidgetMark.DONE -> R.drawable.circle_check
                 WidgetMark.CURRENT -> R.drawable.circle_dot

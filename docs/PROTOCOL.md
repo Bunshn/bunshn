@@ -565,7 +565,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 
 A `Widget{id, rev, scope, place, about, content}` is a card beside the chat, made by an agent (`widget_put`) or by Bunshn from its own data (Plan). The fields never change; what may grow is in the two JSON texts. `bunshn_client::widgets` is the one reader, for the server and both apps. Ids, revisions and act numbers come from one stored counter and are never used twice.
 
-- **`about`**, by the server: `maker{kind, name}` (`kind` "bunshn" for its own), `folded{computer, phone}`, `hidden`, `order`, `put` (when, for one that nothing keeps up to date), `off` (why its buttons do nothing now), `web`.
+- **`about`**, by the server: `maker{kind, name}` (`kind` "bunshn" for its own), `source` ("plan": what of Bunshn's data it shows; Plan is known by this, not by its title), `folded{computer, phone}`, `hidden`, `order`, `put` (when, for one that nothing keeps up to date), `off` (why its buttons do nothing now), `web`.
 - **`content`**: `schema`, `title{text, state, do}`, `icon`, `fact`, `fact_always`, `now`, `finished`, `parts`. The parts of schema 1 are `text`, `facts`, `list`, `steps`, `notice`, `group` and `button`. A `state` is `none`, `current`, `working`, `done`, `skipped`, `warning` or `failed`.
 - **What a client does not know:** an unknown field is dropped, an unknown `state` is `none`, an unknown part shows its `text` (the server writes one for each part), an unknown action shows "Update the app to use this", and so does an object with a name in `must` that the client does not know. Of a higher `schema` only the texts show, and nothing can be pressed.
 - **Place:** only `chat.side`. A client holds a widget of another place and does not show it.

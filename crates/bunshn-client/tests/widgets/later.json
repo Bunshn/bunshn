@@ -108,6 +108,21 @@
     "side": "left"
    },
    "act": 9
+  },
+  {
+   "part": "button",
+   "text": "Tell them",
+   "id": "tell",
+   "label": "Tell them",
+   "do": {
+    "action": "message",
+    "say": "Tell them",
+    "sends": true,
+    "must": [
+     "sends"
+    ]
+   },
+   "act": 10
   }
  ]
 }

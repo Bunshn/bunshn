@@ -235,8 +235,9 @@ impl Kept {
             // Bunshn's own stand before all others.
             "order": self.n + if self.own() { 0 } else { 1 << 52 },
         });
-        if self.source.is_none() {
-            about["put"] = self.put_at.into();
+        match self.source {
+            Some(source) => about["source"] = source.name().into(),
+            None => about["put"] = self.put_at.into(),
         }
         if self.web {
             about["web"] = true.into();
@@ -588,10 +589,6 @@ impl Store {
             if let Some(thread) = act["thread"].as_str() {
                 me.readable(Some(thread)).map_err(no)?;
             }
-            if let Some(file) = act["file"].as_str() {
-                let ctx = self.ctx(&me.me.id)?;
-                arg_file(Path::new(&ctx.cwd), file, false).map_err(no)?;
-            }
         }
         Ok(())
     }
@@ -633,11 +630,9 @@ impl Store {
     /// there yet.
     fn follow_thread(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
         let scope = form::of_thread(thread);
-        let all = find(
-            &self.db,
-            "scope = 'thread' AND scope_id = ?1 OR source IS NOT NULL AND source_thread = ?1",
-            [&thread.0],
-        )?;
+        let by =
+            "source IS NOT NULL AND (scope = 'thread' AND scope_id = ?1 OR source_thread = ?1)";
+        let all = find(&self.db, by, [&thread.0])?;
         for source in SOURCES {
             if all.iter().any(|w| w.own() && w.source == Some(source)) {
                 continue;
@@ -653,15 +648,35 @@ impl Store {
                 self.put_widget(Maker::Bunshn, put)?;
             }
         }
-        let off = match all.is_empty() {
-            true => return Ok(()),
-            false => self.is_off(thread)?,
-        };
+        let off = self.is_off(thread)?;
+        // The others are not read: this runs at each change of a thread.
+        let turned: Vec<String> = self
+            .db
+            .prepare_cached(
+                "SELECT id FROM widgets
+                 WHERE scope = 'thread' AND scope_id = ?1 AND source IS NULL AND off != ?2",
+            )
+            .and_then(|mut s| s.query_map(params![thread.0, off], |r| r.get(0))?.collect())
+            .map_err(internal)?;
+        for id in turned {
+            let mut w = self.widget(&id)?;
+            w.off = off;
+            let tx = self.db.transaction().map_err(internal)?;
+            w.save(&tx)?;
+            tx.commit().map_err(internal)?;
+            self.widget_watches.tell(&w.scope, &w.id, Some(w.rev));
+        }
         for mut w in all {
             let content = match w.source {
                 Some(source) => Some(self.made_by(source, thread)?),
                 None => None,
             };
+            // What came since an agent put it in can be from the web.
+            if !w.own() && !w.web && content.as_ref().is_some_and(|c| c.to_string() != w.content) {
+                let all = self.threads()?;
+                let it = all.iter().find(|t| t.id == *thread);
+                w.web = it.is_some_and(|t| crate::lookup::used_web(self, &all, t));
+            }
             let tx = self.db.transaction().map_err(internal)?;
             let mut changed = match content {
                 Some(content) => w.write(&tx, &content)?,
@@ -837,6 +852,9 @@ impl Store {
                 form::may_say(&text).map_err(bad)?;
                 // Before an app has it: these are not the user's words.
                 self.offered(&text);
+                if let Some(thread) = thread.as_ref().filter(|_| w.web) {
+                    self.mark_web(thread)?;
+                }
                 let files = Vec::new();
                 WidgetPressed::Put { text, files }
             }
@@ -999,6 +1017,22 @@ pub fn tools() -> Vec<Value> {
             "annotations": own,
         }),
     ]
+}
+
+/// Whether the files that the buttons of `widget_put` open are there, in the workspace `cwd`. Apart
+/// from [`call`], which has the store: there can be hundreds, on a slow disk.
+pub fn files_there(cwd: &Path, args: &Value) -> Result<(), String> {
+    let read = args["content"]
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok());
+    let content: &Value = read.as_ref().unwrap_or(&args["content"]);
+    let mut seen = HashSet::new();
+    for (id, o) in form::pressed(content) {
+        if let Some(file) = o["do"]["file"].as_str().filter(|f| seen.insert(*f)) {
+            arg_file(cwd, file, false).map_err(|why| format!("{id}: {why}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn call(st: &mut Store, me: &Scope, name: &str, args: &Value) -> ToolResult {
@@ -1166,6 +1200,7 @@ mod tests {
         /// A tool call of the agent of `thread`.
         fn tool(&mut self, thread: &ThreadId, name: &str, args: Value) -> Result<Value, String> {
             let me = Scope::of(&self.s, thread).unwrap();
+            files_there(Path::new(&self.s.ctx(thread).unwrap().cwd), &args)?;
             call(&mut self.s, &me, name, &args)
         }
 
@@ -1384,12 +1419,17 @@ mod tests {
             (&json!("Claude"), &json!(false))
         );
         // A project without rights to others' threads; files only of the workspace.
+        let beside = rig.dir.with_extension("beside");
+        std::fs::write(&beside, "x").unwrap();
         for (does, why) in [
             (
                 json!({"action": "command", "name": "merge"}),
                 "only for Bunshn's own",
             ),
-            (json!({"action": "open", "file": "../secret.txt"}), "b: "),
+            (
+                json!({"action": "open", "file": beside}),
+                "b: path must be relative",
+            ),
             (
                 json!({"action": "open", "file": "C:/Windows/win.ini"}),
                 "b: ",
@@ -1648,6 +1688,52 @@ mod tests {
         drop((watch, std::mem::take(&mut rig.watch)));
         rig.put(text(4)).unwrap();
         assert!(rig.s.widget_watches.0.is_empty());
+    }
+
+    #[test]
+    fn text_from_the_web_stays_marked() {
+        let mut rig = Rig::new();
+        let (me, other) = (rig.thread.clone(), rig.another());
+        for t in [&me, &other] {
+            rig.access(t, AgentAccess::Project);
+        }
+        rig.plan(&[PlanStatus::Pending], None);
+        let id = rig
+            .put(json!({"source": "plan", "scope": "project"}))
+            .unwrap();
+        let web = |rig: &Rig, t: &ThreadId| {
+            let all = rig.s.threads().unwrap();
+            let t = all.iter().find(|x| x.id == *t).unwrap();
+            crate::lookup::used_web(&rig.s, &all, t)
+        };
+        rig.tool(&other, "widget_list", json!({"id": id})).unwrap();
+        assert!(!web(&rig, &other));
+        // Its maker reads the web, and then its plan changes.
+        rig.s.mark_web(&me).unwrap();
+        rig.plan(&[PlanStatus::Completed], None);
+        rig.tool(&other, "widget_list", json!({"id": id})).unwrap();
+        assert!(web(&rig, &other));
+        // A press brings it into another chat.
+        let third = rig.another();
+        let mut button = json!({"title": {"text": "T"}, "parts": [{"part": "button", "id": "b",
+            "label": "Go", "do": {"action": "message", "say": "x"}}]});
+        button = json!({"content": button, "scope": "project"});
+        let id = rig.put(button).unwrap();
+        let project = form::of_project(&rig.project.clone());
+        let w = rig.all(project).into_iter().find(|w| w.id == id).unwrap();
+        let act = form::read(&w.content).lines[0].press.clone().unwrap().act;
+        assert!(!web(&rig, &third));
+        let press = Pressing {
+            id,
+            part: "b".into(),
+            act,
+            values: "{}".into(),
+            confirm: None,
+            thread: Some(third.clone()),
+        };
+        let watch = rig.watch.clone();
+        rig.s.press_widget(&watch, press).unwrap();
+        assert!(web(&rig, &third));
     }
 
     #[test]

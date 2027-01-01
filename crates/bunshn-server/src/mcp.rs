@@ -1896,6 +1896,13 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         return done.map_err(|e| e.to_string())?;
     }
     if name.starts_with("widget_") {
+        if name == "widget_put" {
+            let cwd = lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd;
+            let args = args.clone();
+            let look = move || crate::widgets::files_there(Path::new(&cwd), &args);
+            let done = tokio::task::spawn_blocking(look).await;
+            done.map_err(|e| e.to_string())??;
+        }
         return crate::widgets::call(&mut lock(&core.store), &scope, name, args);
     }
     if name == "show" {

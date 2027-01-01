@@ -386,12 +386,14 @@ impl BunshnApp {
             // Over the summary, which stays where it is.
             div()
                 .absolute()
-                .top(px(6.))
+                .top_0()
+                .bottom_0()
                 .right(px(30.))
-                .bg(pal.card)
+                .flex()
+                .items_center()
                 .opacity(0.)
                 .group_hover(group.clone(), |s| s.opacity(1.))
-                .child(menu)
+                .child(div().bg(pal.card).child(menu))
         });
         div()
             .relative()
@@ -405,43 +407,47 @@ impl BunshnApp {
             .children(head.reveal)
             .child(
                 div()
-                    .id(head.id)
-                    .debug_selector(move || name.to_string())
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_h(px(36.))
-                    .px_3()
-                    .cursor_pointer()
-                    .text_size(px(crate::theme::text::MD))
+                    .relative()
                     .child(
                         div()
-                            .flex_1()
-                            .when(head.cut, |d| d.min_w_0())
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(head.title),
+                            .id(head.id)
+                            .debug_selector(move || name.to_string())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_h(px(36.))
+                            .px_3()
+                            .cursor_pointer()
+                            .text_size(px(crate::theme::text::MD))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .when(head.cut, |d| d.min_w_0())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(head.title),
+                            )
+                            .children(head.summary.map(|summary| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(crate::theme::text::SM))
+                                    .text_color(pal.muted_fg)
+                                    .child(summary)
+                            }))
+                            .child(
+                                icon(if open {
+                                    "chevron-down"
+                                } else {
+                                    "chevron-right"
+                                })
+                                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                                .text_color(pal.muted_fg),
+                            )
+                            .on_click(cx.listener(move |app, _, _, cx| fold(app, cx))),
                     )
-                    .children(head.summary.map(|summary| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(crate::theme::text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(summary)
-                    }))
-                    .child(
-                        icon(if open {
-                            "chevron-down"
-                        } else {
-                            "chevron-right"
-                        })
-                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                        .text_color(pal.muted_fg),
-                    )
-                    .on_click(cx.listener(move |app, _, _, cx| fold(app, cx))),
+                    .children(menu),
             )
             .children(body.map(|body| div().px_3().pb_3().child(body)))
-            .children(menu)
             .into_any_element()
     }
 
