@@ -65,6 +65,13 @@ The agent of a thread with no project is also told that its folder goes with the
 
 Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `ask_user`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
 
+### How the user reads
+
+`message.rs`. Each message says how the device it was written on shows the chat (`Outgoing.reads`). If steps are hidden (Summarised, Minimal) the agent is told that its last reply stands by itself (done, failed, decided) and that a question says what it is about and what each answer leads to; if replies are read aloud, to write short sentences without tables or code.
+
+- It goes before a prompt (`[Bunshn: …]`, not stored in the chat), and only when it differs from what the session was told (`threads.reads_told`). A failed turn, or a steered message that the harness refused, takes that back.
+- A new session, a lost one and a compaction begin from nothing, so it is told again. It is also in the instructions that a session starts with. Grok does not say when it compacts.
+
 ### Questions
 
 `questions.rs`. A sub-thread calls `ask_user`, writes its reply and ends its turn. Then the questions open as a request of the thread, which needs the user, and wait in the store, also over a restart; no agent has to stay open. Codex's own questions at the end of a turn go the same way, also in a main thread. A turn that fails or is stopped asks nothing.

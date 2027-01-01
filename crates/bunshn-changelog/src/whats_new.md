@@ -2,6 +2,8 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Without a connection your messages now wait, with their files, and go by themselves once it is back; until then you can take them back.
+- Agents now know whether you hide their steps or have replies read aloud, and write their last reply to fit; a permission request shows what the agent said just before it.
 - Pointing at a thread in the list no longer puts Settle where the number of its sub-threads was. (computer)
 - The thread list is now grouped by state, also if you had the plain list; you can change it back under Group, after pressing Search. (computer)
 - Threads stay in the list until you settle them: "Finished" has all of them, above "Working", and one line at the end holds the settled ones. (computer)

@@ -28694,3 +28694,84 @@ async fn an_agent_is_told_once_how_the_user_reads() {
     assert!(texts.iter().all(|t| !t.contains("Bunshn")), "{texts:?}");
     server.shutdown().await;
 }
+
+/// The last reply of the real Claude to the same work, for a device that says nothing and for one
+/// that hides the steps, then also reads aloud. Look at what it prints. Three minutes.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs the real claude CLI"]
+async fn real_claude_writes_for_who_sees_only_the_last_reply() {
+    use bunshn_protocol::{Reads, Shows};
+    const WORK: &str = "Three things, one after the other. Tell me after each one what came of \
+        it before you begin the next. 1: fix add() in sums.py so that the check in check.py \
+        holds. 2: delete the file old_prices.csv if nothing uses it. 3: say which of the two \
+        rounding ways in rounding.md we should take, and why.";
+    const MORE: &str = "Compare the two rounding ways for 0.5, 1.5 and 2.5.";
+    async fn last(rig: &mut Rig) -> String {
+        rig.wait_turns(1).await;
+        let said = |(_, e): &(u64, Event)| match e {
+            Event::MessageAppended {
+                role: Role::Assistant,
+                text,
+                ..
+            } => Some(text.clone()),
+            _ => None,
+        };
+        rig.events.iter().rev().find_map(said).unwrap_or_default()
+    }
+    let one = |reads: Option<Reads>| async move {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        for (name, text) in [
+            ("sums.py", "def add(a, b):\n    return a - b\n"),
+            ("check.py", "from sums import add\nassert add(2, 3) == 5\n"),
+            ("old_prices.csv", "item,price\napple,1\n"),
+            ("report.py", "print(open(\"old_prices.csv\").read())\n"),
+            (
+                "rounding.md",
+                "A: half up, as on our receipts.\nB: half to even, as Python does.\n",
+            ),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let server = start(&data).await;
+        let mut rig = Rig::new(server.pairing(), &dir).await;
+        rig.call(Request::SetThreadOptions {
+            thread_id: rig.thread.clone(),
+            model: Some("sonnet".into()),
+            permission_mode: PermissionMode::BypassPermissions,
+        })
+        .await;
+        let mut replies = Vec::new();
+        for (n, text) in [WORK, MORE].into_iter().enumerate() {
+            match reads {
+                None => rig.prompt(text).await,
+                Some(reads) => {
+                    let mut m = outgoing(n as u8, to_thread(&rig.thread, text));
+                    m.reads = Reads {
+                        aloud: n == 1,
+                        ..reads
+                    };
+                    rig.events.clear();
+                    rig.call(Request::SendMessage(m)).await;
+                }
+            }
+            replies.push(last(&mut rig).await);
+        }
+        server.shutdown().await;
+        replies
+    };
+    let minimal = Reads {
+        shows: Shows::Minimal,
+        aloud: false,
+    };
+    let (before, after) = tokio::join!(one(None), one(Some(minimal)));
+    for (name, replies) in [("BEFORE", &before), ("AFTER", &after)] {
+        for (n, reply) in replies.iter().enumerate() {
+            println!("=== {name} {}\n{reply}\n", n + 1);
+        }
+    }
+    // Each of the three has its result in the one reply that is seen.
+    for word in ["add", "report.py", "half"] {
+        assert!(after[0].contains(word), "{word}");
+    }
+    assert!(!after[1].contains('|') && !after[1].contains("```"));
+}

@@ -111,8 +111,9 @@ pub fn turn_failed(db: &Connection, thread: &ThreadId, turn: &TurnId) -> rusqlit
 }
 
 const HIDDEN: &str = "The user sees only the last reply of each turn: your steps, and what you \
-write between them, are hidden. So that reply stands by itself: what was done, what failed and what \
-was decided, in full sentences that refer to nothing above it. A question says what it is about and \
+write between them, are hidden. Work on as you would, and do not end a turn early to report: what the \
+user wants to hear along the way goes into the last reply too. That reply stands by itself: what was \
+done, what failed and what was decided, in full sentences that refer to nothing above it. A question says what it is about and \
 what each answer leads to.";
 const SHOWN: &str = "The user sees your steps again.";
 const ALOUD: &str = "Your reply is read aloud to the user: short sentences, no tables, no code.";
@@ -146,7 +147,7 @@ fn change(before: Reads, now: Reads) -> Option<String> {
 pub fn in_instructions(store: &Store, thread: &ThreadId) -> String {
     let now = change(Reads::default(), store.reads(thread));
     now.map_or_else(String::new, |now| {
-        format!(" {now} A later note of Bunshn's in a message replaces this.")
+        format!(" {now} A later note of Bunshn's in a message replaces this. Do not mention it.")
     })
 }
 
@@ -180,7 +181,7 @@ impl Store {
         if let Err(e) = put_told(self.db(), thread, &Told { turn, before, now }) {
             eprintln!("message: noting what the agent was told: {e}");
         }
-        format!("[Bunshn: {text}]\n\n")
+        format!("[Bunshn: {text} Do not mention this.]\n\n")
     }
 
     /// The running `turn` did not take what [`Self::how_read`] gave for it.
