@@ -823,7 +823,18 @@ impl BunshnApp {
                 Some(Err(e)) => return window.push_notification(Notification::error(e), cx),
                 other => return app.on_reply(other, cx),
             };
+            let did = match did {
+                WidgetPressed::Ask { text, confirm } => {
+                    // Not a label that an agent wrote.
+                    let label = if press.command { &*press.label } else { "Open" }.to_owned();
+                    let ways = vec![WidgetWay { label, confirm }];
+                    WidgetPressed::Choose { text, ways }
+                }
+                did => did,
+            };
             match did {
+                // Asked above.
+                WidgetPressed::Ask { .. } => {}
                 WidgetPressed::Done => {}
                 WidgetPressed::Put { text, files } => {
                     app.add_typed(&MessageTo::Thread(thread), &text, &files, window, cx)
@@ -833,36 +844,6 @@ impl BunshnApp {
                     if app.selected.as_ref() == Some(&thread) {
                         app.widget_opens(&target, window, cx)
                     }
-                }
-                WidgetPressed::Ask { text, confirm } => {
-                    let view = cx.entity();
-                    app.open_beside(window, cx, move |window, cx| {
-                        window.open_alert_dialog(cx, move |alert, _, _| {
-                            let (view, here, id) = (view.clone(), here.clone(), id.clone());
-                            let (press, thread) = (press.clone(), thread.clone());
-                            let yes = (confirm.clone(), values.clone());
-                            // Not a label that an agent wrote.
-                            let does = match press.command {
-                                true => press.label.clone(),
-                                false => "Open".to_owned(),
-                            };
-                            alert
-                                .title(does.clone())
-                                .description(text.clone())
-                                .confirm()
-                                .ok_text(does)
-                                .cancel_text("Cancel")
-                                .on_ok(move |_, window, cx| {
-                                    view.update(cx, |app, cx| {
-                                        let yes = Some(yes.clone());
-                                        app.press_widget(
-                                            &here, &id, &press, yes, &thread, window, cx,
-                                        )
-                                    });
-                                    true
-                                })
-                        })
-                    })
                 }
                 WidgetPressed::Choose { text, ways } if ways.is_empty() => {
                     window.push_notification(Notification::info(text), cx);
@@ -885,7 +866,8 @@ impl BunshnApp {
         });
     }
 
-    /// A question with more than one way to go on; the last one is the nearest to hand.
+    /// A question with one way to go on or more; the first is the nearest to hand. Enter presses the
+    /// button that has the ring, and is no yes by itself, as it is in the alerts of gpui-kit.
     fn ask_ways(
         &self,
         text: String,
@@ -1359,8 +1341,27 @@ mod tests {
             let env = app.envs[0].cfg.id.clone();
             app.pick_in_widget(&super::at(&env, "w3"), "how", "Merge".into(), cx);
         });
+        // Nothing is merged by a key that was meant for something else.
         cx.simulate_keystrokes("enter");
         rig.serve(cx);
+        assert!(
+            rig.asked
+                .iter()
+                .all(|c| !matches!(c.req, Request::PressWidget { .. }))
+        );
+        rig.click(cx, "widget-w3-parts.3-press");
+        let (_, _, cmd) = rig.press();
+        let first = pressed_with(&cmd);
+        let ask = WidgetPressed::Ask {
+            text: "Merge #7 into main?\nMerge commit, at commit aa.".into(),
+            confirm: "y".into(),
+        };
+        rig.answer(cx, &cmd, ask);
+        rig.app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.pick_in_widget(&super::at(&env, "w3"), "branch", "true".into(), cx);
+        });
+        rig.click(cx, "way-0");
         let (_, yes, cmd) = rig.press();
         assert_eq!(yes.as_deref(), Some("y"));
         assert_eq!(pressed_with(&cmd), first);

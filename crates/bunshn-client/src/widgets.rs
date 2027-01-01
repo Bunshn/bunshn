@@ -484,7 +484,9 @@ impl Check {
         };
         let fields: &[&str] = match given.get("action").and_then(Value::as_str) {
             Some("message") => &["say"],
-            Some("open") => &["tool", "thread", "file", "line", "web", "log", "page"],
+            // `page` opens without being shown first, where the host has no log.
+            Some("open") if self.own => &["tool", "thread", "file", "line", "web", "log", "page"],
+            Some("open") => &["tool", "thread", "file", "line", "web", "log"],
             // `with`: what the command is about, so that the button is another one when that changes.
             Some("command") if self.own => &["name", "with"],
             Some("command") => {
@@ -1833,12 +1835,14 @@ mod tests {
             all.into_iter().find(|p| p.part == id).unwrap()
         };
         let mut picks = Picks::new();
-        let values = |picks: &Picks, id: &str| v.values(&press(id), picks);
+        let values = |picks: &Picks, id: &str| -> Value {
+            serde_json::from_str(&v.values(&press(id), picks)).unwrap()
+        };
         assert_eq!(
             values(&picks, "go"),
-            r#"{"branch":false,"tests":true,"which":"new"}"#
+            json!({"branch": false, "tests": true, "which": "new"})
         );
-        assert_eq!(values(&picks, "plain"), "{}");
+        assert_eq!(values(&picks, "plain"), json!({}));
         // One that is no option any more does not count, nor a change of what is locked.
         picks.extend([
             ("which".into(), "old".into()),
@@ -1846,10 +1850,13 @@ mod tests {
             ("branch".into(), "true".into()),
         ]);
         let picked = values(&picks, "go");
-        assert_eq!(picked, r#"{"branch":false,"tests":false,"which":"new"}"#);
+        assert_eq!(
+            picked,
+            json!({"branch": false, "tests": false, "which": "new"})
+        );
 
         let button = |id| pressed(&kept).into_iter().find(|p| p.0 == id).unwrap().1;
-        let took = entered(&kept, button("go"), &picked).unwrap();
+        let took = entered(&kept, button("go"), &picked.to_string()).unwrap();
         assert_eq!(
             entered_words(&kept, &took),
             ["Delete it: no", "With tests: no", "Which: New"]
@@ -1899,8 +1906,8 @@ mod tests {
             ),
             (
                 json!([{"part": "button", "id": "b", "label": "B",
-                "do": {"action": "open", "log": "1", "page": "javascript:x"}}]),
-                "parts[5].do.page: a web address",
+                "do": {"action": "open", "log": "1", "page": "https://example.com"}}]),
+                "parts[5].do.page: not known here",
             ),
         ] {
             let said = content("new", more).unwrap_err();

@@ -697,11 +697,18 @@ impl Store {
                 plan(&entries, working)
             }
             Source::Pull => {
-                let mut made = self.pull_content(thread)?;
-                if !own {
-                    pull_widget::to_read(&mut made);
+                let mut why = String::new();
+                for rows in pull_widget::ROWS {
+                    let mut made = self.pull_content(thread, rows)?;
+                    if !own {
+                        pull_widget::to_read(&mut made);
+                    }
+                    match form::check(&made, own) {
+                        Ok(made) => return Ok(made),
+                        Err(e) => why = e,
+                    }
                 }
-                made
+                return Err(internal(why));
             }
         };
         form::check(&made, own).map_err(internal)
@@ -718,8 +725,10 @@ impl Store {
             if all.iter().any(|w| w.own() && w.source == Some(source)) {
                 continue;
             }
-            let has = self.made_by(source, thread, true)?["parts"] != json!([]);
-            if has {
+            // One that cannot be shown does not take the others with it.
+            let made = self.made_by(source, thread, true);
+            let has = made.inspect_err(|e| eprintln!("widgets: {}", e.message));
+            if has.is_ok_and(|made| made["parts"] != json!([])) {
                 let put = Put {
                     id: None,
                     place: SIDE.into(),
@@ -749,7 +758,13 @@ impl Store {
         }
         for mut w in all {
             let content = match w.source {
-                Some(source) => Some(self.made_by(source, thread, w.own())?),
+                Some(source) => match self.made_by(source, thread, w.own()) {
+                    Ok(made) => Some(made),
+                    Err(e) => {
+                        eprintln!("widgets: {}", e.message);
+                        continue;
+                    }
+                },
                 None => None,
             };
             // What came since an agent put it in can be from the web.
@@ -782,7 +797,9 @@ impl Store {
         let mut done = Ok(());
         for thread in &heard.threads {
             done = done.and(self.follow_thread(thread));
-            self.pulls_heard(thread);
+        }
+        if !heard.threads.is_empty() {
+            self.pulls_heard();
         }
         for (thread, ahead) in &heard.ahead {
             self.pull_ahead(thread, *ahead);
@@ -982,10 +999,15 @@ impl Store {
             Some("command") if w.own() && w.source == Some(Source::Pull) => {
                 let thread = thread.ok_or_else(|| bad("open its chat first"))?;
                 let mut doing = self.pull_command(&thread, act, &entered, &press)?;
+                let answers = p.confirm.is_some();
                 match p
                     .confirm
                     .and_then(|word| watch.answered(&word, &doing.what))
                 {
+                    // Not what was answered, where that is not asked again by itself.
+                    None if answers && doing.ask.is_none() => {
+                        return Err(bad("that question is over; press the button again"));
+                    }
                     None => {}
                     Some(Next::Yes) => doing.ask = None,
                     Some(Next::Run(req)) => (doing.req, doing.ask) = (*req, None),
@@ -1759,6 +1781,7 @@ mod tests {
             other => panic!("{other:?}"),
         };
         assert!(rev(watch.take()).is_some());
+        let from = Instant::now();
         // Many in a moment are one, half a second later, and it is the last.
         for n in 2..200 {
             let mut args = text(n);
@@ -1766,10 +1789,9 @@ mod tests {
             rig.put(args).unwrap();
         }
         assert!(watch.take().is_none());
-        let from = Instant::now();
         watch.due().await;
         assert!(
-            from.elapsed() > Duration::from_millis(100),
+            from.elapsed() > Duration::from_millis(400),
             "{:?}",
             from.elapsed()
         );

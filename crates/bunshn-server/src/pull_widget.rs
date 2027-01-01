@@ -40,8 +40,8 @@ const AT_ONCE: usize = 4;
 const KEPT: usize = 64;
 /// Passed checks are folded from more than this on.
 const FOLD: usize = 5;
-/// The most rows of one kind.
-const ROWS: usize = 50;
+/// The most rows of one kind: the first that fits, as names and addresses can be long.
+pub(crate) const ROWS: [usize; 3] = [50, 10, 0];
 /// How the user merged last.
 const HOW: &str = "pull_how";
 
@@ -130,6 +130,13 @@ struct Shown<'a> {
     how: How,
     /// The host was told to merge it, and is still at it.
     merging: bool,
+    /// The most rows of one kind.
+    rows: usize,
+}
+
+/// Whether `url` can stand in a widget.
+fn is_page(url: &str) -> bool {
+    form::is_web(url) && form::fit(url, 2000).as_deref() == Some(url)
 }
 
 fn check_row(n: usize, c: &CheckRun) -> Value {
@@ -150,7 +157,7 @@ fn check_row(n: usize, c: &CheckRun) -> Value {
         }
         _ => {}
     }
-    let page = c.url.as_ref().filter(|u| form::is_web(u));
+    let page = c.url.as_ref().filter(|u| is_page(u));
     if c.state == CheckState::Failed {
         let does = match (&c.log, page) {
             (Some(log), None) => Some(("Log", json!({"action": "open", "log": log}))),
@@ -170,12 +177,19 @@ fn check_row(n: usize, c: &CheckRun) -> Value {
     row
 }
 
-fn check_rows(d: &PullRequestDetails, state: CheckState) -> Vec<Value> {
+fn check_rows(d: &PullRequestDetails, state: CheckState, most: usize) -> Vec<Value> {
     let all: Vec<_> = d.checks.iter().filter(|c| c.state == state).collect();
-    let shown = all.iter().take(ROWS).enumerate();
+    let shown = all.iter().take(most).enumerate();
     let mut rows: Vec<_> = shown.map(|(n, c)| check_row(n, c)).collect();
-    if all.len() > ROWS {
-        rows.push(json!({"title": format!("{} more", all.len() - ROWS)}));
+    if all.len() > most {
+        let left = all.len() - most;
+        let title = match (most, state) {
+            (0, CheckState::Failed) => format!("{left} failed"),
+            (0, CheckState::Running) => format!("{left} running"),
+            (0, _) => format!("{left} passed"),
+            _ => format!("{left} more"),
+        };
+        rows.push(json!({"title": title}));
     }
     rows
 }
@@ -203,7 +217,7 @@ fn shows(s: &Shown<'_>) -> Value {
         PrState::Merged => head["state"] = "done".into(),
         PrState::Closed => head["state"] = "skipped".into(),
     }
-    if form::is_web(&s.pr.url) {
+    if is_page(&s.pr.url) {
         head["do"] = json!({"action": "open", "web": s.pr.url});
     }
     let base = s.d.and_then(|d| form::fit(&d.base, 200));
@@ -237,11 +251,11 @@ fn open_parts(s: &Shown<'_>, parts: &mut Vec<Value>) {
     let list = |rows: Vec<Value>| json!({"part": "list", "rows": rows});
     if let Some(d) = s.d {
         let of = |state| d.checks.iter().filter(|c| c.state == state).count();
-        let mut rows = check_rows(d, CheckState::Failed);
-        rows.extend(check_rows(d, CheckState::Running));
+        let mut rows = check_rows(d, CheckState::Failed, s.rows);
+        rows.extend(check_rows(d, CheckState::Running, s.rows));
         let passed = of(CheckState::Passed);
         if passed <= FOLD {
-            rows.extend(check_rows(d, CheckState::Passed));
+            rows.extend(check_rows(d, CheckState::Passed, s.rows));
         }
         if !rows.is_empty() {
             parts.push(list(rows));
@@ -249,7 +263,7 @@ fn open_parts(s: &Shown<'_>, parts: &mut Vec<Value>) {
         if passed > FOLD {
             parts.push(
                 json!({"part": "group", "title": format!("{passed} passed"), "folded": true,
-                "parts": [list(check_rows(d, CheckState::Passed))]}),
+                "parts": [list(check_rows(d, CheckState::Passed, s.rows))]}),
             );
         }
         let skipped = of(CheckState::Skipped);
@@ -382,6 +396,11 @@ pub(crate) fn to_read(content: &mut Value) {
             .iter_mut()
             .filter_map(|p| p.get_mut("rows")?.as_array_mut())
         {
+            // The user does not see the page of a log before it opens.
+            for row in row.iter_mut() {
+                let does = row.get_mut("do").and_then(Value::as_object_mut);
+                does.map(|d| d.remove("page"));
+            }
             for row in row.iter_mut().filter(|r| r["do"]["action"] == "command") {
                 for key in ["id", "do", "label"] {
                     row.as_object_mut().map(|r| r.remove(key));
@@ -392,7 +411,7 @@ pub(crate) fn to_read(content: &mut Value) {
 }
 
 impl Store {
-    pub(crate) fn pull_content(&self, thread: &ThreadId) -> Result<Value, ProtoError> {
+    pub(crate) fn pull_content(&self, thread: &ThreadId, rows: usize) -> Result<Value, ProtoError> {
         let none = json!({"title": {"text": "Pull request"}, "parts": []});
         // Most threads have none, and this runs at each change of one.
         let title: Option<String> = self
@@ -424,6 +443,7 @@ impl Store {
             worktree: matches!(t.workspace, Workspace::Worktree { .. }),
             how: self.how(),
             merging: self.tidy_of(thread).is_some_and(|t| t.merging.is_some()),
+            rows,
         }))
     }
 
@@ -461,6 +481,10 @@ impl Store {
             self.pulls.of.retain(|id, _| watched.contains(id));
         }
         let pr = self.ctx(thread).ok().and_then(|c| c.thread.pr);
+        // Another one took its place meanwhile.
+        if pr.as_ref().is_some_and(|pr| pr.url != d.url) {
+            return;
+        }
         let now = Instant::now();
         let seen = self.pulls.of.entry(thread.clone()).or_default();
         if look < seen.look {
@@ -516,11 +540,9 @@ impl Store {
         self.pulls.news.notify_one();
     }
 
-    /// Something of `thread` changed: the next look may be due.
-    pub(crate) fn pulls_heard(&self, thread: &ThreadId) {
-        if self.pulls.of.contains_key(thread) {
-            self.pulls.news.notify_one();
-        }
+    /// A thread changed: the next look may be due.
+    pub(crate) fn pulls_heard(&self) {
+        self.pulls.news.notify_one();
     }
 
     /// A client's request went through, or failed: what it means for the pull requests.
@@ -1004,6 +1026,7 @@ mod tests {
             worktree: true,
             how: How::default(),
             merging: false,
+            rows: ROWS[0],
         };
         change(&mut s);
         form::check(&shows(&s), true).unwrap()
@@ -1089,6 +1112,7 @@ mod tests {
             worktree: true,
             how: How::default(),
             merging: true,
+            rows: 50,
         })
     }
 
@@ -1309,6 +1333,70 @@ mod tests {
         assert!(!rig.due(SLOW_LOOK));
     }
 
+    /// Long names and addresses: it says less then, and the other widgets stay.
+    #[test]
+    fn a_pull_request_of_any_size_fits() {
+        let mut rig = Rig::new();
+        let thread = rig.thread.clone();
+        let mut d = mergeable(&[CheckState::Failed; 60], |_| {});
+        for (n, c) in d.checks.iter_mut().enumerate() {
+            c.name = "\u{8a66}".repeat(200);
+            c.url = Some(format!("https://host/{n}/{}", "a".repeat(1500)));
+        }
+        d.checks[0].url = Some("https://host/\u{200b}".into());
+        rig.seen(&d);
+        rig.s.follow_thread(&thread).unwrap();
+        let watch = rig.s.watch_widgets();
+        let press = press(&mut rig.s, &watch, "fix", None);
+        assert!(rig.s.press_widget(&watch, press).is_ok());
+    }
+
+    /// An agent's card shows a log, but no address that the user did not see.
+    #[test]
+    fn an_agents_card_has_no_pages_of_logs() {
+        let d = mergeable(&[CheckState::Failed], |_| {});
+        let mut made = content(&d, 0, |_| {});
+        assert!(made.to_string().contains("\"page\""));
+        to_read(&mut made);
+        let made = form::check(&made, false).unwrap();
+        assert!(made.to_string().contains("\"log\""));
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_that_comes_later_is_looked_at() {
+        let mut rig = Rig::new();
+        let thread = rig.thread.clone();
+        rig.s
+            .db
+            .execute("UPDATE threads SET pr_url = NULL", [])
+            .unwrap();
+        rig.watch(true);
+        let news = rig.s.pulls.news.clone();
+        let soon = async |news: &Notify| {
+            let wait = tokio::time::timeout(Duration::from_millis(50), news.notified());
+            wait.await.is_ok()
+        };
+        while soon(&news).await {}
+        assert!(!rig.due(SLOW_LOOK * 9));
+        rig.s
+            .set_pr(&thread, "https://host/1", Some(1), "One")
+            .unwrap();
+        assert!(soon(&news).await, "the loop sleeps on");
+        assert!(rig.due(Duration::ZERO));
+        // Another one comes while the host is asked about the first.
+        let look = rig.s.pull_look();
+        rig.s
+            .set_pr(&thread, "https://host/2", Some(2), "Two")
+            .unwrap();
+        let first = PullRequestDetails {
+            url: "https://host/1".into(),
+            ..details(&[])
+        };
+        rig.s.pull_seen(&thread, look, &first, 0);
+        rig.s.pull_looked(&thread, Instant::now());
+        assert!(rig.due(Duration::ZERO));
+    }
+
     #[test]
     fn an_answer_that_comes_late_changes_nothing() {
         let mut rig = Rig::new();
@@ -1318,7 +1406,7 @@ mod tests {
         rig.seen(&d);
         let thread = rig.thread.clone();
         rig.s.pull_seen(&thread, old, &details(&[]), 0);
-        let now = rig.s.pull_content(&thread).unwrap();
+        let now = rig.s.pull_content(&thread, 50).unwrap();
         assert_eq!(now["parts"][0]["text"], "into next");
     }
 

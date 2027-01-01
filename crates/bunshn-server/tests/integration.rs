@@ -29272,11 +29272,13 @@ async fn a_widget_updates_past_changed_files() {
     );
     // That ended the question: the other answer is none any more.
     let stash = press_as(&mut m.rig, &id, &view, "next", &[], Some(&ways[0].confirm)).await;
-    let (_, ways) = choose(stash);
+    let why = stash.unwrap_err();
+    assert!(why.contains("press the button again"), "{why}");
     assert_eq!(
         std::fs::read_to_string(m.worktree.join("new.txt")).unwrap(),
         "mine\n"
     );
+    let (_, ways) = choose(press_as(&mut m.rig, &id, &view, "next", &[], None).await);
     let head = git_in(&m.worktree, &["rev-parse", "HEAD"]);
     let done = press_as(&mut m.rig, &id, &view, "next", &[], Some(&ways[0].confirm)).await;
     assert!(
