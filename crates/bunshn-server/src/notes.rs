@@ -588,9 +588,9 @@ impl Told {
     }
 }
 
-/// The agent's session is new, or was compacted: it knows no notes.
+/// The agent's session is new, or was compacted: it knows no notes, nor how the user reads.
 pub(crate) fn forget(db: &Connection, thread: &ThreadId) -> rusqlite::Result<()> {
-    let sql = "UPDATE threads SET notes_told = NULL WHERE id = ?1";
+    let sql = "UPDATE threads SET notes_told = NULL, reads_told = NULL WHERE id = ?1";
     db.execute(sql, [&thread.0]).map(drop)
 }
 

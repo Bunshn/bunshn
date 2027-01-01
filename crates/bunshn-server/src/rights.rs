@@ -222,6 +222,7 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::RunScript { .. }
         | Request::ProjectFacts { .. }
         | Request::GetTurnTimes { .. }
+        | Request::SendMessage(_)
         // What is shown as one entry: it gives no computer a right over another.
         | Request::SetProjectLink { .. } => Right::Any,
     }

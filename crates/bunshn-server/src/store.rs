@@ -487,6 +487,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "web", "INTEGER NOT NULL DEFAULT 0"),
     // `notes::Told` as JSON; NULL while the agent's session knows no notes.
     ("threads", "notes_told", "TEXT"),
+    ("threads", "reads", "TEXT"),
+    ("threads", "reads_told", "TEXT"),
     // 0 when the user switched memory off for the project.
     ("projects", "memory", "INTEGER NOT NULL DEFAULT 1"),
 ];
@@ -816,6 +818,7 @@ impl Store {
         db.execute_batch(crate::goal::SCHEMA)?;
         db.execute_batch(crate::helpers::SCHEMA)?;
         db.execute_batch(crate::questions::SCHEMA)?;
+        db.execute_batch(crate::message::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -1754,6 +1757,7 @@ impl Store {
                 .move_queued(&thread_id, id, before)
                 .map(|()| Response::Ok),
             Request::SendPrompt { .. }
+            | Request::SendMessage(_)
             | Request::StartThread(_)
             | Request::QueuePrompt { .. }
             | Request::SteerPrompt { .. }
@@ -2786,6 +2790,7 @@ impl Store {
             return Err(bad("a turn is already in progress"));
         }
         self.mutate(|tx, events| {
+            crate::message::arrived(tx, thread_id)?;
             crate::questions::dismiss(tx, events, thread_id)?;
             set_status(tx, events, thread_id, ThreadStatus::Idle)?;
             crate::resume::clear(tx, events, thread_id)?;
@@ -2960,14 +2965,17 @@ impl Store {
             crate::notes::forget(&self.db, thread_id).map_err(internal)?;
             self.no_session(&ctx)?;
         } else if ctx.thread.handoff.is_none() && self.compacted(&ctx)? {
-            let notes = ctx.rewind_note.take().into_iter();
-            let notes = notes.chain([READ_BACK.to_owned()]);
-            ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
+            if self.mcp_server(&ctx.thread).is_some() {
+                let notes = ctx.rewind_note.take().into_iter();
+                let notes = notes.chain([READ_BACK.to_owned()]);
+                ctx.rewind_note = Some(notes.collect::<Vec<_>>().join("\n"));
+            }
             crate::notes::forget(&self.db, thread_id).map_err(internal)?;
         }
         let turn_id = TurnId(new_id());
         let first = self.turn_count(thread_id)? == 0;
         self.mutate(|tx, events| {
+            crate::message::arrived(tx, thread_id)?;
             if !own {
                 crate::questions::dismiss(tx, events, thread_id)?;
             }
@@ -3016,8 +3024,8 @@ impl Store {
         Ok((fresh, turn_id))
     }
 
-    /// The harness has compacted the conversation since the last prompt, and the agent can look
-    /// up what it lost. Grok does not say when it does.
+    /// The harness has compacted the conversation since the last prompt. Grok does not say when it
+    /// does.
     fn compacted(&mut self, ctx: &ThreadCtx) -> Result<bool, ProtoError> {
         let sql = "SELECT EXISTS(SELECT 1 FROM messages
                        WHERE thread_id = ?1 AND role = 2 AND text = ?2 AND id >
@@ -3025,7 +3033,7 @@ impl Store {
                           WHERE thread_id = ?1 AND role = 0 AND message_id IS NOT ?3))";
         let since = params![ctx.thread.id.0, COMPACTED, STEERED];
         let since = self.db.query_row(sql, since, |r| r.get::<_, bool>(0));
-        Ok(since.map_err(internal)? && self.mcp_server(&ctx.thread).is_some())
+        since.map_err(internal)
     }
 
     /// The running turn took `text`, a message of the user's.
@@ -3037,6 +3045,7 @@ impl Store {
         typed: Option<i64>,
     ) -> Result<(), ProtoError> {
         self.mutate(|tx, events| {
+            crate::message::arrived(tx, thread_id)?;
             let user = Event::MessageAppended {
                 thread_id: thread_id.clone(),
                 role: Role::User,
@@ -6683,11 +6692,15 @@ impl Store {
         text: &str,
         user: bool,
     ) -> Result<(), ProtoError> {
-        let written = now_ms();
+        let written = match user {
+            true => crate::message::written(),
+            false => now_ms(),
+        };
         if user {
             self.judge(thread, written, text, None, true)?;
         }
         self.mutate(|tx, events| {
+            crate::message::arrived(tx, thread)?;
             let seq = next_queue_seq(tx).map_err(internal)?;
             tx.execute(
                 "INSERT INTO prompt_queue(seq, thread_id, text, user, written)
@@ -6720,7 +6733,10 @@ impl Store {
         if user && !answer {
             self.judge(thread, written, text, None, true)?;
         }
-        self.put_first(thread, None, text, user, queued)?;
+        self.mutate(|tx, events| {
+            crate::message::arrived(tx, thread)?;
+            insert_first(tx, events, thread, None, text, user, queued)
+        })?;
         self.sent(MessageTo::Thread(thread.clone()), text);
         Ok(())
     }
@@ -7483,6 +7499,7 @@ pub(crate) fn record(
                 .map_err(internal)?;
             if !ok {
                 crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
+                crate::message::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
             }
             tx.execute(
                 "UPDATE threads SET unread_at = ?2 WHERE id = ?1 AND origin IS NOT ?3",

@@ -551,11 +551,13 @@ impl Core {
 
     /// `StartThread`: steps a client could also take one by one, but all of them or none. One
     /// that goes away half way, or a step that fails, leaves no half-made thread.
-    /// `files` are uploads that go with the message (`Request::StartWithFiles`).
+    /// `files` are uploads that go with the message (`Request::StartWithFiles`). `extra`: set the
+    /// extra mode of a new thread (`Outgoing::extra`).
     pub(crate) async fn start_thread(
         &self,
         u: Unsent,
         files: Vec<String>,
+        extra: Option<bool>,
     ) -> Result<Response, ProtoError> {
         let _held = crate::attachments::hold(&files).map_err(bad)?;
         let setup = u
@@ -624,7 +626,8 @@ impl Core {
             Ok((text, made)) => {
                 brought = made;
                 full.clone_from(&text);
-                self.first_turn(&id, new, setup, text).await
+                self.first_turn(&id, new.then_some(extra), setup, text)
+                    .await
             }
             Err(e) => Err(e),
         };
@@ -642,17 +645,19 @@ impl Core {
         Ok(Response::Thread(store.ctx(&id)?.thread))
     }
 
-    /// Give a thread its settings if it is `new`, then its worktree and its first message.
+    /// Give a thread its settings if it is `new`, then its worktree and its first message. With
+    /// `new` comes what its extra mode is set to.
     async fn first_turn(
         &self,
         id: &ThreadId,
-        new: bool,
+        new: Option<Option<bool>>,
         setup: ThreadSetup,
         text: String,
     ) -> Result<(), ProtoError> {
         let t = lock(&self.store).ctx(id)?.thread;
         let thread_id = t.id;
         let mut steps = Vec::new();
+        let (new, extra) = (new.is_some(), new.flatten());
         // A sub-thread or fork starts with its parent's.
         if new && t.provider != setup.provider {
             steps.push(Request::SetThreadProvider {
@@ -673,6 +678,12 @@ impl Core {
             steps.push(Request::SetThreadEffort {
                 thread_id: thread_id.clone(),
                 effort: setup.effort,
+            });
+        }
+        if let Some(on) = extra {
+            steps.push(Request::SetThreadExtra {
+                thread_id: thread_id.clone(),
+                on,
             });
         }
         if setup.worktree {

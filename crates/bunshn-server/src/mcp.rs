@@ -467,7 +467,11 @@ const INSTRUCTIONS: &str = "Bunshn threads are conversations with coding agents.
 you start child threads, give them work, wait for their results and read them, and set up \
 automations (scheduled or event-driven prompts). The app shows the user each thread you start, \
 its task, state and reply, and your commands, file changes and approvals: do not announce, \
-describe or repeat them. After spawn_thread, or send_message to your sub-thread, write at most \
+describe or repeat them. But when Bunshn tells you that your steps are hidden, the user sees \
+only your last reply: it then says what was done, what failed and what was decided, and is \
+understood without the steps. Whenever you ask the user something, with any tool or in a reply, \
+the question itself says what it is about and what you found, and each answer what it leads to. \
+After spawn_thread, or send_message to your sub-thread, write at most \
 one short sentence (no id, title, plan or promise to report) and end your turn: Bunshn sends you \
 the reply. Call wait_thread only if the user asks you to wait, you need the result within this \
 turn, or the thread is not your sub-thread. The chat shows the user the outcome and the document \
@@ -573,6 +577,7 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
     if notes.is_some() {
         text += crate::notes::INSTRUCTIONS;
     }
+    text += &crate::message::in_instructions(&store, caller);
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";
         text += &folders.join(", ");
@@ -758,13 +763,13 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": ASK_USER,
-            "description": "Ask the user 1 to 4 questions that you need answered to go on. The user sees them when your turn is over: after the call write your reply and end your turn. The answers come to you as your next message, however long that takes. Ask only what the user has to decide, never for a permission, a key or a password.",
+            "description": "Ask the user 1 to 4 questions that you need answered to go on. The user sees them when your turn is over: after the call write your reply and end your turn. The answers come to you as your next message, however long that takes. The user may have seen none of your work, so the question and its options are understood by themselves. Ask only what the user has to decide, never for a permission, a key or a password.",
             "inputSchema": {"type": "object", "properties": {
                 "questions": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "object", "properties": {
-                    "question": {"type": "string", "description": "One question, clear without your reply."},
+                    "question": {"type": "string", "description": "One question, clear without your reply or your steps: what it is about and what you found, in a sentence or two, then what you ask."},
                     "options": {"type": "array", "minItems": 2, "maxItems": 4, "description": "The one you recommend first, its description beginning with \"Recommended\". The user can also write an answer of their own: do not add \"Other\".", "items": {"type": "object", "properties": {
                         "label": {"type": "string", "description": "The answer in a few words."},
-                        "description": {"type": "string", "description": "What it means for the user."},
+                        "description": {"type": "string", "description": "What this answer leads to, for the user. Give it for every option."},
                     }, "required": ["label"]}},
                 }, "required": ["question", "options"]}},
             }, "required": ["questions"]},

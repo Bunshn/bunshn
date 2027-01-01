@@ -41,6 +41,7 @@ mod lsp;
 mod marketplaces;
 pub mod mcp;
 mod merge;
+mod message;
 mod models;
 mod moving;
 mod near;
@@ -246,6 +247,7 @@ struct Core {
     timeouts: Timeouts,
     /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
+    messages: message::Gates,
     /// Turns whose prompt waits for the user's word on a skill or on the project's settings.
     skill_asks: skill_ask::Asks,
     code: Arc<code::CodeIndex>,
@@ -398,7 +400,7 @@ impl Core {
         };
         let from = match (user, answer) {
             _ if matches!(keep, IfRestarting::Goal { .. }) => Whose::Other,
-            (true, false) => Whose::User(queued.map_or_else(store::now_ms, |q| q.written)),
+            (true, false) => Whose::User(queued.map_or_else(message::written, |q| q.written)),
             (true, true) => Whose::Card,
             (false, true) => Whose::MainAgent,
             (false, false) => Whose::Other,
@@ -609,6 +611,7 @@ impl Core {
                 before +=
                     &format!("[Bunshn: The user's steering for this project:\n{steering}]\n\n");
             }
+            before += &store.how_read(&thread_id, Some(&turn_id));
             let named = named.map(|n| format!("{n}\n\n")).unwrap_or_default();
             before + &ctx.before + &named + &text
         };
@@ -771,7 +774,7 @@ impl Core {
 
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
-            Request::StartWithFiles { files, start } => self.start_thread(start, files).await,
+            Request::StartWithFiles { files, start } => self.start_thread(start, files, None).await,
             Request::SendWithFiles {
                 files,
                 thread_id,
@@ -890,7 +893,7 @@ impl Core {
                 let _held = attachments::hold(&files).map_err(bad)?;
                 let (full, made) = self.attach(&thread_id, &files, &text)?;
                 let done = self
-                    .steer(&thread_id, full, true, false, store::now_ms())
+                    .steer(&thread_id, full, true, false, message::written())
                     .await;
                 let data_dir = lock(&self.store).data_dir().to_path_buf();
                 if done.is_err() {
@@ -1630,7 +1633,7 @@ impl Core {
                 .merge_into_parent(thread_id, None)
                 .await
                 .map(Response::Merge),
-            Request::StartThread(u) => self.start_thread(u, Vec::new()).await,
+            Request::StartThread(u) => self.start_thread(u, Vec::new(), None).await,
             req @ (Request::CreateWorktree { .. }
             | Request::GetGitStatus { .. }
             | Request::ListBranches { .. }
@@ -2481,6 +2484,7 @@ impl Server {
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             timeouts: config.timeouts,
             starting: Default::default(),
+            messages: Default::default(),
             skill_asks: Default::default(),
             code: code::CodeIndex::new(),
             defaults: defaults::Defaults::default(),
@@ -2789,6 +2793,9 @@ async fn serve_connection(
     let runs = runs.map_err(|e| anyhow::anyhow!(e.message))?;
     let runs = ServerMsg::Ephemeral(EphemeralEvent::RunDefaults(runs));
     write_frame(&mut send, &runs).await?;
+    let days = message::DAYS;
+    let messages = ServerMsg::Ephemeral(EphemeralEvent::TakesMessages { days });
+    write_frame(&mut send, &messages).await?;
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
@@ -2862,7 +2869,11 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let mut result = core.handle(req).await;
+                        // Not through `handle`, which is deep as it is and comes again below.
+                        let mut result = match req {
+                            Request::SendMessage(m) => Box::pin(core.take_message(m)).await,
+                            req => core.handle(req).await,
+                        };
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
                         }
@@ -3022,6 +3033,7 @@ impl Follows {
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
@@ -3123,7 +3135,10 @@ fn lane(req: &Request) -> Lane {
         | Request::SetAutoMerge { .. }
         | Request::MarkPullRequestReady { .. }
         | Request::GetGitStatus { .. } => Lane::Git,
+        // A new thread can take a while, and no other request is about it yet.
+        Request::SendMessage(m) if !matches!(m.message.to, MessageTo::Thread(_)) => Lane::Free,
         Request::SendPrompt { .. }
+        | Request::SendMessage(_)
         | Request::QueuePrompt { .. }
         | Request::SendWithFiles { .. }
         | Request::SteerPrompt { .. }

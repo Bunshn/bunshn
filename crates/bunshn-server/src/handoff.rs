@@ -726,7 +726,8 @@ impl Store {
                 ..now
             })?;
             // The notes went with the session.
-            let sql = "UPDATE threads SET session_id = NULL, timers = NULL, notes_told = NULL
+            let sql = "UPDATE threads SET session_id = NULL, timers = NULL, notes_told = NULL,
+                                          reads_told = NULL
                        WHERE id = ?1";
             self.db().execute(sql, [&thread.0]).map_err(internal)
         });

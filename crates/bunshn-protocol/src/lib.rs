@@ -2706,6 +2706,57 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
     },
+    /// Send a message that its device keeps until this is answered, and sends again if the answer
+    /// was lost: it arrives once. For every message: to a thread, working or not, with or without
+    /// files, or the first one of a new thread. The server sends it to an idle agent and queues it
+    /// for one that works. Responds `Thread` for a first message, else `Ok`; the same for one that
+    /// it has already, and `Ok` if the thread that it made is gone. After an error nothing of it is
+    /// left, and the device may send it again. Appended, v40. Send only to a server that announced
+    /// `EphemeralEvent::TakesMessages`.
+    SendMessage(Outgoing),
+}
+
+/// A message on its way from a device (`Request::SendMessage`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outgoing {
+    /// Its number: `MESSAGE_ID` hex digits, made at random by the device, and the same each time it
+    /// sends this message.
+    pub id: String,
+    /// What is sent, as its box had it: `files` counts here. A new thread needs its `setup`.
+    pub message: Unsent,
+    /// A running turn takes it at once, as `SteerPrompt`.
+    pub steer: bool,
+    /// The thread was not settled when the user wrote this: refused if it is by now.
+    pub open: bool,
+    /// How long ago the user wrote it, in ms; by the device's own clock, which may be wrong.
+    pub waited_ms: u64,
+    /// The harness's own extra mode of a new thread (`SetThreadExtra`), set before its first turn.
+    /// `None`: as the server would have it.
+    pub extra: Option<bool>,
+    pub reads: Reads,
+}
+
+/// Length of `Outgoing::id`.
+pub const MESSAGE_ID: usize = 32;
+
+/// How the device that sends a message shows the chat. Only values: what the agent is told of them
+/// is the server's to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Reads {
+    pub shows: Shows,
+    /// New replies of this chat are read aloud.
+    pub aloud: bool,
+}
+
+/// How much of an agent's work a device shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Shows {
+    #[default]
+    All,
+    /// One line for the steps.
+    Summarised,
+    /// Only the last reply of a turn.
+    Minimal,
 }
 
 /// What the server measured of a turn, whichever harness ran it. Not fields of `TurnInfo`, which
@@ -3435,6 +3486,7 @@ impl Request {
             | Request::GetHelper { thread_id, .. }
             | Request::RunScript { thread_id, .. }
             | Request::GetTurnTimes { thread_id, .. } => Some(thread_id),
+            Request::SendMessage(m) => m.message.to.thread(),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -4215,6 +4267,12 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
     /// skip it (appended, v40).
     TimesTurns,
+    /// Sent once on each connection, before any response: this server answers
+    /// `Request::SendMessage`, and knows the number of a message for `days` after it came. A device
+    /// must not send one again later than that. Older clients skip it (appended, v40).
+    TakesMessages {
+        days: u32,
+    },
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

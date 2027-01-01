@@ -243,6 +243,28 @@ pub fn message_request(u: &Unsent, queue: bool) -> Request {
     }
 }
 
+/// [`message_request`]; `steer`: a running turn takes it at once.
+pub fn send_request(u: &Unsent, queue: bool, steer: bool) -> Request {
+    match message_request(u, queue) {
+        Request::QueuePrompt { thread_id, text } if steer => Request::SteerPrompt {
+            thread_id,
+            text,
+            files: Vec::new(),
+        },
+        Request::SendWithFiles {
+            files,
+            thread_id,
+            text,
+            queue: true,
+        } if steer => Request::SteerPrompt {
+            thread_id,
+            text,
+            files,
+        },
+        req => req,
+    }
+}
+
 /// `first`, then what was typed since, on a line of its own.
 pub fn both(first: &str, since: &str) -> String {
     let typed = [first, since].into_iter().filter(|t| !t.trim().is_empty());

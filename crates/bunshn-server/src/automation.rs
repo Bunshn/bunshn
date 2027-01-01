@@ -441,13 +441,21 @@ impl Core {
             ctx.thread.provider == bunshn_protocol::Provider::ClaudeCode && !dollar.is_empty();
         if working && !command && !asks {
             ctx.asked = text.clone();
-            let sent = match crate::skills::sentence(&dollar) {
-                Some(named) => format!("{named}\n\n{text}"),
-                None => text.clone(),
+            let named = crate::skills::sentence(&dollar);
+            let named = named.map(|n| format!("{n}\n\n")).unwrap_or_default();
+            let (turn, reads) = {
+                let st = lock(&self.store);
+                let turn = st.open_turn(thread);
+                let reads = st.how_read(thread, turn.as_ref());
+                (turn, reads)
             };
+            let sent = format!("{reads}{named}{text}");
             if self.steer_turn(&ctx, &sent).await {
                 let typed = (user && !answer).then_some(written);
                 return lock(&self.store).steered(thread, &text, typed);
+            }
+            if let (Some(turn), false) = (turn, reads.is_empty()) {
+                lock(&self.store).not_told(thread, &turn);
             }
         }
         let (idle, heard) = {

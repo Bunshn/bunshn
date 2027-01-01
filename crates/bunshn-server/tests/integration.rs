@@ -28472,3 +28472,225 @@ async fn a_reply_to_something_else_does_not_begin_the_answer() {
     server.shutdown().await;
     http.shutdown().await;
 }
+
+// ---- messages that their device keeps (`Request::SendMessage`) ----
+
+fn outgoing(n: u8, message: Unsent) -> bunshn_protocol::Outgoing {
+    bunshn_protocol::Outgoing {
+        id: format!("{n:032x}"),
+        message,
+        steer: false,
+        open: true,
+        waited_ms: 0,
+        extra: None,
+        reads: Default::default(),
+    }
+}
+
+fn to_thread(thread: &ThreadId, text: &str) -> Unsent {
+    Unsent {
+        text: text.into(),
+        ..Unsent::nothing(MessageTo::Thread(thread.clone()))
+    }
+}
+
+/// The answer may be lost, and either side may have been restarted since: sent again with its
+/// number, a message is answered as the first time and is in the chat once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_sent_again_arrives_once() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+
+    // Before it, a server says that it takes them, and for how long it knows the numbers.
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let first = Request::SendMessage(outgoing(1, to_thread(&thread, "[allow]")));
+    // Two connections at once: the device gave the first up while the server was at it.
+    let again = ClientMsg::Request {
+        id: 1,
+        req: first.clone(),
+    };
+    tx.send(&again).await.unwrap();
+    assert_eq!(rig.call(first.clone()).await, Response::Ok);
+    let mut days = None;
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Ephemeral(EphemeralEvent::TakesMessages { days: n }) => days = Some(n),
+            ServerMsg::Response { result, .. } => break assert_eq!(result, Ok(Response::Ok)),
+            _ => {}
+        }
+    }
+    assert_eq!(days, Some(30));
+    let asks = rig
+        .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+
+    // While the agent works it waits in the queue, with a file, which its box has no more.
+    let file = upload(&mut rig, &thread, "shot.png", PNG).await;
+    let mut queued = to_thread(&thread, "two [text]");
+    queued.files = vec![bunshn_protocol::UnsentFile {
+        at: bunshn_protocol::FileAt::Upload(file),
+        name: "shot.png".into(),
+        size: PNG.len() as u64,
+    }];
+    rig.call(Request::SetUnsent(queued.clone())).await;
+    let queued = Request::SendMessage(outgoing(2, queued));
+    for _ in 0..2 {
+        assert_eq!(rig.call(queued.clone()).await, Response::Ok);
+    }
+    assert_eq!(welcome(server.pairing(), None).await.2.unsent, []);
+    rig.answer(&approval_id(&asks), ApprovalDecision::AllowOnce, None)
+        .await;
+    rig.wait_turns(2).await;
+    rig.settle().await;
+
+    // A new thread is made once, and has its extra mode from the start.
+    let new = |n| {
+        let mut m = outgoing(
+            n,
+            Unsent {
+                to: MessageTo::New(rig.project.id.clone()),
+                text: "Three [text]".into(),
+                setup: Some(setup()),
+                files: Vec::new(),
+            },
+        );
+        m.extra = Some(true);
+        Request::SendMessage(m)
+    };
+    let (new, lost) = (new(3), new(4));
+    let Response::Thread(made) = rig.call(new.clone()).await else {
+        panic!("expected a thread")
+    };
+    drop(rig);
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    for req in [first, queued.clone()] {
+        assert_eq!(rig.call(req).await, Response::Ok);
+    }
+    let Response::Thread(same) = rig.call(new.clone()).await else {
+        panic!("expected the thread")
+    };
+    assert_eq!(same.id, made.id);
+    let texts = user_texts(&mut rig).await;
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    let (files, text) = bunshn_protocol::split_attachments(&texts[1]);
+    assert_eq!((files.len(), &*text), (1, "two [text]"));
+    let w = welcome(server.pairing(), None).await.2;
+    let titled = |t: &&bunshn_protocol::Thread| t.title.starts_with("Three");
+    let threads = w.snapshot.unwrap().threads;
+    assert_eq!(threads.iter().filter(titled).count(), 1);
+
+    // Gone since: it did arrive, and makes no new one.
+    rig.settle().await;
+    let thread_id = made.id.clone();
+    rig.call(Request::Interrupt {
+        thread_id: thread_id.clone(),
+    })
+    .await;
+    rig.call(Request::DeleteThread { thread_id }).await;
+    assert_eq!(rig.call(new).await, Response::Ok);
+    // Another one is another message, whatever it says.
+    assert!(matches!(rig.call(lost).await, Response::Thread(_)));
+    server.shutdown().await;
+}
+
+/// What is refused leaves nothing, and may come again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_settled_thread_goes_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let Response::Thread(t) = rig
+        .call(Request::CreateThread {
+            project_id: rig.project.id.clone(),
+            title: "t".into(),
+            provider: Provider::ClaudeCode,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        })
+        .await
+    else {
+        panic!("expected a thread")
+    };
+    rig.thread = t.id.clone();
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    rig.call(Request::SettleThread {
+        thread_id: t.id.clone(),
+        settled: true,
+    })
+    .await;
+    let mut late = outgoing(1, to_thread(&t.id, "late [text]"));
+    let refused = rig.try_call(Request::SendMessage(late.clone())).await;
+    assert!(refused.unwrap_err().message.contains("settled"));
+    assert_eq!(user_texts(&mut rig).await, ["[text]"]);
+    // Written to a thread that the user saw was settled: that opens it, as ever.
+    late.open = false;
+    assert_eq!(
+        rig.call(Request::SendMessage(late.clone())).await,
+        Response::Ok
+    );
+    rig.wait_turns(2).await;
+    assert_eq!(user_texts(&mut rig).await, ["[text]", "late [text]"]);
+
+    late.id = "not a number".into();
+    assert!(rig.try_call(Request::SendMessage(late)).await.is_err());
+    let gone = ThreadId("gone".into());
+    let gone = outgoing(2, to_thread(&gone, "[text]"));
+    assert!(rig.try_call(Request::SendMessage(gone)).await.is_err());
+    server.shutdown().await;
+}
+
+/// The agent hears how the user reads when that changes, and again when it has lost it: its turn
+/// failed, or its conversation was compacted. An older app says nothing of it, and changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_is_told_once_how_the_user_reads() {
+    use bunshn_protocol::{Reads, Shows};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    let said = |rig: &Rig| {
+        let log = rig.fake_log();
+        let n = |what: &str| log.matches(what).count();
+        (n("steps, and what you write"), n("sees your steps again"))
+    };
+    let mut n = 0;
+    let mut send = |shows, text: &str| {
+        n += 1;
+        let mut m = outgoing(n, to_thread(&thread, text));
+        m.reads = Reads {
+            shows,
+            aloud: false,
+        };
+        Request::SendMessage(m)
+    };
+    for (shows, text, want) in [
+        (Shows::All, "[text]", (0, 0)),
+        (Shows::Minimal, "[text]", (1, 0)),
+        (Shows::Summarised, "[text]", (1, 0)),
+        (Shows::Minimal, "/compact", (1, 0)),
+        (Shows::Minimal, "[text]", (2, 0)),
+        (Shows::All, "[text]", (2, 1)),
+        // This one fails, so the next has to say it again.
+        (Shows::Minimal, "[breaks]", (3, 1)),
+        (Shows::Minimal, "[text]", (4, 1)),
+    ] {
+        let done = rig.turns_done();
+        rig.call(send(shows, text)).await;
+        rig.wait_turns(done + 1).await;
+        rig.settle().await;
+        assert_eq!(said(&rig), want, "{shows:?} {text}");
+    }
+    rig.prompt("[text]").await;
+    rig.wait_idle_after_turn().await;
+    assert_eq!(said(&rig), (4, 1));
+    // The chat shows only what the user wrote.
+    let texts = user_texts(&mut rig).await;
+    assert!(texts.iter().all(|t| !t.contains("Bunshn")), "{texts:?}");
+    server.shutdown().await;
+}
