@@ -103,7 +103,7 @@ impl Default for Observe {
             next: None,
             total: 0,
             rows: Vec::new(),
-            list: ListState::new(0, ListAlignment::Bottom, px(600.)),
+            list: ListState::new(0, ListAlignment::Top, px(600.)),
             picked: None,
             pick: None,
             asked: 0,
@@ -434,11 +434,17 @@ impl BunshnApp {
         if o.slowest || old == 0 {
             if rows != o.rows {
                 o.list.reset(rows.len());
+                // A short list stands at the top, a long one shows its newest.
+                o.list.set_follow_mode(match o.slowest {
+                    true => FollowMode::Normal,
+                    false => FollowMode::Tail,
+                });
             }
         } else if rows.len() != old {
             let top = o.list.logical_scroll_top();
+            let at_end = o.list.is_following_tail();
             o.list.reset(rows.len());
-            if top.item_ix < old {
+            if !at_end && top.item_ix < old {
                 let item_ix = (top.item_ix + rows.len()).saturating_sub(old);
                 o.list.scroll_to(ListOffset {
                     item_ix,
@@ -883,7 +889,10 @@ impl BunshnApp {
                     p => format!("Turn {}: {p}", t.number),
                 };
                 let colour = if t.failed { pal.error } else { pal.muted_fg };
-                let mut about = format!("{} calls", t.calls);
+                let mut about = match t.calls {
+                    1 => "1 call".to_owned(),
+                    n => format!("{n} calls"),
+                };
                 if let Some(c) = t.cost_usd {
                     about = format!("{about} · {}", bunshn_client::words::cost(c));
                 }
@@ -1056,7 +1065,7 @@ impl BunshnApp {
                     detail
                         .as_ref()
                         .filter(|d| !d.input.is_empty())
-                        .map(|d| block(&d.input)),
+                        .map(|d| block(&command_or_input(&d.input))),
                 )
                 .child(row(
                     "Started",
@@ -1275,6 +1284,15 @@ impl BunshnApp {
                     app.observe_thread(thread.clone(), Some(turn.clone()), window, cx)
                 })),
         )
+    }
+}
+
+/// A command as it was typed; any other input as it is.
+fn command_or_input(input: &str) -> String {
+    let v: Option<serde_json::Value> = serde_json::from_str(input).ok();
+    match v.as_ref().and_then(|v| v["command"].as_str()) {
+        Some(command) => command.to_owned(),
+        None => input.to_owned(),
     }
 }
 

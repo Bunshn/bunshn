@@ -2222,6 +2222,11 @@ impl BunshnApp {
                         })),
                 )
             });
+        // With a turn picked the buttons stand under it, where they are seen.
+        let (picked, actions) = match picked {
+            Some(picked) => (Some(picked.child(actions)), None),
+            None => (None, Some(actions)),
+        };
         shell
             .flex()
             .flex_col()
@@ -2270,7 +2275,7 @@ impl BunshnApp {
             .child(grid)
             .children(context)
             .children(turns)
-            .child(actions)
+            .children(actions)
             .into_any_element()
     }
 }

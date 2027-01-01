@@ -1153,6 +1153,10 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
+        // One thread's page in Observability goes where the sidebar goes.
+        if self.view == View::Overview && self.observe.thread.is_some() {
+            self.observe_thread(id.clone(), None, window, cx);
+        }
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
