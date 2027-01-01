@@ -18,7 +18,7 @@ use gpui_kit::*;
 
 use crate::cards::{glyph, mono};
 use crate::msgbox::{MsgBox, Seat};
-use crate::panes::{Key, Panes};
+use crate::panes::{Key, Open, Panes};
 use crate::reports::{Latest, placed};
 use crate::sidebar::spinner;
 use crate::theme::{Palette, palette};
@@ -271,24 +271,33 @@ impl BunshnApp {
         self.pane_in_sight(&Key::Thread(id.clone()), cx)
     }
 
+    /// The rows of a panel's chat, without those that wait for the server.
+    fn kid_chat_rows(&self, p: &Open) -> usize {
+        match &p.agent {
+            Some(a) => {
+                let ended = |w: Worker| w.state == State::Done;
+                let end = !self.helper_state(a.n).is_some_and(ended);
+                a.tl.items.len() + usize::from(end)
+            }
+            None => self.kids.tl.get(&p.thread).map_or(0, |tl| {
+                let mut all = self.threads.iter();
+                let working = all.any(|t| t.id == p.thread && t.status == ThreadStatus::Working);
+                let last = working || tl.turn_error.is_some();
+                tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last)
+            }),
+        }
+    }
+
     /// Bring each panel's list in line with its rows.
     pub(crate) fn sync_kid_list(&self) {
         for p in &self.kids.panes.open {
-            let rows = match &p.agent {
-                Some(a) => {
-                    let ended = |w: Worker| w.state == State::Done;
-                    let end = !self.helper_state(a.n).is_some_and(ended);
-                    Some(a.tl.items.len() + usize::from(end))
-                }
-                None => self.kids.tl.get(&p.thread).map(|tl| {
-                    let mut all = self.threads.iter();
-                    let working =
-                        all.any(|t| t.id == p.thread && t.status == ThreadStatus::Working);
-                    let last = working || tl.turn_error.is_some();
-                    tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last)
-                }),
+            let rows = self.kid_chat_rows(p);
+            // After them, those that wait for the server.
+            let waiting = match p.agent {
+                Some(_) => 0,
+                None => self.waiting_in(&MessageTo::Thread(p.thread.clone())).len(),
             };
-            let (old, new) = (p.list.item_count(), rows.unwrap_or(0));
+            let (old, new) = (p.list.item_count(), rows + waiting);
             let keep = old.min(new);
             if old != new {
                 p.list.splice(keep..old, new - keep);
@@ -431,6 +440,15 @@ impl BunshnApp {
         };
         if implied {
             return div().into_any_element();
+        }
+        if helper.is_none() {
+            let waiting = self.waiting_in(&MessageTo::Thread(t.id.clone()));
+            // Not asked of the list, which is drawing.
+            let first = self.kid_chat_rows(p);
+            if let Some(&(unsent, mark)) = ix.checked_sub(first).and_then(|i| waiting.get(i)) {
+                let el = self.render_unsent(unsent, mark, cx);
+                return self.chat_row().pb(px(8.)).child(el).into_any_element();
+            }
         }
         let small = px(crate::theme::text::SM);
         let row = match (tl.items.get(ix), &tl.live) {

@@ -379,7 +379,21 @@ impl BunshnApp {
         if matches!(self.status(), Status::Connected) && self.error.is_none() && down == 0 {
             return None;
         }
-        let text = if down > 0 {
+        // The line above the message box says it: not twice.
+        let said = self.says_no_connection()
+            && self.view == crate::View::Chat
+            && self.cview().is_some()
+            && !self.settings.panel_max;
+        if said && down == 0 && usage.is_none() {
+            return None;
+        }
+        let text = if said {
+            match down {
+                0 => String::new(),
+                1 => "1 other computer offline".to_owned(),
+                n => format!("{n} other computers offline"),
+            }
+        } else if down > 0 {
             format!(
                 "{text}   ·   {down} other computer{} offline",
                 if down == 1 { "" } else { "s" }

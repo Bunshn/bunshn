@@ -179,14 +179,14 @@ pub(crate) fn project(id: &str, main_thread: &str) -> Project {
 }
 
 /// A new folder for a test's data.
-fn folder(name: &str) -> std::path::PathBuf {
+pub(crate) fn folder(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("bunshn-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     dir
 }
 
 /// The next start of the app with its data in `dir`, not connected yet, and what it asks.
-fn start(
+pub(crate) fn start(
     app: &Entity<BunshnApp>,
     dir: &std::path::Path,
     cx: &mut VisualTestContext,
@@ -200,7 +200,7 @@ fn start(
 }
 
 /// The server says what it has, and is there.
-fn connect(
+pub(crate) fn connect(
     app: &Entity<BunshnApp>,
     unsent: Vec<bunshn_protocol::Unsent>,
     cx: &mut VisualTestContext,
@@ -221,12 +221,12 @@ fn connect(
 }
 
 /// It ends without a word: another start can have its folder.
-fn kill(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+pub(crate) fn kill(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
     cx.run_until_parked();
     app.update(cx, |app, _| app.unsent.store = None);
 }
 
-fn cut_off(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+pub(crate) fn cut_off(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
     app.update(cx, |app, _| {
         app.envs[0].status = crate::net::Status::Disconnected("cable".into());
     });

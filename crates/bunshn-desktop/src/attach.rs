@@ -593,7 +593,19 @@ impl BunshnApp {
             notice(text, window, cx);
             return true;
         }
-        self.uploading(to)
+        self.upload_blocks(to)
+    }
+
+    /// An upload in progress makes a message wait here. Without a connection it waits with its
+    /// files instead, as long as this computer's disk has them.
+    pub(crate) fn upload_blocks(&self, to: &MessageTo) -> bool {
+        let there = self.unsent_env(to).is_some_and(|e| e.connected());
+        if there || !self.keeps_messages(to) {
+            return self.uploading(to);
+        }
+        let only_in_memory =
+            |c: &Chip| matches!(c.state, State::Uploading | State::Waiting) && c.disk.is_none();
+        self.chips(to).iter().any(only_in_memory)
     }
 
     /// The box's text goes to another one: its files too. If that is on another server, they are

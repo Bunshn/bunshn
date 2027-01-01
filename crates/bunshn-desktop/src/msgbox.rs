@@ -188,14 +188,16 @@ impl BunshnApp {
         if *seat == Seat::Main
             && let Some(d) = &self.draft
         {
-            let started = !self.tl.items.is_empty();
+            let waits = self.starts_later(&d.to());
+            let started = !self.tl.items.is_empty() || waits;
+            let works = started && (!waits || self.connected());
             return Some(CView {
                 draft: true,
                 project_id: d.project_id.clone(),
                 provider: d.provider,
                 model: d.model.clone(),
                 mode: d.mode,
-                status: match started {
+                status: match works {
                     true => ThreadStatus::Working,
                     false => ThreadStatus::Idle,
                 },

@@ -7,8 +7,8 @@ use std::time::Instant;
 use bunshn_client::asks::{Asked, QUIET, Reading, Tree, line_up, waited, waits};
 use bunshn_client::words::{one_line, permit, shorten};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, Event, MessageTo, ProjectId, Request, Response, Thread,
-    ThreadId, Unsent,
+    Approval, ApprovalDecision, ApprovalId, Event, Message, MessageTo, ProjectId, Request,
+    Response, Thread, ThreadId, Unsent,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -88,13 +88,18 @@ impl Open {
     }
 
     /// The server said all that its thread asks.
-    fn loaded(&mut self, all: &[Approval]) {
+    fn loaded(&mut self, all: &[Approval], before: &[Message]) {
         if !self.read.unread() {
             return;
         }
         self.read.loaded(all, Instant::now());
         if let Some(a) = self.read.ask.as_ref().filter(|_| self.tl.items.is_empty()) {
-            self.tl.items = vec![Item::Approval(ApprovalItem::from(a.clone()))];
+            // With what the agent said, which its card quotes.
+            let said = |m: &Message| Item::message(m.role, m.text.clone(), 0);
+            self.tl.items = before.iter().map(said).collect();
+            self.tl
+                .items
+                .push(Item::Approval(ApprovalItem::from(a.clone())));
         }
     }
 }
@@ -286,7 +291,7 @@ impl BunshnApp {
                 asks.list.sort_by(|a, b| a.id.0.cmp(&b.id.0));
                 asks.known = true;
                 if let Some(open) = open {
-                    open.loaded(&timeline.approvals);
+                    open.loaded(&timeline.approvals, &timeline.messages);
                     Self::after_quiet(cx);
                 }
             }

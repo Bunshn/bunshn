@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.brandPalette
 import kotlin.reflect.KProperty
 
@@ -123,6 +124,13 @@ class Prefs(context: Context) {
             showWork = false
         }
     }
+}
+
+/** `detail` as the core has it. */
+fun Prefs.shows() = when (detail) {
+    "all" -> Detail.SHOW_ALL
+    "summarised" -> Detail.SUMMARISED
+    else -> Detail.MINIMAL
 }
 
 @Composable

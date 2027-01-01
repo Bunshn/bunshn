@@ -1,12 +1,13 @@
 //! What the chat screen draws.
 
+use bunshn_client::asks;
 use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
     PROJECT_ASK, Permit, Text, TextKind, may_always, may_load, permit, shorten,
 };
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
-    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Secret, Thread,
+    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Role, Secret, Thread,
     ThreadOrigin, TurnInfo, Workspace,
 };
 
@@ -98,6 +99,17 @@ pub enum Item {
     /// Right under the card of a report that is open.
     ReportBody {
         body: WholeReport,
+    },
+    /// A message of the user that the server does not have yet.
+    Waiting {
+        /// For `Core::take_back`.
+        id: String,
+        text: String,
+        files: Vec<Attached>,
+        /// Why it is not there yet, "" while it is just on its way.
+        line: String,
+        /// It never left: it can be taken back.
+        take_back: bool,
     },
     /// "Worked for 6m 12s": opens and folds its turn (`Core::fold`).
     Turn {
@@ -233,6 +245,9 @@ pub struct Ask {
     pub instead: String,
     /// Goes up when `questions` or `instead` have what was not filled in here (`Core::fill`).
     pub filled: u32,
+    /// Of a permission: what the agent wrote last before it asked, "" if nothing. It is the
+    /// agent's word, to be shown as such and as plain text.
+    pub says: String,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -344,6 +359,8 @@ pub struct Chat {
     pub missing: bool,
     /// It is a helper's, to read only: its row.
     pub helper: Option<Worker>,
+    /// A message can be sent without a connection: it waits.
+    pub sends_offline: bool,
 }
 
 /// A message that waits. `Core::unqueue` takes it back.
@@ -417,9 +434,13 @@ impl Inner {
         let at = self.state.whereabouts();
         let part = at.part > 0;
         let starting = self.starting(to);
+        // The first message of a new thread is kept, and not answered yet.
+        let first = self.first_waits(to);
+        let waiting = self.waiting_items(to);
         let status = match (t, starting) {
             (Some(t), _) => t.status.into(),
             (None, Some(_)) => Status::Working,
+            (None, None) if first && self.online() => Status::Working,
             (None, None) => Status::Idle,
         };
         let idle = turns::idle(t.map(|t| t.status));
@@ -443,6 +464,10 @@ impl Inner {
                 files: u.files.iter().cloned().map(attach::there).collect(),
             };
             last(its.numbered(its.numbers[log.rows.len()]), item);
+        }
+        let none_waits = waiting.is_empty();
+        if !part {
+            waiting.into_iter().for_each(|w| last(w.key, w.item));
         }
         if log.failed.is_some() && idle && log.last_said().is_some() {
             last("again".to_owned(), Item::Again);
@@ -481,8 +506,8 @@ impl Inner {
             thread_id: t.map_or(String::new(), |t| t.id.0.clone()),
             title: self.state.title(to),
             setup: match starting {
-                Some(_) => None,
-                None => self.state.shown_setup(),
+                None if !first => self.state.shown_setup(),
+                _ => None,
             },
             runs: self.state.runs(),
             project: project.map_or(String::new(), |p| p.name.clone()),
@@ -508,8 +533,9 @@ impl Inner {
                 None => "",
             }
             .to_owned(),
-            missing: t.is_some_and(|t| !part && self.is_missing(&t.id, log)),
+            missing: none_waits && t.is_some_and(|t| !part && self.is_missing(&t.id, log)),
             helper: None,
+            sends_offline: self.outbox.takes(&self.computer),
             part: at.part,
             newer: at.newer,
             spot: spot.unwrap_or_default(),
@@ -679,6 +705,16 @@ impl State {
         let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
         ask.fill(begun);
         ask.filled = self.filled;
+        if a.questions.is_empty()
+            && let Some(log) = self.logs.get(&a.thread_id)
+        {
+            let messages = log.rows.iter().filter_map(|r| match r {
+                Row::User(text) => Some((Role::User, &**text)),
+                Row::Assistant(text) => Some((Role::Assistant, &**text)),
+                _ => None,
+            });
+            ask.says = asks::said(messages).unwrap_or_default();
+        }
         ask
     }
 }
@@ -759,6 +795,7 @@ impl Ask {
             questions: a.questions.iter().map(question).collect(),
             instead: String::new(),
             filled: 0,
+            says: String::new(),
         }
     }
 }

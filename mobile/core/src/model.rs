@@ -100,6 +100,8 @@ pub struct State {
     /// Goes up when the card of a question gets answers that were not filled in on it.
     pub filled: u32,
     pub offers: Offers,
+    /// The first messages of new threads that wait (`waiting`), to be listed.
+    pub outgoing: Vec<Unsent>,
     /// The extra mode's switch of the boxes of threads that are still to be made. Kept here only:
     /// after a restart of the app it is off.
     pub switches: HashMap<MessageTo, bool>,

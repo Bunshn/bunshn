@@ -107,7 +107,7 @@ impl Staged {
     }
 
     /// This upload is it, or what it replaces.
-    fn is(&self, at: &FileAt) -> bool {
+    pub(crate) fn is(&self, at: &FileAt) -> bool {
         let FileAt::Upload(id) = at else { return false };
         self.old.as_ref() == Some(id) || matches!(&self.at, At::There(its) if its == id)
     }

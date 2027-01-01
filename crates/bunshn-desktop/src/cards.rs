@@ -480,6 +480,18 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// What the agent said last before it asked, from whichever chat has the request.
+    fn said_before(&self, a: &ApprovalItem) -> Option<String> {
+        let read = || {
+            let open = self.card_below().map(|(_, tl)| tl);
+            let all = (open.into_iter().chain([&self.tl])).chain(self.kids.tl.values());
+            let mut found = all.filter_map(|tl| tl.said_before(a));
+            // The chat of a sub-thread can have the request without what was said before it.
+            found.find(Option::is_some).flatten()
+        };
+        a.said.get_or_init(read).clone()
+    }
+
     /// The parts of a request that waits. `keys`: its buttons name the keys that press them.
     pub(crate) fn ask_card(
         &self,
@@ -516,6 +528,21 @@ impl BunshnApp {
             .gap(px(8.))
             .px(px(14.))
             .pt(px(10.))
+            .children(self.said_before(a).map(|said| {
+                // The agent's words, not Bunshn's: plain text, quoted.
+                div()
+                    .debug_selector(|| "agent-says".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .pl(px(10.))
+                    .border_l_2()
+                    .border_color(pal.border)
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.muted_fg)
+                    .child("The agent says:")
+                    .child(format!("\u{201c}{said}\u{201d}"))
+            }))
             .when_some(over.as_ref(), |d, over| d.child(over.render(&a.id.0, &pal)))
             .when(over.is_none() && !p.target.is_empty(), |d| {
                 d.child(

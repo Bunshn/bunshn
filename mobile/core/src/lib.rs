@@ -43,6 +43,7 @@ mod turns;
 mod unsent;
 mod update;
 mod usage;
+mod waiting;
 mod watch;
 mod work;
 
@@ -60,6 +61,7 @@ use attach::{At, Picked};
 use bunshn_client::aloud::VOICE;
 use bunshn_client::asks::{Asked, Tree};
 use bunshn_client::here::{Here, Opened, Store, Text};
+use bunshn_client::outbox::Outbox;
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
@@ -67,8 +69,8 @@ use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
     FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
-    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread,
-    ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
+    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Reads, Request, Response, TerminalOf,
+    Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -393,6 +395,10 @@ enum Pending {
     Pages(ThreadId, Vec<i64>, Option<(i64, String)>),
     /// A page that is saved.
     Page(ThreadId, i64),
+    /// `Request::SendMessage`, with the number of the message.
+    Message(String),
+    /// A file of such a message: its number, and the file's.
+    WaitingUpload(String, String),
     /// An `ask` waits for it.
     Reply(smol::channel::Sender<Reply>),
     Other,
@@ -452,6 +458,16 @@ struct Inner {
     store: Option<Store>,
     /// The last list it was given, of all computers, and how many there were.
     here: (Here, u64),
+    /// The messages that their servers do not have yet, of all computers (`waiting`).
+    outbox: Outbox,
+    waiting_version: u64,
+    /// The last write of the list did not work.
+    unwritten: bool,
+    waiting_files: PathBuf,
+    /// How the user reads on this phone.
+    reads: Reads,
+    /// Who waits to hear what came of a message from the home screen, by its number.
+    hearing: HashMap<String, smol::channel::Sender<QuickEnd>>,
     pair_error: String,
     error: String,
     hold: Option<Hold>,
@@ -481,6 +497,8 @@ impl Inner {
 
     /// Leave the computer, and all that is on screen of it.
     fn disconnect(&mut self) {
+        self.outbox.disconnected(&self.computer);
+        self.stop_hearing();
         self.conn += 1;
         self.net = None;
         self.computer.clear();
@@ -806,8 +824,19 @@ impl Inner {
     /// agent works the message waits for the end of its turn. If that fails or the reply is lost,
     /// the text goes back into its box. It waits for its files, without those shared after `cut`.
     fn send(&mut self, to: &MessageTo, cut: u64) {
+        let text = self.state.typed(to).text;
+        if self.queues(&text) {
+            return self.queue_box(to, cut);
+        }
         // While a new thread starts, its next message waits in the box.
-        if self.state.conn != Link::Online || self.starting(to).is_some() {
+        if self.state.conn != Link::Online {
+            if waiting::own_command(&text) {
+                let name = text.split_whitespace().next().unwrap_or_default();
+                self.error = format!("{name} needs a connection.");
+            }
+            return;
+        }
+        if self.starting(to).is_some() || self.first_waits(to) {
             return;
         }
         self.state.waits.remove(to);
@@ -1028,6 +1057,7 @@ fn connect(
     me.take_here();
     me.state.off = me.computers.quiet(&me.computer);
     me.state.open_store(attach::store(dir, &me.computer));
+    me.mirror_waiting();
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
     let (conn, computer) = (me.conn, me.computer.clone());
     let sink = {
@@ -1298,6 +1328,7 @@ fn on_net(
         match msg {
             NetMsg::Version(version) => me.state.version = version,
             NetMsg::Online(snapshot, unsent) => {
+                me.outbox.connected(computer);
                 me.kept_online(snapshot.is_some());
                 me.state.conn = Link::Online;
                 me.followed = None;
@@ -1337,6 +1368,8 @@ fn on_net(
                 if me.state.conn == Link::OldComputer {
                     look(inner, listener, me);
                 }
+                me.outbox.disconnected(computer);
+                me.stop_hearing();
                 me.hang_up();
                 me.keep_here();
                 me.keep_pads(true);
@@ -1415,6 +1448,9 @@ fn on_net(
                 me.state.unsent_changed(u, false);
                 me.keep_here();
             }
+            NetMsg::Ephemeral(EphemeralEvent::TakesMessages { days }) => {
+                me.outbox.takes_for(computer, days);
+            }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
@@ -1448,6 +1484,8 @@ fn on_net(
                 return listener.changed();
             }
             NetMsg::Response(id, result) => {
+                // It has said by now whether it takes messages.
+                me.outbox.heard(computer);
                 match (me.pending.remove(&id).unwrap_or(Pending::Other), result) {
                     (Pending::Helpers(thread), Ok(Response::Helpers(all))) => {
                         me.state.helpers.known.put(&thread, all);
@@ -1455,6 +1493,19 @@ fn on_net(
                     // Asked again on the next connection, or as the chat is opened.
                     (Pending::Helpers(_), _) => {}
                     (Pending::Helper(thread, call), reply) => me.came_helper(thread, call, reply),
+                    (Pending::Message(id), reply) => me.message_answered(&id, reply),
+                    (Pending::WaitingUpload(id, file), Ok(Response::Uploaded(at))) => {
+                        me.outbox.uploaded(&id, &file, at, now_ms());
+                        let _ = me.write_waiting();
+                    }
+                    (Pending::WaitingUpload(id, _), reply) => {
+                        let why = reply
+                            .err()
+                            .map_or("Unexpected answer".to_owned(), |e| e.message);
+                        if let Some(w) = me.outbox.answered(&id) {
+                            me.give_back(w, true, why);
+                        }
+                    }
                     (Pending::Reply(tx), result) => {
                         let _ = tx.try_send(result);
                     }
@@ -1607,8 +1658,10 @@ fn on_net(
             }
         }
         me.read_sheet();
+        me.take_orphans();
         me.settle();
         upload(inner, me);
+        waiting::push(inner, me);
         me.read();
         me.seek();
         me.see_places();
@@ -1799,10 +1852,11 @@ impl Core {
             let Opened { store, here, note } = Store::open(&core.dir);
             (me.store, me.here.0) = (store, here);
             let old = me.take_old_texts(&core.dir);
+            let waited = me.open_waiting(&core.dir);
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
-            let notes: Vec<_> = note.into_iter().chain(old).collect();
+            let notes: Vec<_> = note.into_iter().chain(old).chain(waited).collect();
             me.error = notes.join("\n");
         }
         core
@@ -2062,6 +2116,8 @@ impl Core {
             me.watches.remove(&id);
             me.told.remove(&id);
             me.live.remove(&id);
+            me.outbox.take_out(|w| w.env == id);
+            let _ = me.write_waiting();
             me.pair_error.clear();
             me.save_computers(&self.dir);
             if me.computer == id {
@@ -2416,7 +2472,8 @@ impl Core {
             )
         };
         let waits = !me.state.waits.is_empty();
-        me.pending.values().any(on_way) || waits || me.state.only_here()
+        let unkept = me.unwritten && !me.outbox.list().is_empty();
+        me.pending.values().any(on_way) || waits || unkept || me.state.only_here()
     }
 
     /// Get the messages before the first one shown.
@@ -2489,6 +2546,7 @@ impl Core {
             // What is sent comes in at the end.
             me.state.leave_part();
             me.send(&to, attach::tick());
+            waiting::push(&self.inner, &mut me);
         }
         drop(me);
         self.listener.changed();
@@ -2536,6 +2594,13 @@ impl Core {
             if edit {
                 me.state.restore(u);
                 me.save();
+            } else if me.queues(&u.text) {
+                if let Err(back) = me.queue(u) {
+                    let (u, why) = *back;
+                    me.state.restore(u);
+                    me.error = why;
+                }
+                waiting::push(&self.inner, &mut me);
             } else {
                 me.post(u);
             }
@@ -2710,6 +2775,7 @@ impl Core {
                 return Err(failed(ELSEWHERE));
             }
             me.said(&to, said.trim(), send, cut);
+            waiting::push(&self.inner, &mut me);
         }
         self.listener.changed();
         Ok(())
@@ -2720,7 +2786,8 @@ impl Core {
     pub async fn attachment(&self, id: String) -> Result<Vec<u8>, CoreError> {
         let (here, to) = {
             let me = lock(&self.inner);
-            let here = me.state.staged_by(&id).map(|s| s.file(&me.state.store));
+            let staged = me.state.staged_by(&id).map(|s| s.file(&me.state.store));
+            let here = staged.or_else(|| me.waiting_file(&id));
             (here, me.state.open.clone())
         };
         if let Some(file) = here {
@@ -2925,6 +2992,7 @@ pub(crate) mod tests {
     mod selector;
     mod today;
     mod turns;
+    mod waiting;
 
     #[test]
     fn a_bad_link_says_why_and_pairing_json_still_works() {
@@ -3029,6 +3097,7 @@ pub(crate) mod tests {
                 me.computers.current = Some(me.computer.clone());
                 me.room = PHONE;
                 crate::kept::open(&core.inner, &core.listener, &core.dir, &mut me);
+                me.open_waiting(&core.dir);
                 let store = attach::store(&core.dir, &me.computer);
                 me.state.open_store(store);
                 let heard = me.kept.heard;
@@ -4072,6 +4141,8 @@ pub(crate) mod tests {
         let core = &phone.core;
         core.quick_open();
         let to = core.quick_fix().unwrap();
+        // An older computer: it has answered and said nothing of messages.
+        phone.hear(NetMsg::Response(0, Ok(Response::Ok)));
         phone.hear(gone());
         phone.asked();
         let sent = core.quick_send(to.clone(), "do it".into());
@@ -4618,6 +4689,11 @@ pub(crate) mod tests {
             let Opened { store, here, .. } = Store::open(&self.core.dir);
             assert!(store.is_some());
             (me.store, me.here.0) = (store, here);
+            me.open_waiting(&self.core.dir);
+            if me.state.conn == Link::Online {
+                let computer = me.computer.clone();
+                me.outbox.connected(&computer);
+            }
         }
 
         fn attach(&self, files: Vec<Picked>) {

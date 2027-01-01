@@ -32,6 +32,8 @@ pub enum Status {
 // Events dominate the traffic and are handled at once; boxing each would only add allocations.
 #[allow(clippy::large_enum_variant)]
 pub enum NetEvent {
+    /// The first answer of a connection: by now the server has said what it takes.
+    Heard,
     Status(Status),
     /// The server's version, after each handshake.
     Version(String),
@@ -515,8 +517,13 @@ async fn session(
         }
     };
     let reader = async {
+        let mut heard = false;
         loop {
-            match rx.recv().await? {
+            let said = rx.recv().await?;
+            if matches!(said, ServerMsg::Response { .. }) && !std::mem::replace(&mut heard, true) {
+                send(NetEvent::Heard).await?;
+            }
+            match said {
                 ServerMsg::Event { seq, event } => {
                     *last_seq = Some(seq);
                     send(NetEvent::Event(event)).await?;

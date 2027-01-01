@@ -67,6 +67,7 @@ mod net;
 mod notes;
 mod notify;
 mod open_in;
+mod outbox;
 mod overview;
 mod pairphone;
 mod palette;
@@ -255,6 +256,8 @@ struct BunshnApp {
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    /// Messages that wait for their server (`outbox.rs`).
+    outbox: outbox::OutboxState,
     edits: edits::Edits,
     /// Files attached to message boxes, and thumbnails of sent ones.
     attached: attach::Attachments,
@@ -791,6 +794,7 @@ impl BunshnApp {
             error: None,
             input,
             unsent: Default::default(),
+            outbox: Default::default(),
             edits: Default::default(),
             review: Default::default(),
             host_sel,
@@ -1402,19 +1406,30 @@ impl BunshnApp {
     ) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        if (u.is_empty() && !self.has_attached(to)) || !self.connected() {
+        let live = self.connected();
+        let keeps = self.keeps_messages(to);
+        if (u.is_empty() && !self.has_attached(to)) || (!live && !keeps) {
             return;
         }
-        if self.attach_blocks(to, window, cx) {
+        // Bunshn's own commands are no messages: they are not kept.
+        let own = self.own_command(&u);
+        if own && !live {
+            let note = Notification::info("That needs a connection");
+            return window.push_notification(note, cx);
+        }
+        let kept = keeps && !own;
+        if (kept && self.starts_later(to)) || self.attach_blocks(to, window, cx) {
             return;
         }
         if let Some(p) = self.project_of(to).cloned() {
             self.note_used(&p);
         }
-        // Before the message, on the same connection.
-        self.tell_pasted(to, cx);
-        // The server keeps the text until it has the message, whatever happens in between.
-        self.save_unsent(cx);
+        if !kept {
+            // Before the message, on the same connection.
+            self.tell_pasted(to, cx);
+            // The server keeps the text until it has the message, whatever happens in between.
+            self.save_unsent(cx);
+        }
         self.pad_seen(cx);
         if self.send_settle(&u, window, cx) {
             return;
@@ -1422,7 +1437,9 @@ impl BunshnApp {
         if self.send_aside(&u, window, cx) {
             return;
         }
-        self.put_typed(Unsent::nothing(to.clone()), window, cx);
+        if !kept {
+            self.put_typed(Unsent::nothing(to.clone()), window, cx);
+        }
         if let (MessageTo::Thread(id), "/mcp", true) = (to, u.text.as_str(), u.files.is_empty()) {
             return self.refresh_tools(id.clone(), cx);
         }
@@ -1434,13 +1451,27 @@ impl BunshnApp {
             _ => None,
         };
         let steer = !matches!(steer, None | Some(flow::Busy::Queue));
-        self.send_with(u, steer, window, cx);
+        match kept {
+            true => self.outbox_add(u, steer, window, cx),
+            false => self.send_with(u, steer, window, cx),
+        }
+    }
+
+    /// What is typed is a command of Bunshn's own, which needs a connection.
+    fn own_command(&self, u: &Unsent) -> bool {
+        let alone = matches!(u.to, MessageTo::Thread(_)) && u.files.is_empty();
+        u.text == "/settle"
+            || (matches!(u.to, MessageTo::Thread(_)) && flow::side_question(&u.text).is_some())
+            || (alone && (u.text == "/mcp" || bunshn_client::goals::command(&u.text).is_some()))
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
-        self.send_with(u, false, window, cx);
+        match self.keeps_messages(&u.to) {
+            true => self.outbox_add(u, false, window, cx),
+            false => self.send_with(u, false, window, cx),
+        }
     }
 
     /// [`Self::send_message`]. `steer`: a running turn takes it at once.
@@ -1453,25 +1484,10 @@ impl BunshnApp {
             }
             _ => false,
         };
-        let req = match bunshn_client::unsent::message_request(&u, queue) {
-            Request::QueuePrompt { thread_id, text } if steer => Request::SteerPrompt {
-                thread_id,
-                text,
-                files: Vec::new(),
-            },
-            Request::SendWithFiles {
-                files,
-                thread_id,
-                text,
-                queue: true,
-            } if steer => Request::SteerPrompt {
-                thread_id,
-                text,
-                files,
-            },
-            req => req,
-        };
-        if !matches!(u.to, MessageTo::Thread(_)) {
+        let req = bunshn_client::unsent::send_request(&u, queue, steer);
+        // Also for one that was kept, whose draft may not be on screen now.
+        let here = self.draft.as_ref().is_some_and(|d| d.to() == u.to);
+        if here && !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
             let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
             let shown = bunshn_protocol::with_attachments(&names, &u.text);
@@ -1669,6 +1685,16 @@ impl BunshnApp {
                     self.remember_seen(&env_id);
                     self.forget_facts_server(&env_id);
                 }
+                match self.env(&env_id).is_some_and(|e| e.connected()) {
+                    true => self.outbox_connected(&env_id),
+                    false => {
+                        let gone = matches!(
+                            self.env(&env_id).map(|e| &e.status),
+                            Some(net::Status::Disconnected(_))
+                        );
+                        self.outbox_disconnected(&env_id, gone);
+                    }
+                }
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
@@ -1742,6 +1768,7 @@ impl BunshnApp {
                 }
                 self.replace_env_state(&env_id, projects, threads);
                 self.remember_seen(&env_id);
+                self.outbox_check(&env_id, window, cx);
                 // Keep the other environments' automations.
                 let envs = &self.project_env;
                 self.automations
@@ -1767,6 +1794,15 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
                 self.agent_limits.insert(env_id, limits);
                 cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::TakesMessages { days }) => {
+                self.outbox.list.takes_for(&env_id, days);
+                self.outbox_run(&env_id, window, cx);
+            }
+            NetEvent::Heard => {
+                if self.outbox.list.heard(&env_id) {
+                    self.outbox_run(&env_id, window, cx);
+                }
             }
             NetEvent::Ephemeral(EphemeralEvent::ListsSkills) => {
                 self.skill_servers.insert(env_id);
@@ -1853,6 +1889,7 @@ impl BunshnApp {
                 let id = new.then(|| t.id.clone());
                 let had = self.has_threads();
                 upsert(&mut self.threads, t, |t| &t.id);
+                self.outbox_check(&env_id, window, cx);
                 // The first one here: the tool panel does not turn to it by itself.
                 if !had && self.has_threads() {
                     self.settings.places.stay_off(PanelTab::Thread);
@@ -1879,9 +1916,11 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
                 self.edits_of_gone(&thread_id);
                 self.thread_deleted(&thread_id, window, cx);
+                self.outbox_check(&env_id, window, cx);
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
+                self.outbox_check(&env_id, window, cx);
             }
             NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
                 let was = self.stop_changed(thread_id.clone(), stop);

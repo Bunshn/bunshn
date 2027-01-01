@@ -136,11 +136,9 @@ private fun Root(app: App) {
     remember(app.prefs.palette, dark) { app.core.diagramLook(app.prefs.palette, dark); dark }
     // Also after a first pairing that failed.
     LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
-    val detail = when (app.prefs.detail) {
-        "all" -> Detail.SHOW_ALL
-        "summarised" -> Detail.SUMMARISED
-        else -> Detail.MINIMAL
-    }
+    val detail = app.prefs.shows()
+    // It goes with each message.
+    LaunchedEffect(detail, app.prefs.readAloud) { app.core.readsAs(detail, app.prefs.readAloud) }
     val chat = remember(version, detail) { app.core.chat(detail) }
     var settings by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf(false) }

@@ -65,6 +65,8 @@ pub struct ApprovalItem {
     pub keys: Vec<(String, Entity<InputState>)>,
     /// What it allows, laid out on first render.
     pub(crate) shown: OnceCell<Box<Ask>>,
+    /// What the agent said last before it, read on first render (`TimelineState::said_before`).
+    pub(crate) said: OnceCell<Option<String>>,
 }
 
 impl ApprovalItem {
@@ -87,6 +89,7 @@ impl ApprovalItem {
             other: Vec::new(),
             keys: Vec::new(),
             shown: OnceCell::new(),
+            said: OnceCell::new(),
         }
     }
 
@@ -295,6 +298,8 @@ pub enum Row {
     Beside(u64),
     /// The card of an action that failed, by its run.
     Failed(u64),
+    /// A message that waits for its server (`outbox.rs`), by the hash of its number.
+    Unsent(u64, crate::outbox::Mark),
     /// The first message, which waits for the worktree, and the card of what is done to it.
     Waiting,
     Setup,
@@ -752,6 +757,17 @@ impl TimelineState {
             } => Some(text.as_str()),
             _ => None,
         })
+    }
+
+    /// The agent's last sentence before the request `a`, if that is one of these.
+    pub(crate) fn said_before(&self, a: &ApprovalItem) -> Option<Option<String>> {
+        let its = |i: &Item| matches!(i, Item::Approval(x) if x.id == a.id);
+        let at = self.items.iter().position(its)?;
+        let messages = self.items[..at].iter().filter_map(|i| match i {
+            Item::Msg { role, text, .. } => Some((*role, text.as_str())),
+            _ => None,
+        });
+        Some(bunshn_client::asks::said(messages))
     }
 
     /// The approval that Enter and Esc answer. No key answers whether a project's own settings are
@@ -1328,6 +1344,11 @@ impl BunshnApp {
                 muted: false,
             });
         }
+        let waiting = self.unsent.to.as_ref().map(|to| self.waiting_in(to));
+        rows.extend(waiting.into_iter().flatten().map(|(key, mark)| TlRow {
+            row: Row::Unsent(key, mark),
+            muted: false,
+        }));
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
             let hold = self.tl.shown.is_some();
             // A card that moved takes the rows between with it in the splice, and the list
@@ -1625,6 +1646,7 @@ impl BunshnApp {
             Row::Older(key, n, open) => self.render_older(key, n, open, cx),
             Row::Beside(key) => self.render_beside(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
+            Row::Unsent(key, mark) => self.render_unsent(key, mark, cx),
             Row::Waiting => self.render_waiting(cx),
             Row::Setup => self.render_setup(cx),
             Row::Merge => match self.merge_on_screen() {
@@ -2193,6 +2215,7 @@ mod tests {
                     Row::Settle => "settle".to_owned(),
                     Row::Failed(_) => "failed".into(),
                     Row::Waiting => "waiting".into(),
+                    Row::Unsent(..) => "unsent".into(),
                     Row::Setup => "setup".into(),
                     Row::Worker(k, _) | Row::Asking(k) | Row::Beside(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
@@ -2205,6 +2228,25 @@ mod tests {
                 if r.muted { format!("~{s}") } else { s }
             })
             .collect()
+    }
+
+    #[core::prelude::v1::test]
+    fn a_request_knows_what_the_agent_said_before_it() {
+        let mut st = TimelineState::default();
+        let say = |role, text: &str| Item::message(role, text.into(), 0);
+        let ask = || {
+            let (id, name) = (ApprovalId("a".into()), "Bash".into());
+            ApprovalItem::new(id, None, name, String::new(), String::new())
+        };
+        st.items = vec![say(Role::Assistant, "Older."), say(Role::User, "Go")];
+        st.items.push(Item::Approval(ask()));
+        assert_eq!(st.said_before(&ask()), Some(None), "nothing in this turn");
+        st.items
+            .insert(2, say(Role::Assistant, "I will **remove** the folder."));
+        let said = Some("I will remove the folder.".to_owned());
+        assert_eq!(st.said_before(&ask()), Some(said));
+        st.items.pop();
+        assert_eq!(st.said_before(&ask()), None, "not a request of this chat");
     }
 
     #[core::prelude::v1::test]

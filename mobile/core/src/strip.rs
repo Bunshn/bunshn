@@ -77,6 +77,8 @@ pub struct Open {
     said: Unsent,
     /// The answer to another one did not arrive.
     failed: String,
+    /// What the agent wrote before it asked, where the chat of its thread is not here.
+    says: String,
     /// The computer is asked what it says, on this connection.
     sent: bool,
 }
@@ -89,6 +91,7 @@ impl From<Reading> for Open {
             read,
             said: Unsent::nothing(to),
             failed: String::new(),
+            says: String::new(),
             sent: false,
         }
     }
@@ -288,6 +291,9 @@ impl State {
         let open = self.reading.as_ref()?;
         let a = open.read.ask.as_ref()?;
         let mut ask = self.ask(a);
+        if ask.says.is_empty() && a.questions.is_empty() {
+            ask.says.clone_from(&open.says);
+        }
         if open.read.over.is_some() {
             ask.fill(answers_in(&open.said));
         }
@@ -385,6 +391,9 @@ impl Inner {
         }
         match reply {
             Ok(Response::TimelinePage { timeline, .. }) => {
+                let messages = timeline.messages.iter();
+                let messages = messages.map(|m| (m.role, &*m.text));
+                open.says = bunshn_client::asks::said(messages).unwrap_or_default();
                 open.read.loaded(&timeline.approvals, Instant::now())
             }
             Err(e) if e.code == ErrorCode::NotFound => open.read.moot(),

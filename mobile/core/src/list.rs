@@ -175,6 +175,11 @@ impl State {
                 && !(u.text.trim().is_empty() && self.attached(&u.to).is_empty())
         };
         let mut unsent: Vec<&Unsent> = self.unsent.values().filter(new).collect();
+        let waits = self.outgoing.iter();
+        let waits: Vec<_> = waits
+            .filter(|w| !unsent.iter().any(|u| u.to == w.to))
+            .collect();
+        unsent.extend(waits);
         // Always in the same order.
         unsent.sort_by_cached_key(|u| format!("{:?}", u.to));
         let part = |project: Option<&Project>| {

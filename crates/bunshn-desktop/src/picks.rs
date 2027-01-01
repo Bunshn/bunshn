@@ -355,6 +355,26 @@ impl BunshnApp {
         .detach();
     }
 
+    /// The extra switch of a new thread, where it is not what the server would give it.
+    pub(crate) fn extra_for(&self, u: &Unsent) -> Option<bool> {
+        let setup = u.setup.as_ref()?;
+        let parent = match &u.to {
+            MessageTo::New(_) => None,
+            MessageTo::Child(ChildOf::Spawn(id) | ChildOf::Fork(id, _)) => {
+                Some(self.threads.iter().find(|t| &t.id == id)?)
+            }
+            _ => return None,
+        };
+        let draft = self.draft.as_ref().filter(|d| d.to() == u.to);
+        let want = match draft {
+            Some(d) => d.extra,
+            None => self.settings.draft_extras.contains(&u.to),
+        };
+        let inherited =
+            parent.is_some_and(|p| p.provider == setup.provider && self.thread_extra(p));
+        (want != inherited).then_some(want)
+    }
+
     /// A new thread whose extra switch is not what the server would give it: `StartThread` cannot
     /// say it, so its steps are taken here, one by one, with the switch before the first prompt.
     /// `None`: `StartThread` will do. The answer is the made thread, as that one's.
@@ -374,16 +394,7 @@ impl BunshnApp {
         };
         let env = self.env_of_project(&project);
         env.runs.get()?;
-        let draft = self.draft.as_ref().filter(|d| d.to() == u.to);
-        let want = match draft {
-            Some(d) => d.extra,
-            None => self.settings.draft_extras.contains(&u.to),
-        };
-        let inherited =
-            parent.is_some_and(|p| p.provider == setup.provider && self.thread_extra(p));
-        if want == inherited {
-            return None;
-        }
+        let want = self.extra_for(u)?;
         let parent_branch = parent.and_then(|p| p.branch.clone());
         let named = u.files.iter().filter_map(|f| match &f.at {
             bunshn_protocol::FileAt::Message(path) => Some(PathBuf::from(path)),

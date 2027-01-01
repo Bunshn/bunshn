@@ -53,6 +53,8 @@ pub struct Fixed {
 #[derive(uniffi::Enum, Debug, Clone, PartialEq)]
 pub enum QuickEnd {
     Sent,
+    /// It is kept, and goes when the computer is back.
+    Waits,
     /// It is in the message box `key` (`Core::open_unsent`), "" if there is none.
     Draft {
         why: String,
@@ -289,6 +291,34 @@ impl Core {
                 let mut me = lock(&self.inner);
                 if me.computer != to.computer || me.net.is_none() {
                     return nowhere("This phone is on another computer now");
+                }
+                if me.queues(&u.text) {
+                    let online = me.state.conn == Link::Online;
+                    if online && !me.kept.catching && me.state.project_of(&u.to).is_none() {
+                        let end = me.quick_draft(u, "What it was for is gone".to_owned());
+                        drop(me);
+                        self.listener.changed();
+                        return end;
+                    }
+                    match me.queue(u) {
+                        Ok(id) if online => {
+                            me.hearing.insert(id, tx);
+                            crate::waiting::push(&self.inner, &mut me);
+                        }
+                        Ok(_) => {
+                            drop(me);
+                            self.listener.changed();
+                            return QuickEnd::Waits;
+                        }
+                        Err(back) => {
+                            let (u, why) = *back;
+                            let end = me.quick_draft(u, why);
+                            drop(me);
+                            self.listener.changed();
+                            return end;
+                        }
+                    }
+                    break;
                 }
                 if me.state.conn == Link::Online && !me.kept.catching {
                     if me.state.project_of(&u.to).is_none() {

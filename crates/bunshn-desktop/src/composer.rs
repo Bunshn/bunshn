@@ -299,7 +299,9 @@ impl BunshnApp {
         let live = self.connected();
         let busy = view.status != ThreadStatus::Idle;
         let to = self.seat_to(seat);
-        let uploading = to.as_ref().is_some_and(|to| self.uploading(to));
+        // Without a connection a message can still be written, to a server that takes it later.
+        let can = live || to.as_ref().is_some_and(|to| self.keeps_messages(to));
+        let uploading = to.as_ref().is_some_and(|to| self.upload_blocks(to));
         let action = if working {
             Button::new("stop")
                 .primary()
@@ -316,14 +318,14 @@ impl BunshnApp {
                 .primary()
                 .icon(icon("arrow-up"))
                 .rounded(px(999.))
-                .disabled(!live || busy || uploading)
+                .disabled(!can || busy || uploading || view.starting())
                 .on_click(cx.listener({
                     let seat = seat.clone();
                     move |app, _, window, cx| app.send_from(&seat, false, window, cx)
                 }))
         };
         // While a turn runs: what Enter does with a message.
-        let off = !live || uploading;
+        let off = !can || uploading;
         let queue = (busy && !view.draft)
             .then(|| self.render_busy_send(seat, off, cx))
             .flatten();
@@ -436,7 +438,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(seat, live, cx))
+                .child(self.attach_button(seat, can, cx))
                 .when(show_host, |d| {
                     d.child(self.compact_menu(
                         "c-host",
@@ -490,7 +492,7 @@ impl BunshnApp {
                 .items_center()
                 .gap(px(2.))
                 .ml(px(-8.))
-                .child(self.attach_button(seat, live, cx))
+                .child(self.attach_button(seat, can, cx))
                 .when(show_host, |d| {
                     d.child(ghost(
                         "monitor",
@@ -578,7 +580,7 @@ impl BunshnApp {
                         self.paste_area(to.clone(), Textarea::new(&b.input), cx)
                             .appearance(false)
                             .bordered(false)
-                            .disabled(!live),
+                            .disabled(!can),
                     )
                     .children(main.then(|| self.render_suggestion(&pal, cx)).flatten()),
             )
@@ -596,6 +598,7 @@ impl BunshnApp {
             .children(own.and_then(|_| self.render_goal(cx)))
             .children(own.and_then(|v| (!v.draft).then(|| self.render_takeover(cx)).flatten()))
             .children(own.and_then(|_| self.render_aloud(cx)))
+            .children(self.render_no_connection(seat, cx))
             .child(self.complete_keys(seat, card, cx))
             // Without a project there is no checkout to choose.
             .children(own.and_then(|v| self.project(&v.project_id).map(|_| ws_row)))

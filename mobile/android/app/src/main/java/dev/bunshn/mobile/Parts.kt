@@ -135,6 +135,7 @@ fun Ring(count: UInt, number: Boolean = true) {
 fun Note(
     icon: Int, text: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, under: String = "",
     modifier: Modifier = Modifier,
+    words: Color = Color.Unspecified,
     act: @Composable () -> Unit = {},
 ) = Surface(
     modifier.fillMaxWidth(), RoundedCornerShape(14.dp), MaterialTheme.colorScheme.surfaceContainer,
@@ -146,7 +147,7 @@ fun Note(
     ) {
         Icon(painterResource(icon), null, Modifier.size(20.dp), tint = tint)
         Column(Modifier.weight(1f).padding(vertical = 11.dp)) {
-            Text(text, style = MaterialTheme.typography.bodyMedium)
+            Text(text, color = words, style = MaterialTheme.typography.bodyMedium)
             if (under.isNotEmpty()) Text(
                 under, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
             )
@@ -177,10 +178,10 @@ fun ComputerInfo.hint(offline: String? = "Offline") =
 
 /** The computer cannot be asked, and how old what is shown is. */
 @Composable
-private fun Away(app: App, what: String) {
+private fun Away(app: App, what: String, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant, words: Color = Color.Unspecified) {
     val context = LocalContext.current
     val saved = app.core.savedAt()?.let { "Saved on this phone ${clock(context, it)}" }
-    Note(R.drawable.cloud_off, what, under = saved ?: "")
+    Note(R.drawable.cloud_off, what, tint, under = saved ?: "", words = words)
 }
 
 /** "at 12:58", or "on Dec 3 at 12:58". */
@@ -194,7 +195,9 @@ fun clock(context: Context, at: Long): String {
 @Composable
 fun LinkNote(app: App, link: Link) {
     when (link) {
-        is Link.Offline -> Away(app, "${app.computerName()} is away")
+        is Link.Offline -> MaterialTheme.colorScheme.tertiary.let { amber ->
+            Away(app, "No connection to ${app.computerName()}. Trying again.", amber, amber)
+        }
         Link.Connecting -> {
             // Most often it is there in a moment.
             var late by remember { mutableStateOf(false) }

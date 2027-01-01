@@ -249,6 +249,11 @@ impl BunshnApp {
             let note = Notification::error(format!("Prompt not sent: {what}"));
             window.push_notification(note, cx);
         }
+        self.put_back(lost, window, cx);
+    }
+
+    /// [`Self::restore`], where the user knows already.
+    pub(crate) fn put_back(&mut self, lost: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         let now = self.typed(&lost.to, cx);
         let u = Unsent {
             text: both(&lost.text, &now.text),
@@ -325,6 +330,7 @@ impl BunshnApp {
             self.load_file(f.clone());
         }
         self.unsent.written.0 = here;
+        self.load_outbox();
     }
 
     /// What this computer has to keep itself. `leaving`: also what is on its way to a server.
@@ -379,8 +385,18 @@ impl BunshnApp {
         })
     }
 
+    /// The write of all that is in the boxes now, also what is on its way to a server.
+    pub(crate) fn unsent_write(&mut self, cx: &App) -> Option<impl FnOnce() + Send + use<>> {
+        let write = self.unwritten(true, cx)?;
+        Some(move || write.write())
+    }
+
     /// Send each text that its server does not have yet, and keep here what it cannot have now.
     pub(crate) fn save_unsent(&mut self, cx: &App) {
+        // A message that was just written is not on the disk yet: nothing lets go of it.
+        if self.outbox.storing > 0 {
+            return;
+        }
         if let Some(w) = self.unwritten(false, cx) {
             let write = async move { w.write() };
             cx.background_executor().spawn(write).detach();
@@ -406,6 +422,7 @@ impl BunshnApp {
     /// Save at quit; done once the servers have everything.
     pub(crate) fn save_unsent_at_quit(&mut self, cx: &App) -> impl Future<Output = ()> + use<> {
         self.keep_comment(cx);
+        self.outbox_write_now();
         if let Some(write) = self.edits_to_write(cx) {
             write();
         }

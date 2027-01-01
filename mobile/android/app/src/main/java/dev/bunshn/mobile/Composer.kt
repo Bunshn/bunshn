@@ -257,6 +257,15 @@ fun Composer(
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     var cursor by remember { mutableIntStateOf(0) }
+    // A message that was taken back is to be changed.
+    var took by remember { mutableIntStateOf(app.takenBack) }
+    LaunchedEffect(app.takenBack) {
+        if (app.takenBack != took) {
+            took = app.takenBack
+            typing = true
+            wanted = true
+        }
+    }
     // A text that was completed, and where the cursor goes in it.
     var completed by remember { mutableStateOf("" to 0) }
     // Dictated text shows up for a check before it is sent, unless it goes by itself.
@@ -327,7 +336,7 @@ fun Composer(
                         Box(Modifier.weight(1f)) { chat.runs?.let { AgentButton(app, it, online) } }
                         IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
-                        val ready = (draft.isNotBlank() || chat.files.isNotEmpty()) && online && !waits && !copying
+                        val ready = (draft.isNotBlank() || chat.files.isNotEmpty()) && (online || chat.sendsOffline) && !waits && !copying
                         if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
                         else RoundButton(R.drawable.arrow_up, "Send", ready, onClick = onSend)
                     }

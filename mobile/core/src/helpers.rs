@@ -245,6 +245,7 @@ impl Inner {
             thread_id: thread.0.clone(),
             title: head.title.clone(),
             helper: Some(head),
+            sends_offline: false,
             setup: None,
             runs: None,
             project: String::new(),

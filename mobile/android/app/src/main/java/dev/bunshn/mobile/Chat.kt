@@ -624,6 +624,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Beside -> BesideLine(app, item, online)
         is Item.Asks -> AskBox(app, item.ask, online)
         is Item.Again -> Again(app, online)
+        is Item.Waiting -> WaitingMessage(app, item)
     }
 }
 
@@ -650,6 +651,33 @@ fun Drawing(app: App, src: String, version: Int) {
             is Picture.Failed -> FrameNote("Diagram: ${picture.why}")
             Picture.Pending -> FrameNote("Drawing the diagram…")
         }
+    }
+}
+
+/** A message that the computer does not have yet: dimmed while there is a line that says why. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WaitingMessage(app: App, item: Item.Waiting) = Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+    val colours = MaterialTheme.colorScheme
+    val muted = colours.onSurfaceVariant
+    Surface(
+        Modifier.padding(start = 48.dp).alpha(if (item.line.isEmpty()) 1f else .65f), shape = RoundedCornerShape(14.dp),
+        color = colours.surfaceVariant, contentColor = colours.onSurface,
+    ) {
+        Column {
+            SentFiles(app, item.files)
+            if (item.text.isNotBlank()) Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+        }
+    }
+    if (item.line.isNotEmpty()) FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End), itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(painterResource(R.drawable.clock), null, Modifier.size(14.dp), tint = muted)
+        Text(item.line, color = muted, style = MaterialTheme.typography.bodySmall)
+        if (item.takeBack) TextButton({
+            app.core.takeBack(item.id)
+            app.takenBack += 1
+        }) { Text("Take back") }
     }
 }
 
@@ -691,6 +719,12 @@ fun rested(app: App): Boolean {
 @Composable
 fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: Boolean = false) {
     ask.beyond?.let { Beyond(it) } ?: run { if (ask.lines.isNotEmpty()) Allows(ask.lines) }
+    // Only its word for why: plain text, without links.
+    if (ask.says.isNotEmpty()) Column {
+        val muted = MaterialTheme.colorScheme.onSurfaceVariant
+        Text("The agent says:", color = muted, style = MaterialTheme.typography.bodySmall)
+        Text("\u201c${ask.says}\u201d", color = muted, style = MaterialTheme.typography.bodyMedium)
+    }
     if (ask.closed) for (its in ask.questions) Text(its.text, style = MaterialTheme.typography.bodyMedium)
     else if (ask.questions.isNotEmpty()) Questions(app, ask, online, over, sheet)
     else {

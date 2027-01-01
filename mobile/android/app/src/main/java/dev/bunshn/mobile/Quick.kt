@@ -142,6 +142,7 @@ class QuickDictation(private val app: App) {
     suspend fun send(to: Fixed, words: String) {
         when (val end = app.core.quickSend(to, words)) {
             QuickEnd.Sent -> if (up) toast("Sent to ${to.name}")
+            QuickEnd.Waits -> if (up) toast("Goes to ${to.name} when connected")
             is QuickEnd.Draft -> stays(end)
         }
         read = null

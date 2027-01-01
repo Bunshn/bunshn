@@ -24,6 +24,7 @@ import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
@@ -64,6 +65,9 @@ class App : Application(), Listener {
 
     /** The question before the computer downloads its voice is up, or how that goes on. */
     var voiceAsk by mutableStateOf(false)
+
+    /** Goes up when a message that waited is put back into its box. */
+    var takenBack by mutableIntStateOf(0)
 
     /** Read finished replies aloud. Without a voice on the computer the user is asked first. */
     fun readAloud(on: Boolean, failed: (String) -> Unit) {
@@ -286,6 +290,7 @@ class App : Application(), Listener {
         val old = File(filesDir, "pairing.json")
         if (old.exists()) old.renameTo(File(noBackupFilesDir, old.name))
         core = Core(noBackupFilesDir.path, this)
+        core.readsAs(prefs.shows(), prefs.readAloud)
         live = Live(this)
         widgets = Widgets(this)
         onConfigurationChanged(resources.configuration)
