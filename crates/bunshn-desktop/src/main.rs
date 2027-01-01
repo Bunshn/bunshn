@@ -27,6 +27,7 @@ mod conflict;
 mod context;
 mod delete;
 mod diagram;
+mod dialog_keys;
 mod dictate;
 mod diff;
 #[cfg(test)]
@@ -557,6 +558,7 @@ impl BunshnApp {
         })
         .detach();
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
+        dialog_keys::install(cx);
         let keys = keys::KeysPage::new(window, cx);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
         cx.subscribe_at(
