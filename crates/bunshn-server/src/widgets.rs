@@ -672,7 +672,8 @@ impl Store {
                 None => None,
             };
             // What came since an agent put it in can be from the web.
-            if !w.own() && !w.web && content.as_ref().is_some_and(|c| c.to_string() != w.content) {
+            let text = content.as_ref().map(Value::to_string);
+            if !w.own() && !w.web && text.is_some_and(|text| text != w.content) {
                 let all = self.threads()?;
                 let it = all.iter().find(|t| t.id == *thread);
                 w.web = it.is_some_and(|t| crate::lookup::used_web(self, &all, t));

@@ -1286,7 +1286,7 @@ mod tests {
         fn strip(v: &mut Value) {
             match v {
                 Value::Object(o) => {
-                    let keeps = matches!(o.get("part"), None)
+                    let keeps = o.get("part").is_none()
                         || matches!(o["part"].as_str(), Some("text" | "notice"));
                     o.retain(|k, _| k != "act" && k != "must" && (k != "text" || keeps));
                     o.values_mut().for_each(strip);
