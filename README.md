@@ -6,14 +6,14 @@
 
 ---
 
-Start threads with Claude Code, Codex, OpenCode or Grok Build, watch them work, approve what they do, and review every change, on your machine
-or on another one over the network.
+Start threads with Claude Code, Codex, OpenCode, Grok Build or Antigravity, watch them work, approve what they do, and review every change, on your machine
+or on another one over the network. There is an [Android app](mobile/README.md) as a companion.
 
 Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast and stays light on memory and CPU.
 
 ## What it does
 
-- **Every agent in one place:** Claude Code, Codex, OpenCode and Grok Build side by side, with
+- **Every agent in one place:** Claude Code, Codex, OpenCode, Grok Build and Antigravity side by side, with
   streamed replies, tool calls, approvals, stop and resume. Switch harness or model mid-thread.
 - **Review every change:** a checkpoint per turn, unified or split diffs, revert a file or
   rewind a whole thread.
@@ -39,26 +39,100 @@ too, but is not tested.
 
 1. Install [git](https://git-scm.com/install/windows) and at least one agent, and sign in to it:
    [Claude Code](https://code.claude.com/docs/en/setup),
-   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/) or
-   [Grok Build](https://docs.grok.com/build/overview).
-2. Download the zip of the [latest release](https://github.com/Bunshn/bunshn/releases/latest) and
-   unpack it.
-3. Start `bunshn-desktop.exe` in the unpacked folder. Bunshn is not signed yet, so the first time
+   [Codex](https://learn.chatgpt.com/docs/codex/cli), [OpenCode](https://opencode.ai/docs/),
+   [Grok Build](https://docs.grok.com/build/overview) or
+   [Antigravity](https://antigravity.google/docs/getting-started?tab=cli).
+2. Install Bunshn, in PowerShell:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.ps1 | iex
+   ```
+
+   Or download and run `bunshn-<version>-windows-x86_64-setup.exe` from the
+   [latest release](https://github.com/Bunshn/bunshn/releases/latest). It installs for your user
+   only, without admin rights. Bunshn is not signed for Windows yet, so for a downloaded installer
    Windows says "Windows protected your PC": choose **More info**, then **Run anyway**.
+3. Start Bunshn from the Start menu.
+
+**Coming from 0.4.0:** it does not update itself. First quit Bunshn from its tray icon, then install as
+above. Your threads, settings and pairings are kept. Update your other computers and phones too: they
+cannot connect until all have the new version.
+
+Without installing: unpack the zip of the release and start `bunshn-desktop.exe` in the folder
+(Windows warns the same way).
+
+The script installs only what Bunshn's release key has signed; it checks that with `ssh-keygen`,
+which comes with Windows and with Git. It stops if Bunshn is running, or if a newer version is
+installed. For the newest test build, one version, or to uninstall, give it `-Dev`, `-Version 0.5.0`
+or `-Uninstall`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Bunshn/bunshn/dev/scripts/install.ps1))) -Dev
+```
+
+In cmd, run `powershell -c "irm https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.ps1 | iex"`.
+The script works for releases with a file `bunshn-<version>-update.txt.sig`, the installer from the
+first release that has it; older releases have only the archives.
 
 Where Smart App Control is on (Settings › Windows Security › App & browser control), Windows
 blocks every unsigned program it does not know, so Bunshn cannot run there yet.
 
-To update, quit Bunshn from its tray icon, then unpack and start the new version. Your threads and
-settings are kept; they are in `%APPDATA%\bunshn`.
+Bunshn updates itself, from the first build with a signing key on
+([how](docs/USER_GUIDE.md#updates)). By hand: quit Bunshn and run the script again, or run the new
+installer, which closes a running Bunshn first. With the zip, quit Bunshn from its tray icon and
+unpack the new one. To remove an installed Bunshn, use
+Settings › Apps. Your threads and settings are kept; they are in `%APPDATA%\bunshn`.
 
 ### Linux
 
 For 64-bit Intel or AMD, on Ubuntu 22.04 or another system with glibc 2.35 or newer, and a Vulkan
 driver. This build is new: it passes the automatic tests, but has not been tried by hand yet; see
-[Platforms](#platforms) for what is missing. Install git and an agent as above, unpack the
-`.tar.gz` of the latest release and start `bunshn-desktop` in the unpacked folder. Your threads and
-settings are kept outside that folder, so an update only replaces it.
+[Platforms](#platforms) for what is missing. Install git and an agent as above, then Bunshn, without
+root, on any distribution:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/main/scripts/install.sh | sh
+```
+
+Run it again to update by hand. It checks the signature as on Windows (`ssh-keygen` is in the package
+`openssh-client`), and names the package of a library that the window needs and your system lacks.
+Its options are `--dev`, `--version 0.5.0` and `--uninstall`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/dev/scripts/install.sh | sh -s -- --dev
+```
+
+On Debian and Ubuntu you can
+instead install the `.deb` of the latest release: `sudo apt install ./bunshn-<version>-linux-x86_64.deb`.
+Or unpack the `.tar.gz` and start `bunshn-desktop` in the folder. Your threads and settings are kept
+in `~/.local/share/bunshn` whichever you use. The script and the `.deb` work from the first release
+that has the installers.
+
+### macOS
+
+For Apple Silicon (M1 or later) with macOS 12 or later. There are only **test builds** so far. They pass
+the automatic tests on GitHub's Macs, but have not been tried by hand yet; see [Platforms](#platforms)
+for what is missing. Install git and an agent as above, then Bunshn, in Terminal and without a password:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Bunshn/bunshn/dev/scripts/install.sh | sh -s -- --dev
+```
+
+It checks the signature as on Windows and puts Bunshn in the Applications folder of your home. Quit
+Bunshn and run it again to update by hand; `--version` and `--uninstall` work as on Linux.
+
+Or from the browser. Bunshn is not signed with an Apple certificate, so macOS stops it once:
+
+1. Download `bunshn-<version>-macos-aarch64.zip` of the newest test build from the
+   [releases](https://github.com/Bunshn/bunshn/releases) and open it. In Finder, drag **Bunshn** to
+   Applications **before you open it**: from Downloads it cannot update itself.
+2. Open it. macOS says that it cannot verify the app. Choose **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+4. Choose **Open Anyway**. The button is there for about an hour after step 2.
+5. Confirm with your password.
+
+After an update macOS may ask again for what you had allowed ([why](docs/USER_GUIDE.md#macos)). Your
+threads and settings are in `~/Library/Application Support/bunshn`.
 
 ### Check a download
 
@@ -67,10 +141,10 @@ GitHub builds each file from this repository. To check yours, run
 
 ## Platforms
 
-Windows comes first. Linux is built and tested too, and the code also targets macOS, but on both
-these features are missing: dictation (microphone capture), HTML
-snapshots and the Preview tab (WebView2), the tray icon and hide to tray, OS notifications and
-window zoom.
+Windows comes first. Linux is built and tested too. There, dictation needs PipeWire's,
+PulseAudio's or ALSA's own programs, HTML snapshots need Chrome, Chromium, Edge or Brave, and the
+tray icon needs X11. On macOS there are test builds only, and dictation, HTML snapshots and the Preview
+tab and the tray icon are missing.
 
 ## Build
 
@@ -78,7 +152,7 @@ window zoom.
    the Visual Studio C++ Build Tools with the Windows SDK, plus CMake.
 2. `cargo build --release`
 3. Run `target/release/bunshn-desktop`. It starts `bunshn-server` from the same folder when none
-   is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`)
+   is running. You need the agent CLIs you want to use (`claude`, `codex`, `opencode`, `grok`, `agy`)
    and `git` on `PATH`.
 
 Or hand it to a coding agent:

@@ -1,3 +1,9 @@
+// The lint on starting programs is for what ships (clippy.toml).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
+#[cfg(target_os = "macos")]
+mod shell_path;
+
 use std::net::SocketAddr;
 
 use anyhow::{Context, Result, bail};
@@ -6,9 +12,12 @@ use bunshn_server::{Config, Server};
 const USAGE: &str = "\
 usage: bunshn-server [--data-dir DIR] [--addr HOST:PORT] [--stdio] [--owned]
        bunshn-server pair [--data-dir DIR] [--host NAME]
+       bunshn-server --version
        bunshn-server mcp [--data-dir DIR]   (started by agent harnesses; needs BUNSHN_MCP_TOKEN)
 
-  --addr     where QUIC listens (default 127.0.0.1:7878; 0.0.0.0:7878 for other machines)
+  --addr     where QUIC listens (default 127.0.0.1:7878, or a free port with a --data-dir of your
+             own; 0.0.0.0:7878 for other machines; port 0 is a free one, the same as last time if
+             it can)
   --stdio    speak the protocol on stdin/stdout (for `ssh host bunshn-server --stdio`)
   --owned    exit when stdin closes (the desktop that started it has quit)
   pair       print what another machine needs to pair with this server, and a QR code for the
@@ -21,30 +30,67 @@ fn main() -> Result<()> {
         let bt = std::backtrace::Backtrace::force_capture();
         eprintln!("panic: {info}\n{bt}");
     }));
+    #[cfg(unix)]
+    take_signals();
     #[cfg(windows)]
     win_path::refresh();
+    #[cfg(windows)]
+    no_error_boxes();
+    #[cfg(target_os = "macos")]
+    shell_path::refresh();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
 }
 
+/// A program that cannot start, such as one whose console closes under it (0xc0000142) or that
+/// lacks a DLL, makes Windows wait for a click on an error box, which no agent can give. With this,
+/// it ends with that code at once. Everything the server starts inherits it.
+#[cfg(windows)]
+fn no_error_boxes() {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetErrorMode, SEM_FAILCRITICALERRORS, SetErrorMode,
+    };
+    // SAFETY: only reads and sets the flags of this process.
+    unsafe { SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS) };
+}
+
+/// A program starts with the signals blocked that its parent's thread had blocked, and hands that
+/// on. On macOS the desktop starts this one from a thread of the system's pool, which blocks nearly
+/// all: no end of a child would be noticed (SIGCHLD), and agents would not see a SIGTERM. Before
+/// any other thread starts, as those inherit it too.
+#[cfg(unix)]
+fn take_signals() {
+    // SAFETY: `none` is set before it is read and outlives the calls.
+    unsafe {
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut none);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &none, std::ptr::null_mut());
+    }
+}
+
 async fn run() -> Result<()> {
     let mut data_dir =
         bunshn_client::default_data_dir().context("no platform data dir; pass --data-dir")?;
-    let mut addr: SocketAddr = bunshn_protocol::DEFAULT_ADDR.parse()?;
+    let mut addr: Option<SocketAddr> = None;
     let (mut stdio, mut pair, mut mcp, mut owned) = (false, false, false, false);
     let mut host = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--data-dir" => data_dir = args.next().context(USAGE)?.into(),
-            "--addr" => addr = args.next().context(USAGE)?.parse().context("bad --addr")?,
+            "--addr" => addr = Some(args.next().context(USAGE)?.parse().context("bad --addr")?),
             "--host" => host = Some(args.next().context(USAGE)?),
             "--stdio" => stdio = true,
             "--owned" => owned = true,
             "pair" => pair = true,
             "mcp" => mcp = true,
+            // The desktop asks before it installs an update (its `update.rs`).
+            "--version" => {
+                println!("bunshn-server {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "-h" | "--help" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -60,21 +106,26 @@ async fn run() -> Result<()> {
     }
     let config = Config {
         data_dir: data_dir.clone(),
-        addr,
+        addr: bunshn_server::port::choose(addr, &data_dir),
         claude_bin: None,
+        claude_home: None,
         opencode_bin: None,
         opencode_acp: std::env::var("BUNSHN_OPENCODE_TRANSPORT").is_ok_and(|t| t == "acp"),
         codex_bin: None,
         grok_bin: None,
+        antigravity_bin: None,
         forge_clients: Vec::new(),
         github_api: None,
         mcp_bin: None,
         lsp_bin: None,
+        timeouts: Default::default(),
     };
+    bunshn_server::vault::use_keychain();
     if stdio {
         return bunshn_server::stdio::run(config).await;
     }
     let server = Server::start(config).await?;
+    server.set_up_updates(bunshn_server::update::Setup::of_program(owned));
     println!("bunshn-server listening on udp {}", server.local_addr());
     println!("pairing: {}", data_dir.join("pairing.json").display());
     // An owned server lives as long as the desktop holding its stdin.
@@ -163,10 +214,11 @@ fn print_pairing(data_dir: &std::path::Path, host: Option<String>) -> Result<()>
     };
     // The phone gets a pairing code, never the lasting token.
     let mut code = p.clone();
-    code.token = bunshn_client::new_pair_code(data_dir)?;
+    code.token = bunshn_client::new_pair_code(data_dir)?.into();
     let link = bunshn_client::pair_link(&format!("{host}:{port}"), &code);
     println!("Pair a phone: scan this in the mobile app (Scan QR code), or paste the link.");
-    println!("Both work once, within 5 minutes, and point phones at {host}.");
+    println!("Pair a desktop with only the link: paste it in Add computer (Add environment).");
+    println!("Both work once, within 5 minutes, and point devices at {host}.");
     println!("For another of this machine's addresses, or a name, pass --host:");
     for a in bunshn_client::host_addrs() {
         println!("  --host {:<15}  {}", a.ip, a.name);

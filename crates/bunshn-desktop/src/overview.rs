@@ -1,7 +1,8 @@
 //! Overview: what every thread did over a period, through three lenses over the same data
 //! (`Request::Overview`): Timeline (each thread a line over time, with its spawns, forks and
 //! reports), Breakdown (where cost, tokens or time went, by project and thread) and Workload
-//! (agents working at once, and time blocked on you). The selected thread is inspected on the
+//! (agents working at once, and time blocked on you). The fourth, Limits, is in `limitlens.rs`.
+//! The selected thread is inspected on the
 //! right; the sidebar selection and the Overview's are the same.
 //!
 //! The lanes are built once per change of data or threads (`Model`, cached). The Timeline's
@@ -35,7 +36,7 @@ const SLIM: f32 = 22.;
 const BAND: f32 = 28.;
 /// Width of the thread names left of the lanes.
 const LABELS: f32 = 230.;
-const INSPECTOR: f32 = 320.;
+pub(crate) const INSPECTOR: f32 = 320.;
 /// Beads closer than this merge into one.
 const MERGE: f32 = 9.;
 const MIN: i64 = 60_000;
@@ -49,6 +50,7 @@ pub(crate) enum Lens {
     Timeline,
     Breakdown,
     Workload,
+    Limits,
 }
 
 /// How far back the Overview looks.
@@ -71,7 +73,7 @@ impl Span {
         }
     }
 
-    fn since(self, now: i64) -> i64 {
+    pub(crate) fn since(self, now: i64) -> i64 {
         match self {
             Span::Today => {
                 use chrono::TimeZone as _;
@@ -123,12 +125,27 @@ pub(crate) struct OverviewState {
     pub lens: Lens,
     pub span: Span,
     pub measure: Measure,
+    pub limits: crate::limitlens::LimitLens,
     /// Per environment, from `Request::Overview`.
     pub data: HashMap<crate::env::EnvId, Vec<ThreadActivity>>,
     /// Bumped whenever `data` changes, to rebuild the model.
     pub version: u64,
-    /// A refetch is queued (live events arrive in bursts).
-    pub queued: bool,
+    /// The environments a queued refetch asks (live events arrive in bursts). A timer runs
+    /// while there are any.
+    queued: HashSet<crate::env::EnvId>,
+    /// The request on its way to each environment.
+    fetching: HashMap<crate::env::EnvId, Fetch>,
+    /// Numbers the requests, so that a replaced one's answer is dropped.
+    fetches: u64,
+    /// When the last request was sent.
+    fetched_at: Option<std::time::Instant>,
+    /// Where the Timeline's lanes are scrolled to.
+    scroll: ScrollHandle,
+    /// The window's height: the lanes show no more.
+    tall: f32,
+    /// Name rows built by the last drawing of the Timeline, and the height left out above.
+    #[cfg(test)]
+    rows_built: Cell<(usize, f32)>,
     /// The time window zoomed to; `None` fits the whole period.
     window: Option<(i64, i64)>,
     drag: Option<Drag>,
@@ -144,7 +161,44 @@ pub(crate) struct OverviewState {
 
 pub(crate) use crate::timeline::now_ms;
 
-/// The colour of a harness throughout the Overview (Catppuccin peach, teal, blue, mauve).
+/// The least time between two requests that live events cause.
+const REFETCH: std::time::Duration = std::time::Duration::from_secs(2);
+
+struct Fetch {
+    seq: u64,
+    span: Span,
+    /// Something happened since it was sent: ask once more after its answer.
+    again: bool,
+}
+
+/// Which of the rows, stacked with these heights, reach into `top..bottom`, and the height of
+/// those before and after them.
+fn visible_rows(
+    heights: impl Iterator<Item = f32>,
+    top: f32,
+    bottom: f32,
+) -> (std::ops::Range<usize>, f32, f32) {
+    let (mut rows, mut before, mut after, mut y) = (0..0, 0., 0., 0.);
+    for (i, h) in heights.enumerate() {
+        if y + h <= top {
+            before += h;
+            rows = i + 1..i + 1;
+        } else if y < bottom {
+            rows.end = i + 1;
+        } else {
+            after += h;
+        }
+        y += h;
+    }
+    (rows, before, after)
+}
+
+/// Whether what spans the heights `a` and `b` is wholly above or below `top..bottom`.
+fn off_screen(a: f32, b: f32, top: f32, bottom: f32) -> bool {
+    a.max(b) + ROW < top || a.min(b) - ROW > bottom
+}
+
+/// The colour of a harness throughout the Overview (Catppuccin peach, teal, blue, mauve, green).
 fn tone(pal: &Palette, p: Provider) -> Hsla {
     let dark = pal.background.l < 0.5;
     let hex = match (p, dark) {
@@ -156,15 +210,18 @@ fn tone(pal: &Palette, p: Provider) -> Hsla {
         (Provider::OpenCode, false) => 0x1E66F5,
         (Provider::Grok, true) => 0xCBA6F7,
         (Provider::Grok, false) => 0x8839EF,
+        (Provider::Antigravity, true) => 0xA6E3A1,
+        (Provider::Antigravity, false) => 0x40A02B,
     };
     rgb(hex).into()
 }
 
-const PROVIDERS: [Provider; 4] = [
+pub(crate) const PROVIDERS: [Provider; 5] = [
     Provider::ClaudeCode,
     Provider::Codex,
     Provider::OpenCode,
     Provider::Grok,
+    Provider::Antigravity,
 ];
 
 /// A thread's numbers over the period.
@@ -199,7 +256,7 @@ fn sums(a: &ThreadActivity, now: i64) -> Sums {
     s
 }
 
-fn money(v: f64) -> String {
+pub(crate) fn money(v: f64) -> String {
     if v >= 100. {
         format!("${v:.0}")
     } else {
@@ -221,6 +278,8 @@ fn span_text(ms: i64) -> String {
 struct Lane {
     id: ThreadId,
     title: String,
+    /// Its computer, in a project on several.
+    host: Option<String>,
     provider: Provider,
     depth: usize,
     status: ThreadStatus,
@@ -267,7 +326,7 @@ impl Model {
 
 /// Concurrency over time: per bucket, agents working by harness and threads waiting on you.
 pub(crate) struct Load {
-    pub working: Vec<[u16; 4]>,
+    pub working: Vec<[u16; PROVIDERS.len()]>,
     pub waiting: Vec<u16>,
 }
 
@@ -280,7 +339,7 @@ pub(crate) fn load(
     n: usize,
 ) -> Load {
     let mut out = Load {
-        working: vec![[0; 4]; n],
+        working: vec![[0; PROVIDERS.len()]; n],
         waiting: vec![0; n],
     };
     let step = (t1 - t0).max(1) as f64 / n as f64;
@@ -310,7 +369,7 @@ pub(crate) fn load(
     // Nothing is known about the future.
     if now < t1 {
         for b in bucket(now) + 1..n {
-            out.working[b] = [0; 4];
+            out.working[b] = [0; PROVIDERS.len()];
             out.waiting[b] = 0;
         }
     }
@@ -383,23 +442,52 @@ fn bead_value(m: Measure, t: &bunshn_protocol::TurnInfo, now: i64) -> f64 {
 }
 
 impl BunshnApp {
-    /// Ask every connected environment for its activity over the period.
+    /// Ask every connected environment for its activity over the period, one request at a time
+    /// for each.
     pub(crate) fn overview_fetch(&mut self, cx: &mut Context<Self>) {
-        let since = self.overview.span.since(now_ms());
-        for e in self.envs.iter().filter(|e| e.connected()) {
+        self.overview_send(None, cx);
+    }
+
+    fn overview_send(&mut self, only: Option<&HashSet<crate::env::EnvId>>, cx: &mut Context<Self>) {
+        let span = self.overview.span;
+        let since = span.since(now_ms());
+        let asked = |e: &&crate::env::Env| only.is_none_or(|o| o.contains(&e.cfg.id));
+        for e in self.envs.iter().filter(|e| e.connected()).filter(asked) {
+            let id = e.cfg.id.clone();
+            // An answer for another period is of no use: that one does not count.
+            if let Some(f) = self.overview.fetching.get_mut(&id)
+                && f.span == span
+            {
+                f.again = true;
+                continue;
+            }
             let Some(rx) = e.dispatch(Request::Overview { since }) else {
                 continue;
             };
-            let id = e.cfg.id.clone();
+            self.overview.fetches += 1;
+            let seq = self.overview.fetches;
+            let again = false;
+            self.overview
+                .fetching
+                .insert(id.clone(), Fetch { seq, span, again });
+            self.overview.fetched_at = Some(cx.background_executor().now());
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(Response::Overview(v))) = rx.recv().await {
-                    this.update(cx, |app, cx| {
-                        app.overview.data.insert(id, v);
+                let answer = rx.recv().await;
+                this.update(cx, |app, cx| {
+                    if app.overview.fetching.get(&id).is_none_or(|f| f.seq != seq) {
+                        return;
+                    }
+                    let again = app.overview.fetching.remove(&id).is_some_and(|f| f.again);
+                    if let Ok(Ok(Response::Overview(v))) = answer {
+                        app.overview.data.insert(id.clone(), v);
                         app.overview.version += 1;
                         cx.notify();
-                    })
-                    .ok();
-                }
+                    }
+                    if again {
+                        app.overview_queue_for([id], cx);
+                    }
+                })
+                .ok();
             })
             .detach();
         }
@@ -407,17 +495,36 @@ impl BunshnApp {
 
     /// Refetch shortly, once, after a burst of live events.
     pub(crate) fn overview_queue(&mut self, cx: &mut Context<Self>) {
-        if self.view != crate::View::Overview || self.overview.queued {
+        let all: Vec<_> = self.envs.iter().map(|e| e.cfg.id.clone()).collect();
+        self.overview_queue_for(all, cx);
+    }
+
+    fn overview_queue_for(
+        &mut self,
+        ids: impl IntoIterator<Item = crate::env::EnvId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.view != crate::View::Overview {
             return;
         }
-        self.overview.queued = true;
+        let waiting = !self.overview.queued.is_empty();
+        self.overview.queued.extend(ids);
+        if waiting || self.overview.queued.is_empty() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let wait = self
+            .overview
+            .fetched_at
+            .map_or_else(Default::default, |at| {
+                (at + REFETCH).saturating_duration_since(now)
+            })
+            .max(std::time::Duration::from_millis(400));
         cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(400))
-                .await;
+            cx.background_executor().timer(wait).await;
             this.update(cx, |app, cx| {
-                app.overview.queued = false;
-                app.overview_fetch(cx);
+                let ids = std::mem::take(&mut app.overview.queued);
+                app.overview_send(Some(&ids), cx);
             })
             .ok();
         })
@@ -427,6 +534,7 @@ impl BunshnApp {
     pub(crate) fn open_overview(&mut self, cx: &mut Context<Self>) {
         self.view = crate::View::Overview;
         self.overview_fetch(cx);
+        self.limits_look(cx);
         cx.notify();
     }
 
@@ -484,10 +592,14 @@ impl BunshnApp {
             groups.push(("Orchestrator".into(), orch));
         }
         for p in &self.projects {
+            if self.joined.lead(&p.id) != &p.id {
+                continue;
+            }
+            let members = self.joined.members(&p.id);
             let ts: Vec<&Thread> = self
                 .threads
                 .iter()
-                .filter(|t| shown.contains(&t.id) && t.project_id == p.id)
+                .filter(|t| shown.contains(&t.id) && members.contains(&t.project_id))
                 .collect();
             if !ts.is_empty() {
                 groups.push((p.name.clone(), ts));
@@ -515,6 +627,7 @@ impl BunshnApp {
                 lanes.push(Lane {
                     id: t.id.clone(),
                     title: t.title.clone(),
+                    host: self.host_of(&t.project_id).map(|(name, _)| name.to_owned()),
                     provider: t.provider,
                     depth,
                     status: t.status,
@@ -557,10 +670,15 @@ impl BunshnApp {
         }
     }
 
-    pub(crate) fn render_overview(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_overview(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let now = now_ms();
         let model = self.overview_model();
+        self.overview.tall = window.viewport_size().height.as_f32();
         let since = self.overview.span.since(now);
         let first = model.first.unwrap_or(now - HOUR).max(since);
         let width = (now - first).max(30 * MIN);
@@ -570,7 +688,9 @@ impl BunshnApp {
         let frac = move |t: i64| ((t - t0) as f32 / (t1 - t0) as f32).clamp(0., 1.);
 
         let header = self.overview_header(&pal, cx);
-        let body: AnyElement = if model.first.is_none() {
+        let body: AnyElement = if self.limit_lens_open() {
+            self.limit_lens(&pal, cx)
+        } else if model.first.is_none() {
             div()
                 .flex()
                 .flex_1()
@@ -591,7 +711,7 @@ impl BunshnApp {
             let lens = match self.overview.lens {
                 Lens::Timeline => self.timeline_lens(&pal, &model, (t0, t1), fit, now, cx),
                 Lens::Breakdown => self.breakdown_lens(&pal, &model, now, cx),
-                Lens::Workload => workload_lens(&pal, &acts, frac, t0, t1, now),
+                Lens::Workload | Lens::Limits => workload_lens(&pal, &acts, frac, t0, t1, now),
             };
             let notes = self.overview_notes(&pal, &model, now, cx);
             div()
@@ -652,16 +772,24 @@ impl BunshnApp {
                     .label("Workload")
                     .selected(lens == Lens::Workload),
             )
+            .child(
+                Button::new("ov-limits")
+                    .label("Limits")
+                    .selected(lens == Lens::Limits),
+            )
             .on_click({
                 let app = app.clone();
                 move |ix, _, cx| {
                     let l = match ix.first() {
                         Some(1) => Lens::Breakdown,
                         Some(2) => Lens::Workload,
+                        Some(3) => Lens::Limits,
                         _ => Lens::Timeline,
                     };
                     app.update(cx, |a, cx| {
                         a.overview.lens = l;
+                        a.overview.scroll.set_offset(Point::default());
+                        a.limits_look(cx);
                         cx.notify();
                     });
                 }
@@ -679,6 +807,7 @@ impl BunshnApp {
                     app.update(cx, |a, cx| {
                         a.overview.span = s;
                         a.overview.window = None;
+                        a.overview.scroll.set_offset(Point::default());
                         a.overview.data.clear();
                         a.overview.version += 1;
                         a.overview_fetch(cx);
@@ -715,33 +844,11 @@ impl BunshnApp {
                     cx.notify();
                 });
             });
-        div()
+        let period = div()
             .flex()
             .flex_none()
             .items_center()
             .gap_3()
-            .h(px(crate::theme::layout::TOPBAR))
-            .pl_4()
-            .pr(px(8. + crate::chrome::reserved_right()))
-            .border_b_1()
-            .border_color(pal.border)
-            .child(
-                crate::chrome::drag_region(div())
-                    .flex()
-                    .h_full()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(crate::theme::text::LG))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(
-                        icon("chart-gantt")
-                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                            .text_color(pal.muted_fg),
-                    )
-                    .child("Overview"),
-            )
-            .child(lenses)
-            .child(crate::chrome::drag_region(div().flex_1().h_full()))
             .when(self.overview.window.is_some(), |d| {
                 d.child(
                     Button::new("ov-fit")
@@ -766,7 +873,39 @@ impl BunshnApp {
                     .text_color(pal.muted_fg)
                     .child("Size by")
                     .child(measures),
+            );
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_3()
+            .h(px(crate::theme::layout::TOPBAR))
+            .pl_4()
+            .pr(px(8. + crate::chrome::reserved_right()))
+            .border_b_1()
+            .border_color(pal.border)
+            .when(!self.sidebar_shown, |d| {
+                d.pl_2().child(self.render_sidebar_toggle(cx))
+            })
+            .child(
+                crate::chrome::drag_region(div())
+                    .flex()
+                    .h_full()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(crate::theme::text::LG))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(
+                        icon("chart-gantt")
+                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                            .text_color(pal.muted_fg),
+                    )
+                    .child("Overview"),
             )
+            .child(lenses)
+            .child(crate::chrome::drag_region(div().flex_1().h_full()))
+            // The limits have their own times.
+            .when(lens != Lens::Limits, |d| d.child(period))
     }
 
     fn overview_tiles(&self, pal: &Palette, acts: &[(Provider, &ThreadActivity)], now: i64) -> Div {
@@ -937,8 +1076,21 @@ impl BunshnApp {
             .max(1e-9);
         let now_x = frac(now);
 
-        // Names on the left; the lane column is painted below.
-        let labels = model.rows.iter().map(|row| match row {
+        // Names on the left, only those in view, between spacers; the lane column is painted
+        // below.
+        let scroll = &self.overview.scroll;
+        let at = -scroll.offset().y.as_f32();
+        // The lanes pull the offset back when they grow or the rows get fewer, but only after
+        // this: start no lower than the end can be with lanes as high as the window.
+        let top = at.min((model.height - self.overview.tall).max(0.));
+        let heights = model.rows.iter().map(|row| match row {
+            Row::Band(_) => BAND,
+            Row::Lane(i) => model.lanes[*i].h,
+        });
+        let (rows, before, after) = visible_rows(heights, top - ROW, at + self.overview.tall);
+        #[cfg(test)]
+        self.overview.rows_built.set((rows.len(), before));
+        let labels = model.rows[rows].iter().map(|row| match row {
             Row::Band(name) => div()
                 .flex()
                 .items_end()
@@ -1023,11 +1175,9 @@ impl BunshnApp {
                 let x = |t: i64| b.origin.x + b.size.width * frac(t);
                 let y = |v: f32| b.origin.y + px(v);
                 let visible = window.content_mask().bounds;
-                let shown = |mid: f32| {
-                    let yy = y(mid);
-                    yy + px(ROW) >= visible.origin.y
-                        && yy - px(ROW) <= visible.origin.y + visible.size.height
-                };
+                let top = (visible.origin.y - b.origin.y).as_f32();
+                let bottom = top + visible.size.height.as_f32();
+                let shown = |mid: f32| !off_screen(mid, mid, top, bottom);
                 let bar = |window: &mut Window, f0: i64, f1: i64, mid: f32, h: f32, c: Hsla| {
                     let (a, z) = (x(f0), x(f1));
                     let w = (z - a).max(px(h.min(3.)));
@@ -1048,10 +1198,13 @@ impl BunshnApp {
                     let Some(py) = mids.get(p) else {
                         continue;
                     };
+                    if off_screen(*py, l.mid, top, bottom) {
+                        continue;
+                    }
                     let c = tone(&pal, l.provider);
                     let xc = x(l.created_at);
                     let mut path = PathBuilder::stroke(px(1.6));
-                    if origin == ThreadOrigin::Fork {
+                    if matches!(origin, ThreadOrigin::Fork | ThreadOrigin::Side) {
                         path = path.dash_array(&[px(5.), px(3.)]);
                     }
                     path.move_to(point(xc - px(14.), y(*py)));
@@ -1254,7 +1407,14 @@ impl BunshnApp {
         let content = div()
             .relative()
             .h(px(model.height))
-            .child(div().flex().flex_col().children(labels))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_none().h(px(before)))
+                    .children(labels)
+                    .child(div().flex_none().h(px(after))),
+            )
             .child(painter)
             .children(card)
             .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _, cx| {
@@ -1311,6 +1471,7 @@ impl BunshnApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.overview.scroll)
                     .on_scroll(cx.listener(move |app, ev: &ScrollEvent, _, cx| {
                         let d = ev.delta.pixel_delta(px(20.));
                         let b = at3.get();
@@ -1725,7 +1886,7 @@ impl BunshnApp {
             cur = p.parent_id.as_ref();
         }
         // A project's default thread carries the project's name: do not say it twice.
-        if let Some(p) = self.projects.iter().find(|p| p.id == t.project_id)
+        if let Some(p) = self.project(self.joined.lead(&t.project_id))
             && p.name != t.title
         {
             crumbs.push(p.name.clone());
@@ -1789,6 +1950,7 @@ impl BunshnApp {
                     ThreadOrigin::Fork => "fork",
                     ThreadOrigin::Spawn => "spawned",
                     ThreadOrigin::Agent => "started by an agent",
+                    ThreadOrigin::Side => "side chat",
                 }
                 .into(),
                 None,
@@ -2207,6 +2369,7 @@ fn lane_row(
                         .when(l.depth == 0 && !slim, |d| d.font_weight(FontWeight::MEDIUM))
                         .child(l.title.clone()),
                 )
+                .children(l.host.as_deref().map(|h| crate::sidebar::tag(pal, h)))
                 .when_some(dot, |d, col| {
                     d.child(div().flex_none().size(px(7.)).rounded_full().bg(col))
                 }),
@@ -2391,7 +2554,7 @@ mod tests {
     use super::*;
     use bunshn_protocol::{TurnId, TurnInfo, Wait};
 
-    fn turn(start: i64, end: Option<i64>) -> TurnInfo {
+    pub(super) fn turn(start: i64, end: Option<i64>) -> TurnInfo {
         TurnInfo {
             turn_id: TurnId("t".into()),
             thread_id: ThreadId("a".into()),
@@ -2424,17 +2587,17 @@ mod tests {
         };
         let acts = [(Provider::ClaudeCode, &a), (Provider::Codex, &b)];
         let l = load(&acts, 0, 100, 80, 10);
-        assert_eq!(l.working[1], [1, 1, 0, 0]);
-        assert_eq!(l.working[4], [1, 0, 0, 0]);
+        assert_eq!(l.working[1], [1, 1, 0, 0, 0]);
+        assert_eq!(l.working[4], [1, 0, 0, 0, 0]);
         assert_eq!(l.waiting[2], 1);
         assert_eq!(l.waiting[5], 0);
         // A running turn runs to now and no further.
-        assert_eq!(l.working[8], [1, 0, 0, 0]);
-        assert_eq!(l.working[9], [0, 0, 0, 0]);
+        assert_eq!(l.working[8], [1, 0, 0, 0, 0]);
+        assert_eq!(l.working[9], [0, 0, 0, 0, 0]);
         // Zoomed in, turns outside the window do not pile up at its edges.
         let z = load(&acts, 0, 25, 80, 5);
-        assert_eq!(z.working[4], [1, 1, 0, 0]);
-        assert_eq!(z.working[0], [1, 0, 0, 0]);
+        assert_eq!(z.working[4], [1, 1, 0, 0, 0]);
+        assert_eq!(z.working[0], [1, 0, 0, 0, 0]);
         // The server's clock can be ahead of this one.
         let ahead = ThreadActivity {
             thread_id: ThreadId("a".into()),
@@ -2445,7 +2608,38 @@ mod tests {
             }],
         };
         let l = load(&[(Provider::ClaudeCode, &ahead)], 0, 100, 60, 10);
-        assert!(l.working.iter().all(|b| *b == [0; 4]));
+        assert!(l.working.iter().all(|b| *b == [0; PROVIDERS.len()]));
+    }
+
+    #[core::prelude::v1::test]
+    fn only_the_rows_and_curves_in_view_are_drawn() {
+        let rows = |top, bottom| visible_rows([28., 34., 22., 34.].into_iter(), top, bottom);
+        assert_eq!(rows(0., 500.), (0..4, 0., 0.));
+        assert_eq!(rows(30., 70.), (1..3, 28., 34.));
+        assert_eq!(rows(0., 28.), (0..1, 0., 90.));
+        assert_eq!(rows(500., 600.), (4..4, 118., 0.));
+        // A curve is left out only with both ends off the same side.
+        assert!(off_screen(10., 40., 200., 400.));
+        assert!(off_screen(500., 900., 200., 400.));
+        assert!(!off_screen(10., 900., 200., 400.));
+        assert!(!off_screen(10., 300., 200., 400.));
+    }
+
+    /// The Workload chart holds one band for each of `PROVIDERS` (a fifth harness once crashed
+    /// it; the large-week test draws them all). A new harness does not compile here until it
+    /// has its place there.
+    #[core::prelude::v1::test]
+    fn every_harness_has_its_band() {
+        for (i, p) in PROVIDERS.into_iter().enumerate() {
+            let at = match p {
+                Provider::ClaudeCode => 0,
+                Provider::Codex => 1,
+                Provider::OpenCode => 2,
+                Provider::Grok => 3,
+                Provider::Antigravity => 4,
+            };
+            assert_eq!(at, i);
+        }
     }
 
     #[core::prelude::v1::test]
@@ -2471,5 +2665,266 @@ mod tests {
         assert_eq!(clamp_window(-5 * MIN, 10 * MIN, fit), (0, 10 * MIN));
         // A window kept from a longer period than the one shown now.
         assert_eq!(clamp_window(10 * MIN, 180 * MIN, fit), fit);
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use super::{Lens, MIN, Span, now_ms};
+    use bunshn_protocol::{
+        Provider, Request, Response, ThreadActivity, ThreadId, ThreadOrigin, Wait,
+    };
+
+    fn draws(cx: &mut gpui_kit::TestAppContext, provider: Provider) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update(cx, |app, cx| {
+            app.projects = vec![crate::drawn::project("p", "t1")];
+            let mut t = crate::drawn::working(1);
+            t.provider = provider;
+            app.threads = vec![t];
+            let now = now_ms();
+            let act = ThreadActivity {
+                thread_id: ThreadId("t1".into()),
+                turns: vec![super::tests::turn(now - 10 * MIN, None)],
+                waits: vec![],
+            };
+            app.overview
+                .data
+                .insert(app.envs[0].cfg.id.clone(), vec![act]);
+            app.overview.version += 1;
+            app.view = crate::View::Overview;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// A full, busy week: 500 threads of every harness, 10,000 turns, spawned and forked
+    /// children, and waits.
+    fn large_week(app: &mut crate::BunshnApp) {
+        let now = now_ms();
+        let week = 7 * 24 * 60 * MIN;
+        app.projects = (0..5)
+            .map(|p| crate::drawn::project(&format!("p{p}"), "t1"))
+            .collect();
+        let mut acts = Vec::new();
+        app.threads = (0..500i64)
+            .map(|n| {
+                let mut t = crate::drawn::working(n);
+                t.project_id = app.projects[(n / 100) as usize].id.clone();
+                t.provider = super::PROVIDERS[n as usize % super::PROVIDERS.len()];
+                t.status = bunshn_protocol::ThreadStatus::Idle;
+                t.created_at = now - week + n * (week / 520);
+                if n % 5 != 0 {
+                    t.parent_id = Some(ThreadId(format!("t{}", n - n % 5)));
+                    t.origin = Some(if n % 5 == 4 {
+                        ThreadOrigin::Fork
+                    } else {
+                        ThreadOrigin::Spawn
+                    });
+                }
+                let turns = (0..20)
+                    .map(|i| {
+                        let at = t.created_at + i * 15 * MIN;
+                        super::tests::turn(at, Some(at + 5 * MIN))
+                    })
+                    .collect();
+                acts.push(ThreadActivity {
+                    thread_id: t.id.clone(),
+                    turns,
+                    waits: vec![Wait {
+                        started_at: t.created_at + MIN,
+                        ended_at: Some(t.created_at + 3 * MIN),
+                    }],
+                });
+                t
+            })
+            .collect();
+        app.overview.data.insert(app.envs[0].cfg.id.clone(), acts);
+        app.overview.version += 1;
+        app.overview.span = Span::Week;
+        app.view = crate::View::Overview;
+    }
+
+    #[gpui_kit::test]
+    fn a_large_week_draws_in_every_lens(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update(cx, |app, cx| {
+            large_week(app);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (name, lens) in [
+            ("timeline", Lens::Timeline),
+            ("breakdown", Lens::Breakdown),
+            ("workload", Lens::Workload),
+        ] {
+            let mut took: Vec<_> = (0..11)
+                .map(|_| {
+                    let from = std::time::Instant::now();
+                    app.update(cx, |app, cx| {
+                        app.overview.lens = lens;
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
+                    from.elapsed()
+                })
+                .collect();
+            took.sort();
+            eprintln!("{name}: median draw {:?}", took[took.len() / 2]);
+        }
+        // The name rows built follow the window's height, not the 500 threads, wherever the
+        // lanes are scrolled to.
+        for down in [0., 8_000., 1_000_000.] {
+            app.update(cx, |app, cx| {
+                app.overview.lens = Lens::Timeline;
+                app.overview
+                    .scroll
+                    .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-down)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let tall = cx.update(|window, _| window.viewport_size().height.as_f32());
+            let (built, _) = app.read_with(cx, |app, _| app.overview.rows_built.get());
+            assert!(built > 0, "nothing built at {down}");
+            assert!(
+                built as f32 <= 2. * tall / super::SLIM + 3.,
+                "{built} rows in {tall}"
+            );
+        }
+        // Scrolled to the end, a higher window pulls the lanes down: the names follow.
+        for height in [400., 1_200.] {
+            cx.simulate_resize(gpui_kit::size(gpui_kit::px(1_400.), gpui_kit::px(height)));
+            cx.run_until_parked();
+            app.update(cx, |app, cx| {
+                app.overview
+                    .scroll
+                    .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-1_000_000.)));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            // Drawn again, from where the lanes clamped the offset to.
+            app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(1_400.), gpui_kit::px(2_000.)));
+        cx.run_until_parked();
+        let (above, shows) = app.read_with(cx, |app, _| {
+            let o = &app.overview;
+            (o.rows_built.get().1, -o.scroll.offset().y.as_f32())
+        });
+        assert!(above <= shows, "names from {above}, lanes from {shows}");
+    }
+
+    #[gpui_kit::test]
+    fn a_burst_of_events_gives_one_follow_up_fetch(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.view = crate::View::Overview;
+            app.overview_fetch(cx);
+        });
+        let sent = || {
+            std::iter::from_fn(|| asked.try_recv().ok())
+                .filter(|c| matches!(c.req, Request::Overview { .. }))
+                .collect::<Vec<_>>()
+        };
+        let pass = |cx: &mut gpui_kit::VisualTestContext, ms| {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(ms));
+            cx.run_until_parked();
+        };
+        let burst = |cx: &mut gpui_kit::VisualTestContext| {
+            for _ in 0..5 {
+                app.update(cx, |app, cx| app.overview_queue(cx));
+                pass(cx, 500);
+            }
+        };
+        let first = sent();
+        assert_eq!(first.len(), 1);
+        // Nothing more while that one is on its way.
+        burst(cx);
+        assert_eq!(sent().len(), 0);
+        for c in first {
+            c.reply
+                .try_send(Ok(Response::Overview(Vec::new())))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        pass(cx, 400);
+        let next = sent();
+        assert_eq!(next.len(), 1);
+        // An answer that comes at once: the next request still waits its two seconds.
+        for c in next {
+            c.reply
+                .try_send(Ok(Response::Overview(Vec::new())))
+                .unwrap();
+        }
+        app.update(cx, |app, cx| app.overview_queue(cx));
+        pass(cx, 1_900);
+        assert_eq!(sent().len(), 0);
+        pass(cx, 100);
+        assert_eq!(sent().len(), 1);
+        // Another period does not wait for the request for this one.
+        app.update(cx, |app, cx| {
+            app.overview.span = Span::Week;
+            app.overview_fetch(cx);
+        });
+        assert_eq!(sent().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_slow_environment_is_not_asked_again_for_another(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (here, near) = async_channel::unbounded::<crate::net::Cmd>();
+        let (there, far) = async_channel::unbounded::<crate::net::Cmd>();
+        app.update(cx, |app, cx| {
+            let cfg = crate::env::EnvConfig {
+                id: "far".into(),
+                ..crate::env::EnvConfig::local()
+            };
+            let env = crate::start_env(cfg, &app.data_dir, &app.net_tx, cx);
+            app.envs.push(env);
+            for (e, cmds) in app.envs.iter_mut().zip([here, there]) {
+                (e.cmds, e.status) = (cmds, crate::net::Status::Connected);
+            }
+            app.view = crate::View::Overview;
+            app.overview_fetch(cx);
+            // Something happens while both are on their way.
+            app.overview_fetch(cx);
+        });
+        let answer = |c: crate::net::Cmd| {
+            c.reply
+                .try_send(Ok(Response::Overview(Vec::new())))
+                .unwrap();
+        };
+        let pass = |cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(3));
+            cx.run_until_parked();
+        };
+        let (first, slow) = (near.try_recv().unwrap(), far.try_recv().unwrap());
+        answer(first);
+        pass(cx);
+        // Only the one that answered is asked again.
+        answer(near.try_recv().unwrap());
+        assert!(far.try_recv().is_err());
+        answer(slow);
+        pass(cx);
+        answer(far.try_recv().unwrap());
+        pass(cx);
+        assert!(near.try_recv().is_err() && far.try_recv().is_err());
+    }
+
+    #[gpui_kit::test]
+    fn overview_draws_with_claude(cx: &mut gpui_kit::TestAppContext) {
+        draws(cx, Provider::ClaudeCode);
+    }
+
+    #[gpui_kit::test]
+    fn overview_draws_with_antigravity(cx: &mut gpui_kit::TestAppContext) {
+        draws(cx, Provider::Antigravity);
     }
 }

@@ -1,5 +1,6 @@
 //! App shell pieces around the timeline: chat header, details dock and status bar.
 
+pub(crate) use bunshn_client::words::cost;
 use bunshn_protocol::{Thread, ThreadOrigin};
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -12,7 +13,6 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::chrome;
-use crate::keymap::{Cmd, hint};
 use crate::net::Status;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
@@ -28,12 +28,9 @@ impl BunshnApp {
         let pal = palette(cx);
         let open = thread.is_some() || self.draft.is_some();
         let project_row = thread
-            .and_then(|t| self.projects.iter().find(|p| p.id == t.project_id))
-            .or_else(|| {
-                self.draft
-                    .as_ref()
-                    .and_then(|d| self.projects.iter().find(|p| p.id == d.project_id))
-            });
+            .map(|t| &t.project_id)
+            .or(self.draft.as_ref().map(|d| &d.project_id))
+            .and_then(|id| self.project(id));
         // A default thread is titled with its project name: show a "default" tag instead of
         // repeating the name in a chip.
         let is_default = thread
@@ -46,6 +43,23 @@ impl BunshnApp {
             .and_then(|t| t.parent_id.as_ref())
             .and_then(|id| self.threads.iter().find(|x| &x.id == id));
         let branch = thread.and_then(|t| self.branch_of(t));
+        // The project's name opens the thread's folder elsewhere.
+        let opens = thread.and(project_row).map(|_| {
+            let name = project.clone().unwrap_or_else(|| "default".into());
+            let glyph = icon("folder-git-2")
+                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                .text_color(pal.muted_fg);
+            let button = Button::new("header-project")
+                .ghost()
+                .small()
+                .icon(glyph)
+                .label(name)
+                .text_color(pal.muted_fg)
+                .tooltip("Open in");
+            self.open_in_button(button, |_, _| Default::default(), cx)
+        });
+        let default_tag = is_default && (opens.is_none() || project.is_some());
+        let project = project.filter(|_| opens.is_none());
         let chip = |glyph: Option<&str>, text: String| {
             div()
                 .flex_none()
@@ -65,76 +79,100 @@ impl BunshnApp {
                 .child(text)
         };
         // The rightmost header leaves room for the caption buttons.
-        let rightmost = !self.settings.details_open;
+        let rightmost = !self.settings.places.dock_open();
         // The title, the chips and the space after them all drag the window: with the space alone,
         // a long title left nothing to drag by.
-        let named = chrome::drag_region(div())
-            .flex()
-            .flex_1()
-            .h_full()
-            .min_w_0()
-            // Not while renaming: it would cut the field's focus ring.
-            .when(!self.renaming, |d| d.overflow_hidden())
-            .items_center()
-            .gap_2()
-            .when_some(parent, |d, p| {
-                d.child(
-                    div()
-                        .truncate()
-                        .max_w(px(160.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.muted_fg)
-                        .child(p.title.clone()),
-                )
-                .child(div().text_color(pal.muted_fg).child("›"))
-            })
-            .when_some(thread.and_then(|t| t.origin), |d, o| {
-                d.child(
-                    icon(match o {
-                        ThreadOrigin::Fork => "git-fork",
-                        ThreadOrigin::Spawn => "split",
-                        ThreadOrigin::Agent => "bot",
-                    })
-                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                    .text_color(pal.foreground),
-                )
-            })
-            .child(if self.renaming && thread.is_some() {
-                div()
-                    // A press in here is for the text, not for the window.
-                    .occlude()
-                    .w(px(320.))
-                    .child(Input::new(&self.rename_input).small())
-                    .into_any_element()
-            } else {
-                div()
-                    .id("thread-title")
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(thread.is_some(), |d| {
-                        d.tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
-                                .build(window, cx)
+        let named =
+            chrome::drag_region(div())
+                .flex()
+                // The project's and the branch's button follow the chips; the space then comes after them.
+                .when(opens.is_none() && branch.is_none(), |d| d.flex_1())
+                .h_full()
+                .min_w_0()
+                // Not while renaming: it would cut the field's focus ring.
+                .when(!self.renaming, |d| d.overflow_hidden())
+                .items_center()
+                .gap_2()
+                .when_some(parent, |d, p| {
+                    let (id, full) = (p.id.clone(), p.title.clone());
+                    let mut name = div();
+                    // As the window gets narrow, this name gives way before the title does.
+                    name.style().flex_shrink = Some(1000.);
+                    d.child(
+                        name.id("header-parent")
+                            .debug_selector(|| "header-parent".into())
+                            // A press in here is for the link, not for the window.
+                            .occlude()
+                            .truncate()
+                            .max_w(px(160.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.muted_fg)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(pal.foreground))
+                            .tooltip(move |window, cx| {
+                                let text = format!("Open {full}");
+                                gpui_kit::component::tooltip::Tooltip::new(text).build(window, cx)
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.select(id.clone(), window, cx)
+                            }))
+                            .child(p.title.clone()),
+                    )
+                    .child(div().text_color(pal.muted_fg).child("›"))
+                })
+                .when_some(thread.and_then(|t| t.origin), |d, o| {
+                    d.child(
+                        icon(match o {
+                            ThreadOrigin::Fork => "git-fork",
+                            ThreadOrigin::Spawn | ThreadOrigin::Agent => "split",
+                            ThreadOrigin::Side => "message-circle",
                         })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|app, ev: &MouseDownEvent, window, cx| {
-                                if ev.click_count == 2 {
-                                    // Left to the system, it would maximise the window.
-                                    cx.stop_propagation();
-                                    app.start_rename(window, cx);
-                                }
-                            }),
-                        )
-                    })
-                    .child(title)
-                    .into_any_element()
-            })
-            // Same chip as project and branch, so the header row reads as one set.
-            .when(is_default, |d| d.child(chip(None, "default".into())))
-            .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)))
-            .when_some(branch, |d, b| d.child(chip(Some("git-branch"), b)));
+                        .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                        .text_color(pal.foreground),
+                    )
+                })
+                .child(if self.renaming && thread.is_some() {
+                    div()
+                        // A press in here is for the text, not for the window.
+                        .occlude()
+                        .w(px(320.))
+                        .child(Input::new(&self.rename_input).small())
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("thread-title")
+                        .debug_selector(|| "thread-title".into())
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(thread.is_some(), |d| {
+                            d.tooltip(|window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new("Double-click to rename")
+                                    .build(window, cx)
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|app, ev: &MouseDownEvent, window, cx| {
+                                    if ev.click_count == 2 {
+                                        // Left to the system, it would maximise the window.
+                                        cx.stop_propagation();
+                                        app.start_rename(window, cx);
+                                    }
+                                }),
+                            )
+                        })
+                        .child(title)
+                        .into_any_element()
+                })
+                // Same chip as project and branch, so the header row reads as one set.
+                .when(default_tag, |d| d.child(chip(None, "default".into())))
+                .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
+        // Both beside the drag area: a press in there is the title bar's.
+        let branch = branch.map(|b| {
+            let glyph = "git-branch";
+            self.render_branch_label(crate::branchmenu::Place::Header, glyph, b, cx)
+        });
         div()
             .flex()
             .items_center()
@@ -144,21 +182,16 @@ impl BunshnApp {
             .px_4()
             .when(rightmost, |d| d.pr(px(chrome::reserved_right() + 8.)))
             .text_size(px(crate::theme::text::LG))
-            .when(!self.settings.sidebar_open, |d| {
-                d.child(
-                    Button::new("show-sidebar")
-                        .icon(icon("panel-left"))
-                        .ghost()
-                        .tooltip(format!(
-                            "Show sidebar ({})",
-                            hint(Cmd::ToggleSidebar).unwrap_or("")
-                        ))
-                        .on_click(cx.listener(|app, _, window, cx| {
-                            app.run(Cmd::ToggleSidebar, window, cx)
-                        })),
-                )
+            .when(!self.sidebar_shown, |d| {
+                d.pl_2().child(self.render_sidebar_toggle(cx))
             })
             .child(named)
+            .when(opens.is_some() || branch.is_some(), |d| {
+                let rest = chrome::drag_region(div()).debug_selector(|| "drag-rest".into());
+                d.children(opens)
+                    .children(branch)
+                    .child(rest.flex_1().h_full())
+            })
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {
                 d.child(self.render_tools_menu(cx))
@@ -259,16 +292,21 @@ impl BunshnApp {
 
     /// Tokens in the model's context after the last turn, and the size of its window.
     pub(crate) fn context_use(&self, thread: &bunshn_protocol::ThreadId) -> Option<(u64, u64)> {
+        if self.selected.as_ref() == Some(thread) && self.tl.cleared() {
+            return None;
+        }
         // Live usage, else the last stored turn's (after a restart).
         let u = self.usage.get(thread).or_else(|| {
-            (self.selected.as_ref() == Some(thread))
-                .then(|| self.turns.iter().rev().find_map(|t| t.usage.as_ref()))
-                .flatten()
+            let turns = match self.selected.as_ref() == Some(thread) {
+                true => &self.turns,
+                false => self.kids.turns.get(thread)?,
+            };
+            turns.iter().rev().find_map(|t| t.usage.as_ref())
         })?;
         Some((u.context_used?, u.context_window.filter(|w| *w > 0)?))
     }
 
-    /// How full the model's context is after the last turn: a bar and "Context 48.2k / 200k".
+    /// How full the model's context is after the last turn: a bar and "48.2k of 200k".
     pub(crate) fn render_context_bar(
         &self,
         thread: &bunshn_protocol::ThreadId,
@@ -303,7 +341,7 @@ impl BunshnApp {
                         .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
                         .child(format!(
-                            "Context {} / {}",
+                            "{} of {}",
                             crate::tokens(used),
                             crate::tokens(window)
                         )),
@@ -343,7 +381,7 @@ impl BunshnApp {
         }
         let text = if down > 0 {
             format!(
-                "{text}   ·   {down} other environment{} offline",
+                "{text}   ·   {down} other computer{} offline",
                 if down == 1 { "" } else { "s" }
             )
         } else {
@@ -364,14 +402,6 @@ impl BunshnApp {
     }
 }
 
-pub(crate) fn cost(usd: f64) -> String {
-    if usd < 0.01 {
-        format!("${usd:.4}")
-    } else {
-        format!("${usd:.2}")
-    }
-}
-
 /// Shorten `s` to about `max` chars by cutting out the middle ("D:\Proj…\Bunshn").
 pub fn ellipsize_middle(s: &str, max: usize) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -388,6 +418,38 @@ pub fn ellipsize_middle(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::ellipsize_middle;
+    use crate::drawn;
+    use gpui_kit::{TestAppContext, px, size};
+
+    /// As a window gets narrow, the branch in the header is cut before the title is.
+    #[gpui_kit::test]
+    fn the_branch_gets_shorter_before_the_title(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "main"));
+            let mut t = drawn::working(1);
+            t.title = "Tidy up the parser".into();
+            t.branch = Some("feature/a-branch-with-a-rather-long-name".into());
+            app.selected = Some(t.id.clone());
+            app.threads = vec![t];
+            cx.notify();
+        });
+        let mut widths = |w: f32| {
+            cx.simulate_resize(size(px(w), px(700.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            ["thread-title", "branch-label-top-name"]
+                .map(|name| cx.debug_bounds(name).unwrap().size.width)
+        };
+        let [title, branch] = widths(1600.);
+        let narrow = (6..16)
+            .rev()
+            .map(|n| widths(n as f32 * 100.))
+            .find(|w| w[1] < branch - px(40.))
+            .expect("the branch gets shorter");
+        assert_eq!(narrow[0], title);
+    }
 
     #[core::prelude::v1::test]
     fn middle_ellipsis_keeps_ends() {

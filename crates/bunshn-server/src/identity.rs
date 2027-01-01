@@ -57,6 +57,7 @@ pub fn protect(dir: &Path) -> Result<()> {
 
 /// Leave `dir` and what is in it to this account, the system and administrators.
 #[cfg(windows)]
+#[allow(clippy::disallowed_methods)]
 fn owner_only(dir: &Path) -> Result<()> {
     let icacls = |args: &[String]| {
         let mut cmd = std::process::Command::new("icacls");
@@ -115,7 +116,7 @@ pub fn write_pairing(dir: &Path, id: &Identity, addr: SocketAddr) -> Result<Pair
     let pairing = Pairing {
         addr: addr.to_string(),
         cert_sha256: fingerprint(&id.cert),
-        token: id.token.clone(),
+        token: id.token.as_str().into(),
     };
     write_private(
         &dir.join("pairing.json"),

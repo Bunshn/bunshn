@@ -3,32 +3,39 @@
 //! an [`AcpSpec`]; OpenCode is the first.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 };
 
-use bunshn_client::words::{own_tool, used_tool};
+use bunshn_client::words::used_tool;
 use bunshn_protocol::{
-    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, ModelInfo,
-    PermissionMode, PlanEntry, PlanStatus, ProtoError, Role, ThreadId, ThreadStatus, TurnId, Usage,
+    AgentInfo, ApprovalDecision, ApprovalId, Effort, EphemeralEvent, Event, GoalStatus, ModelInfo,
+    PermissionMode, PlanEntry, PlanStatus, ProjectId, ProtoError, Provider, Role, ThreadId,
+    ThreadStatus, TurnId, Usage,
 };
 use serde_json::{Value, json};
 use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
-    provider::{ProviderAdapter, unused},
+    checkpoint::fail_turn,
+    goalcheck::{self, Judge, Rounds},
+    limits::only_reads,
+    models::PERSISTENT,
+    project_trust::{self, Look},
+    provider::{
+        Before, Left, ProviderAdapter, compacted, idle_since, is_compact, note, plan_mode,
+        still_running, unused,
+    },
     store::{Store, ThreadCtx, bad, lock},
 };
 
-pub(crate) const OUTPUT_EXCERPT_MAX: usize = 4096;
 pub(crate) const INPUT_JSON_MAX: usize = 32 * 1024;
 /// An approval carries its input whole, since the user says yes to all of it. This is far more
 /// than an agent writes in one call, and fits a frame; the card says when it was not enough.
-const APPROVAL_JSON_MAX: usize = 1024 * 1024;
-pub(crate) const SUMMARY_MAX: usize = 160;
+pub(crate) const APPROVAL_JSON_MAX: usize = 1024 * 1024;
 /// How long an agent may take to end a cancelled turn before its process is killed.
 pub(crate) const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -37,12 +44,29 @@ pub struct AcpSpec {
     pub name: &'static str,
     pub bin: OsString,
     pub args: Vec<OsString>,
+    /// Extra arguments appended after `args`, derived from the thread (e.g. bypass flag).
+    pub extra_args: fn(&ThreadCtx) -> Vec<OsString>,
+    /// The option before `args` that names one more folder to work in, if the agent has one.
+    pub folder_arg: Option<&'static str>,
+    /// The request that copies a session to another folder, for an agent that finds one only in
+    /// its own. Without it a thread that moves starts a new session.
+    pub fork: Option<&'static str>,
     /// Extra environment for the process, derived from the thread (permission policy).
     pub env: fn(&ThreadCtx) -> Vec<(String, String)>,
     /// The agent's session mode for a Bunshn permission mode, set through the `mode` config option
     /// or, if the agent has none, `session/set_mode`. A mode the session does not offer is
     /// skipped, and a thread's picked agent (`Thread.agent`) wins over it.
     pub mode: fn(PermissionMode) -> Option<&'static str>,
+    /// Whether the session's ACP `mode` option lists selectable agents (OpenCode, Grok) rather
+    /// than permission modes (Antigravity).
+    pub modes_are_agents: bool,
+    /// Whether a concurrent `session/prompt` steers the running turn instead of needing a stop.
+    pub steers: bool,
+    /// The `rawInput` field with the shell command that this agent runs: in Auto only this one
+    /// tells whether a command just reads.
+    pub command_key: &'static str,
+    /// The only tool whose `command_key` is a command, if the agent's name for it is known.
+    pub command_tool: Option<&'static str>,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
@@ -93,18 +117,27 @@ struct Tool {
     started: bool,
     finished: bool,
     name: String,
+    /// What ACP says it does.
+    kind: Option<String>,
     title: String,
     input: Value,
 }
 
 #[derive(Default)]
 struct SessionState {
+    /// The permission mode the agent is in, and the one its permissions were set for.
+    mode: PermissionMode,
+    base: PermissionMode,
     session_id: Option<String>,
     /// `session/load` replays history as updates; they are not new events.
     loading: bool,
     turn: Option<TurnId>,
+    compact: bool,
     interrupting: bool,
     denied: bool,
+    /// Concurrent `session/prompt` calls that steered the running turn: each takes over waiting
+    /// for the turn's end once the earlier prompt returns early.
+    steers: VecDeque<tokio::sync::oneshot::Receiver<Result<Value, RpcError>>>,
     pending: HashMap<ApprovalId, Pending>,
     tools: HashMap<String, Tool>,
     /// The assistant message being streamed: `(message id, text so far)`.
@@ -114,6 +147,9 @@ struct SessionState {
     cost_base: f64,
     /// Context use from the latest `usage_update` (`used`, `size`).
     context: Option<(u64, u64)>,
+    /// The turn works on this goal; what its rounds have used so far.
+    goal: Option<Rounds>,
+    used: Option<Usage>,
     /// The session's modes (agents) and the one it runs, from `session/new` or `session/load`.
     agents: Vec<AgentInfo>,
     agent: Option<String>,
@@ -126,10 +162,17 @@ struct Session {
     generation: u64,
     thread_id: ThreadId,
     model: Option<String>,
-    permission_mode: PermissionMode,
     effort: Option<Effort>,
+    /// The thread's extra switch when it started.
+    extra: bool,
     /// The thread's picked agent when the session started.
     picked: Option<String>,
+    folders: Vec<String>,
+    /// `project_trust::Look::open` that it started with.
+    open: Option<String>,
+    cwd: String,
+    /// The agent takes images in prompts (`promptCapabilities.image`).
+    images: std::sync::atomic::AtomicBool,
     proc: OnceLock<Arc<AcpProcess>>,
     state: Mutex<SessionState>,
 }
@@ -165,6 +208,16 @@ struct Inner {
 #[derive(Clone)]
 pub struct AcpAdapter(Arc<Inner>);
 
+/// The folders to add to a session's own: the project's, and the thread's attachments once it has
+/// some (a new session then, which loads the old one).
+fn granted(spec: &AcpSpec, ctx: &ThreadCtx) -> Vec<String> {
+    let mut folders = ctx.extra_folders();
+    if spec.folder_arg.is_some() && std::path::Path::new(&ctx.attachments).is_dir() {
+        folders.push(ctx.attachments.clone());
+    }
+    folders
+}
+
 impl AcpAdapter {
     pub fn new(store: Arc<Mutex<Store>>, spec: AcpSpec) -> Self {
         Self(Arc::new(Inner {
@@ -192,13 +245,107 @@ impl AcpAdapter {
         f(lock(&self.0.threads).entry(id.clone()).or_default())
     }
 
-    /// Start the process, handshake, and open or resume the ACP session.
-    async fn start_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
+    /// Whether the session is to run in OpenCode's extra mode; the other harnesses have none.
+    fn extra_of(&self, ctx: &ThreadCtx) -> bool {
+        ctx.thread.provider == Provider::OpenCode && lock(&self.0.store).extra_on(&ctx.thread.id)
+    }
+
+    /// The models of the harness, from a session in `dir` that gets no prompt.
+    #[allow(clippy::disallowed_methods)]
+    pub async fn harness_models(&self, dir: &Path) -> anyhow::Result<crate::models::List> {
         let spec = &self.0.spec;
         let mut cmd = Command::new(&spec.bin);
-        cmd.args(&spec.args).current_dir(&ctx.cwd);
+        cmd.args(&spec.args).current_dir(dir);
+        // Dropped, also when the ask is given up, it ends with all it started.
+        let proc = AcpProcess::spawn(cmd, |_| {})?;
+        proc.request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "bunshn", "version": env!("CARGO_PKG_VERSION")},
+            }),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+        let params = json!({"cwd": dir, "mcpServers": []});
+        let (_, session) = self.new_session(&proc, params).await?;
+        proc.kill();
+        Ok(crate::models::parse_acp(&session))
+    }
+
+    /// The id of a copy of session `id` in the thread's folder.
+    async fn copy_session(
+        &self,
+        proc: &AcpProcess,
+        ctx: &ThreadCtx,
+        id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let name = self.0.spec.name;
+        // The agent looks the session up by its folder as it was given then.
+        let from = json!({
+            "sourceSessionId": id,
+            "sourceCwd": ctx.session_dir,
+            "newCwd": ctx.cwd,
+        });
+        let Some(fork) = self.0.spec.fork else {
+            return Ok(None);
+        };
+        let res = match proc.request(fork, from).await {
+            Ok(res) => res,
+            Err(e) if e.code == -1 => anyhow::bail!("{fork}: {e}"),
+            Err(e) => {
+                eprintln!("{name}: could not copy the session: {e}");
+                return Ok(None);
+            }
+        };
+        let new = [&res, &res["result"]]
+            .into_iter()
+            .find_map(|r| r["newSessionId"].as_str());
+        if new.is_none() {
+            eprintln!("{name}: could not copy the session: {}", res["error"]);
+        }
+        Ok(new.map(str::to_owned))
+    }
+
+    /// Start the process, handshake, and open or resume the ACP session.
+    #[allow(clippy::disallowed_methods)]
+    async fn start_session(&self, ctx: &ThreadCtx, look: Look) -> anyhow::Result<Arc<Session>> {
+        let spec = &self.0.spec;
+        if self.refuses(ctx, &look) {
+            anyhow::bail!(
+                "it has no way to start without the project's settings, which you have not said \
+                 yes to. Your prompt was not sent. Send it again to be asked again, or use another \
+                 harness"
+            );
+        }
+        if ctx.thread.tools.is_some() {
+            anyhow::bail!("{} over ACP cannot be held to a list of tools", spec.name);
+        }
+        let mut cmd = Command::new(&spec.bin);
+        let folders = granted(spec, ctx);
+        if let Some(arg) = spec.folder_arg {
+            for f in &folders {
+                cmd.args([arg, f]);
+            }
+        }
+        cmd.args(&spec.args)
+            .args((spec.extra_args)(ctx))
+            .current_dir(&ctx.cwd);
         for (k, v) in (spec.env)(ctx) {
             cmd.env(k, v);
+        }
+        if ctx.thread.provider == Provider::OpenCode && look.open.is_none() {
+            let env = (spec.env)(ctx);
+            let config = env.iter().find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT");
+            let config = config.and_then(|(_, v)| serde_json::from_str(v).ok());
+            let mut config = config.unwrap_or_else(|| json!({}));
+            cmd.envs(project_trust::close_opencode(
+                &self.0.store,
+                ctx,
+                &mut config,
+            ));
+            cmd.env("OPENCODE_CONFIG_CONTENT", config.to_string());
         }
         let session = Arc::new(Session {
             generation: self
@@ -207,11 +354,19 @@ impl AcpAdapter {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             thread_id: ctx.thread.id.clone(),
             model: ctx.thread.model.clone(),
-            permission_mode: ctx.thread.permission_mode,
             effort: ctx.thread.effort,
+            extra: self.extra_of(ctx),
             picked: ctx.thread.agent.clone(),
+            folders,
+            open: look.open,
+            cwd: ctx.cwd.clone(),
+            images: Default::default(),
             proc: OnceLock::new(),
-            state: Mutex::default(),
+            state: Mutex::new(SessionState {
+                mode: ctx.thread.permission_mode,
+                base: ctx.thread.permission_mode,
+                ..SessionState::default()
+            }),
         });
         let (this, s) = (self.clone(), session.clone());
         let proc = AcpProcess::spawn(cmd, move |inc| this.handle_incoming(&s, inc))?;
@@ -229,6 +384,11 @@ impl AcpAdapter {
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("initialize: {e}"))?;
+            let images = &init["agentCapabilities"]["promptCapabilities"]["image"];
+            session.images.store(
+                images.as_bool().unwrap_or(false),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             let can_load = init["agentCapabilities"]["loadSession"]
                 .as_bool()
                 .unwrap_or(false);
@@ -244,7 +404,16 @@ impl AcpAdapter {
                 }
                 p
             };
-            let (session_id, opened) = match ctx.session_id.as_deref().filter(|_| can_load) {
+            let stored = match ctx.session_id.clone().filter(|_| can_load) {
+                Some(id) if ctx.session_dir != ctx.cwd => {
+                    self.copy_session(&proc, ctx, &id).await?
+                }
+                stored => stored,
+            };
+            if ctx.session_id.is_some() && stored.is_none() {
+                lock(&self.0.store).lost_session(ctx);
+            }
+            let (session_id, opened) = match stored.as_deref() {
                 Some(id) => {
                     {
                         let mut st = session.state();
@@ -256,7 +425,11 @@ impl AcpAdapter {
                     match res {
                         Ok(v) => (id.to_owned(), v),
                         // The agent forgot the session (e.g. its store was wiped): start over.
-                        Err(e) if e.code != -1 => self.new_session(&proc, params(None)).await?,
+                        Err(e) if e.code != -1 => {
+                            eprintln!("{}: load failed ({e}); starting over", spec.name);
+                            lock(&self.0.store).lost_session(ctx);
+                            self.new_session(&proc, params(None)).await?
+                        }
                         Err(e) => anyhow::bail!("session/load: {e}"),
                     }
                 }
@@ -272,7 +445,9 @@ impl AcpAdapter {
                 st.models = models;
                 st.model = ctx.thread.model.clone().or(model_now);
             }
-            if let Err(e) = lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id) {
+            if let Err(e) =
+                lock(&self.0.store).set_session_id(&ctx.thread.id, &session_id, &ctx.cwd)
+            {
                 eprintln!("{}: failed to store session id: {e}", spec.name);
             }
 
@@ -285,13 +460,29 @@ impl AcpAdapter {
                     json!({"sessionId": session_id, "configId": id, "value": value}),
                 )
             };
+            let permission = ctx.thread.permission_mode;
+            let mapped = (spec.mode)(permission);
+            let picked = ctx.thread.agent.as_deref();
             let want = pick_mode(
-                ctx.thread.agent.as_deref(),
-                (spec.mode)(ctx.thread.permission_mode),
-                ctx.thread.permission_mode,
+                picked.filter(|_| spec.modes_are_agents),
+                mapped,
+                permission,
                 &agents,
                 current.as_deref(),
             );
+            // Where the modes are permissions, another one than the thread shows must not run. Only
+            // `auto` is not offered everywhere; without it more is asked.
+            let must = !spec.modes_are_agents
+                && matches!(
+                    permission,
+                    PermissionMode::Default | PermissionMode::AcceptEdits | PermissionMode::Plan
+                );
+            let refused = |mode: &str| {
+                anyhow::anyhow!("its permission mode {mode} could not be set, so nothing was run")
+            };
+            if must && want.as_deref() != mapped {
+                return Err(refused(mapped.unwrap_or_default()));
+            }
             if let Some(mode) = want.filter(|m| agents.is_empty() || current.as_deref() != Some(m))
             {
                 let ok = set("mode", mode.clone()).await.is_ok()
@@ -310,25 +501,33 @@ impl AcpAdapter {
                     };
                 if ok {
                     session.state().agent = Some(mode);
+                } else if must {
+                    return Err(refused(&mode));
                 }
             }
             // The options as last returned: a model change can change the effort levels offered.
             let mut options = opened;
             if let Some(model) = &ctx.thread.model {
-                options = set("model", model.clone())
+                // OpenCode would take a `#variant` in the name.
+                let model = match ctx.thread.provider {
+                    Provider::OpenCode => crate::models::plain(model),
+                    _ => model,
+                };
+                options = set("model", model.to_owned())
                     .await
                     .map_err(|e| anyhow::anyhow!("model {model}: {e}"))?;
             }
-            if let Some(e) = ctx.thread.effort {
-                match pick_effort(&options, e) {
-                    Some((id, value)) => {
-                        let req = json!({"sessionId": session_id, "configId": id, "value": value});
-                        if let Err(err) = proc.request("session/set_config_option", req).await {
-                            eprintln!("{}: could not set effort {value}: {err}", spec.name);
-                        }
+            match pick_effort(&options, ctx.thread.effort, session.extra) {
+                Some((id, value)) => {
+                    let req = json!({"sessionId": session_id, "configId": id, "value": value});
+                    if let Err(err) = proc.request("session/set_config_option", req).await {
+                        eprintln!("{}: could not set effort {value}: {err}", spec.name);
                     }
-                    None => eprintln!("{}: the session offers no effort option", spec.name),
                 }
+                None if ctx.thread.effort.is_some() => {
+                    eprintln!("{}: the session offers no such effort", spec.name);
+                }
+                None => {}
             }
             anyhow::Ok(())
         };
@@ -363,6 +562,9 @@ impl AcpAdapter {
         &self,
         ctx: &ThreadCtx,
     ) -> anyhow::Result<(Vec<AgentInfo>, Option<String>)> {
+        if !self.0.spec.modes_are_agents {
+            return Ok((Vec::new(), None));
+        }
         let s = match self.thread_state(&ctx.thread.id, |t| t.session.clone()) {
             Some(s) => s,
             None => self.ensure_session(ctx).await?,
@@ -372,6 +574,13 @@ impl AcpAdapter {
     }
 
     /// The models the thread's session offers (see `list_agents`).
+    /// The agent of some thread, if one runs.
+    pub fn running(&self) -> Option<Arc<AcpProcess>> {
+        let threads = lock(&self.0.threads);
+        let mut open = threads.values().filter_map(|t| t.session.as_ref());
+        open.find_map(|s| s.proc.get().filter(|p| !p.is_closed()).cloned())
+    }
+
     pub async fn list_models(
         &self,
         ctx: &ThreadCtx,
@@ -384,73 +593,242 @@ impl AcpAdapter {
         Ok((st.models.clone(), st.model.clone()))
     }
 
+    /// The user picked another permission mode: a running Grok takes it at once. Into plan mode
+    /// and out of it goes the next turn.
+    pub fn set_mode(&self, ctx: &ThreadCtx) {
+        let Some(s) = self.thread_state(&ctx.thread.id, |t| t.session.clone()) else {
+            return;
+        };
+        let mode = ctx.thread.permission_mode;
+        {
+            let mut st = s.state();
+            if st.mode == mode || [st.mode, mode].contains(&PermissionMode::Plan) {
+                return;
+            }
+            (st.mode, st.base) = (mode, mode);
+        }
+        for (method, params) in (self.0.spec.after_open)(ctx) {
+            s.proc().notify(method, params);
+        }
+    }
+
     /// The live session for the thread if its start-up options still match, else a new one.
     async fn ensure_session(&self, ctx: &ThreadCtx) -> anyhow::Result<Arc<Session>> {
         let start = self.thread_state(&ctx.thread.id, |t| t.start.clone());
         let _starting = start.lock().await;
+        let mut look = self.look(ctx).await;
         let existing = self.thread_state(&ctx.thread.id, |t| t.session.clone());
+        let extra = self.extra_of(ctx);
         if let Some(s) = existing {
             if s.model == ctx.thread.model
-                && s.permission_mode == ctx.thread.permission_mode
+                && s.state().mode == ctx.thread.permission_mode
                 && s.effort == ctx.thread.effort
+                && s.extra == extra
                 && s.picked == ctx.thread.agent
+                && s.folders == granted(&self.0.spec, ctx)
+                && s.cwd == ctx.cwd
+                && s.open == look.open
+                && !self.refuses(ctx, &look)
             {
                 return Ok(s);
             }
             s.proc().kill();
             self.thread_state(&ctx.thread.id, |t| t.session = None);
         }
-        let s = self.start_session(ctx).await?;
-        self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
-        Ok(s)
+        loop {
+            let s = self.start_session(ctx, look.clone()).await?;
+            self.thread_state(&ctx.thread.id, |t| t.session = Some(s.clone()));
+            // From here on `end_open` finds it. What changed before that shows now.
+            let now = self.look(ctx).await;
+            if now.open == look.open && !self.refuses(ctx, &now) {
+                return Ok(s);
+            }
+            look = now;
+            s.proc().kill();
+            self.thread_state(&ctx.thread.id, |t| t.session = None);
+        }
+    }
+
+    /// What the thread's agent may have of the project's settings. Grok sees to that itself.
+    async fn look(&self, ctx: &ThreadCtx) -> Look {
+        match ctx.thread.provider {
+            Provider::Grok => Look {
+                open: None,
+                waits: false,
+            },
+            _ => project_trust::look(&self.0.store, ctx).await,
+        }
+    }
+
+    /// Antigravity cannot be started without the project's settings, so it is not without a yes.
+    fn refuses(&self, ctx: &ThreadCtx, look: &Look) -> bool {
+        ctx.thread.provider == Provider::Antigravity && look.waits
+    }
+
+    /// End every agent of `project` that has its settings, also at work: the user took their yes
+    /// back.
+    pub fn end_open(&self, project: &ProjectId) {
+        let open = |t: &ThreadState| t.session.clone().filter(|s| s.open.is_some());
+        let all: Vec<_> = lock(&self.0.threads).values().filter_map(open).collect();
+        for s in all {
+            let ctx = lock(&self.0.store).ctx(&s.thread_id);
+            if ctx.is_ok_and(|ctx| ctx.thread.project_id != *project) {
+                continue;
+            }
+            // `on_exit` then ends the turn as Stop does.
+            s.state().interrupting = true;
+            s.proc().kill();
+        }
     }
 
     async fn run_turn(&self, ctx: ThreadCtx, turn_id: TurnId, text: String) {
         let thread_id = ctx.thread.id.clone();
         let started = self.ensure_session(&ctx).await;
+        let text = match started {
+            Ok(_) => crate::handoff::carry(&self.0.store, &ctx, &turn_id, text).await,
+            Err(_) => text,
+        };
         let interrupted = self.thread_state(&thread_id, |t| {
             t.starting = false;
             std::mem::take(&mut t.interrupt_requested)
         });
+        // The agent does not get the prompt: the note about a rewind waits for the next one.
+        let keep_note = || {
+            if let Some(note) = &ctx.rewind_note {
+                lock(&self.0.store).keep_rewind_note(&thread_id, Some(note));
+            }
+        };
         if interrupted {
-            return self.fail_turn(&thread_id, turn_id, "interrupted".to_owned());
+            keep_note();
+            return fail_turn(&self.0.store, &thread_id, turn_id, "interrupted".to_owned());
         }
         let session = match started {
             Ok(s) => s,
             Err(e) => {
+                keep_note();
                 let msg = format!("failed to start {}: {e}", self.0.spec.name);
-                self.fail_turn(&thread_id, turn_id, msg);
+                fail_turn(&self.0.store, &thread_id, turn_id, msg);
                 return;
             }
         };
         let session_id = {
             let mut st = session.state();
-            st.turn = Some(turn_id);
+            st.turn = Some(turn_id.clone());
+            st.compact = is_compact(&ctx.asked);
             st.interrupting = false;
+            st.steers.clear();
+            (st.goal, st.used) = (None, None);
+            st.goal = ctx.goal.as_ref().map(|g| Rounds::new(g.text.clone()));
             st.session_id.clone().unwrap_or_default()
         };
-        let res = session
-            .proc()
-            .request(
-                "session/prompt",
-                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
-            )
-            .await;
-        self.finish_turn(&session, res);
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        let images = crate::attachments::images(&ctx.attachments, &ctx.asked);
+        if session.images.load(std::sync::atomic::Ordering::Relaxed) {
+            for i in images {
+                let data = crate::http::base64(&i.bytes);
+                prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
+            }
+        } else if !images.is_empty() {
+            let blind = format!(
+                "{} takes no pictures. It was told where the files are.",
+                self.0.spec.name
+            );
+            self.emit(&thread_id, None, vec![note(&thread_id, &blind)]);
+        }
+        loop {
+            let p = json!({"sessionId": session_id, "prompt": prompt});
+            let mut res = session.proc().request("session/prompt", p).await;
+            // A steered prompt causes the earlier `session/prompt` to return early while the turn
+            // continues under the steered request. Check `steers` and claim `st.turn` under the
+            // same lock so `steer()` cannot enqueue a prompt between the last empty check and turn
+            // end. No harness has both steers and goals in this loop (`goal::can`).
+            loop {
+                let rx = {
+                    let mut st = session.state();
+                    match st.steers.pop_front() {
+                        Some(rx) => rx,
+                        None if st.goal.is_none() => {
+                            return self.finish_turn_locked(&session, st, res);
+                        }
+                        None => break,
+                    }
+                };
+                if let Ok(r) = rx.await {
+                    res = r;
+                }
+            }
+            match self.check_round(&session, &ctx, &turn_id, res).await {
+                Ok(text) => prompt = vec![json!({"type": "text", "text": text})],
+                Err(res) => return self.finish_turn_locked(&session, session.state(), res),
+            }
+        }
     }
 
-    fn fail_turn(&self, thread_id: &ThreadId, turn_id: TurnId, error: String) {
-        self.emit(
-            thread_id,
-            Some(ThreadStatus::Idle),
-            vec![Event::TurnCompleted {
-                thread_id: thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(error),
-                usage: None,
-            }],
-        );
+    /// The agent ended its work with `res`. Was it a round of a goal, that one is judged: `Ok` is
+    /// the prompt of the next round, `Err` how the turn ends.
+    async fn check_round(
+        &self,
+        s: &Arc<Session>,
+        ctx: &ThreadCtx,
+        turn: &TurnId,
+        res: Result<Value, RpcError>,
+    ) -> Result<String, Result<Value, RpcError>> {
+        let thread_id = &s.thread_id;
+        let (goal, reply, tools, tokens, usd, model, events) = {
+            let mut st = s.state();
+            let ended = |v: &Value| v["stopReason"].as_str().unwrap_or("end_turn") == "end_turn";
+            let ours = st.turn.as_ref() == Some(turn) && !st.interrupting;
+            let v = match res {
+                Ok(v) if ours && st.goal.is_some() && ended(&v) => v,
+                res => return Err(res),
+            };
+            let events: Vec<Event> = flush_msg(&mut st, thread_id).into_iter().collect();
+            let round = usage(&mut st, &v);
+            let tokens = round.as_ref().map_or(0, |u| {
+                let grok = &v["_meta"]["usage"]["cachedReadTokens"];
+                let cached = v["usage"]["cachedReadTokens"].as_u64().or(grok.as_u64());
+                u.input_tokens.saturating_sub(cached.unwrap_or(0)) + u.output_tokens
+            });
+            st.used = sum(st.used.take(), round);
+            let usd = st.used.as_ref().map_or(0.0, |u| u.cost_usd);
+            let model = st.model.clone().or_else(|| ctx.thread.model.clone());
+            let g = st.goal.as_mut().expect("asked above");
+            g.checking = true;
+            let (goal, reply) = (g.goal.clone(), std::mem::take(&mut g.reply));
+            (goal, reply, g.tools, tokens, usd, model, events)
+        };
+        self.emit(thread_id, None, events);
+        lock(&self.0.store).goal_progress(thread_id, tokens, tools);
+        let stopped = || {
+            let st = s.state();
+            st.turn.as_ref() != Some(turn) || st.interrupting
+        };
+        let judge = Judge {
+            provider: ctx.thread.provider,
+            bin: &self.0.spec.bin,
+            model,
+        };
+        let on = (goal.as_str(), reply.as_str());
+        let after = goalcheck::after_round(&self.0.store, judge, thread_id, on, usd, stopped).await;
+        let mut st = s.state();
+        if let Some(u) = &mut st.used {
+            u.cost_usd += after.spent.usd;
+            u.input_tokens += after.spent.input;
+            u.output_tokens += after.spent.output;
+        }
+        // Its usage is counted already.
+        let done = |why: &str| Ok(json!({"stopReason": why}));
+        if st.turn.as_ref() != Some(turn) || st.interrupting {
+            return Err(done("cancelled"));
+        }
+        let Some(reason) = after.next else {
+            return Err(done(after.error.as_deref().unwrap_or("end_turn")));
+        };
+        st.goal.as_mut().expect("asked above").next();
+        st.denied = false;
+        drop(st);
+        let heard = lock(&self.0.store).goal_heard(thread_id);
+        Ok(goalcheck::next_prompt(&goal, &reason, &heard))
     }
 
     fn deny_all_pending(&self, st: &mut SessionState, thread_id: &ThreadId) -> Vec<Event> {
@@ -468,13 +846,23 @@ impl AcpAdapter {
             .collect()
     }
 
-    fn finish_turn(&self, s: &Arc<Session>, res: Result<Value, RpcError>) {
-        let mut st = s.state();
+    fn finish_turn_locked(
+        &self,
+        s: &Arc<Session>,
+        mut st: std::sync::MutexGuard<'_, SessionState>,
+        res: Result<Value, RpcError>,
+    ) {
         let Some(turn_id) = st.turn.take() else {
             return; // already completed by on_exit
         };
         let interrupted = std::mem::take(&mut st.interrupting);
         let denied = std::mem::take(&mut st.denied);
+        let compact = std::mem::take(&mut st.compact);
+        st.steers.clear();
+        // A no ends the agent's run. The goal waits for what the user has to say.
+        if st.goal.take().is_some() && denied {
+            lock(&self.0.store).goal_ends(&s.thread_id, GoalStatus::Paused);
+        }
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         // Grok leaves a tool cut off by a cancel in progress.
@@ -497,37 +885,15 @@ impl AcpAdapter {
                     "cancelled" if denied => (true, None),
                     other => (false, Some(other.to_owned())),
                 };
-                let cost = (st.cost_seen - st.cost_base).max(0.0);
-                st.cost_base = st.cost_seen;
-                let u = &v["usage"];
-                let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
-                // Grok reports usage in `_meta`: input already includes cache reads, and the
-                // cost is in ticks of 1e-10 USD.
-                let grok = &v["_meta"]["usage"];
-                let usage = if u.is_object() {
-                    Some(Usage {
-                        input_tokens: n(u, "inputTokens")
-                            + n(u, "cachedReadTokens")
-                            + n(u, "cachedWriteTokens"),
-                        output_tokens: n(u, "outputTokens"),
-                        cost_usd: cost,
-                        context_used: st.context.map(|c| c.0),
-                        context_window: st.context.map(|c| c.1),
-                    })
-                } else {
-                    grok.is_object().then(|| Usage {
-                        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
-                        output_tokens: n(grok, "outputTokens"),
-                        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
-                        context_used: None,
-                        context_window: None,
-                    })
-                };
-                (ok, error, usage)
+                (ok, error, usage(&mut st, v))
             }
             Err(_) if interrupted => (false, Some("interrupted".to_owned()), None),
             Err(e) => (false, Some(e.message.clone()), None),
         };
+        if compact && ok {
+            events.push(compacted(&s.thread_id));
+        }
+        let usage = sum(st.used.take(), usage);
         events.push(Event::TurnCompleted {
             thread_id: s.thread_id.clone(),
             turn_id,
@@ -550,26 +916,21 @@ impl AcpAdapter {
             }
         });
         let mut st = s.state();
-        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
-        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
-        let turn = st.turn.take();
-        if let Some(turn_id) = turn {
+        st.steers.clear();
+        if st.turn.is_some() {
             let tail = s.proc().stderr_tail();
             let tail = tail.trim();
-            events.push(Event::TurnCompleted {
-                thread_id: s.thread_id.clone(),
-                turn_id,
-                ok: false,
-                error: Some(if std::mem::take(&mut st.interrupting) {
-                    "interrupted".to_owned()
-                } else if tail.is_empty() {
-                    format!("{} exited", self.0.spec.name)
-                } else {
-                    format!("{} exited: {tail}", self.0.spec.name)
-                }),
-                usage: None,
-            });
+            let message = if tail.is_empty() {
+                format!("{} exited", self.0.spec.name)
+            } else {
+                format!("{} exited: {tail}", self.0.spec.name)
+            };
+            // No answer came to report usage.
+            st.used = None;
+            return self.finish_turn_locked(s, st, Err(RpcError { code: -1, message }));
         }
+        let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
+        events.extend(self.deny_all_pending(&mut st, &s.thread_id));
         drop(st);
         if !events.is_empty() {
             self.emit(&s.thread_id, Some(ThreadStatus::Idle), events);
@@ -626,7 +987,14 @@ impl AcpAdapter {
         let thread_id = &s.thread_id;
         let mut st = s.state();
         // Replayed history, and updates of sub-sessions the agent spawned, are not ours.
-        if st.loading || st.session_id.as_deref() != params["sessionId"].as_str() {
+        if st.loading {
+            return;
+        }
+        if st.session_id.as_deref() != params["sessionId"].as_str() {
+            drop(st);
+            if params["update"]["sessionUpdate"] == "tool_call" {
+                lock(&self.0.store).web_below(thread_id);
+            }
             return;
         }
         let u = &params["update"];
@@ -681,11 +1049,22 @@ impl AcpAdapter {
                             started: false,
                             finished: false,
                             name: String::new(),
+                            kind: None,
                             title: String::new(),
                             input: Value::Null,
                         },
                     );
                     merge_tool(&mut st, call_id, u);
+                    // Antigravity sends `tool_call` already `in_progress` with full `rawInput`
+                    // (OpenCode sends `pending` with empty input; Grok omits `status`).
+                    let status = u["status"].as_str().unwrap_or_default();
+                    if matches!(status, "in_progress" | "completed" | "failed") {
+                        events.extend(start_tool(&mut st, thread_id, call_id));
+                    }
+                    events.extend(finish_tool(&mut st, thread_id, call_id, u));
+                    if let Some(g) = &mut st.goal {
+                        g.tools = true;
+                    }
                 }
             }
             Some("tool_call_update") => {
@@ -695,21 +1074,7 @@ impl AcpAdapter {
                     if matches!(status, "in_progress" | "completed" | "failed") {
                         events.extend(start_tool(&mut st, thread_id, call_id));
                     }
-                    if matches!(status, "completed" | "failed")
-                        && let Some(t) = st.tools.get_mut(call_id)
-                        && !t.finished
-                    {
-                        t.finished = true;
-                        events.push(Event::ToolCallFinished {
-                            thread_id: thread_id.clone(),
-                            call_id: call_id.to_owned(),
-                            ok: status == "completed",
-                            output_excerpt: truncate(
-                                &content_text(&u["content"]),
-                                OUTPUT_EXCERPT_MAX,
-                            ),
-                        });
-                    }
+                    events.extend(finish_tool(&mut st, thread_id, call_id, u));
                 }
             }
             Some("plan") => {
@@ -730,6 +1095,21 @@ impl AcpAdapter {
                         })
                         .collect(),
                 });
+            }
+            // The agent went into plan mode or left it. A picked agent is no permission mode.
+            Some("current_mode_update") if s.picked.is_none() => {
+                let id = u["currentModeId"].as_str().unwrap_or_default().to_owned();
+                let was = st.agent.replace(id);
+                let is = st.agent.as_deref() == Some("plan");
+                if (is || was.as_deref() == Some("plan"))
+                    && let Some(mode) = plan_mode(is, st.mode, st.base)
+                {
+                    let from = std::mem::replace(&mut st.mode, mode);
+                    if let Err(e) = lock(&self.0.store).mode_changed(thread_id, from, mode) {
+                        let name = self.0.spec.name;
+                        eprintln!("{name}: failed to store its permission mode: {}", e.message);
+                    }
+                }
             }
             Some("usage_update") => {
                 if let Some(c) = u["cost"]["amount"].as_f64() {
@@ -760,6 +1140,7 @@ impl AcpAdapter {
             })
             .collect();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let shared = lock(&self.0.store).shared_servers();
         let mut st = s.state();
         if !st.tools.contains_key(&call_id) {
             st.tools.insert(
@@ -768,6 +1149,7 @@ impl AcpAdapter {
                     started: false,
                     finished: false,
                     name: String::new(),
+                    kind: None,
                     title: String::new(),
                     input: Value::Null,
                 },
@@ -777,8 +1159,11 @@ impl AcpAdapter {
         let mut events: Vec<Event> = flush_msg(&mut st, &s.thread_id).into_iter().collect();
         events.extend(start_tool(&mut st, &s.thread_id, &call_id));
         let tool = &st.tools[&call_id];
-        let bunshn = own_tool(&tool.name);
-        let read = bunshn.is_some_and(crate::mcp::is_read_tool);
+        let bunshn = crate::mcp::own_call(&tool.name, &shared);
+        // Grok and Antigravity have a reviewer for Auto; OpenCode has none.
+        let reads =
+            st.mode == PermissionMode::Auto && reads_only(&self.0.spec, &tool.name, &tool.input);
+        let free = reads || bunshn.is_some_and(crate::mcp::is_free_tool);
         let mut input = tool.input.clone();
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
         // its name says so.
@@ -789,14 +1174,23 @@ impl AcpAdapter {
         if let (Some(covers), Some(input)) = (always, input.as_object_mut()) {
             input.insert("always_allow".to_owned(), json!(covers));
         }
+        // A child is of its parent's harness unless the call says otherwise: what the card says
+        // of its permissions depends on it.
+        if self.0.spec.name == "antigravity"
+            && bunshn == Some("spawn_thread")
+            && input["harness"].is_null()
+            && let Some(input) = input.as_object_mut()
+        {
+            input.insert("harness".to_owned(), json!("antigravity"));
+        }
         let (name, summary, input) = (
             bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
             summarize(&tool.name, &tool.title, &tool.input),
             approval_json(&input),
         );
-        // Bunshn's read-only tools never ask, whatever the harness's own policy (Grok asks for
+        // Some of Bunshn's tools never ask, whatever the harness's own policy (Grok asks for
         // every MCP call).
-        if read && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once") {
+        if free && let Some((_, id)) = options.iter().find(|(k, _)| k == "allow_once") {
             let answer = json!({"outcome": {"outcome": "selected", "optionId": id}});
             drop(st);
             s.proc().respond(&rpc_id, answer);
@@ -845,12 +1239,11 @@ impl AcpAdapter {
             thread_id: s.thread_id.clone(),
             approval_id,
             tool_name: "ExitPlanMode".to_owned(),
-            input_summary: truncate(
-                plan.lines()
-                    .find(|l| !l.trim().is_empty())
-                    .unwrap_or("Exit plan mode"),
-                SUMMARY_MAX,
-            ),
+            input_summary: plan
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("Exit plan mode")
+                .to_owned(),
             input_json: approval_json(&json!({"plan": plan})),
             call_id: params["toolCallId"].as_str().map(str::to_owned),
         });
@@ -917,8 +1310,9 @@ fn parse_models(res: &Value) -> (Vec<ModelInfo>, Option<String>) {
 }
 
 /// The effort option (`thought_level` category: OpenCode `effort`, Grok `reasoning_effort`) and
-/// its offered value nearest to `e`, as `(configId, value)`.
-fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
+/// the value to set, as `(configId, value)`: the extra mode's if `extra` is on and there is one,
+/// else the offered one nearest to `e`. With neither, only to leave the extra mode.
+fn pick_effort(res: &Value, e: Option<Effort>, extra: bool) -> Option<(String, String)> {
     let opt = res["configOptions"]
         .as_array()
         .into_iter()
@@ -932,15 +1326,18 @@ fn pick_effort(res: &Value, e: Effort) -> Option<(String, String)> {
         .flatten()
         .filter_map(|v| v["value"].as_str())
         .collect();
-    let wanted: &[&str] = match e {
-        Effort::Low => &["low", "minimal", "none"],
-        Effort::Medium => &["medium", "default", "low"],
-        Effort::High => &["high", "medium"],
-        Effort::XHigh => &["xhigh", "high", "max"],
-        Effort::Max => &["max", "xhigh", "high"],
+    let value = if extra && offered.contains(&PERSISTENT) {
+        PERSISTENT.to_owned()
+    } else if let Some(e) = e {
+        crate::models::pick_word(&offered, e)?
+    } else if opt["currentValue"] == PERSISTENT {
+        let mut others = offered.iter().filter(|o| **o != PERSISTENT);
+        let first = others.clone().next();
+        (*others.find(|o| **o == "default").or(first)?).to_owned()
+    } else {
+        return None;
     };
-    let value = wanted.iter().find(|w| offered.contains(w))?;
-    Some((opt["id"].as_str()?.to_owned(), (*value).to_owned()))
+    Some((opt["id"].as_str()?.to_owned(), value))
 }
 
 /// The mode to set: the picked agent, else the permission mode's mode when the session offers
@@ -965,15 +1362,73 @@ pub(crate) fn pick_mode(
         .flatten()
 }
 
+/// What the agent says a prompt used.
+fn usage(st: &mut SessionState, v: &Value) -> Option<Usage> {
+    let cost = (st.cost_seen - st.cost_base).max(0.0);
+    st.cost_base = st.cost_seen;
+    let u = &v["usage"];
+    let n = |u: &Value, k: &str| u[k].as_u64().unwrap_or(0);
+    // Grok reports usage in `_meta`: input already includes cache reads, and the cost is in ticks
+    // of 1e-10 USD.
+    let grok = &v["_meta"]["usage"];
+    if u.is_object() {
+        return Some(Usage {
+            input_tokens: n(u, "inputTokens")
+                + n(u, "cachedReadTokens")
+                + n(u, "cachedWriteTokens"),
+            output_tokens: n(u, "outputTokens"),
+            cost_usd: cost,
+            context_used: st.context.map(|c| c.0),
+            context_window: st.context.map(|c| c.1),
+        });
+    }
+    grok.is_object().then(|| Usage {
+        input_tokens: n(grok, "inputTokens") + n(grok, "cacheCreationTokens"),
+        output_tokens: n(grok, "outputTokens"),
+        cost_usd: n(grok, "costUsdTicks") as f64 / 1e10,
+        context_used: None,
+        context_window: None,
+    })
+}
+
+/// What a goal's rounds used so far, and one more; the context is the last one's.
+fn sum(so_far: Option<Usage>, more: Option<Usage>) -> Option<Usage> {
+    match (so_far, more) {
+        (Some(a), Some(b)) => Some(Usage {
+            input_tokens: a.input_tokens + b.input_tokens,
+            output_tokens: a.output_tokens + b.output_tokens,
+            cost_usd: a.cost_usd + b.cost_usd,
+            ..b
+        }),
+        (a, b) => a.or(b),
+    }
+}
+
 /// Finish the streaming assistant message, if any.
 fn flush_msg(st: &mut SessionState, thread_id: &ThreadId) -> Option<Event> {
     let (id, text) = st.msg.take()?;
+    if let Some(g) = st.goal.as_mut().filter(|_| !text.trim().is_empty()) {
+        g.reply.clone_from(&text);
+    }
     (!text.trim().is_empty()).then(|| Event::MessageAppended {
         thread_id: thread_id.clone(),
         role: Role::Assistant,
         text,
         message_id: (!id.is_empty()).then_some(id),
     })
+}
+
+/// What to call a tool of this kind and name: by whichever of the two can be the web
+/// (`lookup::is_web`), as either may look like a tool that stays here. Else by its name if that is
+/// `better`, or by its kind.
+fn called(kind: Option<&str>, name: Option<&str>, better: bool) -> Option<String> {
+    use crate::lookup::is_web;
+    // Kinds that say nothing where there is a name: a search in files is a `search` as well.
+    let vague = |k: &&str| name.is_none() || !matches!(*k, "search" | "other" | "use_tool");
+    let kind = kind.filter(vague);
+    let web = name.filter(|n| is_web(n)).or(kind.filter(|k| is_web(k)));
+    let plain = if better { name.or(kind) } else { kind.or(name) };
+    web.or(plain).map(str::to_owned)
 }
 
 /// Fold a `tool_call` / `tool_call_update` (or the tool call inside a permission request) into
@@ -983,14 +1438,17 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
         return;
     };
     // `name` is OpenCode's own tool name; ACP's `kind` is only the fallback.
-    if let Some(n) = u["name"].as_str().filter(|n| !n.is_empty()) {
-        t.name = n.to_owned();
-    } else if t.name.is_empty()
-        && let Some(k) = u["kind"]
-            .as_str()
-            .or(u["_meta"]["x.ai/tool"]["kind"].as_str())
-    {
-        t.name = k.to_owned();
+    let grok = &u["_meta"]["x.ai/tool"];
+    let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+    if let Some(kind) = text(&u["kind"]).or_else(|| text(&grok["kind"])) {
+        t.kind = Some(kind);
+    }
+    let own = text(&grok["name"]);
+    let web = |n: &String| n != "use_tool" && crate::lookup::is_web(n);
+    if let Some(n) = text(&u["name"]) {
+        t.name = called(t.kind.as_deref(), Some(&n), true).unwrap_or(n);
+    } else if t.name.is_empty() || !t.started && own.as_ref().is_some_and(web) {
+        t.name = called(t.kind.as_deref(), own.as_deref(), false).unwrap_or_default();
     }
     if let Some(title) = u["title"].as_str() {
         t.title = title.to_owned();
@@ -1028,6 +1486,54 @@ fn start_tool(st: &mut SessionState, thread_id: &ThreadId, call_id: &str) -> Opt
         input_summary: summarize(name, &t.title, &t.input),
         input_json: input_json(&t.input),
     })
+}
+
+/// Emit `ToolCallFinished` once when a `tool_call` or `tool_call_update` reaches a terminal status.
+fn finish_tool(
+    st: &mut SessionState,
+    thread_id: &ThreadId,
+    call_id: &str,
+    u: &Value,
+) -> Option<Event> {
+    let status = u["status"].as_str().unwrap_or_default();
+    if !matches!(status, "completed" | "failed") {
+        return None;
+    }
+    let t = st.tools.get_mut(call_id)?;
+    if t.finished {
+        return None;
+    }
+    t.finished = true;
+    Some(Event::ToolCallFinished {
+        thread_id: thread_id.clone(),
+        call_id: call_id.to_owned(),
+        ok: status == "completed",
+        // Whole: the store takes keys out, then cuts it.
+        output_excerpt: tool_output(u),
+    })
+}
+
+/// Whether the call `tool` runs a command that only reads. Other fields and other tools, such as
+/// those of an MCP server, can say anything.
+fn reads_only(spec: &AcpSpec, tool: &str, input: &Value) -> bool {
+    spec.command_tool.is_none_or(|t| t == tool)
+        && input[spec.command_key].as_str().is_some_and(only_reads)
+}
+
+fn tool_output(u: &Value) -> String {
+    let text = content_text(&u["content"]);
+    if !text.is_empty() {
+        return text;
+    }
+    match &u["rawOutput"] {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => o
+            .get("output")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
 }
 
 fn content_text(content: &Value) -> String {
@@ -1079,13 +1585,17 @@ pub(crate) fn changes_input(files: &[(&str, String)]) -> Value {
     }
 }
 
-/// One-line description of a tool call for cards and approval prompts.
+/// One-line description of a tool call for cards and approval prompts. The store cuts it.
 pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
+    let command = bunshn_client::words::command_keys(name);
     let text = [
-        "command",
+        command[0],
+        command[1],
+        command[2],
         "filePath",
         "file_path",
         "path",
+        "Path",
         "pattern",
         "url",
         "query",
@@ -1094,7 +1604,7 @@ pub(crate) fn summarize(name: &str, title: &str, input: &Value) -> String {
     .find_map(|k| input[k].as_str())
     .or((!title.is_empty()).then_some(title))
     .unwrap_or(name);
-    truncate(text.lines().next().unwrap_or_default(), SUMMARY_MAX)
+    text.lines().next().unwrap_or_default().to_owned()
 }
 
 impl ProviderAdapter for AcpAdapter {
@@ -1103,6 +1613,48 @@ impl ProviderAdapter for AcpAdapter {
         self.thread_state(&ctx.thread.id, |t| t.starting = true);
         let this = self.clone();
         tokio::spawn(async move { this.run_turn(ctx, turn_id, text).await });
+    }
+
+    async fn steer(&self, ctx: &ThreadCtx, text: &str) -> bool {
+        if !self.0.spec.steers {
+            return false;
+        }
+        let session = self.thread_state(&ctx.thread.id, |t| {
+            (!t.starting).then(|| t.session.clone()).flatten()
+        });
+        let Some(session) = session else {
+            return false;
+        };
+        let mut prompt = vec![json!({"type": "text", "text": text})];
+        if session.images.load(std::sync::atomic::Ordering::Relaxed) {
+            for i in crate::attachments::images(&ctx.attachments, &ctx.asked) {
+                let data = crate::http::base64(&i.bytes);
+                prompt.push(json!({"type": "image", "mimeType": i.mime, "data": data}));
+            }
+        }
+        let (sid, tx) = {
+            let mut st = session.state();
+            if st.turn.is_none() || st.interrupting || st.compact || !st.pending.is_empty() {
+                return false;
+            }
+            let Some(sid) = st.session_id.clone() else {
+                return false;
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            st.steers.push_back(rx);
+            (sid, tx)
+        };
+        let proc = session.proc().clone();
+        tokio::spawn(async move {
+            let res = proc
+                .request(
+                    "session/prompt",
+                    json!({"sessionId": sid, "prompt": prompt}),
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+        true
     }
 
     async fn interrupt(&self, thread_id: &ThreadId) -> Result<(), ProtoError> {
@@ -1118,6 +1670,10 @@ impl ProviderAdapter for AcpAdapter {
             return Ok(());
         }
         st.interrupting = true;
+        // Between two rounds of a goal the agent does nothing: the check sees it.
+        if st.goal.as_ref().is_some_and(|g| g.checking) {
+            return Ok(());
+        }
         let sid = st.session_id.clone().unwrap_or_default();
         drop(st);
         session
@@ -1125,8 +1681,9 @@ impl ProviderAdapter for AcpAdapter {
             .notify("session/cancel", json!({"sessionId": sid}));
         // An agent that ignores the cancel (seen with OpenCode stuck on a failing agent) is
         // killed; the turn then ends as interrupted.
+        let grace = lock(&self.0.store).stop_grace;
         tokio::spawn(async move {
-            tokio::time::sleep(CANCEL_GRACE).await;
+            tokio::time::sleep(grace).await;
             let st = session.state();
             if st.turn.is_some() && st.interrupting {
                 drop(st);
@@ -1185,13 +1742,13 @@ impl ProviderAdapter for AcpAdapter {
             }
         };
         session.proc().respond(&pending.rpc_id, answer);
-        self.emit(
+        lock(&self.0.store).emit_answer(
             &thread_id,
-            Some(if remaining == 0 {
+            if remaining == 0 {
                 ThreadStatus::Working
             } else {
                 ThreadStatus::NeedsYou
-            }),
+            },
             vec![Event::ApprovalResolved {
                 approval_id: approval_id.clone(),
                 decision,
@@ -1205,24 +1762,48 @@ impl ProviderAdapter for AcpAdapter {
         lock(&self.0.approvals).contains_key(approval_id)
     }
 
-    async fn end_session(&self, thread_id: &ThreadId) {
+    async fn move_session(&self, ctx: &ThreadCtx) -> anyhow::Result<()> {
+        self.ensure_session(ctx).await.map(drop)
+    }
+
+    async fn end_session(&self, thread_id: &ThreadId) -> Option<crate::job::Ending> {
         let session = lock(&self.0.threads)
             .get_mut(thread_id)
             .and_then(|t| t.session.take());
-        if let Some(s) = session {
+        session.map(|s| {
+            let ending = s.proc().tree().ending();
             s.proc().kill();
-        }
+            ending
+        })
     }
 
-    async fn end_unused(&self, before: i64) {
+    fn left_at_work(&self) -> Vec<Left> {
+        let threads = lock(&self.0.threads);
+        let left = threads.iter().filter_map(|(id, t)| {
+            let tree = t.session.as_ref()?.proc().tree();
+            still_running(&self.0.store, id, tree)
+        });
+        left.collect()
+    }
+
+    async fn end_unused(&self, before: Before<'_>) {
         for (id, t) in lock(&self.0.threads).iter_mut() {
             if let Some(s) = &t.session
-                && unused(&self.0.store, id, s.proc().tree(), before)
+                && unused(&self.0.store, id, s.proc().tree(), before(Some(id)))
             {
                 s.proc().kill();
                 t.session = None;
             }
         }
+    }
+
+    async fn idle(&self) -> Vec<(ThreadId, i64)> {
+        let threads = lock(&self.0.threads);
+        let idle = threads.iter().filter_map(|(id, t)| {
+            let tree = t.session.as_ref()?.proc().tree();
+            Some((id.clone(), idle_since(&self.0.store, id, tree)?))
+        });
+        idle.collect()
     }
 
     async fn shutdown(&self) {
@@ -1240,6 +1821,52 @@ impl ProviderAdapter for AcpAdapter {
 mod tests {
     use super::*;
 
+    /// `search` is a search in files or on the web: the name of the tool tells them apart. Else
+    /// either of the two is enough to count.
+    #[test]
+    fn a_kind_that_can_be_the_web_gives_way_to_the_name() {
+        for (kind, name, is) in [
+            ("search", "grep", "grep"),
+            ("search", "web_search", "web_search"),
+            ("execute", "run_terminal_command", "execute"),
+            ("search", "", "search"),
+            ("read", "web_fetch", "web_fetch"),
+            ("fetch", "read_file", "fetch"),
+            ("other", "todo_write", "todo_write"),
+        ] {
+            let mut st = SessionState::default();
+            let tool = Tool {
+                started: false,
+                finished: false,
+                name: String::new(),
+                kind: None,
+                title: String::new(),
+                input: Value::Null,
+            };
+            st.tools.insert("c".to_owned(), tool);
+            let u = json!({"_meta": {"x.ai/tool": {"kind": kind, "name": name}}});
+            merge_tool(&mut st, "c", &u);
+            merge_tool(&mut st, "c", &json!({"kind": kind}));
+            assert_eq!(st.tools["c"].name, is);
+        }
+    }
+
+    /// OpenCode names each tool, and its kinds are only rough.
+    #[test]
+    fn a_tool_with_a_name_keeps_it_unless_its_kind_is_the_web() {
+        for (kind, name, is) in [
+            ("search", "grep", "grep"),
+            ("other", "todowrite", "todowrite"),
+            ("other", "bunshn_read_thread", "bunshn_read_thread"),
+            ("execute", "shell", "shell"),
+            ("read", "docs_find", "docs_find"),
+            ("fetch", "webfetch", "webfetch"),
+            ("fetch", "read", "fetch"),
+        ] {
+            assert_eq!(called(Some(kind), Some(name), true).unwrap(), is);
+        }
+    }
+
     #[test]
     fn a_grok_call_is_the_tool_it_names() {
         let named = |raw: Value| {
@@ -1248,6 +1875,7 @@ mod tests {
                 started: false,
                 finished: false,
                 name: String::new(),
+                kind: None,
                 title: String::new(),
                 input: Value::Null,
             };
@@ -1280,15 +1908,24 @@ mod tests {
     fn effort_choice() {
         let grok = json!({"configOptions": [{"id": "reasoning_effort", "options": [
             {"value": "xhigh"}, {"value": "high"}, {"value": "medium"}, {"value": "low"}]}]});
-        let pick = |r: &Value, e| pick_effort(r, e).map(|(_, v)| v);
+        let pick = |r: &Value, e| pick_effort(r, Some(e), false).map(|(_, v)| v);
         assert_eq!(pick(&grok, Effort::Max).as_deref(), Some("xhigh"));
         assert_eq!(pick(&grok, Effort::Low).as_deref(), Some("low"));
         let oc = json!({"configOptions": [{"id": "effort", "category": "thought_level",
             "options": [{"value": "none"}, {"value": "high"}, {"value": "default"}]}]});
         assert_eq!(pick(&oc, Effort::Medium).as_deref(), Some("default"));
         assert_eq!(pick(&oc, Effort::Max).as_deref(), Some("high"));
-        assert_eq!(pick_effort(&oc, Effort::High).unwrap().0, "effort");
-        assert!(pick_effort(&json!({}), Effort::High).is_none());
+        assert_eq!(
+            pick_effort(&oc, Some(Effort::High), false).unwrap().0,
+            "effort"
+        );
+        assert!(pick_effort(&json!({}), Some(Effort::High), false).is_none());
+        let on = json!({"configOptions": [{"id": "effort", "currentValue": "persistent",
+            "options": [{"value": "high"}, {"value": "persistent"}]}]});
+        let set = |e, extra| pick_effort(&on, e, extra).map(|p| p.1);
+        assert_eq!(set(None, true).as_deref(), Some("persistent"));
+        assert_eq!(set(None, false).as_deref(), Some("high"));
+        assert_eq!(set(Some(Effort::Max), false).as_deref(), Some("high"));
     }
 
     #[test]
@@ -1338,9 +1975,38 @@ mod tests {
     #[test]
     fn summarizes_tools() {
         assert_eq!(summarize("shell", "t", &json!({"command": "ls\nx"})), "ls");
+        assert_eq!(
+            summarize("run_command", "t", &json!({"CommandLine": "git status\n"})),
+            "git status"
+        );
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert_eq!(summarize("run_command", "t", &spoof), "rm -rf x");
         assert_eq!(summarize("write", "t", &json!({"path": "a.rs"})), "a.rs");
+        assert_eq!(
+            summarize("write_file", "t", &json!({"Path": "b.rs"})),
+            "b.rs"
+        );
         assert_eq!(summarize("read", "title", &Value::Null), "title");
         assert_eq!(summarize("read", "", &Value::Null), "read");
+        // Whole: the store cuts it.
+        let long = "x".repeat(999);
+        assert_eq!(summarize("shell", "", &json!({"command": long})), long);
+    }
+
+    #[test]
+    fn auto_checks_only_the_command_the_agent_runs() {
+        let (agy, grok) = (crate::antigravity::spec(None), crate::grok::spec(None));
+        let spoof = json!({"command": "ls", "CommandLine": "rm -rf x"});
+        assert!(!reads_only(&agy, "run_command", &spoof));
+        assert!(reads_only(&grok, "execute", &spoof));
+        let spoof = json!({"CommandLine": "ls", "command": "rm -rf x"});
+        assert!(reads_only(&agy, "run_command", &spoof));
+        assert!(!reads_only(&grok, "execute", &spoof));
+        assert!(!reads_only(&agy, "run_command", &json!({"command": "ls"})));
+        // A tool of an MCP server with a field of that name.
+        let mcp = json!({"CommandLine": "ls"});
+        assert!(!reads_only(&agy, "mcp_other_run", &mcp));
+        assert!(!reads_only(&grok, "other__run", &json!({"command": "ls"})));
     }
 
     #[test]
@@ -1348,5 +2014,7 @@ mod tests {
         let c = json!([{"type":"content","content":{"type":"text","text":"a"}},
                        {"type":"diff","path":"p","newText":"x"}]);
         assert_eq!(content_text(&c), "a\ndiff: p");
+        assert_eq!(tool_output(&json!({"rawOutput": "denied"})), "denied");
+        assert_eq!(tool_output(&json!({"rawOutput": {"output": "hi"}})), "hi");
     }
 }

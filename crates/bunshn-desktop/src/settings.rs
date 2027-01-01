@@ -1,9 +1,17 @@
-//! Small local settings file (`desktop.json` in the data dir). A missing or invalid
-//! file gives the defaults; one that cannot be read is never saved over.
+//! Small local settings file (`desktop.json` in the data dir). What is missing or invalid
+//! gets its default; a file that cannot be read is never saved over.
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
 
+use bunshn_client::turn::Detail;
+use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
+use bunshn_protocol::ProjectId;
 use serde::{Deserialize, Serialize};
+
+use crate::place::Places;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -141,7 +149,7 @@ impl TabLabels {
 }
 
 /// Tool tab of the right panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PanelTab {
     #[default]
@@ -154,6 +162,21 @@ pub enum PanelTab {
     Code,
     /// A sub-thread's chat beside its parent; shown only while one is picked.
     Thread,
+    Scratch,
+    /// What an agent that took over got; shown only while one is picked.
+    Handoff,
+    /// The end of a check's log; the same.
+    Log,
+}
+
+/// How the Scratchpad tab shows a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScratchView {
+    #[default]
+    Page,
+    Source,
+    Both,
 }
 
 /// How the sidebar groups threads.
@@ -180,7 +203,7 @@ impl Group {
         match self {
             Group::Inbox => "Inbox",
             Group::Projects => "Projects",
-            Group::Environment => "Environment",
+            Group::Environment => "Computer",
             Group::None => "None",
         }
     }
@@ -197,12 +220,11 @@ pub enum Density {
     Comfortable,
 }
 
-/// Which events raise an OS notification while the window is in the background.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// The one setting about notifications in files of older versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Notifications {
+pub enum OldNotifications {
     All,
-    #[default]
     NeedsYou,
     Off,
 }
@@ -224,6 +246,39 @@ impl ChatWidth {
             ChatWidth::Fixed => crate::theme::layout::CHAT_MAX,
             ChatWidth::Wider => crate::theme::layout::CHAT_WIDE,
             ChatWidth::Full => f32::INFINITY,
+        }
+    }
+}
+
+/// How much of a turn is open by itself, as it is saved ([`Detail`] says what each means). The
+/// aliases load what earlier versions saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatDetail {
+    #[serde(alias = "full", alias = "little")]
+    ShowAll,
+    #[default]
+    #[serde(alias = "hidesuccessful", alias = "failed")]
+    Summarised,
+    #[serde(alias = "hideall")]
+    Minimal,
+}
+
+impl ChatDetail {
+    pub const ALL: [ChatDetail; 3] = [Self::ShowAll, Self::Summarised, Self::Minimal];
+
+    /// For a file that does not say: when it was written the chat showed everything.
+    fn unsaid() -> Self {
+        Self::ShowAll
+    }
+}
+
+impl From<ChatDetail> for Detail {
+    fn from(d: ChatDetail) -> Self {
+        match d {
+            ChatDetail::ShowAll => Self::ShowAll,
+            ChatDetail::Summarised => Self::Summarised,
+            ChatDetail::Minimal => Self::Minimal,
         }
     }
 }
@@ -274,7 +329,7 @@ impl DictationMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            DictationMode::Verbatim => "Verbatim",
+            DictationMode::Verbatim => "Off",
             DictationMode::Clean => "Clean up",
             DictationMode::Prompt => "Agent prompt",
             DictationMode::Concise => "Concise",
@@ -296,20 +351,9 @@ impl DictationMode {
     pub fn instruction(self, custom: &str) -> Option<String> {
         Some(match self {
             DictationMode::Verbatim => return None,
-            DictationMode::Clean => {
-                "Clean up this dictated text: remove filler words, false starts \
-                and repetitions, and fix punctuation, capitalisation and obvious mis-heard words. \
-                Keep the speaker's wording, language and meaning; add nothing."
-                    .to_owned()
-            }
-            DictationMode::Prompt => "Turn this dictated request into a clear instruction for a \
-                coding agent. Keep every requirement and detail the speaker gave, fix mis-heard \
-                technical terms, and use short paragraphs or a list where it helps. Do not invent \
-                requirements or answer the request."
-                .to_owned(),
-            DictationMode::Concise => "Rewrite this dictated text to be concise and direct, \
-                keeping all of its meaning and the speaker's language."
-                .to_owned(),
+            DictationMode::Clean => REWRITE_CLEAN.to_owned(),
+            DictationMode::Prompt => REWRITE_PROMPT.to_owned(),
+            DictationMode::Concise => REWRITE_CONCISE.to_owned(),
             DictationMode::Custom if custom.trim().is_empty() => return None,
             DictationMode::Custom => custom.trim().to_owned(),
         })
@@ -342,6 +386,27 @@ impl Default for DictationSettings {
     }
 }
 
+/// Reading replies aloud (`aloud.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AloudSettings {
+    /// The id of a Kokoro voice.
+    pub voice: String,
+    pub speed: f32,
+    /// Each new reply of the open thread.
+    pub every: bool,
+}
+
+impl Default for AloudSettings {
+    fn default() -> Self {
+        Self {
+            voice: bunshn_client::aloud::VOICE.to_owned(),
+            speed: 1.,
+            every: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -349,20 +414,53 @@ pub struct Settings {
     pub group: Group,
     /// Show the pinned global Orchestrator thread (opt-in; needs server support).
     pub global_thread: bool,
-    pub details_open: bool,
+    /// The tool panel: what is open, and where.
+    #[serde(flatten)]
+    pub places: Places,
     pub sidebar_open: bool,
     /// Base UI font size in px.
     pub ui_font_size: f32,
     pub reduce_motion: bool,
     pub show_timestamps: bool,
+    /// Enter steers a running turn, and Ctrl+Enter queues; else the other way round.
+    #[serde(default)]
+    pub steer_by_default: bool,
     pub density: Density,
     pub inbox_mode: InboxMode,
     /// By project id.
     pub new_opens: HashMap<String, NewOpens>,
+    /// Requests of these projects' threads show in no thread above them but the direct parent.
+    pub quiet_projects: HashSet<ProjectId>,
+    /// The projects as the user put them; those not in it come last.
+    pub project_order: Vec<ProjectId>,
+    /// Folded in the sidebar.
+    pub collapsed_projects: HashSet<ProjectId>,
+    /// Projects on several computers that the user put together as one ("Link to another
+    /// computer…").
+    pub joined: Vec<Vec<ProjectId>>,
+    /// Projects the user took apart ("Unlink"): a matching remote no longer joins them.
+    pub apart: HashSet<ProjectId>,
+    /// Projects whose "Also on <computer>?" the user dismissed: never offered again.
+    pub no_offer: HashSet<ProjectId>,
+    /// What each other computer had, to list its projects while it is off.
+    pub seen: Vec<crate::facts::SeenComputer>,
+    /// Links the user made or took apart that no computer has confirmed yet.
+    pub waiting: Vec<crate::links::Waiting>,
+    /// In each joined entry, the project something was last sent to.
+    pub last_used: Vec<ProjectId>,
     /// Harness keys (see `providers::key`) hidden from the composer.
     pub disabled_harnesses: Vec<String>,
     /// Default model per harness key; absent means the harness default.
     pub default_models: HashMap<String, String>,
+    /// Default effort per harness key, for new threads.
+    pub default_efforts: HashMap<String, bunshn_protocol::Effort>,
+    /// Harness keys whose own extra mode new threads start with.
+    pub default_extras: HashSet<String>,
+    /// The unsent new threads whose extra switch is on; for any other it is off.
+    pub draft_extras: Vec<bunshn_protocol::MessageTo>,
+    /// The panels of the Threads tab, of the chats used last.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) thread_panels: Vec<crate::panes::Saved>,
     /// Remote environments (Local is implicit).
     pub environments: Vec<crate::env::EnvConfig>,
     /// Terminal drawer height in px.
@@ -373,21 +471,23 @@ pub struct Settings {
     pub wrap_code: bool,
     /// Kinds of markup files that open as source in the Files tab (`files::Markup::key`).
     pub markup_source: Vec<String>,
+    pub scratch_view: ScratchView,
     pub palette: PaletteChoice,
     /// Code font family; empty is the bundled JetBrains Mono.
     pub code_font: String,
     /// Syntax theme name from `theme::SYNTAX_THEMES`; empty matches the palette.
     pub syntax_theme: String,
-    pub panel_tab: PanelTab,
-    /// Tool tabs open in the panel strip, in order (more come from the "+" menu).
-    pub panel_tabs: Vec<PanelTab>,
     /// Tool panel width in px (the user drags it).
     pub panel_width: f32,
     /// Tool panel fills the window up to the sidebar.
     pub panel_max: bool,
     pub dictation: DictationSettings,
+    pub aloud: AloudSettings,
     pub chat_width: ChatWidth,
-    /// The window's close button hides it to the tray (Windows) rather than quitting.
+    #[serde(default = "ChatDetail::unsaid")]
+    pub chat_detail: ChatDetail,
+    /// The window's close button hides it to the tray (or minimises it, on a Linux without one)
+    /// rather than quitting.
     pub close_to_tray: bool,
     /// UI and chat font family; empty is the bundled Inter.
     pub ui_font: String,
@@ -396,16 +496,22 @@ pub struct Settings {
     pub chat_font: String,
     pub chat_font_size: f32,
     pub chat_line_height: LineHeight,
+    /// Font of agent replies; empty is the bundled Noto Serif.
+    pub reply_font: String,
     /// Code blocks and tool output in chat, px.
     pub code_block_size: f32,
     /// Window zoom factor (Ctrl +/-), 1.0 is 100%.
     pub zoom: f32,
+    /// The user's own shortcuts (`keymap.rs`).
+    pub keys: crate::keymap::Keys,
     /// Settled threads are archived after this many days; 0 is never.
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
     pub files_tree_right: bool,
-    /// OS notifications while the window is in the background (Windows).
-    pub notifications: Notifications,
+    pub notify: crate::notify::Notify,
+    /// Read once: [`Settings::load`] makes `notify` of it.
+    #[serde(skip_serializing)]
+    pub notifications: Option<OldNotifications>,
     /// The server this desktop starts listens on every network, not just this computer.
     pub listen_public: bool,
     pub sub_threads: SubThreads,
@@ -416,6 +522,16 @@ pub struct Settings {
     pub activity_alone: bool,
     /// Removing a worktree also deletes its branch, unless unticked in the dialog.
     pub delete_branch: bool,
+    /// Look for new versions and download them (`updater.rs`).
+    pub auto_update: bool,
+    /// The user's own program for "Open in": its path, then words with `{file}` and `{line}`.
+    pub own_editor: String,
+    /// The name of the editor used last.
+    pub last_editor: String,
+    /// The user was told that agents share notes.
+    pub memory_told: bool,
+    /// Where each window was, by its name (`windows.rs`).
+    pub windows: crate::window_place::Places,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
     #[serde(default)]
     pub version: u32,
@@ -438,48 +554,71 @@ impl Default for Settings {
             theme: ThemeChoice::default(),
             group: Group::default(),
             global_thread: false,
-            details_open: false,
+            places: Places::default(),
             sidebar_open: true,
             ui_font_size: 14.,
             reduce_motion: false,
             show_timestamps: true,
+            steer_by_default: false,
             density: Density::default(),
             inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),
+            quiet_projects: HashSet::new(),
+            project_order: Vec::new(),
+            collapsed_projects: HashSet::new(),
+            joined: Vec::new(),
+            apart: HashSet::new(),
+            no_offer: HashSet::new(),
+            seen: Vec::new(),
+            waiting: Vec::new(),
+            last_used: Vec::new(),
             disabled_harnesses: Vec::new(),
             default_models: HashMap::new(),
+            default_efforts: HashMap::new(),
+            default_extras: HashSet::new(),
+            draft_extras: Vec::new(),
+            thread_panels: Vec::new(),
             environments: Vec::new(),
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
             diff_split: false,
             wrap_code: true,
             markup_source: Vec::new(),
+            scratch_view: ScratchView::default(),
             palette: PaletteChoice::default(),
             code_font: String::new(),
             syntax_theme: String::new(),
-            panel_tab: PanelTab::default(),
-            panel_tabs: vec![PanelTab::Context],
             panel_width: 440.,
             panel_max: false,
             dictation: DictationSettings::default(),
+            aloud: AloudSettings::default(),
             chat_width: ChatWidth::default(),
+            chat_detail: ChatDetail::default(),
             close_to_tray: true,
             ui_font: String::new(),
             diagram_font: DiagramFont::default(),
             chat_font: String::new(),
             chat_font_size: 14.,
             chat_line_height: LineHeight::default(),
+            reply_font: String::new(),
             code_block_size: 13.,
             zoom: 1.,
+            keys: Default::default(),
             auto_archive_days: 7,
             files_tree_right: true,
-            notifications: Notifications::default(),
+            notify: Default::default(),
+            notifications: None,
             listen_public: false,
             sub_threads: SubThreads::default(),
             cards_flipped: Vec::new(),
             tab_labels: TabLabels::default(),
             activity_alone: false,
             delete_branch: false,
+            auto_update: true,
+            own_editor: String::new(),
+            last_editor: String::new(),
+            memory_told: false,
+            windows: Default::default(),
             version: SETTINGS_VERSION,
             look_reset: false,
             unread: None,
@@ -502,6 +641,32 @@ fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl Settings {
+    /// Defaults for everything that is a preference. What the user set up stays: computers,
+    /// projects and their links, shortcuts, sharing, and where the windows are. Every saved
+    /// field is kept here or listed in the test `a_reset_clears_or_keeps_every_field`.
+    pub fn reset(&mut self) {
+        let old = std::mem::take(self);
+        *self = Self {
+            environments: old.environments,
+            project_order: old.project_order,
+            collapsed_projects: old.collapsed_projects,
+            new_opens: old.new_opens,
+            quiet_projects: old.quiet_projects,
+            joined: old.joined,
+            apart: old.apart,
+            no_offer: old.no_offer,
+            seen: old.seen,
+            waiting: old.waiting,
+            last_used: old.last_used,
+            keys: old.keys,
+            listen_public: old.listen_public,
+            windows: old.windows,
+            // A file that could not be read is still never saved over.
+            unread: old.unread,
+            ..Self::default()
+        };
+    }
+
     pub fn new_opens(&self, project_id: &str) -> NewOpens {
         self.new_opens.get(project_id).copied().unwrap_or_default()
     }
@@ -514,6 +679,17 @@ impl Settings {
         dir.join("desktop.json")
     }
 
+    /// What can be understood of a file that cannot be as a whole.
+    fn in_part(file: &[u8]) -> Option<Self> {
+        let mut all: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(file).ok()?;
+        all.retain(|key, value| {
+            let one = serde_json::json!({ key: value });
+            serde_json::from_value::<Self>(one).is_ok()
+        });
+        serde_json::from_value(all.into()).ok()
+    }
+
     pub fn load(dir: &std::path::Path) -> Self {
         let path = Self::path(dir);
         let unread = |e: std::io::Error| Self {
@@ -522,10 +698,10 @@ impl Settings {
         };
         let mut s: Self = match read(&path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                // Keep it (it may hold remote pairing tokens) rather than overwrite it on save.
-                eprintln!("desktop.json unreadable ({e}); kept as desktop.json.bad");
-                match std::fs::rename(&path, dir.join("desktop.json.bad")) {
-                    Ok(()) => Self::default(),
+                // Keep all of it (it may hold remote pairing tokens): the next save overwrites it.
+                eprintln!("desktop.json not understood ({e}); a copy is in desktop.json.bad");
+                match std::fs::copy(&path, dir.join("desktop.json.bad")) {
+                    Ok(_) => Self::in_part(&b).unwrap_or_default(),
                     Err(e) => unread(e),
                 }
             }),
@@ -539,16 +715,10 @@ impl Settings {
             s.look_reset = true;
         }
         s.version = SETTINGS_VERSION;
-        // Preview needs a page from this session; the selected tab is always in the strip.
-        s.panel_tabs
-            .retain(|&t| t != PanelTab::Preview && t != PanelTab::Thread);
-        s.panel_tabs.dedup();
-        if matches!(s.panel_tab, PanelTab::Preview | PanelTab::Thread) {
-            s.panel_tab = s.panel_tabs.first().copied().unwrap_or_default();
+        if let Some(old) = s.notifications.take() {
+            s.notify = crate::notify::Notify::from_old(old);
         }
-        if !s.panel_tabs.contains(&s.panel_tab) {
-            s.panel_tabs.push(s.panel_tab);
-        }
+        s.places.restore();
         s
     }
 
@@ -586,11 +756,62 @@ mod tests {
         let mut s = Settings::default();
         s.new_opens.insert("p".into(), NewOpens::Default);
         s.disabled_harnesses.push("opencode".into());
+        s.quiet_projects.insert(ProjectId("p".into()));
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn only_a_new_install_starts_with_summarised() {
+        let dir = std::env::temp_dir().join(format!("bunshn-detail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(Settings::load(&dir).chat_detail, ChatDetail::Summarised);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |file: &str| {
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            Settings::load(&dir).chat_detail
+        };
+        let saved = [
+            ("showall", ChatDetail::ShowAll),
+            ("full", ChatDetail::ShowAll),
+            ("little", ChatDetail::ShowAll),
+            ("summarised", ChatDetail::Summarised),
+            ("hidesuccessful", ChatDetail::Summarised),
+            ("failed", ChatDetail::Summarised),
+            ("minimal", ChatDetail::Minimal),
+            ("hideall", ChatDetail::Minimal),
+        ];
+        for (name, detail) in saved {
+            let file = format!(r#"{{"version":1,"chat_detail":"{name}"}}"#);
+            assert_eq!(load(&file), detail, "{name}");
+        }
+        // One from before there was a choice.
+        assert_eq!(load(r#"{"version":1}"#), ChatDetail::ShowAll);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[core::prelude::v1::test]
+    fn the_old_notification_setting_becomes_switches_once() {
+        let dir = std::env::temp_dir().join(format!("bunshn-notify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |old: &str| {
+            let file = format!(r#"{{"version":1,"notifications":"{old}"}}"#);
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            let n = Settings::load(&dir).notify;
+            [n.needs_you, n.finished, n.failed, n.goal, n.limit]
+        };
+        assert_eq!(load("all"), [true; 5]);
+        assert_eq!(load("needsyou"), [true, false, false, false, false]);
+        assert_eq!(load("off"), [false; 5]);
+        // A later choice sticks.
+        let mut s = Settings::load(&dir);
+        s.notify.limit = true;
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[core::prelude::v1::test]
@@ -643,6 +864,136 @@ mod tests {
             std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap(),
             "{\"theme\":"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A new field must be put in one of the two lists, and `reset` must agree.
+    #[core::prelude::v1::test]
+    fn a_reset_clears_or_keeps_every_field() {
+        const KEPT: &str = "environments project_order collapsed_projects new_opens \
+            quiet_projects joined apart no_offer seen waiting last_used keys listen_public \
+            windows version";
+        const CLEARED: &str = "theme group global_thread details_open panel_tab panel_tabs tools_open_in \
+            tools_window own_windows sidebar_open \
+            ui_font_size reduce_motion show_timestamps steer_by_default density inbox_mode \
+            disabled_harnesses default_models default_efforts default_extras draft_extras \
+            thread_panels terminal_height diff_split wrap_code markup_source scratch_view \
+            palette code_font syntax_theme panel_width panel_max dictation aloud chat_width \
+            chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
+            chat_line_height reply_font code_block_size zoom auto_archive_days \
+            files_tree_right notify sub_threads cards_flipped tab_labels activity_alone \
+            delete_branch auto_update own_editor last_editor memory_told";
+        let kept: Vec<&str> = KEPT.split_whitespace().collect();
+        let cleared: Vec<&str> = CLEARED.split_whitespace().collect();
+        // With the fields that a default file leaves out.
+        let value = serde_json::to_value(Settings::default()).unwrap();
+        for key in value.as_object().unwrap().keys() {
+            let (k, c) = (kept.contains(&&**key), cleared.contains(&&**key));
+            assert!(
+                k != c,
+                "{key}: list it as kept or as cleared, in one of the two"
+            );
+        }
+
+        let mut s = Settings {
+            environments: vec![crate::env::EnvConfig::local()],
+            project_order: vec![ProjectId("a".into())],
+            collapsed_projects: [ProjectId("a".into())].into(),
+            new_opens: [("a".into(), NewOpens::Default)].into(),
+            quiet_projects: [ProjectId("a".into())].into(),
+            joined: vec![vec![ProjectId("a".into()), ProjectId("b".into())]],
+            apart: [ProjectId("c".into())].into(),
+            no_offer: [ProjectId("d".into())].into(),
+            last_used: vec![ProjectId("a".into())],
+            listen_public: true,
+            zoom: 1.5,
+            theme: ThemeChoice::Mocha,
+            own_editor: "ed {file}".into(),
+            ..Settings::default()
+        };
+        crate::keymap::give(
+            &mut s.keys,
+            crate::keymap::Cmd::ALL[0],
+            vec!["ctrl-x".into()],
+        );
+        let before = serde_json::to_value(&s).unwrap();
+        s.reset();
+        let (after, new) = (serde_json::to_value(&s).unwrap(), value);
+        for key in &kept {
+            assert_eq!(after.get(key), before.get(key), "{key} is kept");
+        }
+        for key in &cleared {
+            assert_eq!(after.get(key), new.get(key), "{key} is cleared");
+        }
+    }
+
+    /// Settings that only moved or were renamed on screen keep their keys and values: a file
+    /// written before the four groups loads and saves with nothing changed.
+    #[core::prelude::v1::test]
+    fn a_file_from_before_the_groups_keeps_every_value() {
+        const BEFORE: &str = r#"{"theme":"mocha","group":"environment","global_thread":true,"details_open":false,"panel_tab":"context","panel_tabs":["context"],"sidebar_open":false,"ui_font_size":15.0,"reduce_motion":true,"show_timestamps":false,"steer_by_default":true,"density":"comfortable","inbox_mode":"every","new_opens":{"a":"default"},"quiet_projects":["a"],"project_order":["a"],"collapsed_projects":["a"],"joined":[["a","b"]],"apart":["a"],"no_offer":["a"],"seen":[],"waiting":[],"last_used":["a"],"disabled_harnesses":["grok"],"default_models":{"claude":"opus"},"default_efforts":{"claude":"Low"},"default_extras":["claude"],"draft_extras":[],"environments":[],"terminal_height":250.0,"diff_split":true,"wrap_code":false,"markup_source":["md"],"scratch_view":"both","palette":"sumi","code_font":"Mono","syntax_theme":"Nord","panel_width":500.0,"panel_max":true,"dictation":{"mode":"verbatim","custom":"shorter","provider":"ClaudeCode","model":"haiku","effort":"Low"},"aloud":{"voice":"bf_emma","speed":1.5,"every":true},"chat_width":"full","chat_detail":"minimal","close_to_tray":false,"ui_font":"Sans","diagram_font":"code","chat_font":"Serif","chat_font_size":16.0,"chat_line_height":"relaxed","reply_font":"Reply","code_block_size":12.0,"zoom":1.5,"keys":{"new-thread":["ctrl-x"]},"auto_archive_days":30,"files_tree_right":false,"notify":{"needs_you":true,"finished":true,"failed":true,"goal":true,"limit":true,"in_front":true,"sound":true,"mark":true},"listen_public":true,"sub_threads":"tabs","cards_flipped":["usage"],"tab_labels":"icons","activity_alone":true,"delete_branch":true,"auto_update":false,"own_editor":"ed {file}","last_editor":"Ed","memory_told":true,"windows":{},"version":1}"#;
+        let dir = std::env::temp_dir().join(format!("bunshn-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.json"), BEFORE).unwrap();
+        let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
+        let before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
+        assert_eq!(loaded, before);
+        assert!(!dir.join("desktop.json.bad").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A newer version may have written names that this one does not know.
+    #[core::prelude::v1::test]
+    fn one_unknown_setting_does_not_reset_the_others() {
+        let dir = std::env::temp_dir().join(format!("bunshn-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = Settings {
+            zoom: 1.5,
+            disabled_harnesses: vec!["grok".into()],
+            ..Settings::default()
+        };
+        let mut newer = serde_json::to_value(&kept).unwrap();
+        newer["panel_tab"] = "tab of tomorrow".into();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.json"), newer.to_string()).unwrap();
+        // Also at a second start, if nothing was saved in between.
+        assert_eq!(Settings::load(&dir), kept);
+        assert_eq!(Settings::load(&dir), kept);
+        let whole = std::fs::read_to_string(dir.join("desktop.json.bad")).unwrap();
+        assert_eq!(whole, newer.to_string());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[core::prelude::v1::test]
+    fn places_of_windows_are_kept_and_files_without_them_load() {
+        use crate::window_place::Place;
+        let dir = std::env::temp_dir().join(format!("bunshn-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |file: &str| {
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            Settings::load(&dir)
+        };
+        let old = load(r#"{"version":1,"zoom":1.5}"#);
+        assert!(old.windows.is_empty() && old.zoom == 1.5);
+        // Without a monitor's name, as on some systems.
+        let main = r#"{"x":10,"y":20,"width":900,"height":600}"#;
+        let s = load(&format!(r#"{{"version":1,"windows":{{"main":{main}}}}}"#));
+        let want = Place {
+            monitor: None,
+            x: 10.,
+            y: 20.,
+            width: 900.,
+            height: 600.,
+            maximized: false,
+        };
+        assert_eq!(s.windows.get("main"), Some(&want));
+        s.save(&dir).unwrap();
+        assert_eq!(Settings::load(&dir), s);
+        // A place that cannot be read costs only the places.
+        let s = load(r#"{"version":1,"zoom":1.5,"windows":{"main":{"x":"left"}}}"#);
+        assert!(s.windows.is_empty() && s.zoom == 1.5);
         std::fs::remove_dir_all(&dir).ok();
     }
 

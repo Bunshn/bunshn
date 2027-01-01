@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Only for the moment before the app draws: the background of the default palette. -->
+<resources>
+    <style name="Theme.Bunshn" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/base</item>
+        <item name="android:statusBarColor">@color/base</item>
+        <item name="android:navigationBarColor">@color/base</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <!-- The sheet that lies over the home screen (Quick.kt). -->
+    <style name="Theme.Bunshn.Over">
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+    <color name="base">#f4f6fa</color>
+    <color name="ink">#1e1e2e</color>
+    <!-- The widget before the app draws it. -->
+    <color name="text">#17202e</color>
+    <color name="accent">#b9331a</color>
+    <color name="on_accent">#ffffff</color>
+</resources>

@@ -41,10 +41,13 @@ exceptions = [
 ignore = true
 
 [advisories]
+# Of a crate that Bunshn does not name itself there is nothing to do.
+unmaintained = "workspace"
 ignore = [
     # chrono is unmaintained (no known vulnerability, no fixed release). GPUI depends on it, so
     # dropping our own use would not remove it; revisit when GPUI moves off chrono.
     { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; pulled in by GPUI" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser: unmaintained, no vulnerability, no other release" },
 ]
 
 [bans]

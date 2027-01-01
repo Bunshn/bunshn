@@ -1,17 +1,28 @@
 name: Release
-# A push to main or dev is checked and, if a commit asks for a new version, built and published
-# (docs/RELEASING.md). Started by hand it only builds: the archives are then artifacts of the run.
+# Empty for the others, which GitHub then names itself.
+run-name: ${{ inputs.macos && format('macOS files of v{0}', inputs.macos) || '' }}
+# A push to main or dev is checked and, if a commit asks for a new version of the desktop and server
+# or of the phone app, built and published (docs/RELEASING.md). Both come from one run: if anything
+# fails, neither is published. Started by hand it only builds: the downloads are then artifacts. Started
+# with a version it makes the macOS files of that test build, and nothing else.
 on:
   push:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      macos:
+        description: A published test build (X.Y.Z-dev.N) to add the macOS files to; empty to try all builds.
+        type: string
 permissions:
   contents: read
-# One run per branch at a time. On dev a new push stops the run before it, which would not publish
-# any more: semantic-release skips a commit that is no longer the newest.
+# One run per branch at a time, and none is stopped once begun: stopped while it publishes, it would
+# leave a tag without a release. A push that comes meanwhile waits, and a further one takes its place
+# in the queue: nothing is lost, as a run releases every commit since the last release. A run whose
+# branch has moved on publishes nothing. Runs started by hand publish nothing either, and have a queue
+# of their own, or one could take a waiting push's place. So has each version's run for macOS.
 concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref == 'refs/heads/dev' }}
+  group: release-${{ github.event_name }}-${{ github.ref }}-${{ inputs.macos }}
+  cancel-in-progress: false
 jobs:
   ci:
     if: github.event_name == 'push'
@@ -25,29 +36,45 @@ jobs:
     permissions:
       contents: write
     outputs:
-      version: ${{ steps.next.outputs.version }}
+      desktop: ${{ steps.desktop.outputs.desktop }}
+      mobile: ${{ steps.mobile.outputs.mobile }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: npm ci --ignore-scripts --prefix .github/release
-      - id: next
-        run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./.github/release/config.mjs
+      # A release tag that main never released would set the next version.
+      - run: node packaging/release/stray-tags.mjs
+      # Nothing is built or published on dev while a release from main is missing there.
+      - if: github.ref == 'refs/heads/dev'
+        run: node packaging/release/merged-back.mjs
+      - run: npm ci --ignore-scripts --prefix packaging/release
+      - id: desktop
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./packaging/release/config.mjs
         env:
+          PRODUCT: desktop
+          GITHUB_TOKEN: ${{ github.token }}
+      - id: mobile
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --dry-run --extends ./packaging/release/config.mjs
+        env:
+          PRODUCT: mobile
           GITHUB_TOKEN: ${{ github.token }}
 
   # At the same time as CI, to be quick; nothing is published unless both pass.
-  # shortcut: no macOS build; add its runner here and in ci.yml once it is known to build there.
+  # macOS has a run of its own (at the end).
   build:
     needs: version
-    if: ${{ !cancelled() && (needs.version.outputs.version || github.event_name == 'workflow_dispatch') }}
+    if: ${{ !cancelled() && (needs.version.outputs.desktop || (github.event_name == 'workflow_dispatch' && !inputs.macos)) }}
     strategy:
       matrix:
         # An old Ubuntu: a Linux build needs the glibc of its build machine or a newer one.
         os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    # One per system: the legs of a matrix share the job's outputs.
+    outputs:
+      windows: ${{ steps.artifact.outputs.windows }}
+      linux: ${{ steps.artifact.outputs.linux }}
     defaults:
       run:
         shell: pwsh
@@ -57,9 +84,7 @@ jobs:
           persist-credentials: false
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      # Dev builds only: whatever got into a cache would ship, so a release starts from nothing.
-      - if: github.ref == 'refs/heads/dev'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # No build cache, on dev either: whatever got into one would be signed and shipped.
       - name: Version
         run: |
           $toml = Get-Content -Raw Cargo.toml
@@ -70,26 +95,40 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           "DIR=bunshn-$env:VERSION-$("$env:RUNNER_OS".ToLower())-x86_64" >> $env:GITHUB_ENV
         env:
-          VERSION: ${{ needs.version.outputs.version || '0.0.0-test' }}
+          VERSION: ${{ needs.version.outputs.desktop || '0.0.0-test' }}
       # What can be wrong with the licences comes before the long build.
       - run: ./scripts/release-notices.ps1 -Out $env:DIR
       - run: ./scripts/release-build.ps1
-      - name: Archive
+      # The installers are built from the same folder as the archives (packaging/).
+      # The runner image has no NSIS.
+      - if: runner.os == 'Windows'
+        run: choco install nsis --version=3.13.0 --yes --no-progress
+      - name: Package
         run: |
           if ($IsWindows) {
             Copy-Item target/release/bunshn-server.exe, target/release/bunshn-desktop.exe $env:DIR
-            Compress-Archive $env:DIR "$env:DIR.zip"
+            ./packaging/windows/package.ps1 -Dir $env:DIR -Version $env:VERSION
           } else {
             Copy-Item target/release/bunshn-server, target/release/bunshn-desktop $env:DIR
-            tar -czf "$env:DIR.tar.gz" $env:DIR  # a zip would lose the right to run
+            sh packaging/linux/package.sh $env:DIR $env:VERSION
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
+        env:
+          VERSION: ${{ needs.version.outputs.desktop || '0.0.0-test' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
         with:
           name: release-${{ runner.os }}
           path: |
             bunshn-*.zip
             bunshn-*.tar.gz
+            bunshn-*-setup.exe
+            bunshn-*.deb
           if-no-files-found: error
+      - id: artifact
+        run: '"$($env:RUNNER_OS.ToLower())=$env:ID" >> $env:GITHUB_OUTPUT'
+        env:
+          ID: ${{ steps.upload.outputs.artifact-id }}
 
   # Jobs of their own: the build runs the code of hundreds of crates, so it may not write to GitHub,
   # and the npm packages of semantic-release may not sign.
@@ -101,17 +140,202 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # By ID, not by name. The jobs of a run share one store of artifacts, where any of them can
+      # replace another's by name, and the phone job runs Gradle and its plugins. An ID is the output
+      # of the job that uploaded it, and stands for content that cannot change. One step each: of
+      # several IDs a missing one is only a warning, and an empty one would download everything.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          merge-multiple: true
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
       # Proof that this workflow built the file: `gh attestation verify FILE -R Bunshn/bunshn`.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-path: bunshn-*
 
+  # The list that lets Bunshn check an update (docs/RELEASING.md "Update key"). No npm packages
+  # here: the key could be read by them. Only main and dev may use the environment.
+  sign:
+    needs: [version, build, attest]
+    if: needs.version.outputs.desktop
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    outputs:
+      update: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Apart from the checkout: the build could put another sign.mjs in its files.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
+          path: dist
+      - run: node ../packaging/release/sign.mjs "$VERSION"
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.version.outputs.desktop }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-update
+          # The list, and its signature for `ssh-keygen` (the install scripts).
+          path: dist/bunshn-*-update.txt*
+          if-no-files-found: ignore
+
+  # The files that are about to go out, installed by the lines that people paste, with the real
+  # signature and the key in the scripts: a release that they refuse is not published. No secret.
+  install-test:
+    needs: [version, build, sign]
+    if: needs.version.outputs.desktop && needs.sign.outputs.update
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ (matrix.os == 'windows-latest' && needs.build.outputs.windows || needs.build.outputs.linux) || 'missing' }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.update || 'missing' }}
+          path: dist
+      - run: node --test --test-reporter=spec scripts/install.test.mjs
+        env:
+          INSTALL_FILES: dist
+          VERSION: ${{ needs.version.outputs.desktop }}
+
+  mobile:
+    needs: version
+    if: ${{ !cancelled() && (needs.version.result == 'success' || (github.event_name == 'workflow_dispatch' && !inputs.macos)) }}
+    uses: ./.github/workflows/mobile.yml
+    with:
+      version: ${{ needs.version.outputs.mobile }}
+
+  # A job of its own, as `sign`: the build runs the code of hundreds of crates and of Gradle, so it
+  # does not see the key. Only main and dev may use the environment.
+  sign-apk:
+    needs: [version, ci, mobile]
+    if: needs.version.outputs.mobile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    environment: release-mobile
+    outputs:
+      signed: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.mobile.outputs.apk || 'missing' }}
+      - name: Sign
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.mobile }}
+          # Of the key of every phone app from 0.2.0-dev.21 on (docs/RELEASING.md "Signing key").
+          CERTIFICATE: e0d43d5d442dc1f4f562b4bc15879a545814750a92687e541befba20c0954282
+        run: |
+          echo "${KEYSTORE:?there is no ANDROID_KEYSTORE secret}" | base64 -d > "$RUNNER_TEMP/keystore"
+          apksigner="$ANDROID_HOME/build-tools/36.1.0/apksigner"
+          "$apksigner" sign --ks "$RUNNER_TEMP/keystore" --ks-pass env:KEYSTORE_PASSWORD \
+              --out "bunshn-mobile-$VERSION-arm64.apk" app-arm64-v8a-release.apk
+          "$apksigner" verify --print-certs "bunshn-mobile-$VERSION-arm64.apk" | grep -F "certificate SHA-256 digest: $CERTIFICATE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: mobile-signed
+          path: bunshn-mobile-*.apk
+          if-no-files-found: error
+
+  attest-apk:
+    needs: sign-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: bunshn-mobile-*.apk
+
+  # The signed file itself starts on an emulator, over the release before it, before anyone gets it:
+  # phones install it by themselves. No secret, and a token that only reads the releases. The APK is
+  # for phones (arm64); this x86_64 image runs it too.
+  start-apk:
+    needs: [version, sign-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      IMAGE: system-images;android-34;google_apis;x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
+          path: candidate
+      # An attested one older than this version; the first of a line has none.
+      - name: The release before it
+        run: node packaging/release/previous-apk.mjs "$VERSION"
+        env:
+          VERSION: ${{ needs.version.outputs.mobile }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Start the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | "$tools/sdkmanager" --install "$IMAGE" emulator platform-tools > /dev/null
+          # Made first: avdmanager puts the device elsewhere if the folder is not there.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$tools/avdmanager" create avd -n start -k "$IMAGE" -d pixel_6
+          [[ -f $ANDROID_AVD_HOME/start.ini ]] || { echo "::error::no device in $ANDROID_AVD_HOME"; find "$HOME" "$RUNNER_TEMP" -name start.ini; exit 1; }
+          "$ANDROID_HOME/emulator/emulator" -avd start -no-window -no-audio -no-boot-anim -no-snapshot \
+            -gpu swiftshader_indirect > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          timeout 300 "$ANDROID_HOME/platform-tools/adb" wait-for-device shell \
+            'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 2; done' || { cat "$RUNNER_TEMP/emulator.log"; exit 1; }
+      - name: Start the app
+        run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          shopt -s nullglob
+          new=(candidate/*.apk) previous=(previous/*.apk)
+          sh mobile/scripts/start-test.sh "${new[0]:?there is no APK}" "${previous[0]:-}"
+
+  # One job for both, so that both are published or neither: the phone app first.
   publish:
-    needs: [version, attest]
+    needs: [version, ci, mobile, build, sign, install-test, sign-apk, attest-apk, start-apk]
+    if: >-
+      !cancelled() && needs.ci.result == 'success' && needs.mobile.result == 'success' && needs.version.result == 'success'
+      && (needs.version.outputs.desktop || needs.version.outputs.mobile)
+      && (!needs.version.outputs.desktop || needs.sign.result == 'success')
+      && (!needs.sign.outputs.update || needs.install-test.result == 'success')
+      && (!needs.version.outputs.mobile || (needs.attest-apk.result == 'success' && needs.start-apk.result == 'success'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -121,19 +345,429 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      # By ID, as above. There is no list of signed files while update-keys.txt has no key.
+      - if: needs.version.outputs.desktop
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: release-*
-          merge-multiple: true
-      - run: npm ci --ignore-scripts --prefix .github/release
-      - run: node .github/release/node_modules/semantic-release/bin/semantic-release.js --extends ./.github/release/config.mjs
+          artifact-ids: ${{ needs.build.outputs.windows || 'missing' }}
+      - if: needs.version.outputs.desktop
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.linux || 'missing' }}
+      - if: needs.version.outputs.desktop && needs.sign.outputs.update
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign.outputs.update }}
+      - if: needs.version.outputs.mobile
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-apk.outputs.signed || 'missing' }}
+      - run: npm ci --ignore-scripts --prefix packaging/release
+      - name: Publish the phone app
+        if: needs.version.outputs.mobile
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --extends ./packaging/release/config.mjs
         env:
+          PRODUCT: mobile
           GITHUB_TOKEN: ${{ github.token }}
-          BUILT_VERSION: ${{ needs.version.outputs.version }}
-      # Without the new tag, dev would go on numbering builds of the version that is now out.
-      - name: Merge main back into dev
+          BUILT_VERSION: ${{ needs.version.outputs.mobile }}
+      - name: Publish the desktop and server
+        if: needs.version.outputs.desktop
+        run: node packaging/release/node_modules/semantic-release/bin/semantic-release.js --extends ./packaging/release/config.mjs
+        env:
+          PRODUCT: desktop
+          GITHUB_TOKEN: ${{ github.token }}
+          BUILT_VERSION: ${{ needs.version.outputs.desktop }}
+      # semantic-release releases nothing, and succeeds, both when the branch has moved on (no tag yet:
+      # fine, a later run releases those commits) and when a publish that failed half way left the tag.
+      - name: Check that the releases are out
+        run: |
+          for tag in ${DESKTOP:+v$DESKTOP} ${MOBILE:+mobile-v$MOBILE}; do
+            [[ $(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft) == false ]] && continue
+            head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_REF_NAME" --jq .sha)
+            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "map(select(.ref == \"refs/tags/$tag\")) | length")
+            if [[ $head != "$GITHUB_SHA" && $tags == 0 ]]; then
+              echo "::warning::$tag was not published: $GITHUB_REF_NAME has moved on. The next run releases these commits; if none is waiting, push again."
+            else
+              echo "::error::$tag is not published (docs/RELEASING.md \"If publish fails\")"
+              exit 1
+            fi
+          done
+        env:
+          DESKTOP: ${{ needs.version.outputs.desktop }}
+          MOBILE: ${{ needs.version.outputs.mobile }}
+          GH_TOKEN: ${{ github.token }}
+      # Installed desktops and the install scripts read GitHub's "latest": it must stay a desktop release.
+      - name: Check that "latest" is a desktop release
         if: github.ref == 'refs/heads/main'
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/merges" -f base=dev -f head=main -f commit_message="chore: merge main into dev"
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          [[ $tag =~ ^v[0-9] ]] || { echo "::error::latest is $tag; repair with: gh release edit vX.Y.Z --latest"; exit 1; }
         env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The published desktop version, proven as its users get it: the version before it updates itself
+  # (scripts/update-test.ps1). No environment and no secret. A failure turns the run red; what was
+  # published stays (docs/RELEASING.md "Taking back a test build").
+  update-test:
+    needs: [version, publish]
+    if: ${{ !cancelled() && needs.publish.result == 'success' && needs.version.outputs.desktop }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    # To read the releases and their attestations; nothing to write.
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./scripts/update-test.ps1 -Version $env:VERSION
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.desktop }}
+          GH_TOKEN: ${{ github.token }}
+
+  # ---- macOS, test builds only ----
+  # In a run of its own, as Macs are few and slow: nothing here is part of the run of a push, so it cannot
+  # hold up, change or redden what Windows, Linux and the phone get, nor the next release. Once a test
+  # build is out, `start-macos` starts this workflow again with its version. The jobs below it are that run.
+  # In this file and not in one of its own: GitHub starts by hand, or by `workflow_run`, only what the
+  # default branch (main) has too, and what checks an attestation goes by this file's name.
+
+  # `actions: write` is the least that may start a workflow. So this job has no checkout and runs nothing
+  # of ours. The run of the push stays green if it fails.
+  start-macos:
+    needs: [version, publish]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/dev'
+      && needs.publish.result == 'success' && needs.version.outputs.desktop
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - run: |
+          # `publish` succeeds without a release when dev has moved on.
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=30" --jq '.[] | select(.draft | not) | .tag_name') || tags="v$VERSION"
+          if ! grep -qxF "v$VERSION" <<< "$tags"; then echo "::notice::v$VERSION is not out, so there is nothing to build for macOS"; exit 0; fi
+          gh workflow run release.yml -R "$GITHUB_REPOSITORY" --ref dev -f macos="$VERSION" || {
+            echo "::warning title=No macOS files::The macOS build of v$VERSION was not started. By hand: gh workflow run release.yml --ref dev -f macos=$VERSION"
+            exit 1
+          }
+        env:
+          VERSION: ${{ needs.version.outputs.desktop }}
+          GH_TOKEN: ${{ github.token }}
+
+  # What is to be built. Anyone who may write to the repository can start this run and make a tag, but not
+  # get another commit signed: the signed list ties the version to the Linux file (macos-release.mjs), and
+  # the attestation ties that to the commit, built by a push to dev.
+  macos-release:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: release
+        run: node packaging/release/macos-release.mjs "$VERSION" "$RUNNER_TEMP/release"
+        env:
+          VERSION: ${{ inputs.macos }}
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: >
+          gh attestation verify "$RUNNER_TEMP/release/$FILE" -R "$GITHUB_REPOSITORY"
+          --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+          --source-ref refs/heads/dev --source-digest "$COMMIT"
+        env:
+          FILE: ${{ steps.release.outputs.file }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          GH_TOKEN: ${{ github.token }}
+
+  # GitHub has too few Macs: it cancels a job for which none was free three times in 15 minutes, and says
+  # "not acquired by Runner". About four in ten end so, at any hour, whatever else we run; minutes later
+  # there often is one. So the build asks up to five times within about six hours (`mac-1` to `mac-5`),
+  # and between two of them a `wait` sees whether the files are still wanted. Only a job that never began is
+  # followed by another, not a build that failed or ran out of its time. By `began` and not by the result: that
+  # of a job without a Mac is "abandoned" here and "cancelled" in the API, and GitHub documents neither.
+  # Started by hand without a version it builds too, as `build` does, and asks once.
+  mac-1:
+    needs: macos-release
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && (!inputs.macos || needs.macos-release.result == 'success') }}
+    continue-on-error: ${{ !inputs.macos }}
+    runs-on: macos-26
+    # It takes about 13.
+    timeout-minutes: 60
+    permissions: &mac-permissions
+      contents: read
+    outputs: &mac-outputs
+      began: ${{ steps.began.outputs.began }}
+      app: ${{ steps.upload.outputs.artifact-id }}
+    env: &mac-env
+      # packaging/macos/package.sh checks it.
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+      VERSION: ${{ needs.macos-release.outputs.version || '0.0.0-test' }}
+    defaults: &mac-defaults
+      run:
+        shell: bash
+    steps: &mac-steps
+      - id: began
+        run: echo began=true >> "$GITHUB_OUTPUT"
+      # The commit of the release: dev may have moved on.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.macos-release.outputs.commit || github.sha }}
+          persist-credentials: false
+      # No build cache, as in `build`.
+      - name: Version
+        run: |
+          perl -pi -e 's/^version = "0\.0\.0-dev"/version = "$ENV{VERSION}"/' Cargo.toml
+          grep -qxF "version = \"$VERSION\"" Cargo.toml
+          cargo update --workspace
+          echo "DIR=bunshn-$VERSION-macos-aarch64" >> "$GITHUB_ENV"
+      - run: pwsh -File scripts/release-notices.ps1 -Out "$DIR"
+      - run: pwsh -File scripts/release-build.ps1
+      - name: Package
+        run: |
+          cp target/release/bunshn-{server,desktop,updater} "$DIR"
+          sh packaging/macos/package.sh "$DIR" "$VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-macOS
+          path: bunshn-*-macos-aarch64.zip
+          if-no-files-found: error
+
+  wait-2:
+    needs: [macos-release, mac-1]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-1.result != 'skipped' && !needs.mac-1.outputs.began }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: &wait-permissions
+      contents: read
+    outputs: &wait-outputs
+      again: ${{ steps.again.outputs.again }}
+    env:
+      MINUTES: 5
+    steps: &wait-steps
+      - run: sleep "${MINUTES}m"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Not if a newer test build is out, or this one was taken back or has its files.
+      - id: again
+        run: node packaging/release/macos-again.mjs "$VERSION"
+        env:
+          VERSION: ${{ needs.macos-release.outputs.version }}
+          GITHUB_TOKEN: ${{ github.token }}
+  mac-2:
+    needs: [macos-release, wait-2]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-2.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-3:
+    needs: [macos-release, mac-2]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-2.result != 'skipped' && !needs.mac-2.outputs.began }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 30
+    steps: *wait-steps
+  mac-3:
+    needs: [macos-release, wait-3]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-3.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-4:
+    needs: [macos-release, mac-3]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-3.result != 'skipped' && !needs.mac-3.outputs.began }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 90
+    steps: *wait-steps
+  mac-4:
+    needs: [macos-release, wait-4]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-4.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  wait-5:
+    needs: [macos-release, mac-4]
+    if: ${{ !cancelled() && inputs.macos && needs.mac-4.result != 'skipped' && !needs.mac-4.outputs.began }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    permissions: *wait-permissions
+    outputs: *wait-outputs
+    env:
+      MINUTES: 180
+    steps: *wait-steps
+  mac-5:
+    needs: [macos-release, wait-5]
+    if: ${{ !cancelled() && needs.macos-release.result == 'success' && needs.wait-5.outputs.again == 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    permissions: *mac-permissions
+    outputs: *mac-outputs
+    env: *mac-env
+    defaults: *mac-defaults
+    steps: *mac-steps
+
+  # The one build there is, for the jobs below. It fails if there is none.
+  build-macos:
+    needs: [macos-release, mac-1, mac-2, mac-3, mac-4, mac-5]
+    if: ${{ !cancelled() && inputs.macos && needs.macos-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      app: ${{ steps.app.outputs.app }}
+    steps:
+      - id: app
+        run: |
+          [[ $APP =~ ^[0-9]+$ ]] || { echo "::error::no macOS files: the build failed, or GitHub had no Mac (docs/RELEASING.md \"macOS\")"; exit 1; }
+          echo "app=$APP" >> "$GITHUB_OUTPUT"
+        env:
+          APP: >-
+            ${{ needs.mac-1.result == 'success' && needs.mac-1.outputs.app
+            || needs.mac-2.result == 'success' && needs.mac-2.outputs.app
+            || needs.mac-3.result == 'success' && needs.mac-3.outputs.app
+            || needs.mac-4.result == 'success' && needs.mac-4.outputs.app
+            || needs.mac-5.result == 'success' && needs.mac-5.outputs.app }}
+
+  # Jobs of their own and artifacts by ID, for the reasons at `attest` and `sign`. Each names what must
+  # have succeeded: GitHub would otherwise skip it for a try above that was skipped or got no Mac.
+  attest-macos:
+    needs: [macos-release, build-macos]
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.app || 'missing' }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: bunshn-*
+
+  # A list of its own (docs/RELEASING.md "macOS"). No npm packages and no build here: see `sign`. sign.mjs,
+  # the keys and the protocol number are those of the release's commit, which `macos-release` has proven.
+  sign-macos:
+    needs: [macos-release, build-macos, attest-macos]
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success' && needs.attest-macos.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    environment: release
+    outputs:
+      update: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.macos-release.outputs.commit }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.app || 'missing' }}
+          path: dist
+      - run: node ../packaging/release/sign.mjs "$VERSION" macos
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.macos-release.outputs.version }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: release-macOS-update
+          path: dist/bunshn-*-macos-update.txt*
+          if-no-files-found: error
+
+  # The one job for macOS that may write to releases. add-macos.mjs adds to the release of this version and
+  # commit and to no other. It runs no npm packages. If it fails the release may have half of the files:
+  # re-run this job. This and the test are dev's newest, so that a mended script serves an older release.
+  add-macos:
+    needs: [macos-release, build-macos, sign-macos]
+    if: >-
+      !cancelled() && inputs.macos
+      && needs.macos-release.result == 'success' && needs.build-macos.result == 'success' && needs.sign-macos.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      added: ${{ steps.add.outputs.added }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-macos.outputs.app || 'missing' }}
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.sign-macos.outputs.update || 'missing' }}
+          path: dist
+      - id: add
+        run: node packaging/release/add-macos.mjs "$VERSION" dist
+        env:
+          VERSION: ${{ needs.macos-release.outputs.version }}
+          COMMIT: ${{ needs.macos-release.outputs.commit }}
+          GITHUB_TOKEN: ${{ github.token }}
+
+  # As `update-test`, on a Mac.
+  update-test-macos:
+    needs: [macos-release, add-macos]
+    if: >-
+      !cancelled() && needs.add-macos.outputs.added == 'true'
+      && needs.macos-release.result == 'success' && needs.add-macos.result == 'success'
+    runs-on: macos-26
+    timeout-minutes: 20
+    # To read the releases and their attestations; nothing to write.
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash packaging/macos/release-test.sh "$VERSION" "$RUNNER_TEMP/update"
+        env:
+          VERSION: ${{ needs.macos-release.outputs.version }}
           GH_TOKEN: ${{ github.token }}

@@ -1,0 +1,3 @@
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Create note.txt"}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"tool_call","toolCallId":"call_0","name":"write_file","status":"completed","kind":"edit","title":"File C:/work/note.txt","rawInput":{"Content":"hi","Overwrite":true,"Path":"C:/work/note.txt"}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"ses_FIXTURE","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"DONE"}}}}

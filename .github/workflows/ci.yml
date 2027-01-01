@@ -1,8 +1,18 @@
 name: CI
-# For a pull request, and from release.yml for a push to main or dev.
+# For a pull request, and from release.yml for a push to main or dev. Both run only what changed
+# (scripts/affected.mjs). A pull request runs on Linux only: Windows is tested before it, on the
+# developer's computer (scripts/test-all.ps1). Everything, Windows too: by hand, weekly (weekly.yml), and
+# for a pull request with the label `full-ci` (add it, then "Re-run all jobs"). A push tests on Windows.
+# A push finds the pull request that tested its tree by this name.
+run-name: "${{ github.event_name == 'pull_request' && format('#{0} @{1} {2}', github.event.number, github.sha, github.event.pull_request.title) || '' }}"
 on:
   pull_request:
+  workflow_dispatch:
   workflow_call:
+    inputs:
+      ref:
+        description: What to check out, for the weekly run; empty for the commit of the event.
+        type: string
 
 permissions:
   contents: read
@@ -13,17 +23,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # What has to run, and two checks that need no build.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      tests: ${{ steps.affected.outputs.tests }}
+      install: ${{ steps.affected.outputs.install }}
+      mobile: ${{ steps.affected.outputs.mobile }}
+      systems: ${{ steps.affected.outputs.systems }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          # The protocol check reads the last tags; scripts/affected.mjs earlier commits.
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test packaging/release/products.test.mjs packaging/release/protocol.test.mjs packaging/release/stable-pr.test.mjs packaging/release/merged-back.test.mjs packaging/release/stray-tags.test.mjs packaging/release/sign.test.mjs packaging/release/add-macos.test.mjs packaging/release/macos-release.test.mjs packaging/release/macos-again.test.mjs scripts/affected.test.mjs packaging/release/previous-apk.test.mjs
+      - run: node packaging/release/protocol.mjs
+      - id: affected
+        run: node scripts/affected.mjs | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.number }}
+
   # The systems a release is built on (release.yml).
   lint:
+    needs: changes
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-22.04]
+        os: ${{ fromJSON(needs.changes.outputs.systems) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -33,27 +71,70 @@ jobs:
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets --locked -- -D warnings
 
+  # Windows is slow, so with the server's tests they are in two jobs, which together run what the one on
+  # Linux does.
   test:
+    needs: changes
+    if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-22.04]
+      matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
+    # scripts/affected.mjs `ranWindows` reads the names of these jobs: test (os, part, args).
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/dev' }}
+          # Both jobs on Windows have the same crates and share one cache, which one of them saves.
+          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.part != 'integration' }}
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
-      - run: cargo test --workspace --locked --no-fail-fast
+      # A pinned prebuilt release: compiling it would take longer than it saves.
+      - name: Install cargo-nextest
+        shell: bash
+        env:
+          VERSION: 0.9.154
+        run: |
+          case "$RUNNER_OS" in
+            Windows) target=x86_64-pc-windows-msvc sum=f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40 ;;
+            Linux) target=x86_64-unknown-linux-gnu sum=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31 ;;
+            *) echo "no pinned cargo-nextest for $RUNNER_OS"; exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o nextest.tar.gz "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/cargo-nextest-$VERSION-$target.tar.gz"
+          echo "$sum *nextest.tar.gz" | sha256sum -c
+          tar -xzf nextest.tar.gz -C "$HOME/.cargo/bin"
+      - run: cargo nextest run ${{ needs.changes.outputs.packages }} --profile ci --locked --no-fail-fast ${{ matrix.args }}
+        env:
+          # Linux has 4 CPUs, and its tests mostly wait: more of them run at once.
+          NEXTEST_TEST_THREADS: ${{ runner.os == 'Linux' && '12' || 'num-cpus' }}
+      # nextest runs no doc tests. They run once on each system: not in the integration part. Cargo fails
+      # where no chosen crate has a library (the desktop alone), so bunshn-protocol is always named.
+      - if: ${{ !cancelled() && matrix.part != 'integration' }}
+        run: cargo test ${{ needs.changes.outputs.packages }} -p bunshn-protocol --locked --no-fail-fast --doc
 
-  # Licences and sources (deny.toml). The git hook checks them too, but not on a Dependabot PR.
+  install:
+    needs: changes
+    if: needs.changes.outputs.install == 'true'
+    uses: ./.github/workflows/install.yml
+    with:
+      ref: ${{ inputs.ref }}
+      os: ${{ needs.changes.outputs.systems }}
+
+  mobile:
+    needs: changes
+    if: needs.changes.outputs.mobile == 'true'
+    uses: ./.github/workflows/mobile.yml
+    with:
+      ref: ${{ inputs.ref }}
+
+  # Licences and sources (deny.toml), of both workspaces. The git hook checks them too, but not on a Dependabot PR.
   deps:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -63,6 +144,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Install cargo-deny
         run: |
@@ -71,14 +153,31 @@ jobs:
           echo "$SHA256  $RUNNER_TEMP/deny.tar.gz" | sha256sum -c
           tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$HOME/.cargo/bin" --strip-components=1 "$name/cargo-deny"
       - run: sh .githooks/check-deps
+      # A fault that became known today is no fault of this change, so it only shows here.
+      - name: Known faults in dependencies
+        if: always()
+        continue-on-error: true
+        run: |
+          ours=0
+          cargo deny --log-level warn check advisories || ours=1
+          cargo deny --manifest-path mobile/Cargo.toml --log-level warn check advisories || ours=1
+          exit $ours
 
   # The one check the "main" ruleset requires. It always runs, because GitHub counts a skipped check as passed.
+  # A job may be skipped only where `changes` said it is not needed.
   check:
     if: always()
-    needs: [lint, test, deps]
+    needs: [changes, lint, test, install, deps, mobile]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: test "$RESULTS" = "success success success"
+      # "Re-run failed jobs" makes a run green that was red: say so, as a test may be flaky.
+      - if: github.run_attempt > 1
+        run: echo "::warning title=Re-run::This is attempt $GITHUB_RUN_ATTEMPT. A check that failed before and passes now is flaky until shown otherwise."
+      - run: |
+          jq -e 'def ran(w): .result == (if w == "true" then "success" elif w == "false" then "skipped" else "?" end);
+            .changes.outputs as $o | (if $o.packages == "none" then "false" else "true" end) as $crates
+            | .changes.result == "success" and .deps.result == "success" and ($o.packages // "") != ""
+            and (.lint | ran($crates)) and (.test | ran($crates)) and (.install | ran($o.install)) and (.mobile | ran($o.mobile))' <<<"$NEEDS"
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}

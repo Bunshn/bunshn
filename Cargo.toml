@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# The phone app is a workspace of its own, so desktop builds pull in nothing of Android.
+exclude = ["mobile"]
 
 # One version for every crate. release.yml puts the real one in (docs/RELEASING.md).
 [workspace.package]
@@ -34,9 +36,11 @@ opt-level = 3
 [profile.dev.package.gemm-f32]
 opt-level = 3
 
-# Window zoom (Ctrl +/-): GPUI's Windows backend with a zoom factor multiplied into its DPI
-# scale. See vendor/README.md.
+# Window zoom (Ctrl +/-): GPUI's Windows, Linux and macOS backends with a zoom factor
+# multiplied into their DPI scale. See vendor/README.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 # The `dirs` that GPUI's font loader uses on Linux and macOS, without option-ext (MPL-2.0).
 dirs = { path = "vendor/dirs" }

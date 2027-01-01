@@ -23,7 +23,12 @@ use image::{Frame, ImageDecoder as _, ImageEncoder as _, ImageFormat, ImageReade
 use percent_encoding::percent_decode_str;
 use url::Url;
 
-use crate::{BunshnApp, panel::toolbar, sidebar::icon, theme};
+use bunshn_protocol::ThreadId;
+use bunshn_update::system_program;
+
+use crate::{
+    BunshnApp, image_view::ImageView, settings::PanelTab, sidebar::icon, theme, viewer::Shows,
+};
 
 const CACHE_SIZE: usize = 18;
 const CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -36,7 +41,12 @@ const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     Web(Url),
-    File { root: PathBuf, path: PathBuf },
+    File {
+        root: PathBuf,
+        path: PathBuf,
+    },
+    /// Sent with a message: its server has it, at this path.
+    Sent(ThreadId, String),
 }
 
 fn supported(format: ImageFormat) -> bool {
@@ -98,6 +108,15 @@ fn workspace_file(link: &str, root: Option<&Path>) -> Option<(String, u32)> {
     (!path.is_empty()).then(|| {
         let line = line.unwrap_or(1).saturating_sub(1);
         (path.to_owned(), line)
+    })
+}
+
+/// [`workspace_file`] for a full path into one of the project's other `folders`.
+fn folder_file(link: &str, folders: &[String]) -> Option<(String, u32)> {
+    local_path(link)?.is_absolute().then_some(())?;
+    folders.iter().find_map(|f| {
+        let (path, line) = workspace_file(link, Some(Path::new(f)))?;
+        Some((format!("{f}/{path}"), line))
     })
 }
 
@@ -175,7 +194,7 @@ impl Source {
 
     pub(crate) fn requires_click(&self) -> bool {
         match self {
-            Self::Web(_) => true,
+            Self::Web(_) | Self::Sent(..) => true,
             Self::File { root, path } => {
                 path.is_absolute() && workspace_relative(root, path).is_none()
             }
@@ -186,6 +205,7 @@ impl Source {
         match self {
             Self::Web(url) => url.origin().ascii_serialization(),
             Self::File { path, .. } => path.display().to_string(),
+            Self::Sent(_, path) => path.clone(),
         }
     }
 
@@ -196,11 +216,13 @@ impl Source {
                 .is_ok()
                 .then_some("Show in folder"),
             Self::File { root, path } => workspace_relative(root, path).map(|_| "Show in folder"),
+            Self::Sent(..) => None,
         }
     }
 
     pub(crate) fn open_original(&self, window: &mut Window, cx: &mut App) {
         match self {
+            Self::Sent(..) => {}
             Self::Web(url) => cx.open_url(url.as_str()),
             Self::File { root, path } => {
                 let (root, path) = (root.clone(), path.clone());
@@ -232,6 +254,8 @@ impl Source {
                 .and_then(|mut parts| parts.next_back())
                 .and_then(|name| percent_decode_str(name).decode_utf8().ok()),
             Self::File { path, .. } => path.file_name().map(|name| name.to_string_lossy()),
+            // Either system's path.
+            Self::Sent(_, path) => path.rsplit(['/', '\\']).next().map(Into::into),
         };
         let name: String = name
             .as_deref()
@@ -336,38 +360,11 @@ fn read_workspace_image(root: &Path, path: &Path, clicked: bool) -> Result<Vec<u
     Ok(bytes)
 }
 
-#[cfg(windows)]
-fn curl_path() -> Result<PathBuf> {
-    use std::{ffi::OsString, os::windows::ffi::OsStringExt as _};
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-
-    let mut path = vec![0u16; 32768];
-    // SAFETY: the buffer contains the advertised number of writable UTF-16 units.
-    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
-    ensure!(
-        length > 0 && length < path.len(),
-        "Could not find the Windows system directory"
-    );
-    Ok(PathBuf::from(OsString::from_wide(&path[..length])).join("curl.exe"))
-}
-
-#[cfg(not(windows))]
-fn curl_path() -> Result<PathBuf> {
-    [
-        "/usr/bin/curl",
-        "/bin/curl",
-        "/run/current-system/sw/bin/curl",
-    ]
-    .into_iter()
-    .map(PathBuf::from)
-    .find(|p| p.is_file())
-    .context("Could not find curl in a system directory")
-}
-
+#[allow(clippy::disallowed_methods)]
 async fn download(url: &Url) -> Result<Vec<u8>> {
     // Bunshn already uses the system curl for downloads. Read at most one byte past our limit
     // so the limit also applies when the server sends a response without a content length.
-    let program = curl_path()?;
+    let program = system_program("curl")?;
     let mut curl = smol::process::Command::new(&program);
     curl.current_dir(program.parent().expect("system curl directory"));
     curl.args([
@@ -397,8 +394,7 @@ async fn download(url: &Url) -> Result<Vec<u8>> {
     #[cfg(windows)]
     {
         use smol::process::windows::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        curl.creation_flags(CREATE_NO_WINDOW);
+        curl.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     let mut child = curl
         .spawn()
@@ -519,6 +515,23 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// An empty picture of this size, as if loaded.
+    #[cfg(test)]
+    pub(crate) fn put(&mut self, source: Source, w: u32, h: u32) {
+        let pixels = image::RgbaImage::new(w, h);
+        let image = Arc::new(LinkedImage {
+            name: "a.png".into(),
+            bytes: Vec::new(),
+            rendered: Arc::new(RenderImage::new([Frame::new(pixels)])),
+        });
+        let state = State::Ready {
+            image,
+            loaded_at: Instant::now(),
+            refresh: None,
+        };
+        self.entries.push_back((source, state));
+    }
+
     pub(crate) fn pin(&mut self, source: Option<Source>) {
         self.pinned = source;
     }
@@ -599,7 +612,43 @@ pub(crate) fn load(cache: &Entity<Cache>, source: Source, clicked: bool, cx: &mu
     load_image(cache, source, clicked, false, cx);
 }
 
+/// Load a picture that comes from its server as `bytes`.
+pub(crate) fn load_sent(
+    cache: &Entity<Cache>,
+    source: Source,
+    bytes: async_channel::Receiver<Result<Vec<u8>>>,
+    cx: &mut App,
+) {
+    let bytes = async move { bytes.recv().await.unwrap_or_else(|_| Err(gone())) };
+    load_from(cache, source, true, false, bytes, cx);
+}
+
+fn gone() -> anyhow::Error {
+    anyhow!("Not connected to the server")
+}
+
 fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: bool, cx: &mut App) {
+    let from = source.clone();
+    let bytes = async move {
+        match from {
+            Source::Web(url) => download(&url).await,
+            Source::File { root, path } => {
+                smol::unblock(move || read_workspace_image(&root, &path, clicked)).await
+            }
+            Source::Sent(..) => Err(gone()),
+        }
+    };
+    load_from(cache, source, clicked, gallery, bytes, cx);
+}
+
+fn load_from(
+    cache: &Entity<Cache>,
+    source: Source,
+    clicked: bool,
+    gallery: bool,
+    bytes: impl Future<Output = Result<Vec<u8>>> + 'static,
+    cx: &mut App,
+) {
     if !clicked && source.requires_click() {
         return;
     }
@@ -637,14 +686,7 @@ fn load_image(cache: &Entity<Cache>, source: Source, clicked: bool, gallery: boo
 
         let key = source.clone();
         let task = cx.spawn(async move |this, cx| {
-            let bytes = match &key {
-                Source::Web(url) => download(url).await,
-                Source::File { root, path } => {
-                    let (root, path) = (root.clone(), path.clone());
-                    smol::unblock(move || read_workspace_image(&root, &path, clicked)).await
-                }
-            };
-            let loaded = match bytes {
+            let loaded = match bytes.await {
                 Ok(bytes) => {
                     let source = key.clone();
                     smol::unblock(move || decode(&source, bytes)).await
@@ -745,7 +787,8 @@ impl BunshnApp {
             return None;
         }
         match &thread.workspace {
-            bunshn_protocol::Workspace::Worktree { path, .. } => Some(PathBuf::from(path)),
+            bunshn_protocol::Workspace::Worktree { path, .. }
+            | bunshn_protocol::Workspace::Folder { path } => Some(PathBuf::from(path)),
             bunshn_protocol::Workspace::Main => self
                 .projects
                 .iter()
@@ -754,45 +797,89 @@ impl BunshnApp {
         }
     }
 
+    /// The key of a text of the open chat in `TimelineState::md`.
+    fn md_key(&self, id: &str) -> SharedString {
+        let scope = hash(&(self.selected.as_ref(), self.image_workspace()));
+        format!("chat-{scope}-{id}").into()
+    }
+
+    /// The text views that draw an agent's message (`rich_text`), each with its Markdown.
+    pub(crate) fn message_views<'a>(
+        &self,
+        id: &str,
+        body: &'a str,
+    ) -> Vec<(Entity<TextViewState>, &'a str)> {
+        use crate::diagram::{Segment, split};
+        let segments = split(body);
+        let whole = !segments
+            .iter()
+            .any(|s| matches!(s, Segment::Diagram { .. }));
+        let texts: Vec<_> = if whole {
+            vec![(id.to_owned(), body)]
+        } else {
+            let part = |(i, s)| match s {
+                Segment::Text(t) => Some((format!("{id}-{i}"), t)),
+                Segment::Diagram { .. } => None,
+            };
+            segments.into_iter().enumerate().filter_map(part).collect()
+        };
+        let md = self.tl.md.borrow();
+        let view = |(id, text): (String, &'a str)| Some((md.get(&self.md_key(&id))?.clone(), text));
+        texts.into_iter().filter_map(view).collect()
+    }
+
     pub(crate) fn chat_markdown(
         &self,
         id: &str,
         text: &str,
+        // The thread that its shell blocks run in; `None` while it is being written.
+        play: Option<&ThreadId>,
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> TextView {
         // GPUI caches tooltips by URL. A relative path can point to a different file
         // in another workspace.
-        let scope = hash(&(self.selected.as_ref(), self.image_workspace()));
+        let key = self.md_key(id);
         // The parsed text outlives its row, so scrolling back does not parse it again.
         let state = self
             .tl
             .md
             .borrow_mut()
-            .entry(format!("chat-{scope}-{id}").into())
+            .entry(key)
             .or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)))
             .clone();
         state.update(cx, |s, cx| s.set_text(text, cx));
-        self.linked(TextView::new(&state), None, pal, cx)
+        let font = match self.settings.reply_font.as_str() {
+            "" => theme::SERIF,
+            name => name,
+        };
+        let view = self.linked(TextView::new(&state), None, pal, cx);
+        self.playable(view, play, cx)
+            .font_family(SharedString::from(font.to_owned()))
+            .plugin(crate::math::Math::inline())
+            .plugin(crate::math::Math::block())
     }
 
-    /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `folder` is that
-    /// of the file it shows, if it is one: its links start there.
+    /// `view` in Bunshn's look, with its links and pictures led through Bunshn. `page` is the tool
+    /// that shows it and the folder of its file, if it is one: its links start there.
     pub(crate) fn linked(
         &self,
         view: TextView,
-        folder: Option<&str>,
+        page: Option<(PanelTab, &str)>,
         pal: &theme::Palette,
         cx: &mut Context<Self>,
     ) -> TextView {
         let app = cx.weak_entity();
         let root = self.image_workspace();
         let click_root = root.clone();
+        let click_folders = self.thread_folders();
+        // Also for a thread on another machine, whose files Bunshn's viewer can show.
+        let menu_root = PathBuf::from(self.thread_root());
         let inline_root = root.clone();
         let cache = self.linked_images.clone();
         let inline_cache = cache.clone();
-        let folder: Option<Arc<str>> = folder.map(Into::into);
-        let in_file = folder.is_some();
+        let tool = page.map(|(tool, _)| tool);
+        let folder: Option<Arc<str>> = page.map(|(_, folder)| folder.into());
         let resolve = move |link: &str| match &folder {
             Some(folder) => from_root(link, folder),
             None => link.to_owned(),
@@ -829,16 +916,33 @@ impl BunshnApp {
                     ClickEvent::Keyboard(_) => true,
                     ClickEvent::Touch(click) => !click.long_press,
                 };
+                let url = &click_link(url);
+                if let ClickEvent::Mouse(click) = event
+                    && click.up.button == MouseButton::Right
+                    && let Some((path, line)) = workspace_file(url, Some(&menu_root))
+                        .or_else(|| folder_file(url, &click_folders))
+                {
+                    let place = crate::open_in::Place {
+                        path: Some(path),
+                        at: Some((line + 1, 1)),
+                    };
+                    let at = click.up.position;
+                    let _ = app.update(cx, |app, cx| app.open_in_menu(place, None, at, window, cx));
+                }
                 if !open {
                     return;
                 }
-                let url = &click_link(url);
                 if let Some(source) = Source::from_link(url, click_root.as_deref()) {
-                    let _ = app.update(cx, |app, cx| app.open_image_preview(source, window, cx));
-                } else if let Some((path, line)) = workspace_file(url, click_root.as_deref()) {
+                    let _ = app.update(cx, |app, cx| app.open_picture(source, window, cx));
+                } else if let Some((path, line)) = workspace_file(url, click_root.as_deref())
+                    .or_else(|| folder_file(url, &click_folders))
+                {
                     let _ = app.update(cx, |app, cx| app.open_file_at(path, line, 0, window, cx));
-                } else if let Some(name) = url.strip_prefix('#').filter(|_| in_file) {
-                    let _ = app.update(cx, |app, cx| app.files_heading(name, cx));
+                } else if let Some((name, tool)) = url.strip_prefix('#').zip(tool) {
+                    let _ = app.update(cx, |app, cx| match tool {
+                        PanelTab::Scratch => app.scratch_heading(name, cx),
+                        _ => app.files_heading(name, cx),
+                    });
                 } else if !open_web(url, cx) {
                     window.push_notification(
                         Notification::warning("Only web pages and this project's files open here"),
@@ -862,12 +966,39 @@ impl BunshnApp {
             })
     }
 
-    pub(crate) fn render_image_preview(
-        &self,
-        source: &Source,
+    /// Shows the picture at `source` large, and loads it: the user clicked it.
+    pub(crate) fn open_picture(
+        &mut self,
+        source: Source,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) {
+        self.show_picture(source.clone(), window, cx);
+        load(&self.linked_images, source, true, cx);
+    }
+
+    pub(crate) fn show_picture(
+        &mut self,
+        source: Source,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cache = self.linked_images.clone();
+        let view = cx.new(|_| ImageView::new(cache, source.clone()));
+        self.open_large(Shows::Picture(view), window, cx);
+        self.linked_images
+            .update(cx, |cache, _| cache.pin(Some(source)));
+    }
+
+    /// Its name and tools, put in `toolbar`, and the picture.
+    pub(crate) fn render_picture(
+        &self,
+        view: &Entity<ImageView>,
+        toolbar: Div,
+        cx: &mut Context<Self>,
+    ) -> (Div, AnyElement) {
         let pal = theme::palette(cx);
+        let source = view.read(cx).source();
         let state = self.linked_images.read(cx).state(source);
         let Some(State::Ready { image, .. }) = state else {
             let body = div()
@@ -875,10 +1006,11 @@ impl BunshnApp {
                 .flex_col()
                 .items_start()
                 .gap_2()
+                .flex_1()
                 .p_4()
                 .text_size(px(theme::text::MD))
                 .text_color(pal.muted_fg);
-            return match state {
+            let body = match state {
                 Some(State::Failed(error)) => {
                     let action = source.original_action().map(|label| {
                         let source = source.clone();
@@ -891,36 +1023,23 @@ impl BunshnApp {
                     body.child(error.clone()).children(action)
                 }
                 _ => body.child("Loading image…"),
-            }
-            .into_any_element();
+            };
+            return (toolbar.child(div().flex_1()), body.into_any_element());
         };
 
-        let rendered = image.rendered.clone();
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
+        let name = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .child(image.name.clone());
+        let body = div()
+            .flex_1()
             .min_h_0()
-            .child(
-                toolbar(&pal)
-                    .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(theme::text::SM))
-                            .text_color(pal.muted_fg)
-                            .child(image.name.clone()),
-                    )
-                    .children(image_actions(image, cx)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .child(contained_image(rendered)),
-            )
-            .into_any_element()
+            .p_3()
+            .bg(pal.code_bg)
+            .child(view.clone());
+        let toolbar = toolbar.child(name).children(image_actions(image, cx));
+        (toolbar, body.into_any_element())
     }
 }
 
@@ -1065,6 +1184,14 @@ mod tests {
             assert_eq!(file(outside), None, "{outside}");
         }
         assert_eq!(workspace_file("src/a.rs", None), None);
+        let web = root.with_file_name("web");
+        let web = web.to_string_lossy().replace('\\', "/");
+        let folders = [web.clone()];
+        let there = format!("{web}/a.css");
+        let link = format!("{there}:3");
+        assert_eq!(folder_file(&link, &folders), Some((there, 2)));
+        assert_eq!(folder_file("a.css", &folders), None);
+        assert_eq!(folder_file(&format!("{web}/../x"), &folders), None);
     }
 
     #[core::prelude::v1::test]

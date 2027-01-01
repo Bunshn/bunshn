@@ -3,9 +3,10 @@
 //! requests with responses and hands everything the agent sends (notifications and requests)
 //! to a synchronous handler, in order, before any later response is delivered.
 
+use crate::limited::{self, Lines};
 use std::{
     collections::HashMap,
-    fmt,
+    fmt, io,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -16,7 +17,7 @@ use std::{
 use crate::store::lock;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{mpsc, oneshot},
 };
@@ -66,7 +67,7 @@ pub struct AcpProcess {
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
     child: Mutex<Child>,
-    tree: crate::job::Tree,
+    tree: Arc<crate::job::Tree>,
     stderr_tail: Arc<Mutex<String>>,
 }
 
@@ -120,7 +121,12 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        crate::job::prepare(&mut cmd);
+        crate::job::skip_current_dir(&mut cmd);
+        // Language servers are not agents.
+        match lsp {
+            true => crate::job::prepare(&mut cmd),
+            false => crate::job::prepare_agent(&mut cmd),
+        }
         let mut child = cmd.spawn()?;
         let mut stdin = child.stdin.take().expect("piped");
         let stdout = child.stdout.take().expect("piped");
@@ -147,12 +153,31 @@ impl AcpProcess {
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_done = keep_stderr_tail(stderr, stderr_tail.clone());
 
+        let tree = match lsp {
+            true => crate::job::contain(&child),
+            false => crate::job::contain_agent(&child),
+        };
         let pending: Pending = Arc::default();
         let closed = Arc::new(AtomicBool::new(false));
         let (p, c) = (pending.clone(), closed.clone());
+        // Weak: the reader must not keep the tree from being let go.
+        let tree = Arc::new(tree);
+        let (end, said) = (Arc::downgrade(&tree), stderr_tail.clone());
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
-            while let Some(line) = read_message(&mut reader, lsp).await {
+            let mut refused = None;
+            loop {
+                let line = match read_message(&mut reader, lsp).await {
+                    Ok(Some(line)) => line,
+                    Ok(None) => break,
+                    Err(e) => {
+                        refused = Some(e.to_string());
+                        if let Some(tree) = end.upgrade() {
+                            tree.kill();
+                        }
+                        break;
+                    }
+                };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     eprintln!("json-rpc: unparseable message: {line:.120}");
                     continue;
@@ -163,6 +188,17 @@ impl AcpProcess {
             // Let the last stderr arrive (it names why the process ended); a grandchild may
             // hold the pipe open, so not for long.
             let _ = tokio::time::timeout(std::time::Duration::from_millis(500), stderr_done).await;
+            if let Some(why) = refused {
+                said.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone_from(&why);
+                for (_, asked) in lock(&p).drain() {
+                    let _ = asked.send(Err(RpcError {
+                        code: -1,
+                        message: why.clone(),
+                    }));
+                }
+            }
             lock(&p).clear(); // waiting requests see the closed channel
             handler(Incoming::Closed);
         });
@@ -172,7 +208,7 @@ impl AcpProcess {
             pending,
             next_id: 1.into(),
             closed,
-            tree: crate::job::contain(&child),
+            tree,
             child: Mutex::new(child),
             stderr_tail,
         }))
@@ -236,19 +272,18 @@ impl AcpProcess {
 const MAX_LSP_MESSAGE: usize = 64 * 1024 * 1024;
 
 /// The next message: a non-empty line, or with `lsp` a `Content-Length` framed body. `None` at
-/// the end of the stream.
-async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool) -> Option<String> {
-    let mut line = String::new();
+/// the end of the stream, an error above the limit.
+async fn read_message<R: AsyncBufRead + Unpin>(r: &mut R, lsp: bool) -> io::Result<Option<String>> {
+    let mut lines = Lines::new(&mut *r);
     let mut len = None;
     loop {
-        line.clear();
-        if r.read_line(&mut line).await.ok()? == 0 {
-            return None;
-        }
-        let l = line.trim_end_matches(['\r', '\n']);
+        let Some(l) = lines.next_line().await? else {
+            return Ok(None);
+        };
+        let l = l.trim_end_matches('\r');
         if !lsp {
             if !l.is_empty() {
-                return Some(l.to_owned());
+                return Ok(Some(l.to_owned()));
             }
         } else if l.is_empty() {
             if len.is_some() {
@@ -261,14 +296,15 @@ async fn read_message(r: &mut BufReader<tokio::process::ChildStdout>, lsp: bool)
         }
     }
     // A language server's claimed length is not trusted with an allocation of any size.
-    let len = len?;
+    let Some(len) = len else {
+        return Ok(None);
+    };
     if len > MAX_LSP_MESSAGE {
-        eprintln!("json-rpc: message of {len} bytes exceeds {MAX_LSP_MESSAGE}; closing");
-        return None;
+        return Err(limited::too_long(MAX_LSP_MESSAGE));
     }
     let mut body = vec![0; len];
-    r.read_exact(&mut body).await.ok()?;
-    Some(String::from_utf8_lossy(&body).into_owned())
+    r.read_exact(&mut body).await?;
+    Ok(Some(String::from_utf8_lossy(&body).into_owned()))
 }
 
 fn dispatch(mut v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {
@@ -295,5 +331,25 @@ fn dispatch(mut v: Value, pending: &Pending, handler: &impl Fn(Incoming)) {
             });
         }
         (None, None) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{BufReader, repeat};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_message_has_a_limit_in_both_framings() {
+        let mut r = &b"\n{}\r\nContent-Length: 2\r\n\r\n[]"[..];
+        assert_eq!(read_message(&mut r, false).await.unwrap().unwrap(), "{}");
+        assert_eq!(read_message(&mut r, true).await.unwrap().unwrap(), "[]");
+        let mut endless = BufReader::new(repeat(b'x'));
+        for lsp in [false, true] {
+            assert!(read_message(&mut endless, lsp).await.is_err());
+        }
+        let claimed = format!("Content-Length: {}\r\n\r\n", usize::MAX);
+        assert!(read_message(&mut claimed.as_bytes(), true).await.is_err());
     }
 }

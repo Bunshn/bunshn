@@ -1,22 +1,28 @@
-//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, latest changes, usage (cost per
-//! turn, how full the model's context is) and details (harness, workspace, branch, agent tools).
+//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, running commands, latest changes, how full
+//! the model's context is, MCP servers, usage (cost per turn) and details (harness, workspace, branch, agent tools).
 
-use bunshn_client::choices::mode_label;
-use bunshn_protocol::{PlanStatus, Thread, ThreadStatus, Usage, Workspace};
-use gpui_kit::component::{Sizable as _, Size};
+use bunshn_client::choices::{mode_label, mode_note};
+use bunshn_protocol::{PlanStatus, Thread, ThreadStatus, ToolServerState, Usage, Workspace};
+use gpui_kit::component::{Disableable as _, Sizable as _, Size, button::Button};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::panel::tip;
+use crate::session::{tool_note, tools_summary};
 use crate::shell::ellipsize_middle;
-use crate::sidebar::{icon, rel_time, spinner};
+use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
 
 impl BunshnApp {
-    /// The Session tab: Tasks, Sub-threads and Changes open; Usage and Details closed. A card
+    /// The Session tab: Tasks, Sub-threads, Running and Changes open; Usage and Details closed. A card
     /// with nothing to show is left out.
-    pub(crate) fn render_context(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_context(
+        &self,
+        t: &Thread,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
         let lead = |glyph: &str, text: String| {
             div()
@@ -40,10 +46,14 @@ impl BunshnApp {
                 .truncate()
                 .child(text)
         };
-        let project = self.projects.iter().find(|p| p.id == t.project_id);
-        let path = project.map_or_else(String::new, |p| {
-            ellipsize_middle(&crate::palette::short_path(&p.path), 30)
-        });
+        let path = match self.project(&t.project_id) {
+            // Also when the project got one later.
+            Some(_) if matches!(t.workspace, Workspace::Folder { .. }) => {
+                "A folder of its own".to_owned()
+            }
+            Some(p) => ellipsize_middle(&crate::palette::short_path(&p.path), 30),
+            None => "No project".to_owned(),
+        };
         let worktree = matches!(t.workspace, Workspace::Worktree { .. });
         let git = self.git.get(&t.id);
         let branch_el = self.branch_of(t).map(|b| {
@@ -168,51 +178,91 @@ impl BunshnApp {
             }));
             let summary = format!("{done} of {}", plan.len());
             let rows = rows.into_any_element();
-            c = c.child(self.card("progress", "Tasks", summary, true, rows, cx));
+            c = c.child(self.card("progress", "Plan", summary, true, rows, cx));
         }
-        let kids: Vec<&Thread> = self
-            .threads
-            .iter()
-            .filter(|k| k.parent_id.as_ref() == Some(&t.id))
-            .collect();
-        if !kids.is_empty() {
-            let rows =
-                div()
-                    .flex()
-                    .flex_col()
-                    .children(kids.iter().enumerate().map(|(ix, k)| {
-                        let (lead, tail) = match k.status {
-                            ThreadStatus::Working => (
-                                spinner(&pal, crate::theme::glyph::MD),
-                                rel_time(k.updated_at),
-                            ),
-                            ThreadStatus::NeedsYou => (dot(pal.warning_fg), "needs you".to_owned()),
-                            ThreadStatus::Idle => (dot(pal.input), rel_time(k.updated_at)),
-                        };
-                        let id = k.id.clone();
-                        row(lead, k.title.clone(), Some(tail), false)
-                            .id(("sub-thread", ix))
-                            .mx(px(-6.))
-                            .px(px(6.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(pal.accent))
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.select(id.clone(), window, cx)
-                            }))
-                    }))
-                    .into_any_element();
-            let summary = kids.len().to_string();
-            c = c.child(self.card("subs", "Sub-threads", summary, true, rows, cx));
+        if let Some((summary, rows)) = self.render_work(cx) {
+            c = c.child(self.card("subs", "Work", summary, true, rows, cx));
         }
         if let Some(block) = self.render_changes_block(cx) {
             let n = self.latest.as_ref().map_or(0, |l| l.files.len());
             let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
             c = c.child(self.card("changes", "Changes", summary, true, block, cx));
         }
-        if let Some((summary, body)) = self.render_cost(t, cx) {
-            c = c.child(self.card("usage", "Usage", summary, false, body, cx));
+        c = c.children(self.render_pull(t, width, cx));
+        if let Some((summary, rows)) = self.render_stashes(t, cx) {
+            c = c.child(self.card("stashed", "Stashed", summary, true, rows, cx));
         }
+        if !self.turns.is_empty() {
+            let summary = self.context_use(&t.id).map(|(used, window)| {
+                format!("{} of {}", crate::tokens(used), crate::tokens(window))
+            });
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .children(self.render_context_bar(&t.id, cx))
+                .children(self.started_with(cx))
+                .child(self.context_buttons(t, cx))
+                .into_any_element();
+            let summary = summary.unwrap_or_default();
+            c = c.child(self.card("context", "Context", summary, true, body, cx));
+        }
+        let cost = self.render_cost(t, cx);
+        if let Some(view) = self.cview() {
+            let plan = self.render_limits(&view, &crate::msgbox::Seat::Main, true, cx);
+            let summary = [cost.as_ref().map(|c| c.0.clone()), self.plan_summary(&view)];
+            let summary: Vec<String> = summary.into_iter().flatten().collect();
+            let body = div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .when_some(cost, |d, (_, cost)| {
+                    d.child(cost)
+                        .child(div().mx(px(-12.)).h(px(1.)).bg(pal.border))
+                })
+                .child(plan)
+                .into_any_element();
+            c = c.child(self.card("usage", "Usage", summary.join(" · "), false, body, cx));
+        }
+        let starting = self.tools.starting.as_ref() == Some(&t.id);
+        let servers = self.tools.list.iter().enumerate().map(|(ix, s)| {
+            let lead = match s.state {
+                ToolServerState::Starting => spinner(&pal, crate::theme::glyph::MD),
+                ToolServerState::Ready => dot(pal.success_fg),
+                ToolServerState::SignIn => dot(pal.warning_fg),
+                ToolServerState::Off => dot(pal.input),
+                ToolServerState::Failed => dot(pal.error_fg),
+            };
+            let off = s.state == ToolServerState::Off;
+            row(lead, s.name.clone(), tool_note(s), off)
+                .id(("tool-server", ix))
+                .when_some(s.error.clone(), |d, why| d.tooltip(tip(why)))
+        });
+        let refresh = t.id.clone();
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(servers)
+            .child(
+                div().flex().child(
+                    Button::new("refresh-tools")
+                        .icon(icon("refresh-cw"))
+                        .label(if starting { "Starting…" } else { "Refresh" })
+                        .outline()
+                        .small()
+                        .disabled(starting || t.status != ThreadStatus::Idle)
+                        .tooltip("Start the agent's MCP servers again. The conversation goes on.")
+                        .on_click(
+                            cx.listener(move |app, _, _, cx| {
+                                app.refresh_tools(refresh.clone(), cx)
+                            }),
+                        ),
+                ),
+            )
+            .into_any_element();
+        let summary = tools_summary(&self.tools.list);
+        c = c.child(self.card("tools", "Tools", summary, true, body, cx));
         let provider = crate::providers::label(t.provider);
         let summary = match self.branch_of(t) {
             Some(b) => format!("{provider} · {b}"),
@@ -238,7 +288,15 @@ impl BunshnApp {
                             None => self.env_of_project(&t.project_id).default_label(t.provider),
                         },
                         mode_label(t.permission_mode)
-                    ))),
+                    )))
+                    .children(mode_note(t.provider, t.permission_mode).map(|n| sub(n.to_owned())))
+                    .children(t.tools.as_ref().map(|tools| {
+                        sub(if tools.is_empty() {
+                            "Only tools that read".to_owned()
+                        } else {
+                            format!("Reads, and only: {}", tools.join(", "))
+                        })
+                    })),
             )
             .child(
                 div()
@@ -264,7 +322,7 @@ impl BunshnApp {
     pub(crate) fn card(
         &self,
         key: &'static str,
-        title: &'static str,
+        title: impl IntoElement,
         summary: String,
         open_by_default: bool,
         body: AnyElement,
@@ -273,12 +331,14 @@ impl BunshnApp {
         let pal = palette(cx);
         let open = open_by_default != self.settings.cards_flipped.iter().any(|k| k == key);
         div()
+            .relative()
             .flex()
             .flex_col()
             .rounded(px(8.))
             .bg(pal.card)
             .border_1()
             .border_color(pal.border)
+            .children(self.card_reveal(key))
             .child(
                 div()
                     .id(key)
@@ -289,8 +349,17 @@ impl BunshnApp {
                     .px_3()
                     .cursor_pointer()
                     .text_size(px(crate::theme::text::MD))
-                    .child(div().flex_1().font_weight(FontWeight::MEDIUM).child(title))
-                    .when(!open, |d| {
+                    .child(
+                        div()
+                            .flex_1()
+                            // Only a title from outside is cut: a heading stays whole beside a
+                            // long summary.
+                            .when(key == "pull", |d| d.min_w_0())
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(title),
+                    )
+                    // How far the plan and the work are is not in their rows.
+                    .when(!open || matches!(key, "progress" | "subs"), |d| {
                         d.child(
                             div()
                                 .min_w_0()
@@ -316,6 +385,9 @@ impl BunshnApp {
                             None => flipped.push(key.to_owned()),
                         }
                         app.save_settings();
+                        if key == "usage" {
+                            app.limits_look(cx);
+                        }
                         cx.notify();
                     })),
             )
@@ -442,17 +514,7 @@ impl BunshnApp {
                     .child(format!("In {}", crate::tokens(input)))
                     .child(format!("Out {}", crate::tokens(output))),
             )
-            .children(chart)
-            .children(self.render_context_bar(&t.id, cx));
-        let summary = match self.context_use(&t.id) {
-            Some((used, window)) => format!(
-                "{} · {} of {}",
-                crate::shell::cost(total),
-                crate::tokens(used),
-                crate::tokens(window)
-            ),
-            None => crate::shell::cost(total),
-        };
-        Some((summary, body.into_any_element()))
+            .children(chart);
+        Some((crate::shell::cost(total), body.into_any_element()))
     }
 }

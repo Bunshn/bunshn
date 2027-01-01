@@ -1,5 +1,5 @@
-//! Settings > Environments > "This computer": let phones and other machines reach this
-//! computer's server, and pair a phone by QR code. The code carries the address picked from
+//! Settings > This computer > "Share this computer": let phones and other computers reach this
+//! one's server, and pair them by QR code or its link. The code carries the address picked from
 //! this machine's networks (Tailscale, Wi-Fi, Ethernet) plus the certificate and token.
 
 use std::sync::Arc;
@@ -16,19 +16,32 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::theme::Palette;
+use crate::windows::UpdateAt as _;
 
-#[derive(Default)]
 pub struct PairPhone {
     /// This machine's addresses, read when the settings page first shows them.
     addrs: Option<Vec<HostAddr>>,
     pick: usize,
     /// The link on show and its QR code. Hidden by default: it holds the token.
     shown: Option<(String, Arc<RenderImage>)>,
-    /// "Allow other devices" was turned on in this run; the running server predates it.
-    pub(crate) restart: bool,
+    /// "Allow other devices" as it was when Bunshn, and with it the server, started.
+    began: bool,
     /// The local server's clients and paired devices, and when it was last asked.
     clients: Vec<bunshn_protocol::ClientInfo>,
     asked: Option<std::time::Instant>,
+}
+
+impl PairPhone {
+    pub(crate) fn new(began: bool) -> Self {
+        Self {
+            addrs: None,
+            pick: 0,
+            shown: None,
+            began,
+            clients: Vec::new(),
+            asked: None,
+        }
+    }
 }
 
 /// How often the list of paired devices is read while it is on screen.
@@ -59,6 +72,11 @@ fn qr_image(link: &str) -> Option<Arc<RenderImage>> {
 }
 
 impl BunshnApp {
+    /// "Allow other devices" was changed, and the running server predates that.
+    pub(crate) fn pair_restart(&self) -> bool {
+        self.settings.listen_public != self.pair_phone.began
+    }
+
     /// Take the QR code off the screen and out of the GPU.
     pub(crate) fn hide_pair_code(&mut self, cx: &mut Context<Self>) {
         if let Some((_, image)) = self.pair_phone.shown.take() {
@@ -79,7 +97,7 @@ impl BunshnApp {
         ) else {
             return;
         };
-        p.token = code;
+        p.token = code.as_str().into();
         let port = p.addr.rsplit(':').next().unwrap_or("7878");
         let link = bunshn_client::pair_link(&format!("{}:{port}", host.ip), &p);
         self.pair_phone.shown = qr_image(&link).map(|image| (link.clone(), image));
@@ -165,7 +183,7 @@ impl BunshnApp {
                 Some(rx) => rx.recv().await.ok(),
                 None => None,
             };
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 if let Some(Ok(Response::Clients(list))) = reply {
                     app.pair_phone.clients = list;
                     return cx.notify();
@@ -222,7 +240,7 @@ impl BunshnApp {
         // Only a server that listens beyond this computer can be reached by a phone.
         // The server takes that setting when it starts.
         self.fetch_clients(cx);
-        let (allowed, restart) = (self.settings.listen_public, self.pair_phone.restart);
+        let (allowed, restart) = (self.settings.listen_public, self.pair_restart());
         let reachable = allowed && !restart;
         let addrs = self
             .pair_phone
@@ -246,7 +264,7 @@ impl BunshnApp {
             }));
         let shown = self.pair_phone.shown.is_some();
         let toggle = Button::new("pair-show")
-            .label(if shown { "Hide code" } else { "Show QR code" })
+            .label(if shown { "Hide code" } else { "Show code" })
             .small()
             .disabled(!reachable || addrs.is_empty())
             .on_click(cx.listener(|app, _, _, cx| {
@@ -266,20 +284,20 @@ impl BunshnApp {
         } else if addrs.is_empty() {
             "This computer has no network address"
         } else {
-            "The Bunshn app scans it: Pair > Scan QR code. A code works once, for 5 minutes"
+            "A phone scans it, another computer takes its link in Add computer. Works once, for 5 minutes"
         };
         let mut rows = vec![
             crate::prefs::row(
                 pal,
                 "Address for other devices",
-                Some("The network your phone reaches this computer on"),
+                Some("The network they reach this computer on"),
                 if addrs.is_empty() {
                     muted("none found").into_any_element()
                 } else {
                     hosts.into_any_element()
                 },
             ),
-            crate::prefs::row(pal, "Pair a phone", Some(hint), toggle),
+            crate::prefs::row(pal, "Pair a device", Some(hint), toggle),
         ];
         if let Some((link, image)) = &self.pair_phone.shown {
             let link = link.clone();

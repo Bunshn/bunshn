@@ -1,6 +1,6 @@
-//! Read-only file access for the desktop's Files tab: list a directory and read a file in a
+//! File access for the desktop's Files tab: list a directory and read a file in a
 //! thread's workspace. Paths are relative to the workspace; `..`, absolute paths, `.git` and
-//! symlinks that lead outside it are refused.
+//! symlinks that lead outside it are refused. Saving is in `write.rs`.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,43 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use bunshn_protocol::{DirEntry, FileText};
 
+use crate::near::{self, Near as _};
+
 /// Largest part of a file sent for viewing.
 pub const READ_MAX: u64 = 1 << 20;
+
+/// The byte-order mark, which stays in the file and is not shown.
+pub(crate) const BOM: char = '\u{feff}';
+
+/// Names this content of a file.
+pub(crate) fn version_of(bytes: &[u8]) -> String {
+    bunshn_client::fingerprint(bytes)
+}
+
+/// A folder's path as the clients get it: `/` between its parts and none at the end.
+pub(crate) fn slashed(folder: &str) -> String {
+    let f = if cfg!(windows) {
+        folder.replace('\\', "/")
+    } else {
+        folder.to_owned()
+    };
+    f.trim_end_matches('/').to_owned()
+}
+
+/// The part of the full path `path` inside `folder` ("" is the folder itself), if it is there. By
+/// its text only: [`resolve`] checks the rest.
+pub(crate) fn inside(folder: &str, path: &str) -> Option<String> {
+    let (folder, path) = (slashed(folder), slashed(path));
+    let start = path.get(..folder.len())?;
+    let same = if cfg!(windows) {
+        start.eq_ignore_ascii_case(&folder)
+    } else {
+        start == folder
+    };
+    let rest = &path[start.len()..];
+    (same && (rest.is_empty() || rest.starts_with('/')))
+        .then(|| rest.trim_start_matches('/').to_owned())
+}
 
 /// `rel` inside `root` ("" is the root itself), with links resolved and still inside `root`.
 pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
@@ -18,7 +53,11 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
         return Ok(root);
     }
     let clean = crate::checkpoint::clean_path(rel)?;
-    let full = dunce_canon(&root.join(clean)).with_context(|| format!("no such path: {rel}"))?;
+    // Not to another computer, unless the workspace itself is there.
+    let full = near::opened([root.clone()], || {
+        root.join(clean).real_path().map(unmarked)
+    })
+    .with_context(|| format!("no such path: {rel}"))?;
     let Ok(inside) = full.strip_prefix(&root) else {
         bail!("path is outside the workspace: {rel}");
     };
@@ -35,17 +74,28 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
 
 /// `canonicalize` without Windows' `\\?\` prefix, so `starts_with` compares like with like.
 fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
-    let c = std::fs::canonicalize(p)?;
+    std::fs::canonicalize(p).map(unmarked)
+}
+
+fn unmarked(c: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let s = c.to_string_lossy();
         if let Some(rest) = s.strip_prefix(r"\\?\")
             && !rest.starts_with("UNC\\")
         {
-            return Ok(PathBuf::from(rest));
+            return PathBuf::from(rest);
         }
     }
-    Ok(c)
+    c
+}
+
+/// Whether two paths name the same folder. One that is gone is only itself.
+pub fn same_dir(a: &str, b: &str) -> bool {
+    match (dunce_canon(Path::new(a)), dunce_canon(Path::new(b))) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a.replace('\\', "/") == b.replace('\\', "/"),
+    }
 }
 
 /// Directories first, then files, each by name (case-insensitive).
@@ -58,8 +108,10 @@ pub fn list_dir(root: &Path, rel: &str) -> Result<Vec<DirEntry>> {
         if name.eq_ignore_ascii_case(".git") {
             continue;
         }
-        // Follow links for the kind, but a dangling one is still listed as a file.
-        let meta = std::fs::metadata(e.path()).or_else(|_| e.metadata())?;
+        // Follow links for the kind, but a dangling one, or one to another computer, is still
+        // listed as a file.
+        let meta = near::opened([dir.clone()], || near::metadata(e.path()));
+        let meta = meta.or_else(|_| e.metadata())?;
         out.push(DirEntry {
             name,
             is_dir: meta.is_dir(),
@@ -87,6 +139,7 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
         .take(READ_MAX)
         .read_to_end(&mut bytes)?;
     let truncated = size > bytes.len() as u64;
+    let version = (!truncated).then(|| version_of(&bytes));
     let head = &bytes[..bytes.len().min(8192)];
     let text = if head.contains(&0) {
         None
@@ -103,16 +156,21 @@ pub fn read_file(root: &Path, rel: &str) -> Result<FileText> {
             Err(_) => None,
         }
     };
+    // An editor would lose a NUL that is further down.
+    let editable = text.as_ref().is_some_and(|t| !t.contains('\0'));
+    let version = version.filter(|_| editable);
+    let text = text.map(|t| t.strip_prefix(BOM).map(str::to_owned).unwrap_or(t));
     Ok(FileText {
         path: rel.replace('\\', "/"),
         size,
         text,
         truncated,
+        version,
     })
 }
 
 /// Largest image `read_image` sends.
-pub const IMAGE_MAX: u64 = 8 << 20;
+pub const IMAGE_MAX: u64 = bunshn_protocol::MAX_ATTACHMENT as u64;
 
 /// The bytes of an image a reply points to, for a client that cannot open the server's files
 /// (the phone). `path` is absolute or relative to `root`. Unlike `read_file` it may lie outside
@@ -144,9 +202,11 @@ pub fn read_image(root: &Path, path: &str) -> Result<Vec<u8>> {
     }
     // Joining an absolute path replaces `root`.
     let full = root.join(path);
+    let full = near::opened([root.to_path_buf()], || full.real_path());
+    let full = full.with_context(|| format!("reading {path}"))?;
     let meta = std::fs::metadata(&full).with_context(|| format!("reading {path}"))?;
     if !meta.is_file() || meta.len() > IMAGE_MAX {
-        bail!("not a file, or over 8 MiB: {path}");
+        bail!("not a file, or over 10 MiB: {path}");
     }
     let bytes = std::fs::read(&full).with_context(|| format!("reading {path}"))?;
     let looks = match ext.as_str() {
@@ -204,6 +264,30 @@ mod tests {
         std::fs::write(d.join("README.md"), "# hi\n").unwrap();
         std::fs::write(d.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
         d
+    }
+
+    /// Already to look there would sign the user in.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_another_computer_is_not_followed() {
+        let d = tmp();
+        let there = r"\\localhost\C$\Windows";
+        std::os::windows::fs::symlink_dir(there, d.join("far")).unwrap();
+        std::os::windows::fs::symlink_file(format!(r"{there}\win.ini"), d.join("far.png")).unwrap();
+        let list = list_dir(&d, "").unwrap();
+        assert!(
+            list.iter()
+                .filter(|e| e.name.starts_with("far"))
+                .all(|e| !e.is_dir && e.size == 0)
+        );
+        let why = |e: anyhow::Error| format!("{e:#}");
+        for e in [
+            list_dir(&d, "far").map(drop).map_err(why),
+            read_file(&d, "far/win.ini").map(drop).map_err(why),
+            read_image(&d, "far.png").map(drop).map_err(why),
+        ] {
+            assert!(e.unwrap_err().contains(near::WHY));
+        }
     }
 
     #[test]

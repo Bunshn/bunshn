@@ -25,13 +25,20 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 - Dependencies and bundled assets must be permissively licensed (MIT, Apache-2.0, BSD, OFL for
   fonts); no GPL.
 
+## The phone app
+
+`mobile/` is a Cargo workspace of its own: build it as [its README](mobile/README.md) says, and
+run the checks below in that folder too, also after a change to the protocol or the client crate.
+Logic goes in its Rust core with a test; Kotlin only draws and calls the platform.
+
 ## Pull requests
 
 - Open them against `dev`, with a [Conventional Commits](https://www.conventionalcommits.org) title:
   it decides the next version and shows up in the release notes ([RELEASING.md](docs/RELEASING.md)).
 - Keep each pull request to one concern, with a short description of what and why.
-- Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and
-  `cargo test --workspace` first; CI runs the same.
+- On Windows, run `pwsh -File scripts/test-all.ps1` first and say in the description how many tests
+  ran, passed and failed: CI tests a pull request on Linux only. Without Windows, run fmt, clippy and
+  `cargo test --workspace`, and say so; a maintainer then adds the label `full-ci`.
 - For UI changes, add a screenshot or a short recording.
 - Bunshn is maintained in spare time: expect a first response within about a week. A pull
   request may be declined if it does not fit the points above, even if it works.

@@ -41,21 +41,26 @@ impl BunshnApp {
         let Some(parent) = parent.cloned() else {
             return;
         };
+        // A side chat has none; the server gives the others the parent's.
+        let extra = !matches!(child, ChildOf::Side(_)) && self.thread_extra(&parent);
         let draft = Draft {
             project_id: parent.project_id,
             provider: parent.provider,
             model: parent.model,
             mode: parent.permission_mode,
             effort: parent.effort,
+            extra,
             child: Some(child),
         };
         // Not over an edit of it that was left unsent.
-        let fresh = self.typed(&to, cx).text.is_empty();
+        let fresh = self.typed(&to, cx).is_empty();
         if self.open_draft(draft, window, cx)
             && let Some(text) = prompt.filter(|_| fresh)
         {
+            let (text, files) = bunshn_client::unsent::unattached(&text);
             let u = Unsent {
                 text,
+                files,
                 ..Unsent::nothing(to)
             };
             self.put_typed(u, window, cx);
@@ -75,6 +80,7 @@ impl BunshnApp {
             None => "New thread".to_owned(),
             Some(ChildOf::Spawn(p)) => format!("New sub-thread of {}", name(p)),
             Some(ChildOf::Fork(p, _)) => format!("Fork of {}", name(p)),
+            Some(ChildOf::Side(p)) => format!("Side chat about {}", name(p)),
         }
     }
 }

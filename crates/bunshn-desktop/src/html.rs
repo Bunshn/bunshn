@@ -4,14 +4,14 @@
 //! `IDLE` without work. On Windows it is WebView2 (through `wry`) in an off-screen tool window on
 //! its own thread with its own message loop (WebView2 runs nested message loops, which must never
 //! run inside GPUI). The page is laid out at the chat's width, measured, resized to its height and
-//! captured as a PNG. Snapshots run one at a time. Other platforms report that HTML is not drawn
-//! yet, so the source shows as code.
+//! captured as a PNG. Snapshots run one at a time. On Linux an installed browser does it
+//! (`browser.rs`). macOS reports that HTML is not drawn yet, so the source shows as code.
 //!
 //! The page is untrusted (agent output): a CSP blocks every network fetch (only inline styles and
 //! `data:` images or fonts load), scripts are off, navigation and new windows are refused, and the
 //! profile is in-memory (incognito).
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -20,11 +20,11 @@ use gpui_kit::*;
 #[cfg(windows)]
 pub const IDLE: Duration = Duration::from_secs(60);
 /// A snapshot that has not finished by then is abandoned and the webview restarted.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 /// Tallest page captured, in CSS px.
-#[cfg(windows)]
-const MAX_HEIGHT: f32 = 4000.;
+#[cfg(any(windows, target_os = "linux"))]
+pub const MAX_HEIGHT: f32 = 4000.;
 
 /// A captured page: PNG bytes and its size in CSS px.
 pub struct Snapshot {
@@ -48,8 +48,13 @@ pub struct Base {
 /// Blocks every fetch; only inline styles and `data:` images and fonts load.
 const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
 /// The same plus inline scripts, for the interactive preview.
-const CSP_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
+pub const CSP_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; \
     font-src data:; script-src 'unsafe-inline'";
+/// WebRTC sends past the CSP and the proxy, so pages with scripts do not get it. Runs before the
+/// page's own scripts.
+#[cfg(any(windows, target_os = "linux"))]
+pub const NO_WEBRTC: &str =
+    "for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[k]";
 
 /// The document the webview loads: the CSP and base styles in the head, then the agent's HTML,
 /// whose own styles come later and win. `scripts` allows inline scripts (the preview tab).
@@ -110,8 +115,13 @@ impl BoundsSink {
 
 #[cfg(not(windows))]
 impl Host {
+    #[cfg(target_os = "linux")]
+    pub fn request(&self, html: String, width: f32, reply: Reply, _: &std::path::Path) {
+        crate::browser::request(html, width, reply);
+    }
+    #[cfg(not(target_os = "linux"))]
     pub fn request(&self, _: String, _: f32, reply: Reply, _: &std::path::Path) {
-        let _ = reply.try_send(Err("HTML is only drawn on Windows so far".into()));
+        let _ = reply.try_send(Err("HTML is not drawn on this system yet".into()));
     }
     pub fn open_preview(&self, _: String, _: &Window, _: &std::path::Path) -> bool {
         false
@@ -129,7 +139,7 @@ mod win {
     use std::collections::VecDeque;
     use std::num::NonZeroIsize;
     use std::path::{Path, PathBuf};
-    use std::sync::mpsc;
+    use std::sync::{Arc, mpsc};
     use std::time::Instant;
 
     use raw_window_handle::{
@@ -142,11 +152,12 @@ mod win {
     };
     use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
     use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG,
-        MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
         TranslateMessage, WNDCLASSW, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use wry::dpi::{LogicalPosition, LogicalSize};
@@ -157,7 +168,7 @@ mod win {
 
     use gpui_kit::Window;
 
-    use super::{MAX_HEIGHT, PreviewRect, Reply, Snapshot};
+    use super::{MAX_HEIGHT, NO_WEBRTC, PreviewRect, Reply, Snapshot};
 
     /// Chromium flags that keep the helper processes down (~108 MB private instead of ~136 MB)
     /// and cut the network. The CSP blocks fetches, but not a page's hints to connect to a host
@@ -166,11 +177,6 @@ mod win {
         --proxy-server=127.0.0.1:9 --proxy-bypass-list=<-loopback> \
         --host-resolver-rules=\"MAP * ~NOTFOUND\" \
         --disable-features=msSmartScreenProtection,msWebOOUI,msPdfOOUI";
-
-    /// WebRTC sends past the CSP and the proxy, so pages with scripts do not get it. Runs in
-    /// every frame before the page's own scripts.
-    const NO_WEBRTC: &str =
-        "for (const k of ['RTCPeerConnection', 'webkitRTCPeerConnection']) delete globalThis[k]";
 
     struct Job {
         html: String,
@@ -201,9 +207,64 @@ mod win {
 
     type Done = Result<(), Box<dyn std::error::Error>>;
 
+    /// Wakes the webview thread from its wait: an auto-reset event, so a signal that comes
+    /// while the thread is busy is not lost.
+    struct Wake(HANDLE);
+
+    // SAFETY: an event handle may be set and waited on from any thread.
+    unsafe impl Send for Wake {}
+    // SAFETY: as above.
+    unsafe impl Sync for Wake {}
+
+    impl Wake {
+        fn new() -> Self {
+            // SAFETY: no attributes and no name.
+            Self(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) })
+        }
+
+        /// Sleeps until `set`, window input, or `ms`.
+        fn wait(&self, ms: u32) {
+            // SAFETY: one handle, which lives as long as `self`.
+            unsafe {
+                MsgWaitForMultipleObjectsEx(1, &self.0, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            };
+        }
+    }
+
+    impl Drop for Wake {
+        fn drop(&mut self) {
+            // SAFETY: our handle, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// A channel to the webview thread that wakes it.
+    struct Waking<T> {
+        tx: mpsc::Sender<T>,
+        wake: Arc<Wake>,
+    }
+
+    impl<T> Clone for Waking<T> {
+        fn clone(&self) -> Self {
+            Self {
+                tx: self.tx.clone(),
+                wake: self.wake.clone(),
+            }
+        }
+    }
+
+    impl<T> Waking<T> {
+        fn send(&self, value: T) -> Result<(), mpsc::SendError<T>> {
+            self.tx.send(value)?;
+            // SAFETY: the handle lives as long as `wake`.
+            unsafe { SetEvent(self.wake.0) };
+            Ok(())
+        }
+    }
+
     /// The state of the webview thread.
     struct Inner {
-        steps: mpsc::Sender<Step>,
+        steps: Waking<Step>,
         hwnd: Option<isize>,
         /// Kept for the thread's life: WebView2 wants one user data folder per set of options.
         context: WebContext,
@@ -221,14 +282,14 @@ mod win {
     /// Sends work to the webview thread (`run`), which owns both webviews.
     #[derive(Default)]
     pub struct Host {
-        tx: RefCell<Option<mpsc::Sender<Cmd>>>,
+        tx: RefCell<Option<Waking<Cmd>>>,
         /// Last visibility sent, so each frame does not send one.
         visible: std::cell::Cell<bool>,
     }
 
     /// Reports the preview tab's bounds from GPUI's paint to the webview thread.
     #[derive(Clone)]
-    pub struct BoundsSink(mpsc::Sender<Cmd>);
+    pub struct BoundsSink(Waking<Cmd>);
 
     impl BoundsSink {
         pub fn send(&self, rect: PreviewRect) {
@@ -310,10 +371,13 @@ mod win {
                 None => cmd,
             };
             let (t, rx) = mpsc::channel();
+            let wake = Arc::new(Wake::new());
+            let t = Waking { tx: t, wake };
+            let wake = t.wake.clone();
             let dir = data_dir.join("webview");
             if std::thread::Builder::new()
                 .name("bunshn-html".into())
-                .spawn(move || run(rx, dir))
+                .spawn(move || run(rx, wake, dir))
                 .is_err()
             {
                 return Err(cmd);
@@ -372,12 +436,15 @@ mod win {
 
     /// The webview thread: an STA with its own message loop, so WebView2's nested loops never run
     /// inside GPUI. It sleeps on the channel while no webview is open.
-    fn run(rx: mpsc::Receiver<Cmd>, data_dir: PathBuf) {
+    fn run(rx: mpsc::Receiver<Cmd>, wake: Arc<Wake>, data_dir: PathBuf) {
         // SAFETY: once per thread, before any COM use.
         let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let (steps, reports) = mpsc::channel();
         let mut inner = Inner {
-            steps,
+            steps: Waking {
+                tx: steps,
+                wake: wake.clone(),
+            },
             hwnd: None,
             context: WebContext::new(Some(data_dir)),
             webview: None,
@@ -410,8 +477,7 @@ mod win {
             }
             inner.start_next();
             inner.reap();
-            // SAFETY: waits for input or 15 ms; no handles.
-            unsafe { MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 15, QS_ALLINPUT) };
+            wake.wait(inner.wait_ms());
         }
         inner.preview = None;
         inner.close();
@@ -456,6 +522,21 @@ mod win {
                 }
                 let _ = webview.set_visible(self.preview_visible && self.preview_rect.is_some());
             }
+        }
+
+        /// How long the thread may sleep without a message: until the page being drawn is
+        /// given up, or the unused snapshot webview is closed.
+        fn wait_ms(&self) -> u32 {
+            let left = match (&self.current, &self.webview) {
+                (Some((_, started)), _) => super::TIMEOUT.saturating_sub(started.elapsed()),
+                (None, Some(_)) => {
+                    let used = self.last_used.map_or(super::IDLE, |t| t.elapsed());
+                    super::IDLE.saturating_sub(used)
+                }
+                (None, None) => return INFINITE,
+            };
+            // Past the limit, not on it.
+            left.as_millis() as u32 + 1
         }
 
         /// Close the snapshot webview and its window.
@@ -705,8 +786,8 @@ mod win {
 }
 
 /// WebView2 loads HTML through a data URL; keep pages well under its 2 MB limit.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn truncate_for_webview(html: &str) -> String {
+#[cfg(any(windows, target_os = "linux"))]
+pub fn truncate_for_webview(html: &str) -> String {
     const MAX: usize = 1_000_000;
     if html.len() <= MAX {
         return html.to_owned();

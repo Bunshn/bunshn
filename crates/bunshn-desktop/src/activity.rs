@@ -129,6 +129,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 role: Role::User,
                 at,
                 text,
+                steered: false,
                 ..
             } => {
                 let n = if users_before == 0 {
@@ -139,6 +140,7 @@ fn turns_of(items: &[Item], users_before: usize) -> Vec<Turn<'_>> {
                 };
                 out.push(turn(n, *at, ix, text.lines().next().unwrap_or_default()));
             }
+            Item::HandedOver { .. } | Item::Note { .. } => {}
             Item::Msg { at, .. } => {
                 if let Some(t) = out.last_mut() {
                     t.end = t.end.max(*at);
@@ -224,6 +226,11 @@ fn kind(name: &str) -> Kind {
     } else {
         Kind::Other
     }
+}
+
+/// It changes files, or runs a command that can.
+pub(crate) fn writes(name: &str) -> bool {
+    matches!(kind(name), Kind::Shell | Kind::Edit)
 }
 
 /// A tool's name as shown.
@@ -313,13 +320,14 @@ fn head(pal: &Palette, name: String, failed: bool, about: String, tail: String) 
 /// A turn's calls on its own time axis.
 fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
     let span = (t.end - t.start).max(1) as f32;
+    let root = SharedString::from(root.to_owned());
     div()
         .relative()
         .h(px(8.))
         .w_full()
         .rounded(px(3.))
         .bg(pal.muted)
-        .children(t.calls.iter().enumerate().map(|(i, c)| {
+        .children(t.calls.iter().enumerate().map(move |(i, c)| {
             let left = ((c.start - t.start) as f32 / span).min(0.99);
             let w = ((c.end - c.start) as f32 / span).max(0.012);
             let tone = if c.ok == Some(false) {
@@ -327,12 +335,10 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
             } else {
                 tool_tone(pal, c.name)
             };
-            let mut text = format!("{} · {}", label(c.name), dur(c.end - c.start));
-            if !c.summary.is_empty() {
-                let cmd = shorten_cmd(c.summary, root);
-                text.push('\n');
-                text.extend(cmd.chars().take(120));
-            }
+            // The text is put together on hover; more than this of a command is never shown.
+            let (name, took) = (c.name.to_owned(), c.end - c.start);
+            let summary: String = c.summary.chars().take(600).collect();
+            let root = root.clone();
             div()
                 .id(SharedString::from(format!("wf-{}-{i}", t.n)))
                 .absolute()
@@ -344,7 +350,14 @@ fn track(pal: &Palette, root: &str, t: &Turn) -> Div {
                 .bg(tone)
                 .opacity(0.85)
                 .hover(|s| s.opacity(1.))
-                .tooltip(tip(text))
+                .tooltip(move |window, cx| {
+                    let mut text = format!("{} · {}", label(&name), dur(took));
+                    if !summary.is_empty() {
+                        text.push('\n');
+                        text.extend(shorten_cmd(&summary, &root).chars().take(120));
+                    }
+                    tip(text)(window, cx)
+                })
         }))
 }
 
@@ -374,7 +387,9 @@ impl BunshnApp {
         let (mut parent, mut at) = (id, 0);
         loop {
             let kids = self.threads.iter();
-            out.extend(kids.filter(|k| k.parent_id.as_ref() == Some(parent)));
+            // A side chat is no part of the work.
+            let work = kids.filter(|k| !crate::flow::is_side(k));
+            out.extend(work.filter(|k| k.parent_id.as_ref() == Some(parent)));
             let Some(&next) = out.get(at) else {
                 return out;
             };
@@ -385,7 +400,7 @@ impl BunshnApp {
     /// The thread whose sub-threads the Activity tab is adding in, if it is doing so.
     fn activity_root(&self) -> Option<&ThreadId> {
         let s = &self.settings;
-        let on = s.details_open && s.panel_tab == PanelTab::Activity && !s.activity_alone;
+        let on = s.places.on_show(PanelTab::Activity) && !s.activity_alone;
         self.selected.as_ref().filter(|_| on)
     }
 
@@ -469,12 +484,29 @@ impl BunshnApp {
 
     /// Scroll the chat to a step picked in the Activity tab.
     fn reveal(&mut self, to: Target) {
-        // What the chat leaves out, since a card shows it, is found at the row before it.
-        let row = self.tl_rows.iter().rposition(|r| match (r.row, to) {
-            (Row::User(a, _) | Row::Item(a) | Row::Work(a, _), Target::Item(ix)) => a.ix <= ix,
-            (Row::Thinking(i), Target::Thinking(t)) => i == t,
+        let is_it = |row: &Row| match (row, to) {
+            (Row::User(a, _) | Row::Item(a) | Row::Step(a), Target::Item(ix)) => a.ix == ix,
+            (Row::Thinking(i), Target::Thinking(t)) => *i == t,
             _ => false,
-        });
+        };
+        let its_line = |row: &Row| match row {
+            Row::Line(a, ..) => (self.tl_laid.lines.get(a.ix)).is_some_and(|l| l.iter().any(is_it)),
+            _ => false,
+        };
+        // What the chat leaves out (a card shows it, or its turn is folded) is found at the row
+        // before it, which is in the same turn: its user message always shows.
+        let ix = match to {
+            Target::Item(ix) => ix,
+            Target::Thinking(t) => match self.tl.thinking.get(t) {
+                Some(t) => t.at.saturating_sub(1),
+                None => return,
+            },
+        };
+        let before = |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) if a.ix <= ix);
+        let rows = || self.tl_rows.iter().map(|r| &r.row);
+        let row = (rows().position(is_it))
+            .or_else(|| rows().position(its_line))
+            .or_else(|| rows().rposition(before));
         if let Some(item_ix) = row {
             self.tl_list.scroll_to(ListOffset {
                 item_ix,
@@ -487,7 +519,7 @@ impl BunshnApp {
     /// then the same totals and cards for the picked turn, with its steps.
     pub(crate) fn render_activity(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let root = self.project_root();
+        let root = self.thread_root();
         let now = now_ms();
         let turns = turns_of(&self.tl.items, self.tl.users_before);
         if turns.is_empty() {
@@ -585,9 +617,9 @@ impl BunshnApp {
                     .rounded(px(5.))
                     .cursor_pointer()
                     .hover(|s| s.bg(pal.accent))
-                    .on_click(
-                        cx.listener(move |app, _, window, cx| app.select(id.clone(), window, cx)),
-                    )
+                    .on_click(cx.listener(move |app, _, window, cx| {
+                        app.open_thread(id.clone(), window, cx)
+                    }))
                     .child(head(
                         &pal,
                         k.title.clone(),
@@ -1152,6 +1184,7 @@ impl BunshnApp {
             .flex_col()
             .gap(px(8.))
             .p_3()
+            .children(self.render_rounds(&pal))
             .children(parts.next())
             .child(list)
             .children(parts)
@@ -1170,7 +1203,12 @@ mod tests {
             text: String::new(),
             at,
             prepared: Default::default(),
+            report: Default::default(),
+            id: None,
             key: 0,
+            steered: false,
+            goal: false,
+            passed: None,
         }
     }
 

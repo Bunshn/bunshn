@@ -13,15 +13,29 @@ rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+# The features are those GPUI turns on where both programs are built together (release-build.ps1), so
+# that the server is tested as it ships, also when only it is (scripts/affected.mjs).
+serde_json = { version = "1.0.154", features = ["preserve_order", "raw_value"] }
 bunshn-client = { path = "../bunshn-client", features = ["tokio", "hosts"] }
 bunshn-protocol = { path = "../bunshn-protocol" }
 # Speech to text for clients that cannot run the model themselves (transcribe.rs). The weights
 # load on the first request and unload after 5 minutes idle.
 bunshn-dictate = { path = "../bunshn-dictate" }
 bunshn-speak = { path = "../bunshn-speak" }
+# Updating itself on a client's ask (update.rs).
+bunshn-update = { path = "../bunshn-update" }
+# Signing in to a shared tool (oauth.rs). Already in the tree via bunshn-client.
+sha2 = "0.11.3"
+# Codex's settings (project_trust/others.rs). Already in the tree.
+toml = "1.2.3"
+# The keys of shared tools and the Git sign-ins (vault.rs): ring, already in the tree via quinn,
+# encrypts them, and the key to them is in the keychain of the system.
+keyring = "4.2.0"
+ring = "0.17.14"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "io-util", "io-std", "process"] }
 portable-pty = "0.9.0"
+# The screen of a command that an agent runs, as text (runs.rs). Already in the tree via the desktop.
+alacritty_terminal = { version = "0.26.0", default-features = false }
 # The pairing QR code that `bunshn-server pair` prints for the phone app.
 qrcode = { version = "0.14.1", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -41,7 +55,7 @@ tree-sitter-java = "0.23.5"
 # Windows: re-read PATH from the registry at start (main.rs `win_path`). Already in the tree via
 # the desktop, so no extra build or memory cost.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
 
 # Ending a process group (job.rs). Already in the tree via tokio.
 [target.'cfg(unix)'.dependencies]
@@ -69,6 +83,12 @@ test = false
 [[bin]]
 name = "fake-codex"
 path = "tests/support/fake_codex.rs"
+test = false
+
+# Test double for an MCP server that the user shares (shared.rs).
+[[bin]]
+name = "fake-mcp"
+path = "tests/support/fake_mcp.rs"
 test = false
 
 # Stand-in for `ssh` (`BUNSHN_SSH_BIN`): runs the remote command locally.

@@ -23,6 +23,8 @@ use crate::theme::{Palette, palette, text};
 const PAGE: usize = 40;
 
 pub(crate) struct CodeState {
+    /// Files changed on disk while the tab was hidden; the map is re-read when it is shown.
+    pub stale: bool,
     pub(crate) thread: Option<ThreadId>,
     map: Option<Vec<CodeFile>>,
     loading: bool,
@@ -37,15 +39,34 @@ pub(crate) struct CodeState {
 }
 
 impl CodeState {
-    pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Find a symbol"));
+    fn query(
+        typed: SharedString,
+        window: &mut Window,
+        cx: &mut Context<BunshnApp>,
+    ) -> Entity<InputState> {
+        let query = cx.new(|cx| {
+            let input = InputState::new(window, cx).placeholder("Find a symbol");
+            input.default_value(typed)
+        });
         cx.subscribe(&query, |app, _, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
                 app.code_typed(cx);
             }
         })
         .detach();
+        query
+    }
+
+    /// The box is drawn in `window` from now on.
+    pub(crate) fn house(&mut self, window: &mut Window, cx: &mut Context<BunshnApp>) {
+        let typed = self.query.read(cx).value();
+        self.query = Self::query(typed, window, cx);
+    }
+
+    pub(crate) fn new(window: &mut Window, cx: &mut Context<BunshnApp>) -> Self {
+        let query = Self::query(SharedString::default(), window, cx);
         Self {
+            stale: false,
             thread: None,
             map: None,
             loading: false,
@@ -95,7 +116,7 @@ fn split_path(path: &str) -> (&str, &str) {
 impl BunshnApp {
     /// Load the selected thread's code map when the Code tab is showing and it is not loaded.
     pub(crate) fn code_sync(&mut self, cx: &mut Context<Self>) {
-        if self.settings.panel_tab != PanelTab::Code || !self.settings.details_open {
+        if !self.settings.places.on_show(PanelTab::Code) {
             return;
         }
         if self.code.thread != self.selected {
@@ -108,7 +129,8 @@ impl BunshnApp {
             self.code.loading = false;
             self.code_search(cx);
         }
-        if self.code.map.is_none() && !self.code.loading {
+        let stale = !self.code.loading && std::mem::take(&mut self.code.stale);
+        if (self.code.map.is_none() || stale) && !self.code.loading {
             self.code_fetch(cx);
         }
     }

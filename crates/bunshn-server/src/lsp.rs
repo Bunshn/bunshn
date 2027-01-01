@@ -20,7 +20,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bunshn_protocol::{LspDiagnostic, Severity};
+use bunshn_client::words::LANGUAGE_SERVER;
+use bunshn_protocol::{
+    LANGUAGE_SERVERS_OFF, LspDiagnostic, PermissionMode, ProtoError, Severity, ThreadId,
+};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
@@ -169,7 +172,7 @@ pub fn uri_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// `abs` relative to `root` with forward slashes, or `abs` itself when outside it.
-fn rel_of(root: &Path, abs: &Path) -> String {
+pub(crate) fn rel_of(root: &Path, abs: &Path) -> String {
     let (r, a) = (norm(root), norm(abs));
     let full = abs.to_string_lossy().replace('\\', "/");
     match a.strip_prefix(&r).and_then(|t| t.strip_prefix('/')) {
@@ -363,6 +366,7 @@ struct Client {
 }
 
 impl Client {
+    #[allow(clippy::disallowed_methods)]
     async fn start(bin: OsString, lang: &Lang, root: &Path) -> Result<Arc<Self>, String> {
         let shared = Arc::new(Shared::default());
         let me: Arc<OnceLock<Weak<AcpProcess>>> = Arc::default();
@@ -591,6 +595,66 @@ pub struct Lsps {
 pub struct Diagnostics {
     pub list: Vec<LspDiagnostic>,
     pub pending: bool,
+}
+
+/// The yes to language servers among those to the project's settings (`project_trust.rs`).
+pub const YES: &str = "language servers";
+
+impl crate::Core {
+    /// What the user has said. In a thread whose agent runs what it wants there is nothing to ask.
+    pub(crate) fn lsp_answer(&self, thread: &ThreadId) -> Result<Option<bool>, ProtoError> {
+        let store = lock(&self.store);
+        let thread = store.ctx(thread)?.thread;
+        Ok(match thread.permission_mode {
+            PermissionMode::BypassPermissions => Some(true),
+            _ => store.project_answer(&thread, YES),
+        })
+    }
+
+    /// An error where a language server may not run. The user's look at a file does not ask.
+    pub(crate) fn lsp_may_run(&self, thread: &ThreadId) -> Result<(), ProtoError> {
+        match self.lsp_answer(thread)? {
+            Some(true) => Ok(()),
+            _ => Err(crate::store::bad(format!(
+                "{LANGUAGE_SERVERS_OFF}, as they can run its code"
+            ))),
+        }
+    }
+
+    /// The same for an agent's look, which asks the user.
+    pub(crate) async fn lsp_asks(&self, thread: &ThreadId) -> Result<(), String> {
+        let say = |e: ProtoError| e.message;
+        match self.lsp_answer(thread).map_err(say)? {
+            Some(true) => return Ok(()),
+            Some(false) => return Err("the user does not want language servers here".into()),
+            None => {}
+        }
+        let card = json!({
+            "Good to know": "A language server finds errors and definitions for the agent and in \
+                Files. To do so it can run this project's own code, such as build scripts and \
+                plugins, as you.",
+            "always_allow": "Language servers in this project, for good",
+        });
+        let asked = self.shared.confirm_for_good(thread, LANGUAGE_SERVER, &card);
+        let answer = asked.await;
+        let mut store = lock(&self.store);
+        let thread = store.ctx(thread).map_err(say)?.thread;
+        match answer {
+            Ok(for_good) => {
+                store.answer_project(&thread, YES, true);
+                match for_good {
+                    true => store.trust_project(&thread.project_id, YES).map_err(say),
+                    false => Ok(()),
+                }
+            }
+            Err(e) => {
+                if e.starts_with("the user said no") {
+                    store.answer_project(&thread, YES, false);
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 impl Lsps {

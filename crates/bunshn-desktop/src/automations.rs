@@ -5,7 +5,8 @@
 //! agent access level and auto-continue switch also live here.
 
 use bunshn_protocol::{
-    AgentAccess, Automation, AutomationTarget, Request, Response, Thread, ThreadId, Trigger,
+    AgentAccess, Automation, AutomationTarget, ProjectId, Request, Response, Thread, ThreadId,
+    Trigger,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -30,6 +31,8 @@ pub(crate) struct AutoForm {
     when: Entity<InputState>,
     kind: Kind,
     target: Target,
+    /// The project it runs in, where that is another computer's than the open thread's.
+    on: Option<ProjectId>,
     error: Option<String>,
 }
 
@@ -69,8 +72,11 @@ enum Target {
 impl Target {
     const ALL: [Target; 3] = [Target::This, Target::NewChild, Target::NewThread];
 
-    fn label(self) -> &'static str {
+    /// `elsewhere`: it runs on another computer, where the open thread is not.
+    fn label(self, elsewhere: bool) -> &'static str {
         match self {
+            Target::This if elsewhere => "To its main thread",
+            Target::NewChild if elsewhere => "To a new sub-thread of its main thread",
             Target::This => "To this thread",
             Target::NewChild => "To a new sub-thread each run",
             Target::NewThread => "To a new thread each run",
@@ -81,7 +87,7 @@ impl Target {
 pub(crate) fn access_label(a: AgentAccess) -> &'static str {
     match a {
         AgentAccess::Off => "Off",
-        AgentAccess::Tree => "Its own sub-threads",
+        AgentAccess::Tree => "Its sub-threads, and reads its project",
         AgentAccess::Project => "Threads in this project",
         AgentAccess::All => "All threads",
     }
@@ -129,6 +135,31 @@ fn trigger_text(t: &Trigger, title_of: impl Fn(&ThreadId) -> String) -> String {
     }
 }
 
+impl AutoForm {
+    fn new([name, prompt, when]: [SharedString; 3], window: &mut Window, cx: &mut App) -> Self {
+        let mut line = |hint: &'static str, typed| {
+            cx.new(|cx| {
+                let input = InputState::new(window, cx).placeholder(hint);
+                input.default_value(typed)
+            })
+        };
+        Self {
+            name: line("Name", name),
+            when: line("60", when),
+            prompt: cx.new(|cx| {
+                let input = TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
+                    "Prompt ({title}, {result}, {thread_id} come from the thread that fired it)",
+                );
+                input.default_value(prompt)
+            }),
+            kind: Kind::Every,
+            target: Target::This,
+            on: None,
+            error: None,
+        }
+    }
+}
+
 impl BunshnApp {
     fn title_of(&self, id: &ThreadId) -> String {
         self.threads.iter().find(|t| &t.id == id).map_or_else(
@@ -156,10 +187,14 @@ impl BunshnApp {
     /// Context tab: what the thread's agent may do through the Bunshn tools.
     pub(crate) fn render_agent_tools(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let is_default = self
+        let main_of = self
             .projects
             .iter()
-            .any(|p| p.id == t.project_id && p.default_thread_id == t.id);
+            .find(|p| p.id == t.project_id && p.default_thread_id == t.id);
+        let is_default = main_of.is_some();
+        // A main thread and the orchestrator get their sub-threads' replies whatever is stored.
+        let delegating =
+            main_of.is_some_and(|p| p.single_thread) || (t.projectless() && t.parent_id.is_none());
         let current = t
             .agent_access
             .unwrap_or_else(|| AgentAccess::default_for(is_default));
@@ -205,7 +240,8 @@ impl BunshnApp {
             });
         let tid = t.id.clone();
         let auto = Switch::new("auto-continue")
-            .checked(t.auto_continue)
+            .checked(delegating || t.auto_continue)
+            .disabled(delegating)
             .small()
             .label("Continue when a sub-thread finishes")
             .on_click(cx.listener(move |app, on: &bool, _, cx| {
@@ -231,20 +267,47 @@ impl BunshnApp {
     }
 
     fn open_auto_form(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let form = AutoForm {
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("Name")),
-            prompt: cx.new(|cx| {
-                TextareaState::new(window, cx).auto_grow(6, 20).placeholder(
-                    "Prompt ({title}, {result}, {thread_id} come from the thread that fired it)",
-                )
-            }),
-            when: cx.new(|cx| InputState::new(window, cx).placeholder("60")),
-            kind: Kind::Every,
-            target: Target::This,
-            error: None,
-        };
+        let form = AutoForm::new(Default::default(), window, cx);
         self.auto_forms.insert(id, form);
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auto_form_named(
+        &mut self,
+        name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let typed = [name.into(), Default::default(), Default::default()];
+        let form = AutoForm::new(typed, window, cx);
+        self.auto_forms
+            .extend(self.selected.clone().map(|id| (id, form)));
+    }
+
+    /// The name typed in the open thread's form.
+    #[cfg(test)]
+    pub(crate) fn auto_name(&self, cx: &App) -> Option<SharedString> {
+        let form = self.auto_forms.get(self.selected.as_ref()?)?;
+        Some(form.name.read(cx).value())
+    }
+
+    /// The forms are drawn in `window` from now on.
+    pub(crate) fn auto_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for f in self.auto_forms.values_mut() {
+            let typed = [
+                f.name.read(cx).value(),
+                f.prompt.read(cx).value(),
+                f.when.read(cx).value(),
+            ];
+            *f = AutoForm {
+                kind: f.kind,
+                target: f.target,
+                on: f.on.take(),
+                error: f.error.take(),
+                ..AutoForm::new(typed, window, cx)
+            };
+        }
     }
 
     fn submit_auto_form(&mut self, t: &Thread, cx: &mut Context<Self>) {
@@ -289,7 +352,40 @@ impl BunshnApp {
                 return cx.notify();
             }
         };
-        let target = match f.target {
+        let (target, on, form) = (f.target, f.on.clone(), t.id.clone());
+        // On another computer the open thread is not there: its main thread stands in.
+        let members = self.joined.members(&t.project_id);
+        let on = on.filter(|p| *p != t.project_id && members.contains(p));
+        let t = match on {
+            Some(p) => {
+                let there = self.env_of_project(&p).connected();
+                let main = self.project(&p).and_then(|p| p.main_thread().cloned());
+                let main = self.threads.iter().find(|x| Some(&x.id) == main.as_ref());
+                match main.filter(|_| there) {
+                    Some(main) => main.clone(),
+                    None => {
+                        if let Some(f) = self.auto_forms.get_mut(&form) {
+                            f.error = Some("That computer is not connected.".into());
+                        }
+                        return cx.notify();
+                    }
+                }
+            }
+            None => t.clone(),
+        };
+        let trigger = match trigger {
+            Trigger::TurnEnded { children, ok, .. } => Trigger::TurnEnded {
+                source: t.id.clone(),
+                children,
+                ok,
+            },
+            Trigger::NeedsApproval { children, .. } => Trigger::NeedsApproval {
+                source: t.id.clone(),
+                children,
+            },
+            other => other,
+        };
+        let target = match target {
             Target::This => AutomationTarget::Thread(t.id.clone()),
             Target::NewChild => AutomationTarget::NewChild(t.id.clone()),
             Target::NewThread => AutomationTarget::NewThread,
@@ -307,7 +403,7 @@ impl BunshnApp {
             next_run: None,
             last_error: None,
         };
-        let id = t.id.clone();
+        let id = form;
         let req = Request::SaveAutomation(Box::new(a));
         self.request(req, cx, move |app, r, cx| {
             match r {
@@ -332,6 +428,43 @@ impl BunshnApp {
         let pal = palette(cx);
         let kind = f.kind;
         let target = f.target;
+        // Where it runs, for a project on several computers.
+        let members = self.joined.members(&t.project_id);
+        let on = f.on.clone().filter(|p| members.contains(p));
+        let on = on.unwrap_or_else(|| t.project_id.clone());
+        let elsewhere = on != t.project_id;
+        let env_menu = self.joined.is_joined(&t.project_id).then(|| {
+            let name = self.env_of_project(&on).cfg.name.clone();
+            let choices: Vec<_> = (self.joined.members(&t.project_id).iter())
+                .map(|p| {
+                    let env = self.env_of_project(p);
+                    (p.clone(), env.cfg.name.clone(), env.connected())
+                })
+                .collect();
+            let (app, id, on) = (cx.entity(), id.clone(), on.clone());
+            Button::new("auto-env")
+                .small()
+                .outline()
+                .icon(icon("monitor"))
+                .label(name)
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (p, name, there) in &choices {
+                        let (app, id, p) = (app.clone(), id.clone(), p.clone());
+                        let item = PopupMenuItem::new(name.clone())
+                            .checked(p == on)
+                            .disabled(!there);
+                        menu = menu.item(item.on_click(move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                if let Some(f) = app.auto_forms.get_mut(&id) {
+                                    f.on = Some(p.clone());
+                                }
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    menu
+                })
+        });
         let kind_menu = Button::new("auto-kind")
             .small()
             .outline()
@@ -359,23 +492,21 @@ impl BunshnApp {
         let target_menu = Button::new("auto-target")
             .small()
             .outline()
-            .label(target.label())
+            .label(target.label(elsewhere))
             .dropdown_menu({
                 let (app, id) = (cx.entity(), id.clone());
                 move |mut menu, _, _| {
                     for t in Target::ALL {
                         let (app, id) = (app.clone(), id.clone());
-                        menu =
-                            menu.item(PopupMenuItem::new(t.label()).checked(t == target).on_click(
-                                move |_, _, cx| {
-                                    app.update(cx, |app, cx| {
-                                        if let Some(f) = app.auto_forms.get_mut(&id) {
-                                            f.target = t;
-                                        }
-                                        cx.notify();
-                                    });
-                                },
-                            ));
+                        let item = PopupMenuItem::new(t.label(elsewhere)).checked(t == target);
+                        menu = menu.item(item.on_click(move |_, _, cx| {
+                            app.update(cx, |app, cx| {
+                                if let Some(f) = app.auto_forms.get_mut(&id) {
+                                    f.target = t;
+                                }
+                                cx.notify();
+                            });
+                        }));
                     }
                     menu
                 }
@@ -401,7 +532,8 @@ impl BunshnApp {
                         .when(needs_when, |d| {
                             d.child(div().w(px(80.)).child(Input::new(&f.when).small()))
                         })
-                        .child(target_menu),
+                        .child(target_menu)
+                        .children(env_menu),
                 )
                 .when_some(f.error.clone(), |d, e| {
                     d.child(
@@ -447,7 +579,7 @@ impl BunshnApp {
         let list: Vec<&Automation> = self
             .automations
             .iter()
-            .filter(|a| a.project_id == t.project_id)
+            .filter(|a| self.joined.members(&t.project_id).contains(&a.project_id))
             .collect();
         let target_text = |a: &Automation| match &a.target {
             AutomationTarget::Thread(id) => format!("Prompts {}", self.title_of(id)),
@@ -470,6 +602,8 @@ impl BunshnApp {
             .collect::<Vec<_>>()
             .join(" · ");
             let (on, run, del) = ((*a).clone(), a.id.clone(), a.id.clone());
+            // Its computer is off: nothing could be done with it.
+            let away = (self.host_of(&a.project_id)).is_some_and(|(_, there)| !there);
             div()
                 .flex()
                 .flex_col()
@@ -499,6 +633,10 @@ impl BunshnApp {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(a.name.clone()),
                         )
+                        .children(
+                            (self.host_of(&a.project_id))
+                                .map(|(name, _)| crate::sidebar::tag(&pal, name)),
+                        )
                         .when(a.created_by.is_some(), |d| {
                             d.child(icon("bot").xsmall().text_color(pal.muted_fg))
                         })
@@ -507,6 +645,7 @@ impl BunshnApp {
                                 .xsmall()
                                 .ghost()
                                 .icon(icon("play"))
+                                .disabled(away)
                                 .tooltip("Run now")
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     let req = Request::RunAutomation { id: run.clone() };
@@ -518,6 +657,7 @@ impl BunshnApp {
                                 .xsmall()
                                 .ghost()
                                 .icon(icon("trash"))
+                                .disabled(away)
                                 .tooltip("Delete")
                                 .on_click(cx.listener(move |app, _, _, cx| {
                                     let req = Request::DeleteAutomation { id: del.clone() };
@@ -528,6 +668,7 @@ impl BunshnApp {
                             Switch::new(("auto-on", i))
                                 .small()
                                 .checked(a.enabled)
+                                .disabled(away)
                                 .on_click(cx.listener(move |app, v: &bool, _, cx| {
                                     let mut a = on.clone();
                                     a.enabled = *v;

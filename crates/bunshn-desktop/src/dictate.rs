@@ -10,13 +10,15 @@ use std::time::{Duration, Instant};
 
 use bunshn_dictate::{
     Error as DictateError, MODEL_BYTES, MODEL_FILE, Model, download,
-    mic::{MAX_SECONDS, Recorder},
+    mic::{self, MAX_SECONDS, Recorder},
 };
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
+use crate::msgbox::Seat;
+use crate::windows::UpdateAt as _;
 use crate::{BunshnApp, sidebar::icon};
 
 const UNLOAD_AFTER: Duration = Duration::from_secs(300);
@@ -51,8 +53,21 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Dictation {
     pub phase: Phase,
+    /// The box it began in, which gets the words.
+    pub seat: Seat,
     cache: Cache,
     last_used: Option<Instant>,
+    /// The weights are on disk, once looked up: the composer asks on every redraw.
+    have_model: std::cell::Cell<Option<bool>>,
+    /// Why this computer cannot record, once looked up.
+    no_recorder: std::cell::OnceCell<Option<String>>,
+}
+
+#[cfg(test)]
+impl Dictation {
+    pub(crate) fn used(&self) -> bool {
+        self.last_used.is_some()
+    }
 }
 
 /// The weights path: `BUNSHN_DICTATE_MODEL`, else `<data>/models/<file>`.
@@ -115,6 +130,11 @@ fn joined(before: &str, text: &str) -> String {
 
 impl BunshnApp {
     /// Words are being spoken or are on their way into the message box.
+    /// The words are for the main box: the open chat must stay until they are in.
+    pub(crate) fn dictating_main(&self) -> bool {
+        self.dictating() && self.dictation.seat == Seat::Main
+    }
+
     pub(crate) fn dictating(&self) -> bool {
         matches!(
             self.dictation.phase,
@@ -123,28 +143,40 @@ impl BunshnApp {
     }
 
     /// Give up a dictation whose thread is gone.
-    pub(crate) fn drop_dictation(&mut self) {
+    pub(crate) fn drop_dictation(&mut self, cx: &mut Context<Self>) {
         if self.dictating() {
             self.dictation.phase = Phase::Idle;
+            // The model may be loading for it: it goes like after any other use.
+            self.dictation.last_used = Some(Instant::now());
+            self.schedule_unload(cx);
         }
     }
 
-    /// The window went to the tray: nothing may listen or play behind it. The words said so far
-    /// still go in the message box.
-    #[cfg(windows)]
+    /// The window is hidden (the tray, or the Dock of a Mac): nothing may listen or play behind
+    /// it. The words said so far still go in the message box.
     pub(crate) fn window_hidden(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.dictation.phase, Phase::Recording { .. }) {
-            self.toggle_dictation(window, cx);
+            self.toggle_dictation(&Seat::Main, window, cx);
         }
-        if matches!(self.preview, Some(crate::preview::Preview::Html)) {
+        self.stop_reading(cx);
+        if self.preview {
             self.close_preview(window, cx);
         }
     }
 
-    /// Microphone button press or shortcut.
-    pub(crate) fn toggle_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Microphone button press or shortcut. `seat` gets the words of one that starts here; one
+    /// that runs keeps its own.
+    pub(crate) fn toggle_dictation(
+        &mut self,
+        seat: &Seat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match std::mem::take(&mut self.dictation.phase) {
-            Phase::Idle => self.start_dictation(window, cx),
+            Phase::Idle => {
+                self.dictation.seat = seat.clone();
+                self.start_dictation(window, cx)
+            }
             Phase::Recording { rec, .. } => self.finish_dictation(rec, window, cx),
             // A rewrite can take minutes, and it holds the thread open: this skips it.
             Phase::Polishing { heard, .. } => self.insert_dictation(&heard, window, cx),
@@ -154,15 +186,25 @@ impl BunshnApp {
     }
 
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cview().is_none() {
+        if self.cview_of(&self.dictation.seat).is_none() {
             // No thread is open, so there is no box for the words.
             return;
         }
+        // Before the download, and again each time: it may be installed by now.
+        let missing = mic::missing().map(|e| format!("Dictation: {e}"));
+        self.dictation.no_recorder = missing.clone().into();
+        if missing.is_some() {
+            self.error = missing;
+            return;
+        }
         let path = model_path(&self.data_dir);
-        if !path.exists() {
+        let have = path.exists();
+        self.dictation.have_model.set(Some(have));
+        if !have {
             self.download_model(path, cx);
             return;
         }
+        self.hush();
         let rec = match Recorder::start() {
             Ok(r) => r,
             Err(e) => {
@@ -170,6 +212,10 @@ impl BunshnApp {
                 return;
             }
         };
+        // Now, and not when the words come: the user may be typing elsewhere by then.
+        if let Some(b) = self.msg_box(&self.dictation.seat) {
+            b.input.clone().update(cx, |i, cx| i.focus(window, cx));
+        }
         self.dictation.phase = Phase::Recording {
             rec,
             since: Instant::now(),
@@ -183,15 +229,20 @@ impl BunshnApp {
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let go = this.update_in(cx, |app, window, cx| {
+                let go = this.update_at(cx, |app, window, cx| {
                     cx.notify();
-                    let Phase::Recording { since, .. } = &app.dictation.phase else {
+                    let Phase::Recording { since, rec } = &app.dictation.phase else {
                         return false;
                     };
+                    // What was said before that is kept.
+                    if rec.failed().is_some() {
+                        app.toggle_dictation(&Seat::Main, window, cx);
+                        return false;
+                    }
                     // Forgotten: the words up to here are kept.
                     let over = since.elapsed().as_secs() >= MAX_SECONDS as u64;
                     if over {
-                        app.toggle_dictation(window, cx);
+                        app.toggle_dictation(&Seat::Main, window, cx);
                     }
                     !over
                 });
@@ -204,16 +255,22 @@ impl BunshnApp {
     }
 
     fn finish_dictation(&mut self, rec: Recorder, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(why) = rec.failed() {
+            self.error = Some(format!("Dictation: {why}"));
+        }
         let cache = self.dictation.cache.clone();
         let path = model_path(&self.data_dir);
         let task = cx.spawn_in(window, async move |this, cx| {
             let out = off_thread(move || {
                 let audio = rec.stop();
+                if audio.is_empty() {
+                    return Ok(String::new());
+                }
                 get(&cache, &path).map(|m| m.transcribe(&audio))
             })
             .await
             .unwrap_or_else(|| Err("transcription failed".into()));
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 app.dictation.last_used = Some(Instant::now());
                 match out {
@@ -253,7 +310,7 @@ impl BunshnApp {
         let heard = text.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.dictation.phase = Phase::Idle;
                 match reply {
                     Some(Ok(Response::Text(t))) if !t.trim().is_empty() => {
@@ -277,13 +334,20 @@ impl BunshnApp {
         self.dictation.phase = Phase::Polishing { heard, _task: task };
     }
 
-    fn insert_dictation(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |i, cx| {
+    pub(crate) fn insert_dictation(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.msg_box(&self.dictation.seat).map(|b| b.input.clone()) else {
+            return;
+        };
+        input.update(cx, |i, cx| {
             let v = i.value();
             let c = i.cursor().min(v.len());
             let before = if v.is_char_boundary(c) { &v[..c] } else { "" };
             i.insert(joined(before, text), window, cx);
-            i.focus(window, cx);
         });
     }
 
@@ -352,6 +416,7 @@ impl BunshnApp {
             let _ = this.update(cx, |app, cx| {
                 app.error = error;
                 app.dictation.phase = Phase::Idle;
+                app.dictation.have_model.set(None);
                 cx.notify();
             });
         })
@@ -360,13 +425,30 @@ impl BunshnApp {
     }
 
     /// The composer's microphone button.
-    pub(crate) fn render_dictate(&self, cx: &mut Context<Self>) -> AnyElement {
-        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate).unwrap_or_default();
-        let click = cx.listener(|app, _, window, cx| app.toggle_dictation(window, cx));
+    pub(crate) fn render_dictate(&self, seat: &Seat, cx: &mut Context<Self>) -> AnyElement {
+        let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
+        let of = seat.clone();
+        let click = cx.listener(move |app, _, window, cx| app.toggle_dictation(&of, window, cx));
         let base = Button::new("dictate").small().rounded(px(999.));
+        // There is one recorder, and another box has it.
+        // While it records out of sight, any microphone stops it.
+        let unseen = matches!(&self.dictation.seat, Seat::Panel(id) if !self.kid_beside(id, cx))
+            && matches!(self.dictation.phase, Phase::Recording { .. });
+        if self.dictating() && self.dictation.seat != *seat && !unseen {
+            return (base.ghost().icon(icon("mic")).disabled(true))
+                .tooltip("Dictating in another box")
+                .into_any_element();
+        }
         match &self.dictation.phase {
             Phase::Idle => {
-                let tip = if model_path(&self.data_dir).exists() {
+                let have = self.dictation.have_model.get();
+                let have = have.unwrap_or_else(|| model_ready(&self.data_dir));
+                self.dictation.have_model.set(Some(have));
+                let missing = || mic::missing().map(|e| format!("Dictation: {e}"));
+                let missing = self.dictation.no_recorder.get_or_init(missing);
+                let tip = if let Some(missing) = missing {
+                    missing.clone()
+                } else if have {
                     format!("Dictate ({key})")
                 } else {
                     format!(
@@ -420,6 +502,7 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::{Duration, clock, joined};
+    use gpui_kit::Focusable as _;
 
     #[test]
     fn spacing_and_clock() {
@@ -427,5 +510,17 @@ mod tests {
         assert_eq!(joined("fix ", "this"), "this");
         assert_eq!(joined("fix", "this"), " this");
         assert_eq!(clock(Duration::from_secs(65)), "1:05");
+    }
+
+    #[gpui_kit::test]
+    fn the_words_take_no_keyboard(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        app.update_in(cx, |app, window, cx| {
+            window.focus(&app.focus, cx);
+            app.insert_dictation("Hi", window, cx);
+            assert_eq!(app.input.read(cx).value(), "Hi");
+            assert!(app.focus.is_focused(window));
+            assert!(!app.input.read(cx).focus_handle(cx).is_focused(window));
+        });
     }
 }

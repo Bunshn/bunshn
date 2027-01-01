@@ -1,8 +1,9 @@
 //! What each harness runs when no model or effort is picked (`Request::HarnessDefault`), asked
 //! of the harness itself: Claude's `initialize` and `get_settings` control requests, Codex
 //! `config/read` then `model/list`, a short-lived `opencode serve`'s `/api/model/default`,
-//! `grok models` plus Grok's model cache. Cached for a while.
+//! `grok models` plus Grok's model cache, and `agy -p /model`. Cached for a while.
 
+use crate::limited::Lines;
 use std::{
     collections::HashMap,
     ffi::OsString,
@@ -15,7 +16,7 @@ use std::{
 use bunshn_protocol::{ModelInfo, Provider};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncWriteExt, BufReader},
     process::Command,
 };
 
@@ -42,6 +43,7 @@ impl Defaults {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir)
@@ -50,11 +52,19 @@ pub(crate) fn command(bin: &OsString, dir: &Path) -> Command {
         .stderr(Stdio::null())
         .kill_on_drop(true);
     crate::job::prepare(&mut cmd);
+    crate::job::skip_current_dir(&mut cmd);
     cmd
 }
 
 /// Claude Code: `get_settings`' `applied` model and effort, named from `initialize`'s models.
 pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let (init, settings) = claude_answers(bin, dir).await?;
+    Ok(parse_claude(&init, &settings))
+}
+
+/// Claude's `initialize` and `get_settings` answers (`Null` from a version without the second).
+/// Without the user's hooks and MCP servers, and without the extra mode.
+pub(crate) async fn claude_answers(bin: &OsString, dir: &Path) -> anyhow::Result<(Value, Value)> {
     let mut cmd = command(bin, dir);
     cmd.args([
         "-p",
@@ -63,7 +73,11 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--strict-mcp-config",
+        "--settings",
+        r#"{"disableAllHooks":true,"ultracode":false}"#,
     ])
+    .args(crate::project_trust::CLOSED)
     .stdin(Stdio::piped());
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
@@ -73,7 +87,7 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
             "request": {"subtype": subtype}});
         stdin.write_all(format!("{req}\n").as_bytes()).await?;
     }
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         let (mut init, mut settings) = (None, None);
         while let Some(l) = lines.next_line().await? {
@@ -90,7 +104,7 @@ pub async fn claude(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
                 _ => settings = Some(r),
             }
             if let (Some(i), Some(s)) = (&init, &settings) {
-                return Ok(parse_claude(i, s));
+                return Ok((i.clone(), s.clone()));
             }
         }
         anyhow::bail!("claude closed before answering")
@@ -158,7 +172,7 @@ fn parse_grok(out: &str) -> Option<String> {
 /// OpenCode: a private `opencode serve` answers `/api/model/default`, then exits. No effort:
 /// without a variant the provider decides.
 pub async fn opencode(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
-    with_opencode(bin, dir, async |ep| {
+    with_opencode(bin, dir, false, async |ep| {
         // Null until its providers have loaded (a few seconds); OpenCode's own clients poll
         // it the same way.
         let until = Instant::now() + Duration::from_secs(15);
@@ -176,34 +190,32 @@ pub async fn opencode(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
     .await
 }
 
-/// Run `f` against a private `opencode serve` in `dir` once it listens, then stop it.
+/// Run `f` against a private `opencode serve` in `dir` once it listens, then stop it. Unless `open`
+/// it has nothing of a project.
 pub(crate) async fn with_opencode<T>(
     bin: &OsString,
     dir: &Path,
+    open: bool,
     f: impl AsyncFnOnce(&crate::http::Endpoint) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
     let password = uuid::Uuid::new_v4().simple().to_string();
     let mut cmd = command(bin, dir);
-    cmd.args(["serve", "--hostname", "127.0.0.1", "--port"])
-        .arg(port.to_string())
+    cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env("OPENCODE_SERVER_PASSWORD", &password);
+    if !open {
+        cmd.envs(crate::project_trust::OPENCODE_CLOSED);
+    }
     let mut child = cmd.spawn()?;
     let _tree = crate::job::contain(&child);
-    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
-    let ep = crate::http::Endpoint {
-        port,
-        auth: format!(
-            "Basic {}",
-            crate::http::base64(format!("opencode:{password}").as_bytes())
-        ),
-    };
+    let mut lines = Lines::new(BufReader::new(child.stdout.take().expect("piped")));
+    let auth = format!(
+        "Basic {}",
+        crate::http::base64(format!("opencode:{password}").as_bytes())
+    );
     let res = tokio::time::timeout(PROBE_TIMEOUT, async {
         while let Some(l) = lines.next_line().await? {
-            if l.contains("listening") {
-                return f(&ep).await;
+            if let Some(port) = crate::http::listening_port(&l) {
+                return f(&crate::http::Endpoint { port, auth }).await;
             }
         }
         anyhow::bail!("opencode serve exited before listening")
@@ -256,12 +268,65 @@ pub fn parse_codex(config: &Value, list: &Value) -> Default {
     (Some(model), effort)
 }
 
+/// Antigravity: `agy -p /model` prints `<slug>\t<Display Name>` for the active default model.
+pub async fn antigravity(bin: &OsString, dir: &Path) -> anyhow::Result<Default> {
+    let mut cmd = command(bin, dir);
+    cmd.args(["-p", "/model"]);
+    let out = tokio::time::timeout(PROBE_TIMEOUT, crate::job::output(cmd)).await??;
+    Ok(parse_antigravity(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_antigravity(out: &str) -> Default {
+    let Some((raw_id, raw_name)) = out.lines().find_map(|l| l.trim().split_once('\t')) else {
+        return (None, None);
+    };
+    let (raw_id, raw_name) = (raw_id.trim(), raw_name.trim());
+    if raw_id.is_empty() {
+        return (None, None);
+    }
+    const EFFORTS: [(&str, &[&str]); 5] = [
+        ("low", &[" (Low)"]),
+        ("medium", &[" (Medium)"]),
+        ("high", &[" (High)"]),
+        ("xhigh", &[" (XHigh)", " (Extra)"]),
+        ("max", &[" (Max)"]),
+    ];
+    for (effort, labels) in EFFORTS {
+        let slug_suffix = format!("-{effort}");
+        if let Some(id) = raw_id.strip_suffix(&slug_suffix) {
+            let name = labels
+                .iter()
+                .find_map(|l| raw_name.strip_suffix(l))
+                .unwrap_or(raw_name);
+            return (
+                Some(ModelInfo {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                }),
+                Some(effort.to_owned()),
+            );
+        }
+    }
+    (
+        Some(ModelInfo {
+            id: raw_id.to_owned(),
+            name: if raw_name.is_empty() {
+                raw_id.to_owned()
+            } else {
+                raw_name.to_owned()
+            },
+        }),
+        None,
+    )
+}
+
 pub(crate) fn key(p: Provider) -> &'static str {
     match p {
         Provider::ClaudeCode => "claude",
         Provider::OpenCode => "opencode",
         Provider::Codex => "codex",
         Provider::Grok => "grok",
+        Provider::Antigravity => "antigravity",
     }
 }
 
@@ -308,6 +373,25 @@ mod tests {
             (m.unwrap().name.as_str(), e.as_deref()),
             ("A", Some("ultra"))
         );
+
+        let (m, e) = parse_antigravity("gemini-4-neon-high\tGemini Neon (High)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e.as_deref()),
+            ("gemini-4-neon", "Gemini Neon", Some("high"))
+        );
+        let (m, e) = parse_antigravity("gemini-4-neon-xhigh\tGemini Neon (XHigh)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e.as_deref()),
+            ("gemini-4-neon", "Gemini Neon", Some("xhigh"))
+        );
+        let (m, e) = parse_antigravity("gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n");
+        let m = m.unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), e),
+            ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", None)
+        );
     }
 }
 
@@ -318,9 +402,55 @@ mod real {
     #[ignore]
     async fn real_defaults() {
         let dir = crate::temp::temp_dir("defaults");
-        let (claude, grok, opencode) = ("claude".into(), "grok".into(), "opencode".into());
+        let (claude, grok, opencode, agy) = (
+            "claude".into(),
+            "grok".into(),
+            "opencode".into(),
+            "agy".into(),
+        );
         println!("claude {:?}", super::claude(&claude, &dir).await);
         println!("grok {:?}", super::grok(&grok, &dir).await);
         println!("opencode {:?}", super::opencode(&opencode, &dir).await);
+        println!("antigravity {:?}", super::antigravity(&agy, &dir).await);
+    }
+
+    /// Each installed harness's models, levels and extra mode. Sends no prompt.
+    /// `cargo test -p bunshn-server --lib -- --ignored real_models --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_models() {
+        use std::sync::{Arc, Mutex};
+
+        let dir = crate::temp::temp_dir("models");
+        let store = crate::store::Store::open(&dir.join("t.db")).unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let claude = crate::claude::resolve_bin();
+        let opencode = crate::opencode::spec(None).bin;
+        let codex = crate::codex::CodexAdapter::new(store, crate::codex::resolve(None));
+        for (name, list) in [
+            ("claude", crate::models::claude(&claude, &dir).await),
+            ("codex", crate::models::codex(&codex).await),
+            ("opencode", crate::models::opencode(&opencode, &dir).await),
+        ] {
+            let list = match list {
+                Ok(list) => list,
+                Err(e) => {
+                    println!("{name}: {e:#}");
+                    continue;
+                }
+            };
+            println!("{name}: {} models", list.models.len());
+            for m in list.models {
+                let efforts = m.efforts.map(|l| {
+                    let words: Vec<String> = l.into_iter().map(|l| l.word).collect();
+                    words.join(",")
+                });
+                let extra = m.extra.map(|x| x.name);
+                println!(
+                    "  {} {efforts:?} default {:?} extra {extra:?}",
+                    m.id, m.default_effort
+                );
+            }
+        }
     }
 }

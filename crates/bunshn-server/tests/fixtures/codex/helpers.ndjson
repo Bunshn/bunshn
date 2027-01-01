@@ -1,0 +1,16 @@
+< {"method":"turn/started","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"inProgress","error":null}}}
+< {"method":"item/started","params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_a","kind":"started","agentThreadId":"agent-a","agentPath":"/root/read_a"}}}
+< {"method":"item/completed","params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_a","kind":"started","agentThreadId":"agent-a","agentPath":"/root/read_a"}}}
+< {"method":"item/started","params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_b","kind":"started","agentThreadId":"agent-b","agentPath":"/root/read_b"}}}
+< {"method":"item/completed","params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","item":{"type":"subAgentActivity","id":"call_b","kind":"started","agentThreadId":"agent-b","agentPath":"/root/read_b"}}}
+< {"method":"turn/started","params":{"threadId":"agent-a","turn":{"id":"turn_agent-a","items":[],"status":"inProgress","error":null}}}
+< {"method":"turn/started","params":{"threadId":"agent-b","turn":{"id":"turn_agent-b","items":[],"status":"inProgress","error":null}}}
+< {"method":"item/completed","params":{"threadId":"agent-a","turnId":"TURN_FIXTURE","item":{"type":"agentMessage","id":"msg_a0","text":"I will read a.txt.","phase":"final_answer"}}}
+< {"method":"item/started","params":{"threadId":"agent-a","turnId":"TURN_FIXTURE","item":{"type":"commandExecution","id":"exec_a","command":"cat a.txt","cwd":"/work","status":"inProgress","aggregatedOutput":null}}}
+< {"method":"item/started","params":{"threadId":"agent-b","turnId":"TURN_FIXTURE","item":{"type":"commandExecution","id":"exec_b","command":"cat b.txt","cwd":"/work","status":"inProgress","aggregatedOutput":null}}}
+< {"method":"item/agentMessage/delta","params":{"threadId":"agent-a","itemId":"msg_a1","delta":"I"}}
+< {"method":"item/completed","params":{"threadId":"agent-a","turnId":"TURN_FIXTURE","item":{"type":"commandExecution","id":"exec_a","command":"cat a.txt","cwd":"/work","status":"completed","aggregatedOutput":"alpha\n"}}}
+< {"method":"item/completed","params":{"threadId":"agent-a","turnId":"TURN_FIXTURE","item":{"type":"agentMessage","id":"msg_a1","text":"I read a.txt.","phase":"final_answer"}}}
+< {"method":"turn/completed","params":{"threadId":"agent-a","turn":{"id":"turn_agent-a","items":[{"type":"agentMessage","id":"msg_a1","text":"I read a.txt.","phase":"final_answer"}],"status":"completed","error":null}}}
+< {"method":"item/completed","params":{"threadId":"THREAD_FIXTURE","turnId":"TURN_FIXTURE","item":{"type":"agentMessage","id":"msg_parent","text":"Both are started.","phase":"final_answer"}}}
+< {"method":"turn/completed","params":{"threadId":"THREAD_FIXTURE","turn":{"id":"TURN_FIXTURE","items":[],"status":"completed","error":null}}}

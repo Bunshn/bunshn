@@ -5,13 +5,14 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 
 use bunshn_protocol::{
-    ChildOf, Effort, ErrorCode, ForgeKind, GitStatus, HarnessInfo, MessageTo, PrState, ProtoError,
-    Provider, Request, Response, Thread, ThreadId, ThreadSetup, ThreadStatus, Unsent, Workspace,
+    ChildOf, EphemeralEvent, ErrorCode, FileText, ForgeKind, GitStatus, HarnessInfo, MergeOutcome,
+    MessageTo, PermissionMode, PrState, ProtoError, Provider, Request, Response, Thread, ThreadId,
+    ThreadSetup, ThreadStatus, Unsent, Workspace, Written,
 };
 
 use crate::{
@@ -19,16 +20,21 @@ use crate::{
     checkpoint::clean_path,
     forge,
     git::{self, ApiOutcome},
-    polish,
+    polish, review,
     store::{Store, ThreadCtx, bad, internal, lock},
 };
 
 /// How pull requests reach the git hosts.
-pub struct PrTools {
+#[derive(Clone)]
+pub struct Hosts {
     /// REST base URL for github.com; empty disables the REST path.
     pub github_api: String,
     /// The hosts that can be signed in to with a code.
     pub clients: Vec<forge::Client>,
+}
+
+pub struct PrTools {
+    pub hosts: Hosts,
     /// Sign-ins the user has not finished: host to the secret half of its code.
     pub pending: Mutex<HashMap<String, String>>,
 }
@@ -41,7 +47,7 @@ fn forges(store: &Arc<Mutex<Store>>, clients: &[forge::Client]) -> Response {
     let projects = lock(store).projects().unwrap_or_default();
     let hosts: Vec<String> = projects
         .iter()
-        .filter_map(|p| git::remote_url(Path::new(&p.path)))
+        .filter_map(|p| git::remote_url(Path::new(p.folder()?)))
         .filter_map(|url| forge::parse_remote(&url))
         .map(|r| r.host)
         .collect();
@@ -49,7 +55,7 @@ fn forges(store: &Arc<Mutex<Store>>, clients: &[forge::Client]) -> Response {
 }
 
 /// `owner/repo` of a GitHub remote.
-fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
+pub(crate) fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
     let (owner, repo) = remote.path.split_once('/')?;
     (!owner.is_empty() && !repo.is_empty() && !repo.contains('/')).then(|| git::GithubRepo {
         owner: owner.to_owned(),
@@ -59,12 +65,12 @@ fn github_repo(remote: &forge::Remote) -> Option<git::GithubRepo> {
 
 /// Where and as whom to call GitHub for `remote`: the REST base and a token. A signed-in
 /// account first; for github.com, else the token git already has.
-fn github_access(
+pub(crate) fn github_access(
     cwd: &Path,
     api: &str,
     remote: &forge::Remote,
     acct: Option<forge::Account>,
-) -> Option<(String, String)> {
+) -> anyhow::Result<Option<(String, String)>> {
     let public = remote.host == "github.com";
     let api = if public {
         api.to_owned()
@@ -72,24 +78,26 @@ fn github_access(
         forge::api(ForgeKind::GitHub, &remote.host)
     };
     if api.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let token = acct
-        .map(|a| a.token)
-        .or_else(|| public.then(|| git::github_token(cwd)).flatten())?;
-    Some((api, token))
+    let token = match acct {
+        Some(a) => Some(a.token),
+        None if public => git::github_token(cwd)?,
+        None => None,
+    };
+    Ok(token.map(|token| (api, token)))
 }
 
-fn git_err(e: anyhow::Error) -> ProtoError {
+pub(crate) fn git_err(e: anyhow::Error) -> ProtoError {
     bad(format!("{e:#}"))
 }
 
-fn ctx(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
+pub(crate) fn ctx(store: &Arc<Mutex<Store>>, id: &ThreadId) -> Result<ThreadCtx, ProtoError> {
     lock(store).ctx(id)
 }
 
 /// The thread's checkout directory, which must be inside a git repository.
-fn repo_cwd(ctx: &ThreadCtx) -> Result<PathBuf, ProtoError> {
+pub(crate) fn repo_cwd(ctx: &ThreadCtx) -> Result<PathBuf, ProtoError> {
     let cwd = PathBuf::from(&ctx.cwd);
     if git::is_repo(&cwd) {
         Ok(cwd)
@@ -106,10 +114,14 @@ fn is_worktree(ctx: &ThreadCtx) -> bool {
 pub fn refresh(store: &Arc<Mutex<Store>>, thread_id: &ThreadId) -> Result<GitStatus, ProtoError> {
     let ctx = ctx(store, thread_id)?;
     let cwd = repo_cwd(&ctx)?;
-    let status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
+    let mut status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
     let mut s = lock(store);
+    s.name_branch(thread_id, &mut status);
     s.set_branch(thread_id, status.branch.as_deref())?;
     s.record_git_status(thread_id, status.clone());
+    drop(s);
+    crate::merge::refresh(store, thread_id);
+    crate::rebase::refresh(store, thread_id);
     Ok(status)
 }
 
@@ -120,6 +132,52 @@ pub fn refresh_quiet(store: &Arc<Mutex<Store>>, thread_id: &ThreadId) {
     {
         eprintln!("git: status refresh failed: {}", e.message);
     }
+}
+
+/// `Request::WriteFile`: save the file, and tell the other clients and the agents.
+fn write_file(
+    store: &Arc<Mutex<Store>>,
+    thread_id: &ThreadId,
+    path: &str,
+    base: Option<String>,
+    text: &str,
+) -> Result<Written, ProtoError> {
+    let (root, rel, project) = {
+        let s = lock(store);
+        let ctx = s.ctx(thread_id)?;
+        let (root, rel) = ctx.place(path);
+        let project = ctx.thread.project_id;
+        s.none_held(&s.threads_at(&project, &root, &rel)?)?;
+        (root, rel, project)
+    };
+    let path = path.replace('\\', "/");
+    let written = crate::write::write_file(&root, &rel, base.as_deref(), text);
+    let version = match written.map_err(git_err)? {
+        Written::Saved { version } => version,
+        // As the client asked for it.
+        Written::Changed(f) => return Ok(Written::Changed(FileText { path, ..f })),
+        Written::Gone => return Ok(Written::Gone),
+    };
+    if base.as_ref() != Some(&version) {
+        {
+            let mut s = lock(store);
+            let threads = s.threads_at(&project, &root, &rel)?;
+            if let Err(e) = s.tell_edited(&threads) {
+                eprintln!("files: failed to store a note: {}", e.message);
+            }
+            for (thread_id, path) in threads {
+                s.ephemeral(EphemeralEvent::FileChanged {
+                    thread_id,
+                    path,
+                    version: version.clone(),
+                });
+            }
+        }
+        // Git can take long in a big project: the answer does not wait for it.
+        let (store, id) = (store.clone(), thread_id.clone());
+        tokio::task::spawn_blocking(move || refresh_quiet(&store, &id));
+    }
+    Ok(Written::Saved { version })
 }
 
 fn pr_title_check(title: &str) -> Result<(), ProtoError> {
@@ -136,7 +194,7 @@ only if useful a blank line and a short body. Reply with the message only: no co
 commentary.";
 
 impl Core {
-    async fn blocking_ok<T: Send + 'static>(
+    pub(crate) async fn blocking_ok<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Arc<Mutex<Store>>) -> Result<T, ProtoError> + Send + 'static,
     ) -> Result<T, ProtoError> {
@@ -148,6 +206,7 @@ impl Core {
 
     fn code_client(&self, host: &str) -> Result<forge::Client, ProtoError> {
         self.pr
+            .hosts
             .clients
             .iter()
             .find(|c| c.host == host)
@@ -160,8 +219,8 @@ impl Core {
         match req {
             Request::ListDir { thread_id, path } => {
                 self.blocking_ok(move |store| {
-                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
-                    crate::files::list_dir(&root, &path)
+                    let (root, rel) = ctx(store, &thread_id)?.place(&path);
+                    crate::files::list_dir(&root, &rel)
                         .map(Response::Dir)
                         .map_err(git_err)
                 })
@@ -169,13 +228,28 @@ impl Core {
             }
             Request::ReadFile { thread_id, path } => {
                 self.blocking_ok(move |store| {
-                    let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
-                    crate::files::read_file(&root, &path)
-                        .map(Response::File)
+                    let (root, rel) = ctx(store, &thread_id)?.place(&path);
+                    crate::write::opened(&root, &rel);
+                    crate::files::read_file(&root, &rel)
+                        .map(|f| {
+                            Response::File(FileText {
+                                path: path.replace('\\', "/"),
+                                ..f
+                            })
+                        })
                         .map_err(git_err)
                 })
                 .await
             }
+            Request::WriteFile {
+                thread_id,
+                path,
+                base,
+                text,
+            } => self
+                .blocking_ok(move |store| write_file(store, &thread_id, &path, base, &text))
+                .await
+                .map(Response::Written),
             Request::ReadImage { thread_id, path } => {
                 self.blocking_ok(move |store| {
                     let root = PathBuf::from(ctx(store, &thread_id)?.cwd);
@@ -192,8 +266,10 @@ impl Core {
                 self.blocking_ok(move |store| {
                     let ctx = ctx(store, &thread_id)?;
                     let cwd = repo_cwd(&ctx)?;
-                    let status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
-                    lock(store).set_branch(&thread_id, status.branch.as_deref())?;
+                    let mut status = git::status(&cwd, is_worktree(&ctx)).map_err(git_err)?;
+                    let mut s = lock(store);
+                    s.name_branch(&thread_id, &mut status);
+                    s.set_branch(&thread_id, status.branch.as_deref())?;
                     Ok(Response::GitStatus(status))
                 })
                 .await
@@ -208,7 +284,7 @@ impl Core {
                 .await
             }
             Request::ListForges => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| Ok(forges(store, &clients)))
                     .await
             }
@@ -227,7 +303,7 @@ impl Core {
                 let Some(device) = lock(&self.pr.pending).get(&host).cloned() else {
                     return Err(bad("no sign-in is in progress"));
                 };
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 let done = self
                     .blocking_ok(move |store| {
                         Ok(
@@ -248,7 +324,7 @@ impl Core {
                 }
             }
             Request::ForgeSetToken { host, user, token } => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| {
                     forge::set_token(&data_dir(store), &host, user, &token.0, &clients)
                         .map_err(git_err)?;
@@ -257,7 +333,7 @@ impl Core {
                 .await
             }
             Request::ForgeSignOut { host } => {
-                let clients = self.pr.clients.clone();
+                let clients = self.pr.hosts.clients.clone();
                 self.blocking_ok(move |store| {
                     forge::sign_out(&data_dir(store), &host).map_err(git_err)?;
                     Ok(forges(store, &clients))
@@ -305,6 +381,7 @@ impl Core {
             } => {
                 self.blocking_ok(move |store| {
                     let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    lock(store).no_merge(&thread_id)?;
                     let paths = paths
                         .map(|ps| {
                             ps.iter()
@@ -318,9 +395,34 @@ impl Core {
                 })
                 .await
             }
-            Request::Push { thread_id } => {
+            Request::CommitHunks {
+                thread_id,
+                message,
+                mut files,
+            } => {
                 self.blocking_ok(move |store| {
                     let cwd = repo_cwd(&ctx(store, &thread_id)?)?;
+                    lock(store).no_merge(&thread_id)?;
+                    for f in &mut files {
+                        f.path = clean_path(&f.path).map_err(git_err)?;
+                    }
+                    review::commit_hunks(&cwd, &message, &files).map_err(git_err)?;
+                    refresh(store, &thread_id)?;
+                    Ok(Response::Ok)
+                })
+                .await
+            }
+            Request::Push { thread_id } => {
+                self.blocking_ok(move |store| {
+                    let ctx = ctx(store, &thread_id)?;
+                    let cwd = repo_cwd(&ctx)?;
+                    let here = git::current_branch(&cwd).unwrap_or_default();
+                    let waits = crate::rebase::waiting(store, &ctx, &cwd, &here);
+                    if waits.map_err(git_err)?.is_some_and(|w| !w.moved) {
+                        return Err(bad(format!(
+                            "{here} was rebased: only a force-push replaces its commits there"
+                        )));
+                    }
                     git::push(&cwd).map_err(git_err)?;
                     refresh(store, &thread_id)?;
                     Ok(Response::Ok)
@@ -334,7 +436,10 @@ impl Core {
                 base,
                 draft,
             } => {
-                let (api, clients) = (self.pr.github_api.clone(), self.pr.clients.clone());
+                let (api, clients) = (
+                    self.pr.hosts.github_api.clone(),
+                    self.pr.hosts.clients.clone(),
+                );
                 self.blocking_ok(move |store| {
                     create_pr(
                         store, &api, &clients, &thread_id, &title, &body, base, draft,
@@ -357,13 +462,25 @@ impl Core {
                     .await?;
                 // Whatever runs in the directory holds it open, and Windows will not delete it.
                 self.terminals.close(&thread_id);
+                self.shared.close(&thread_id);
                 self.lsp.close_root(Path::new(&path)).await;
-                self.end_session(&thread_id).await;
+                let ending = self.end_session(&thread_id).await;
+                crate::job::Ending::gone(ending).await;
+                // While the old folder is still there.
+                let followed = self.move_session(&thread_id).await;
                 let id = thread_id.clone();
                 let res = self
-                    .blocking_ok(move |store| remove_worktree(store, &id, delete_branch, force))
+                    .blocking_ok(move |store| {
+                        remove_worktree(store, &id, delete_branch, force, followed)
+                    })
                     .await;
                 lock(&self.store).release(&thread_id);
+                if res.is_ok() {
+                    // Before what waited starts anything there.
+                    self.terminals.close(&thread_id);
+                    self.shared.close(&thread_id);
+                }
+                self.send_held_back(&[thread_id]);
                 res
             }
             Request::GenerateCommitMessage { thread_id } => {
@@ -382,13 +499,31 @@ impl Core {
                 };
                 let bin = self.bin(p)?;
                 self.blocking_ok(move |store| {
-                    let data = lock(store).data_dir().to_path_buf();
+                    let (data, effort) = {
+                        let store = lock(store);
+                        let word = |e| store.effort_word(p, model.as_deref(), e);
+                        (store.data_dir().to_path_buf(), effort.and_then(word))
+                    };
+                    let effort = effort.as_deref();
                     generate_commit_message(&data, &bin, p, model.as_deref(), effort, &cwd)
                 })
                 .await
             }
             _ => Err(bad("not a git request")),
         }
+    }
+
+    /// `MergeIntoParent`, for a client or for the agent of thread `caller`.
+    pub(crate) async fn merge_into_parent(
+        &self,
+        thread_id: ThreadId,
+        caller: Option<ThreadId>,
+    ) -> Result<MergeOutcome, ProtoError> {
+        let (outcome, held) = self
+            .blocking_ok(move |store| merge_into_parent(store, &thread_id, caller.as_ref()))
+            .await?;
+        self.send_held_back(&held);
+        outcome
     }
 
     /// `SpawnThread` with `worktree`: the child, then its worktree.
@@ -416,17 +551,37 @@ impl Core {
 
     /// `StartThread`: steps a client could also take one by one, but all of them or none. One
     /// that goes away half way, or a step that fails, leaves no half-made thread.
-    pub(crate) async fn start_thread(&self, u: Unsent) -> Result<Response, ProtoError> {
+    /// `files` are uploads that go with the message (`Request::StartWithFiles`).
+    pub(crate) async fn start_thread(
+        &self,
+        u: Unsent,
+        files: Vec<String>,
+    ) -> Result<Response, ProtoError> {
+        let _held = crate::attachments::hold(&files).map_err(bad)?;
         let setup = u
             .setup
             .ok_or_else(|| bad("a thread needs a setup to start with"))?;
-        let title = crate::store::title_from(&u.text);
+        let mut setup = setup;
+        if let MessageTo::Child(ChildOf::Side(_)) = &u.to {
+            // It reads where its parent works. Grok and Antigravity have no list of tools to hold
+            // them to that.
+            setup.worktree = false;
+            setup.permission_mode = match setup.provider {
+                Provider::Grok | Provider::Antigravity => PermissionMode::Plan,
+                _ => PermissionMode::Default,
+            };
+        }
+        let title = match u.text.trim() {
+            "" if !files.is_empty() => crate::store::title_from("Attached files"),
+            _ => crate::store::title_from(&u.text),
+        };
         let made = |req| match lock(&self.store).handle(req)? {
             Response::Thread(t) => Ok(t.id),
             _ => Err(internal("no thread was made")),
         };
         let (id, new) = match u.to.clone() {
             MessageTo::Thread(id) => (id, false),
+            MessageTo::Answer(..) => return Err(bad("an answer starts no thread")),
             MessageTo::New(project_id) => {
                 let req = Request::CreateThread {
                     project_id,
@@ -454,8 +609,28 @@ impl Core {
                 };
                 (made(req)?, true)
             }
+            MessageTo::Child(ChildOf::Side(parent_id)) => {
+                let made = lock(&self.store).side_chat(&parent_id, title, setup.provider)?;
+                match made {
+                    Response::Thread(t) => (t.id, true),
+                    _ => return Err(internal("no thread was made")),
+                }
+            }
         };
-        if let Err(e) = self.first_turn(&id, new, setup, u.text.clone()).await {
+        // Only what this request brought: the same files may be an earlier message's already.
+        let mut brought = Vec::new();
+        let mut full = String::new();
+        let first = match self.attach(&id, &files, &u.text) {
+            Ok((text, made)) => {
+                brought = made;
+                full.clone_from(&text);
+                self.first_turn(&id, new, setup, text).await
+            }
+            Err(e) => Err(e),
+        };
+        let data_dir = lock(&self.store).data_dir().to_path_buf();
+        if let Err(e) = first {
+            crate::attachments::give_back(&data_dir, &id, &brought);
             if new {
                 let doomed = lock(&self.store).doom_thread(&id)?;
                 self.delete(doomed).await?;
@@ -463,7 +638,7 @@ impl Core {
             return Err(e);
         }
         let store = lock(&self.store);
-        store.sent(u.to, &u.text);
+        store.sent(u.to, &full);
         Ok(Response::Thread(store.ctx(&id)?.thread))
     }
 
@@ -493,7 +668,8 @@ impl Core {
                 permission_mode: setup.permission_mode,
             });
         }
-        if new && t.effort != setup.effort {
+        // A switch of harness cleared it.
+        if new && (t.effort != setup.effort || t.provider != setup.provider) {
             steps.push(Request::SetThreadEffort {
                 thread_id: thread_id.clone(),
                 effort: setup.effort,
@@ -575,10 +751,12 @@ fn create_worktree(
     if !git::is_repo(&project) {
         return Err(bad("this project is not a git repository"));
     }
+    let started_from = branch_of_base(store, &ctx, base);
     let (path, branch) =
         git::add_worktree(&project, &root, &prefix, &ctx.thread.title, base).map_err(git_err)?;
     let path_str = path.to_string_lossy();
-    let moved = lock(store).set_workspace(thread_id, Some((path_str.as_ref(), branch.as_str())));
+    let moved =
+        lock(store).set_workspace(thread_id, Some((path_str.as_ref(), branch.as_str())), false);
     let thread: Thread = match moved {
         Ok(t) => t,
         Err(e) => {
@@ -587,8 +765,36 @@ fn create_worktree(
             return Err(e);
         }
     };
+    if let Some(base) = started_from {
+        lock(store).set_base(thread_id, &branch, &base);
+    }
     let _ = refresh(store, thread_id);
     Ok(Response::Thread(thread))
+}
+
+/// The branch a new worktree starts from. A sub-thread's `base` is the commit its parent is on.
+fn branch_of_base(
+    store: &Arc<Mutex<Store>>,
+    ctx: &ThreadCtx,
+    base: Option<&str>,
+) -> Option<String> {
+    let project = Path::new(&ctx.project_path);
+    let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) else {
+        return git::current_branch(project);
+    };
+    let is_ref = |at: &str| {
+        let full = format!("{at}/{base}");
+        git::ok(project, &["rev-parse", "-q", "--verify", &full]).is_ok()
+    };
+    if is_ref("refs/heads") || is_ref("refs/remotes") {
+        return Some(base.to_owned());
+    }
+    let parent = lock(store).ctx(ctx.thread.parent_id.as_ref()?).ok()?;
+    let parent = Path::new(&parent.cwd);
+    let head = git::ok(parent, &["rev-parse", "HEAD"]).ok()?;
+    (head == base)
+        .then(|| git::current_branch(parent))
+        .flatten()
 }
 
 /// The base for a child's worktree: `base`, else the commit the parent's checkout is on.
@@ -614,6 +820,7 @@ pub(crate) fn child_worktree(
     base: Option<&str>,
 ) -> Result<Response, ProtoError> {
     let res = create_worktree(store, child, base);
+    let res = res.and_then(|made| crate::setup::begin(store, child).map(|()| made));
     if res.is_err() {
         let _ = lock(store).handle(Request::ArchiveThread {
             thread_id: child.clone(),
@@ -621,6 +828,76 @@ pub(crate) fn child_worktree(
         });
     }
     res
+}
+
+/// One lock for each repository (its git directory): its merges run one after the other.
+static MERGES: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Mutex::default);
+
+/// How the merge ended, and the threads whose checkouts were held for it.
+type Held = (Result<MergeOutcome, ProtoError>, Vec<ThreadId>);
+
+fn merge_into_parent(
+    store: &Arc<Mutex<Store>>,
+    child_id: &ThreadId,
+    caller: Option<&ThreadId>,
+) -> Result<Held, ProtoError> {
+    let child = ctx(store, child_id)?;
+    let Some(parent_id) = child.thread.parent_id.clone() else {
+        return Err(bad("this thread has no parent to merge into"));
+    };
+    let parent = ctx(store, &parent_id)?;
+    let Workspace::Worktree { branch, .. } = &child.thread.workspace else {
+        return Err(bad("this thread has no worktree of its own"));
+    };
+    if child.thread.workspace == parent.thread.workspace {
+        return Err(bad("this thread works in its parent's checkout already"));
+    }
+    let (from, into) = (Path::new(&child.cwd), Path::new(&parent.cwd));
+    let repo = git::common_dir(into);
+    let Some(repo) = repo.filter(|r| git::common_dir(from).as_ref() == Some(r)) else {
+        return Err(bad(
+            "the thread and its parent are not worktrees of one repository",
+        ));
+    };
+    let turn = lock_merges(&repo);
+    let _turn = lock(&turn);
+    lock(store).hold_merge(child_id, &parent_id, caller)?;
+    let outcome = merge_checked(from, into, branch);
+    if matches!(outcome, Ok(MergeOutcome::Conflicts(_))) {
+        crate::merge::found_in_child(store, &child, into);
+    }
+    let held = vec![child_id.clone(), parent_id.clone()];
+    {
+        let mut s = lock(store);
+        for id in &held {
+            s.release(id);
+        }
+    }
+    if matches!(outcome, Ok(MergeOutcome::Merged { .. })) {
+        refresh_quiet(store, &parent_id);
+        refresh_quiet(store, child_id);
+    }
+    Ok((outcome, held))
+}
+
+pub(crate) fn lock_merges(repo: &Path) -> Arc<Mutex<()>> {
+    lock(&MERGES).entry(repo.to_owned()).or_default().clone()
+}
+
+/// The sub-thread's own checkout must be clean and on its branch; then the merge.
+fn merge_checked(from: &Path, into: &Path, branch: &str) -> Result<MergeOutcome, ProtoError> {
+    if git::current_branch(from).as_deref() != Some(branch) {
+        return Err(bad(format!(
+            "the sub-thread's worktree is not on its branch {branch}; check it out there first"
+        )));
+    }
+    let dirty = git::status(from, true).map_err(git_err)?.dirty_files.len();
+    if dirty > 0 {
+        return Err(bad(format!(
+            "the sub-thread has {dirty} uncommitted change(s); have it commit them first"
+        )));
+    }
+    git::merge(into, branch).map_err(git_err)
 }
 
 /// The worktree of a thread, if it may be removed.
@@ -644,8 +921,18 @@ fn check_removable(
     if shared {
         return Err(bad("another thread works in this worktree"));
     }
-    if !force && Path::new(&ctx.cwd).exists() {
-        let status = git::status(Path::new(&ctx.cwd), true).map_err(git_err)?;
+    if !force && Path::new(&ctx.cwd).join(".git").exists() {
+        let cwd = Path::new(&ctx.cwd);
+        let loose = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
+        if git::current_branch(cwd).is_none()
+            && let n @ 1.. = crate::branches::count(cwd, &loose).map_err(git_err)?
+        {
+            return Err(bad(format!(
+                "the worktree has {n} commit(s) that are on no branch; make a branch of them or \
+                 force removal"
+            )));
+        }
+        let status = git::status(cwd, true).map_err(git_err)?;
         if !status.dirty_files.is_empty() {
             return Err(bad(format!(
                 "the worktree has {} uncommitted change(s); commit them or force removal",
@@ -661,20 +948,33 @@ fn remove_worktree(
     thread_id: &ThreadId,
     delete_branch: bool,
     force: bool,
+    followed: bool,
 ) -> Result<Response, ProtoError> {
     let ctx = ctx(store, thread_id)?;
     let Workspace::Worktree { path, branch } = &ctx.thread.workspace else {
         return Err(bad("thread has no worktree"));
     };
+    // Before anything goes: what waits for the worktree must not be lost with it. It waits until
+    // then, as a setup that was halted cannot come to its end.
+    crate::setup::halt(store, thread_id)?;
+    lock(store).take_back_waiting(thread_id)?;
+    let switched = lock(store).switched(thread_id)?;
+    let cp = lock(store).checkpoints();
+    cp.make_way(&ctx.thread.project_id.0);
     let kept = git::remove_worktree(
         Path::new(&ctx.project_path),
         Path::new(path),
         branch,
-        delete_branch,
+        delete_branch && !switched,
         force,
     )
     .map_err(git_err)?;
-    lock(store).set_workspace(thread_id, None)?;
+    let kept = match delete_branch && switched {
+        true => Some("this worktree was switched, so the branch may be your own".to_owned()),
+        false => kept,
+    };
+    lock(store).set_workspace(thread_id, None, followed)?;
+    crate::merge::sweep(store);
     let _ = refresh(store, thread_id);
     match kept {
         None => Ok(Response::Ok),
@@ -713,7 +1013,7 @@ fn create_pr(
     // The desktop reads the host out of this message to offer sign-in on the spot.
     let sign_in = || {
         bad(format!(
-            "sign in to {} in Settings > Git & worktrees to create pull requests",
+            "sign in to {} in Settings, under Git, to create pull requests",
             remote.host
         ))
     };
@@ -733,9 +1033,10 @@ fn create_pr(
     if base == head {
         return Err(bad("the base and head branch are the same"));
     }
+    lock(store).set_base(thread_id, &head, &base);
 
     let created = |url: String, number: Option<u64>| -> Result<Response, ProtoError> {
-        lock(store).set_pr(thread_id, &url, number)?;
+        lock(store).set_pr(thread_id, &url, number, title)?;
         Ok(Response::PullRequest { url, number })
     };
     if kind != ForgeKind::GitHub {
@@ -754,7 +1055,7 @@ fn create_pr(
     let Some(repo) = github_repo(&remote) else {
         return Err(bad("cannot read owner/repo from the remote's address"));
     };
-    if let Some((api, token)) = github_access(&cwd, api, &remote, acct) {
+    if let Some((api, token)) = github_access(&cwd, api, &remote, acct).map_err(git_err)? {
         let req = git::github_pr_request(&api, &repo, title, body, &head, &base, draft);
         match git::api_create_pr(&cwd, &req, &token) {
             ApiOutcome::Created { url, number } => return created(url, number),
@@ -787,7 +1088,7 @@ fn generate_commit_message(
     bin: &OsString,
     p: Provider,
     model: Option<&str>,
-    effort: Option<Effort>,
+    effort: Option<&str>,
     cwd: &Path,
 ) -> Result<Response, ProtoError> {
     let diff = git::diff_for_message(cwd, 30_000).map_err(git_err)?;
@@ -806,51 +1107,23 @@ fn generate_commit_message(
 /// How often open pull requests are re-read while a client is connected.
 const PR_POLL: Duration = Duration::from_secs(300);
 
-/// Re-read the thread's open pull request and store a changed state. Silent on every miss: no
-/// open PR or number, no checkout, an unknown host, no token.
-fn poll_pr(store: &Arc<Mutex<Store>>, api: &str, clients: &[forge::Client], thread_id: &ThreadId) {
-    let Ok(ctx) = ctx(store, thread_id) else {
-        return;
-    };
-    let Some(number) = ctx
-        .thread
-        .pr
-        .filter(|p| p.state == PrState::Open)
-        .and_then(|p| p.number)
-    else {
-        return;
-    };
-    let cwd = PathBuf::from(&ctx.cwd);
-    let Some(remote) = git::remote_url(&cwd).and_then(|u| forge::parse_remote(&u)) else {
-        return;
-    };
-    let data = data_dir(store);
-    let acct = forge::account(&data, &remote.host, clients);
-    let kind = forge::kind_of(&data, &remote.host, clients);
-    let state = match kind {
-        Some(ForgeKind::GitHub) => github_repo(&remote).and_then(|repo| {
-            let (api, token) = github_access(&cwd, api, &remote, acct)?;
-            git::api_pr_state(&cwd, &api, &repo, number, &token)
-        }),
-        Some(_) => acct.and_then(|a| forge::pr_state(&data, &remote, &a, number)),
-        None => None,
-    };
-    if let Some(state) = state
-        && let Err(e) = lock(store).set_pr_state(thread_id, state)
-    {
-        eprintln!("git: failed to store pull request state: {}", e.message);
+/// Re-read the thread's open pull request and store what changed. Silent on every miss: no open
+/// PR or number, no checkout, an unknown host, no token.
+fn poll_pr(store: &Arc<Mutex<Store>>, host: &Hosts, thread_id: &ThreadId) {
+    let open = ctx(store, thread_id)
+        .ok()
+        .and_then(|c| c.thread.pr)
+        .is_some_and(|p| p.state == PrState::Open && p.number.is_some());
+    if open {
+        let _ = crate::pull::look(store, host, thread_id);
     }
 }
 
 impl Core {
     /// `poll_pr` on a blocking thread.
     pub(crate) fn poll_pr(&self, thread_id: ThreadId) -> tokio::task::JoinHandle<()> {
-        let (store, api, clients) = (
-            self.store.clone(),
-            self.pr.github_api.clone(),
-            self.pr.clients.clone(),
-        );
-        tokio::task::spawn_blocking(move || poll_pr(&store, &api, &clients, &thread_id))
+        let (store, host) = (self.store.clone(), self.pr.hosts.clone());
+        tokio::task::spawn_blocking(move || poll_pr(&store, &host, &thread_id))
     }
 
     /// Every [`PR_POLL`], while a client is connected, re-read every open pull request.
@@ -865,8 +1138,10 @@ impl Core {
                 continue;
             };
             for t in threads {
-                if t.pr.is_some_and(|p| p.state == PrState::Open) {
-                    let _ = self.poll_pr(t.id).await;
+                let open = t.pr.is_some_and(|p| p.state == PrState::Open);
+                // Merged by the host, and seen since by a look that tidies nothing up.
+                if open || lock(&self.store).tidy_of(&t.id).is_some() {
+                    let _ = self.look_at_pull(t.id).await;
                 }
             }
         }

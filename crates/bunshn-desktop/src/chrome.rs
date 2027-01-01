@@ -26,16 +26,36 @@ pub fn reserved_right() -> f32 {
     }
 }
 
-/// Space the macOS traffic lights take at the top-left.
+/// Space the macOS traffic lights take at the top-left. They keep their size when the window zooms.
 pub fn reserved_left() -> f32 {
-    if cfg!(target_os = "macos") { 72. } else { 0. }
+    if cfg!(target_os = "macos") {
+        72. / crate::zoom::now()
+    } else {
+        0.
+    }
+}
+
+/// `--instance NAME`: this Bunshn runs beside the normal one, with its own data.
+static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_instance(name: String) {
+    let _ = INSTANCE.set(name);
+}
+
+pub fn instance() -> Option<&'static str> {
+    INSTANCE.get().map(String::as_str)
+}
+
+/// "Bunshn", or "Bunshn (test)" for the instance `test`.
+pub fn app_name() -> String {
+    instance().map_or("Bunshn".into(), |name| format!("Bunshn ({name})"))
 }
 
 pub fn window_options() -> WindowOptions {
     WindowOptions {
         // Not drawn: Alt+Tab, the taskbar and screen readers read it.
         titlebar: Some(TitlebarOptions {
-            title: Some("Bunshn".into()),
+            title: Some(app_name().into()),
             ..TitleBar::title_bar_options()
         }),
         window_min_size: Some(size(px(720.), px(480.))),
@@ -92,13 +112,13 @@ pub fn caption_buttons(pal: &Palette, window: &Window) -> Option<AnyElement> {
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 #[cfg(windows)]
-                if crate::tray::caption(area) {
-                    return;
+                if let Some(hwnd) = crate::tray::hwnd(window) {
+                    return crate::tray::caption(hwnd, area);
                 }
                 match area {
                     WindowControlArea::Min => window.minimize_window(),
                     WindowControlArea::Max => window.zoom_window(),
-                    _ => window.remove_window(),
+                    _ => crate::windows::close(window, cx),
                 }
             })
             .child(

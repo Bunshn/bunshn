@@ -2,13 +2,14 @@
 //! remove-worktree dialogs, and the composer's "new worktree" choice.
 
 use bunshn_protocol::{
-    DirtyFile, DirtyStatus, GitStatus, PrState, Request, Response, Role, ThreadId, Workspace,
+    CommitFile, DiffScope, DirtyFile, DirtyStatus, FileDiff, FileStatus, GitStatus, Hunk,
+    MergeOutcome, PrState, Request, Response, Role, ThreadId, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::PopupMenuItem,
     notification::Notification,
     searchable_list::SearchableVec,
@@ -18,13 +19,14 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
+use crate::branchmenu::Act;
 use crate::composer::Opt;
 use crate::net::Reply;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
+use crate::windows::{KeepWindow as _, UpdateAt as _};
 
 pub use bunshn_client::choices::{LOCAL, NEW_WORKTREE};
-pub const WORKTREE: &str = "Worktree";
 
 /// The composer's workspace choice for the thread about to start.
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
@@ -99,7 +101,7 @@ pub fn sync_label(ahead: u32, behind: u32) -> String {
     }
 }
 
-fn status_letter(s: DirtyStatus) -> &'static str {
+pub(crate) fn status_letter(s: DirtyStatus) -> &'static str {
     match s {
         DirtyStatus::Added => "A",
         DirtyStatus::Modified => "M",
@@ -119,6 +121,9 @@ pub enum GitCmd {
     PullRequest,
     NewWorktree,
     RemoveWorktree,
+    MergeIntoParent,
+    /// To a worktree, or back.
+    Move,
 }
 
 /// Send `req` from a dialog view; `done` runs on that view with the reply.
@@ -143,22 +148,61 @@ pub(crate) fn wait_for_reply<V: 'static>(
 ) -> Task<()> {
     cx.spawn_in(window, async move |this, cx| {
         let reply = rx.recv().await.ok();
-        this.update_in(cx, |v, window, cx| done(v, reply, window, cx))
+        this.update_at(cx, |v, window, cx| done(v, reply, window, cx))
             .ok();
     })
 }
 
-fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::success(text), cx);
 }
 
-fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
+pub(crate) fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
     window.push_notification(Notification::error(text), cx);
+}
+
+/// The most files a notification about conflicts names.
+const MAX_NAMED: usize = 8;
+
+pub(crate) fn conflict_text(files: &[String]) -> String {
+    let mut text = files[..files.len().min(MAX_NAMED)].join("\n");
+    if files.len() > MAX_NAMED {
+        text += &format!("\nand {} more", files.len() - MAX_NAMED);
+    }
+    text
+}
+
+/// What the user reads after `MergeIntoParent`; after a merge, with the worktree's removal on
+/// offer.
+fn merge_note(outcome: MergeOutcome, app: WeakEntity<BunshnApp>, id: ThreadId) -> Notification {
+    match outcome {
+        MergeOutcome::NothingToMerge => Notification::info("Nothing to merge"),
+        MergeOutcome::Conflicts(files) => Notification::error(conflict_text(&files))
+            .title("Conflicts, nothing merged")
+            .autohide(false),
+        MergeOutcome::Merged { commit, files } => Notification::success(format!(
+            "{} · {files} file{}",
+            commit.get(..7).unwrap_or(&commit),
+            if files == 1 { "" } else { "s" }
+        ))
+        .title("Merged into parent")
+        .action(move |_, _, cx| {
+            let (app, id) = (app.clone(), id.clone());
+            Button::new("remove-merged-worktree")
+                .label("Remove worktree…")
+                .small()
+                .on_click(cx.listener(move |note, _, window, cx| {
+                    note.dismiss(window, cx);
+                    app.update(cx, |a, cx| a.open_remove(id.clone(), window, cx))
+                        .ok();
+                }))
+        }),
+    }
 }
 
 impl BunshnApp {
     /// The thread git questions are about: the selected one, for a child draft its parent (its
-    /// worktree starts there), else for a draft the default thread of its project.
+    /// worktree starts there), else for a draft the main thread of its project, if it has one.
     pub(crate) fn git_ctx_thread(&self) -> Option<ThreadId> {
         if let Some(id) = &self.selected {
             return Some(id.clone());
@@ -170,7 +214,7 @@ impl BunshnApp {
         self.projects
             .iter()
             .find(|p| p.id == d.project_id)
-            .map(|p| p.default_thread_id.clone())
+            .and_then(|p| p.main_thread().cloned())
     }
 
     pub(crate) fn current_git(&self) -> Option<&GitStatus> {
@@ -228,17 +272,36 @@ impl BunshnApp {
     }
 
     /// The composer can still move this thread to a new worktree: a draft, or an idle thread
-    /// in the main checkout with no messages.
+    /// in the main checkout with no messages; both of a project.
     pub(crate) fn can_new_worktree(&self) -> bool {
         match self.cview() {
             Some(v) => {
                 let main = self
                     .selected_thread()
                     .is_none_or(|t| t.workspace == Workspace::Main);
-                main && !v.started && v.status == bunshn_protocol::ThreadStatus::Idle
+                main && self
+                    .project(&v.project_id)
+                    .is_some_and(|p| p.folder().is_some())
+                    && !v.started
+                    && v.status == bunshn_protocol::ThreadStatus::Idle
             }
             None => false,
         }
+    }
+
+    /// Where the open thread works, in words.
+    pub(crate) fn ws_label(&self) -> &'static str {
+        let own = match self.selected_thread().map(|t| &t.workspace) {
+            _ if self.new_worktree() => return NEW_WORKTREE,
+            Some(Workspace::Worktree { .. }) => return crate::moving::OWN,
+            Some(w) => matches!(w, Workspace::Folder { .. }),
+            // "No project" is not among those that `project` finds.
+            None => self.cview().is_some_and(|v| {
+                let p = self.project(&v.project_id);
+                p.and_then(|p| p.folder()).is_none()
+            }),
+        };
+        if own { crate::picker::NO_FOLDER } else { LOCAL }
     }
 
     /// The open thread gets a new worktree with its first message.
@@ -281,6 +344,43 @@ impl BunshnApp {
             .or_else(|| self.current_git().and_then(|g| g.branch.clone()))
     }
 
+    /// The thread has a worktree of its own, beside the checkout of a parent.
+    pub(crate) fn can_merge(&self, t: &bunshn_protocol::Thread) -> bool {
+        let parent = |p: &&bunshn_protocol::Thread| Some(&p.id) == t.parent_id.as_ref();
+        matches!(t.workspace, Workspace::Worktree { .. })
+            && self
+                .threads
+                .iter()
+                .find(parent)
+                .is_some_and(|p| p.project_id == t.project_id && p.workspace != t.workspace)
+    }
+
+    /// Merge a sub-thread's branch into its parent's checkout and say how that went.
+    pub(crate) fn merge_into_parent(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = thread_id.clone();
+        self.request_in(
+            Request::MergeIntoParent { thread_id },
+            window,
+            cx,
+            move |app, reply, window, cx| match reply {
+                // The card in its chat says it, and goes on from there.
+                Some(Ok(Response::Merge(MergeOutcome::Conflicts(_))))
+                    if app.selected.as_ref() == Some(&id) && app.merge_on_screen().is_some() => {}
+                Some(Ok(Response::Merge(outcome))) => {
+                    let app = cx.entity().downgrade();
+                    window.push_notification(merge_note(outcome, app, id), cx);
+                }
+                Some(Err(e)) => notify_err(window, cx, e),
+                _ => {}
+            },
+        );
+    }
+
     /// Run a git action (header menu or palette).
     pub(crate) fn run_git(&mut self, cmd: GitCmd, window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.selected_thread().cloned() else {
@@ -295,33 +395,44 @@ impl BunshnApp {
             GitCmd::PullRequest => self.open_pr(thread, window, cx),
             GitCmd::NewWorktree => {
                 if self.can_new_worktree() {
-                    self.set_new_worktree(true, window, cx);
-                    self.input.update(cx, |i, cx| i.focus(window, cx));
+                    self.show_in_main(window, cx, |app, window, cx| {
+                        app.set_new_worktree(true, window, cx);
+                        app.input.update(cx, |i, cx| i.focus(window, cx));
+                    });
+                } else if self.can_move() && thread.workspace == Workspace::Main {
+                    self.press_move(thread.id, window, cx);
                 } else {
-                    notify_err(
-                        window,
-                        cx,
-                        "A worktree can only be created before the first message.",
-                    );
+                    notify_err(window, cx, "This thread cannot move to a worktree now.");
                 }
             }
+            GitCmd::MergeIntoParent => self.merge_into_parent(thread.id, window, cx),
+            GitCmd::Move => self.press_move(thread.id, window, cx),
             GitCmd::RemoveWorktree => {
-                if thread.workspace == Workspace::Main {
-                    notify_err(window, cx, "This thread has no worktree.");
-                } else {
+                if matches!(thread.workspace, Workspace::Worktree { .. }) {
                     self.open_remove(thread.id, window, cx);
+                } else {
+                    notify_err(window, cx, "This thread has no worktree.");
                 }
             }
         }
     }
 
-    fn push(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn push(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.request_in(
             Request::Push { thread_id },
             window,
             cx,
-            |_, reply, window, cx| match reply {
-                Some(Ok(_)) => notify_ok(window, cx, "Pushed"),
+            |app, reply, window, cx| match reply {
+                Some(Ok(_)) => {
+                    notify_ok(window, cx, "Pushed");
+                    app.fetch_branch_list(false, cx);
+                    app.pull_pushed(cx);
+                }
                 Some(Err(e)) => notify_err(window, cx, e),
                 None => {}
             },
@@ -370,6 +481,9 @@ impl BunshnApp {
                 if st.dirty_files.len() == 1 { "" } else { "s" }
             )))
             .separator();
+        let force = thread
+            .as_ref()
+            .and_then(|t| Some((t.id.clone(), a.replacing(t)?.expect.clone())));
         let can_push = st.remote_url.is_some()
             && st.branch.is_some()
             && (st.ahead > 0 || st.upstream.is_none());
@@ -380,18 +494,34 @@ impl BunshnApp {
                     .disabled(st.dirty_files.is_empty())
                     .on_click(go(GitCmd::Commit)),
             )
-            .item(
-                PopupMenuItem::new("Push")
+            .item(match force {
+                Some((id, expect)) => PopupMenuItem::new("Force-push")
+                    .icon(icon("upload"))
+                    .on_click({
+                        let app = app.clone();
+                        move |_, window, cx| {
+                            let (id, expect) = (id.clone(), expect.clone());
+                            app.update(cx, |a, cx| a.force_push(id, expect, window, cx))
+                        }
+                    }),
+                None => PopupMenuItem::new("Push")
                     .icon(icon("upload"))
                     .disabled(!can_push)
                     .on_click(go(GitCmd::Push)),
-            )
+            })
             .item(
                 PopupMenuItem::new("Create pull request…")
                     .icon(icon("git-pull-request-create"))
                     .disabled(st.branch.is_none() || st.remote_url.is_none())
                     .on_click(go(GitCmd::PullRequest)),
             );
+        if thread.as_ref().is_some_and(|t| a.can_merge(t)) {
+            menu = menu.separator().item(
+                PopupMenuItem::new("Merge into parent")
+                    .icon(icon("git-merge"))
+                    .on_click(go(GitCmd::MergeIntoParent)),
+            );
+        }
         if is_worktree {
             menu = menu.separator().item(
                 PopupMenuItem::new("Remove worktree…")
@@ -403,23 +533,105 @@ impl BunshnApp {
         menu
     }
 
-    fn open_commit(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(st) = self.git.get(&thread_id) else {
-            return;
-        };
-        let files: Vec<(DirtyFile, bool)> =
-            st.dirty_files.iter().cloned().map(|f| (f, true)).collect();
-        let can_push = st.remote_url.is_some() && st.branch.is_some();
-        let app = cx.entity().downgrade();
-        let view = cx.new(|cx| CommitView::new(app, thread_id, files, can_push, window, cx));
-        let focus = std::cell::Cell::new(true);
+    pub(crate) fn open_commit(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(thread_id, window, cx) {
+            Self::show_commit(view, true, window, cx);
+        }
+    }
+
+    /// The commit dialog for files in the way of `act`, which goes on after the commit.
+    pub(crate) fn commit_then(
+        &mut self,
+        thread_id: ThreadId,
+        act: Act,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(thread_id, window, cx) {
+            view.update(cx, |v, _| v.then = Some(Then::Act(act)));
+            Self::show_commit(view, true, window, cx);
+        }
+    }
+
+    /// The commit dialog for the checkout of `local`, and then the question about moving `moves`.
+    pub(crate) fn commit_then_move(
+        &mut self,
+        local: ThreadId,
+        moves: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(local, window, cx) {
+            view.update(cx, |v, _| v.then = Some(Then::Move(moves)));
+            // An answer opens it: the user may be writing by now.
+            let takes = !self.writes(window, cx);
+            self.open_beside(window, cx, |window, cx| {
+                Self::show_commit(view, takes, window, cx)
+            });
+        }
+    }
+
+    /// `takes`: its message gets the keyboard.
+    fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
+        let focus = std::cell::Cell::new(takes);
         let msg = view.read(cx).msg.clone();
+        let opened = view.clone();
         window.open_dialog(cx, move |d, window, cx| {
             if focus.replace(false) {
                 msg.update(cx, |i, cx| i.focus(window, cx));
             }
-            d.title("Commit").w(px(560.)).child(view.clone())
+            let enter = view.clone();
+            d.title("Commit")
+                .w(px(560.))
+                .on_ok(move |_, window, cx| {
+                    // Else the close button has the keyboard: the controls of the body take
+                    // Enter themselves (`COMMIT_CONTEXT`).
+                    enter.update(cx, |v, cx| {
+                        if window.focused(cx) == v.own {
+                            v.enter(window, cx);
+                        }
+                    });
+                    false
+                })
+                .child(view.clone())
         });
+        // Read now: `open_beside` puts the keyboard back before the dialog is first drawn.
+        let own = window.focused(cx);
+        opened.update(cx, |v, _| v.own = own);
+    }
+
+    pub(crate) fn commit_view(
+        &mut self,
+        thread_id: ThreadId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<CommitView>> {
+        let st = self.git.get(&thread_id)?;
+        let files = st.dirty_files.iter().cloned().map(Pick::new).collect();
+        let can_push = st.remote_url.is_some() && st.branch.is_some();
+        let app = cx.entity().downgrade();
+        let req = Request::GetDiff {
+            thread_id: thread_id.clone(),
+            scope: DiffScope::Uncommitted,
+        };
+        let view = cx.new(|cx| CommitView::new(app, thread_id, files, can_push, window, cx));
+        let hunks = view.downgrade();
+        // Without an answer whole files can still be picked.
+        self.request(req, cx, move |_, reply, cx| {
+            if let Some(Ok(Response::Diff(files))) = reply {
+                let put = |v: &mut CommitView, cx: &mut Context<CommitView>| {
+                    v.put_hunks(files);
+                    cx.notify();
+                };
+                hunks.update(cx, put).ok();
+            }
+        });
+        Some(view)
     }
 
     fn open_pr(
@@ -450,8 +662,17 @@ impl BunshnApp {
             if focus.replace(false) {
                 title.update(cx, |i, cx| i.focus(window, cx));
             }
+            let enter = view.clone();
             d.title("Create pull request")
                 .w(px(600.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| {
+                        if !v.busy {
+                            v.submit(window, cx);
+                        }
+                    });
+                    false
+                })
                 .child(view.clone())
         });
     }
@@ -459,38 +680,138 @@ impl BunshnApp {
     fn open_remove(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         let app = cx.entity().downgrade();
         let delete_branch = self.settings.delete_branch;
+        let t = self.threads.iter().find(|t| t.id == thread_id);
+        let stashed = t.map_or(0, |t| {
+            let own = crate::branchmenu::stashes_of(&self.stashes, t);
+            own.iter().map(|s| s.files as usize).sum()
+        });
+        let branch = t.and_then(|t| match &t.workspace {
+            Workspace::Worktree { branch, .. } => Some(branch.clone()),
+            _ => None,
+        });
+        let stops = self.stops_actions(&thread_id);
         let view = cx.new(|_| RemoveView {
             app,
             thread_id,
+            branch: branch.unwrap_or_default(),
+            stashed,
+            stops,
             delete_branch,
             force: false,
             busy: false,
             error: None,
         });
         window.open_dialog(cx, move |d, _, _| {
-            d.title("Remove worktree").w(px(480.)).child(view.clone())
+            let enter = view.clone();
+            d.title("Remove worktree")
+                .w(px(480.))
+                .on_ok(move |_, window, cx| {
+                    enter.update(cx, |v, cx| {
+                        if !v.busy {
+                            v.submit(window, cx);
+                        }
+                    });
+                    false
+                })
+                .child(view.clone())
         });
     }
 }
 
 // ---- commit dialog --------------------------------------------------------------------------
 
-struct CommitView {
+/// A file in the commit dialog.
+struct Pick {
+    file: DirtyFile,
+    on: bool,
+    /// Its hunks, if there is more than one to choose from.
+    hunks: Vec<(Hunk, bool)>,
+    open: bool,
+}
+
+impl Pick {
+    fn new(file: DirtyFile) -> Self {
+        Self {
+            file,
+            on: true,
+            hunks: Vec::new(),
+            open: false,
+        }
+    }
+
+    fn set(&mut self, on: bool) {
+        self.on = on;
+        self.hunks.iter_mut().for_each(|h| h.1 = on);
+    }
+
+    fn set_hunk(&mut self, ix: usize, on: bool) {
+        self.hunks[ix].1 = on;
+        self.on = self.hunks.iter().any(|h| h.1);
+    }
+
+    /// Only some of its hunks are picked.
+    fn part(&self) -> bool {
+        self.on && self.hunks.iter().any(|h| !h.1)
+    }
+}
+
+/// The request for what is picked; `None` when nothing is.
+fn commit_request(thread_id: ThreadId, message: String, files: &[Pick]) -> Option<Request> {
+    if !files.iter().any(Pick::part) {
+        let checks: Vec<_> = files.iter().map(|p| (p.file.path.clone(), p.on)).collect();
+        return Some(Request::Commit {
+            thread_id,
+            message,
+            paths: commit_paths(&checks)?,
+        });
+    }
+    let picked = |p: &Pick| {
+        let hunks = p.hunks.iter().filter(|h| h.1).map(|h| h.0.clone());
+        CommitFile {
+            path: p.file.path.clone(),
+            hunks: p.part().then(|| hunks.collect()),
+        }
+    };
+    Some(Request::CommitHunks {
+        thread_id,
+        message,
+        files: files.iter().filter(|p| p.on).map(picked).collect(),
+    })
+}
+
+/// The key context of the commit dialog's body: there the dialog's Enter is unbound (`keymap.rs`),
+/// so a focused button or checkbox does its own job.
+pub(crate) const COMMIT_CONTEXT: &str = "Commit";
+
+/// Lines of a hunk shown in the commit dialog; the Diff tab has them all.
+const HUNK_LINES: usize = 30;
+
+pub(crate) struct CommitView {
     app: WeakEntity<BunshnApp>,
     thread_id: ThreadId,
     msg: Entity<TextareaState>,
-    files: Vec<(DirtyFile, bool)>,
+    files: Vec<Pick>,
     can_push: bool,
     generating: bool,
     busy: bool,
     error: Option<String>,
+    /// What the changed files were in the way of.
+    then: Option<Then>,
+    /// The focus of the dialog itself, outside every control in it.
+    own: Option<FocusHandle>,
+}
+
+enum Then {
+    Act(Act),
+    /// Ask about moving this thread again.
+    Move(ThreadId),
 }
 
 impl CommitView {
     fn new(
         app: WeakEntity<BunshnApp>,
         thread_id: ThreadId,
-        files: Vec<(DirtyFile, bool)>,
+        files: Vec<Pick>,
         can_push: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -500,6 +821,18 @@ impl CommitView {
                 .auto_grow(4, 10)
                 .placeholder("Commit message")
         });
+        cx.subscribe_at(&msg, window, |v, _, ev: &InputEvent, window, cx| {
+            if matches!(
+                ev,
+                InputEvent::PressEnter {
+                    secondary: true,
+                    ..
+                }
+            ) {
+                v.enter(window, cx);
+            }
+        })
+        .detach();
         Self {
             app,
             thread_id,
@@ -509,7 +842,143 @@ impl CommitView {
             generating: false,
             busy: false,
             error: None,
+            then: None,
+            own: None,
         }
+    }
+
+    /// The commit is in: close, and go on with what it was for.
+    fn done(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.close_dialog(cx);
+        if let Some(then) = self.then.take() {
+            let id = self.thread_id.clone();
+            let go = |a: &mut BunshnApp, cx: &mut Context<BunshnApp>| match then {
+                Then::Act(act) => a.sync_branch(id, act, false, window, cx),
+                Then::Move(moves) => a.open_move(moves, window, cx),
+            };
+            self.app.update(cx, go).ok();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> Vec<String> {
+        self.files.iter().map(|p| p.file.path.clone()).collect()
+    }
+
+    fn put_hunks(&mut self, files: Vec<FileDiff>) {
+        for f in files {
+            // Changed since the git status was read: "all files" would commit it unseen.
+            if !self.files.iter().any(|p| p.file.path == f.path) {
+                self.files.push(Pick::new(DirtyFile {
+                    path: f.path.clone(),
+                    status: match f.status {
+                        FileStatus::Added => DirtyStatus::Added,
+                        FileStatus::Modified => DirtyStatus::Modified,
+                        FileStatus::Deleted => DirtyStatus::Deleted,
+                        FileStatus::Renamed => DirtyStatus::Renamed,
+                    },
+                    staged: false,
+                }));
+            }
+            // Of a renamed file or half a diff nothing can be picked.
+            if f.hunks.len() < 2 || f.truncated || f.old_path.is_some() {
+                continue;
+            }
+            if let Some(p) = self.files.iter_mut().find(|p| p.file.path == f.path) {
+                p.hunks = f.hunks.into_iter().map(|h| (h, p.on)).collect();
+            }
+        }
+    }
+
+    /// A file of the list, and its hunks while it is open.
+    fn render_pick(&self, i: usize, p: &Pick, pal: &Palette, cx: &mut Context<Self>) -> Div {
+        let small = px(crate::theme::text::SM);
+        let part = p.part();
+        let fold = (!p.hunks.is_empty()).then(|| {
+            Button::new(("file-open", i))
+                .ghost()
+                .xsmall()
+                .icon(icon(if p.open {
+                    "chevron-down"
+                } else {
+                    "chevron-right"
+                }))
+                .tooltip("Pick hunks")
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.files[i].open ^= true;
+                    cx.notify();
+                }))
+        });
+        let row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .child(
+                Checkbox::new(("file", i))
+                    .checked(p.on && !part)
+                    .indeterminate(part)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                        v.files[i].set(*checked);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_none()
+                    .text_size(px(crate::theme::text::XS))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.muted_fg)
+                    .child(status_letter(p.file.status)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(small)
+                    .child(p.file.path.clone()),
+            )
+            .children(fold);
+        let hunks = p.hunks.iter().enumerate().filter(|_| p.open);
+        let hunks = hunks.map(|(j, (h, on))| {
+            let head = div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .h(px(24.))
+                .child(
+                    Checkbox::new(SharedString::from(format!("hunk-{i}-{j}")))
+                        .checked(*on)
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
+                            v.files[i].set_hunk(j, *checked);
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(crate::theme::mono())
+                        .text_size(small)
+                        .text_color(pal.muted_fg)
+                        .child(h.header.clone()),
+                );
+            let lines = h.lines.iter().take(HUNK_LINES);
+            div()
+                .pl(px(24.))
+                .child(head)
+                .children(lines.map(|l| crate::diff::render_line(l, false, pal)))
+                .when(h.lines.len() > HUNK_LINES, |d| {
+                    let more = h.lines.len() - HUNK_LINES;
+                    let more = format!("+ {more} more lines");
+                    d.child(div().text_size(small).text_color(pal.muted_fg).child(more))
+                })
+        });
+        div().child(row).children(hunks)
     }
 
     fn generate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -538,6 +1007,13 @@ impl CommitView {
         );
     }
 
+    /// What Enter does: Commit & push, or Commit where nothing can be pushed.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.busy && self.files.iter().any(|p| p.on) {
+            self.submit(self.can_push, window, cx);
+        }
+    }
+
     fn submit(&mut self, push: bool, window: &mut Window, cx: &mut Context<Self>) {
         let message = self.msg.read(cx).value().trim().to_owned();
         if message.is_empty() {
@@ -545,22 +1021,12 @@ impl CommitView {
             cx.notify();
             return;
         }
-        let checks: Vec<(String, bool)> = self
-            .files
-            .iter()
-            .map(|(f, on)| (f.path.clone(), *on))
-            .collect();
-        let Some(paths) = commit_paths(&checks) else {
+        let Some(req) = commit_request(self.thread_id.clone(), message, &self.files) else {
             return;
         };
         self.busy = true;
         self.error = None;
         cx.notify();
-        let req = Request::Commit {
-            thread_id: self.thread_id.clone(),
-            message,
-            paths,
-        };
         let app = self.app.clone();
         let thread_id = self.thread_id.clone();
         ask(
@@ -578,12 +1044,12 @@ impl CommitView {
                         |v, reply, window, cx| match reply {
                             Some(Ok(_)) => {
                                 notify_ok(window, cx, "Committed and pushed");
-                                window.close_dialog(cx);
+                                v.done(window, cx);
                             }
                             Some(Err(e)) => {
                                 // The commit is in; only the push failed.
                                 notify_err(window, cx, format!("Committed, push failed: {e}"));
-                                window.close_dialog(cx);
+                                v.done(window, cx);
                             }
                             None => v.busy = false,
                         },
@@ -591,7 +1057,7 @@ impl CommitView {
                 }
                 Some(Ok(_)) => {
                     notify_ok(window, cx, "Committed");
-                    window.close_dialog(cx);
+                    v.done(window, cx);
                 }
                 Some(Err(e)) => {
                     v.busy = false;
@@ -610,42 +1076,15 @@ impl CommitView {
 impl Render for CommitView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let pal = palette(cx);
-        let picked = self.files.iter().filter(|(_, on)| *on).count();
+        let picked = self.files.iter().filter(|p| p.on).count();
         let busy = self.busy;
         let none = picked == 0;
-        let files = self.files.iter().enumerate().map(|(i, (f, on))| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(24.))
-                .child(
-                    Checkbox::new(("file", i))
-                        .checked(*on)
-                        .disabled(busy)
-                        .on_click(cx.listener(move |v, checked: &bool, _, cx| {
-                            v.files[i].1 = *checked;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    div()
-                        .w(px(14.))
-                        .flex_none()
-                        .text_size(px(crate::theme::text::XS))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.muted_fg)
-                        .child(status_letter(f.status)),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(crate::theme::text::SM))
-                        .child(f.path.clone()),
-                )
-        });
+        let mut files = Vec::new();
+        for (i, p) in self.files.iter().enumerate() {
+            files.push(self.render_pick(i, p, &pal, cx));
+        }
         div()
+            .key_context(COMMIT_CONTEXT)
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -673,7 +1112,11 @@ impl Render for CommitView {
                     .id("commit-files")
                     .flex()
                     .flex_col()
-                    .max_h(px(180.))
+                    .max_h(px(if self.files.iter().any(|p| p.open) {
+                        360.
+                    } else {
+                        180.
+                    }))
                     .overflow_y_scroll()
                     .px(px(4.))
                     .rounded(px(6.))
@@ -931,6 +1374,12 @@ impl Render for PrView {
 struct RemoveView {
     app: WeakEntity<BunshnApp>,
     thread_id: ThreadId,
+    /// Checked out in the worktree.
+    branch: String,
+    /// Files in the thread's stashes, which are not in the worktree.
+    stashed: usize,
+    /// The actions that this ends.
+    stops: Option<String>,
     delete_branch: bool,
     force: bool,
     busy: bool,
@@ -988,11 +1437,16 @@ impl Render for RemoveView {
                 div()
                     .text_size(px(crate::theme::text::MD))
                     .text_color(pal.muted_fg)
-                    .child("The thread returns to the project's main checkout."),
+                    .child("The thread returns to the project's main checkout.")
+                    .when(self.stashed > 0, |d| {
+                        let files = crate::branchmenu::files(self.stashed);
+                        d.child(format!(" Its stash ({files}) stays with it."))
+                    })
+                    .children(self.stops.as_ref().map(|s| format!(" {s}"))),
             )
             .child(
                 Checkbox::new("rm-branch")
-                    .label("Delete branch")
+                    .label(format!("Delete branch {}", self.branch))
                     .checked(self.delete_branch)
                     .disabled(busy)
                     .on_click(cx.listener(|v, on: &bool, _, cx| {
@@ -1088,6 +1542,57 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn picked_hunks_make_another_request_than_whole_files() {
+        let hunk = |at| Hunk {
+            header: format!("@@ -{at} +{at} @@"),
+            old_start: at,
+            new_start: at,
+            lines: Vec::new(),
+        };
+        let pick = |path: &str, hunks: Vec<Hunk>| Pick {
+            hunks: hunks.into_iter().map(|h| (h, true)).collect(),
+            ..Pick::new(DirtyFile {
+                path: path.into(),
+                status: DirtyStatus::Modified,
+                staged: false,
+            })
+        };
+        let mut files = [
+            pick("a", vec![hunk(1), hunk(9)]),
+            pick("b", vec![]),
+            pick("c", vec![]),
+        ];
+        let req = |files: &[Pick]| commit_request(ThreadId("t".into()), "m".into(), files);
+        assert!(matches!(
+            req(&files),
+            Some(Request::Commit { paths: None, .. })
+        ));
+
+        files[0].set_hunk(0, false);
+        files[2].set(false);
+        assert!(files[0].part());
+        let Some(Request::CommitHunks { files: sent, .. }) = req(&files) else {
+            panic!("a part of a file is picked");
+        };
+        let want = [("a", Some(vec![hunk(9)])), ("b", None)];
+        let want = want.map(|(path, hunks)| CommitFile {
+            path: path.into(),
+            hunks,
+        });
+        assert_eq!(sent, want);
+
+        // The last hunk goes: so does the file.
+        files[0].set_hunk(1, false);
+        assert!(!files[0].on && !files[0].part());
+        assert!(matches!(
+            req(&files),
+            Some(Request::Commit { paths: Some(p), .. }) if p == ["b"]
+        ));
+        files[1].set(false);
+        assert_eq!(req(&files), None);
+    }
+
+    #[core::prelude::v1::test]
     fn commit_paths_sends_none_for_all_and_the_subset_otherwise() {
         let f = |a: bool, b: bool| vec![("a".to_owned(), a), ("b".to_owned(), b)];
         assert_eq!(commit_paths(&f(true, true)), Some(None));
@@ -1114,5 +1619,229 @@ mod tests {
         assert_eq!(sync_label(2, 0), "2 ahead");
         assert_eq!(sync_label(0, 3), "3 behind");
         assert_eq!(sync_label(1, 1), "1 ahead · 1 behind");
+    }
+}
+
+#[cfg(test)]
+mod drawn_tests {
+    use bunshn_protocol::{DirtyFile, DirtyStatus, Request, Response, ThreadId};
+    use gpui_kit::component::WindowExt as _;
+    use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext, VisualTestContext};
+
+    use super::CommitView;
+    use crate::BunshnApp;
+
+    /// The commit dialog of a thread with one changed file, open, the keyboard in its message.
+    #[allow(clippy::type_complexity)]
+    fn commit_dialog(
+        remote: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<CommitView>,
+        impl FnMut(&mut VisualTestContext) -> Vec<&'static str>,
+        Entity<BunshnApp>,
+        &mut VisualTestContext,
+    ) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::theme::install(&Default::default(), cx);
+            crate::keymap::bind(&Default::default(), cx);
+        });
+        let (net, _) = async_channel::unbounded();
+        let mut made = None;
+        // With a `Root`, which holds the dialogs.
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let dir = std::env::temp_dir().join("bunshn-no-such-folder");
+            let app = cx.new(|cx| BunshnApp::new(net, dir, Default::default(), window, cx));
+            made = Some(app.clone());
+            gpui_kit::component::Root::new(app, window, cx)
+        });
+        let app = made.unwrap();
+        let here = ThreadId("t1".into());
+        let (cmds, asked) = async_channel::unbounded();
+        let view = app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.projects = vec![crate::drawn::project("p", "t1")];
+            app.threads = vec![crate::drawn::working(1)];
+            app.selected = Some(here.clone());
+            let file = DirtyFile {
+                path: "a".into(),
+                status: DirtyStatus::Modified,
+                staged: false,
+            };
+            let status = bunshn_protocol::GitStatus {
+                branch: Some("feat".into()),
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                dirty_files: vec![file],
+                is_worktree: false,
+                remote_url: remote.then(|| "https://example.com/r.git".into()),
+                default_branch: None,
+            };
+            app.git.insert(here.clone(), status);
+            let view = app.commit_view(here.clone(), window, cx).unwrap();
+            BunshnApp::show_commit(view.clone(), true, window, cx);
+            view
+        });
+        // The commits and pushes sent so far; each is answered with success.
+        let sent = move |cx: &mut VisualTestContext| {
+            let mut out = Vec::new();
+            loop {
+                cx.run_until_parked();
+                let Ok(cmd) = asked.try_recv() else {
+                    return out;
+                };
+                match &cmd.req {
+                    Request::Commit { .. } => out.push("commit"),
+                    Request::Push { .. } => out.push("push"),
+                    Request::GenerateCommitMessage { .. } => out.push("generate"),
+                    _ => {}
+                }
+                let _ = cmd.reply.try_send(Ok(Response::Ok));
+            }
+        };
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        (view, sent, app, cx)
+    }
+
+    fn open(cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// The keyboard leaves the message for the dialog itself.
+    fn focus_the_dialog(view: &Entity<CommitView>, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            view.read(cx).own.clone().unwrap().focus(window, cx);
+            window.draw(cx).clear(cx);
+        });
+    }
+
+    fn text(view: &Entity<CommitView>, cx: &mut VisualTestContext) -> String {
+        cx.update(|_, cx| view.read(cx).msg.read(cx).value().to_string())
+    }
+
+    #[gpui_kit::test]
+    fn enter_in_the_message_is_a_line_and_with_ctrl_commits(cx: &mut TestAppContext) {
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
+        cx.simulate_keystrokes("secondary-enter");
+        assert!(sent(cx).is_empty() && open(cx));
+        assert!(cx.update(|_, cx| view.read(cx).error.is_some()));
+        cx.simulate_input("m");
+        cx.simulate_keystrokes("enter");
+        assert!(sent(cx).is_empty() && open(cx));
+        assert_eq!(text(&view, cx), "m\n");
+        // No file picked, or busy.
+        for (on, busy) in [(false, false), (true, true)] {
+            view.update(cx, |v, _| (v.files[0].on, v.busy) = (on, busy));
+            cx.simulate_keystrokes("secondary-enter");
+            assert!(sent(cx).is_empty() && open(cx), "on {on} busy {busy}");
+        }
+        view.update(cx, |v, _| v.busy = false);
+        cx.simulate_keystrokes("secondary-enter");
+        assert_eq!(sent(cx), ["commit", "push"]);
+        assert!(!open(cx));
+    }
+
+    #[gpui_kit::test]
+    fn ctrl_enter_only_commits_without_a_remote(cx: &mut TestAppContext) {
+        let (_, mut sent, _, cx) = commit_dialog(false, cx);
+        cx.simulate_input("m");
+        cx.simulate_keystrokes("secondary-enter");
+        assert_eq!(sent(cx), ["commit"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_outside_the_message_commits_and_pushes(cx: &mut TestAppContext) {
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
+        cx.simulate_input("m");
+        focus_the_dialog(&view, cx);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(sent(cx), ["commit", "push"]);
+    }
+
+    /// A whole key press: a focused button clicks when the key comes up.
+    fn press(key: &'static str, cx: &mut VisualTestContext) {
+        let keystroke = gpui_kit::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui_kit::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui_kit::KeyUpEvent { keystroke });
+    }
+
+    /// An answer opens the dialog while the user writes in the chat: the keyboard stays there.
+    #[gpui_kit::test]
+    fn enter_in_a_dialog_opened_beside_the_writing(cx: &mut TestAppContext) {
+        let (view, _, app, cx) = commit_dialog(true, cx);
+        app.update_in(cx, |app, window, cx| {
+            window.close_all_dialogs(cx);
+            app.input.focus_handle(cx).focus(window, cx);
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // As `commit_then_move` does.
+        app.update_in(cx, |app, window, cx| {
+            app.open_beside(window, cx, |window, cx| {
+                BunshnApp::show_commit(view.clone(), false, window, cx)
+            })
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            assert!(app.read(cx).input.focus_handle(cx).is_focused(window));
+        });
+        focus_the_dialog(&view, cx);
+        cx.simulate_keystrokes("enter");
+        // No message: the error shows that Enter got through.
+        assert!(cx.update(|_, cx| view.read(cx).error.is_some()));
+    }
+
+    /// `tabs` moves on from the message: Generate, the file, Cancel, Commit, Commit & push, close.
+    fn enter_on_focused(tabs: usize, cx: &mut TestAppContext) -> (Vec<&'static str>, bool, bool) {
+        let (view, mut sent, _, cx) = commit_dialog(true, cx);
+        cx.simulate_input("m");
+        for _ in 0..tabs {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+        }
+        press("enter", cx);
+        let got = sent(cx);
+        let ticked = cx.update(|_, cx| view.read(cx).files[0].on);
+        (got, open(cx), ticked)
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_a_file(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(2, cx), (vec![], true, false));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_cancel_cancels(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(3, cx), (vec![], false, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_commit_only_commits(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(4, cx), (vec!["commit"], false, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_commit_and_push(cx: &mut TestAppContext) {
+        assert_eq!(
+            enter_on_focused(5, cx),
+            (vec!["commit", "push"], false, true)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_generate_does_not_commit(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(1, cx), (vec!["generate"], true, true));
+    }
+
+    #[gpui_kit::test]
+    fn enter_on_the_close_button_does_not_commit(cx: &mut TestAppContext) {
+        assert_eq!(enter_on_focused(6, cx), (vec![], true, true));
     }
 }

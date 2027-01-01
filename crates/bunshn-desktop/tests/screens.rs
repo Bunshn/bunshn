@@ -15,6 +15,8 @@
 //! stays under it, a moved panel or a missing element does not. Failures leave
 //! `<name>.actual.png` and `<name>.diff.png` (differences in red) in `target/screens/out`.
 #![cfg(windows)]
+// Tests and helpers start what they need (clippy.toml).
+#![allow(clippy::disallowed_methods)]
 
 use std::{
     path::{Path, PathBuf},
@@ -41,8 +43,9 @@ use windows_sys::Win32::{
             VK_ESCAPE, VK_MENU, VK_OEM_COMMA, VK_SHIFT,
         },
         WindowsAndMessaging::{
-            EnumWindows, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId,
-            IsWindowVisible, SWP_NOZORDER, SetCursorPos, SetForegroundWindow, SetWindowPos,
+            EnumWindows, GW_OWNER, GetClientRect, GetForegroundWindow, GetWindow,
+            GetWindowThreadProcessId, IsWindowVisible, SWP_NOZORDER, SetCursorPos,
+            SetForegroundWindow, SetWindowPos,
         },
     },
 };
@@ -252,6 +255,30 @@ fn find_window(pid: u32) -> Option<HWND> {
     };
     unsafe { EnumWindows(Some(each), &mut f as *mut Find as LPARAM) };
     (!f.hwnd.is_null()).then_some(f.hwnd)
+}
+
+/// The Settings window: `main` owns it.
+fn settings_of(main: HWND) -> HWND {
+    struct Find {
+        main: HWND,
+        hwnd: HWND,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, lp: LPARAM) -> i32 {
+        let f = unsafe { &mut *(lp as *mut Find) };
+        if unsafe { GetWindow(hwnd, GW_OWNER) == f.main && IsWindowVisible(hwnd) != 0 } {
+            f.hwnd = hwnd;
+        }
+        1
+    }
+    let hwnd = std::ptr::null_mut();
+    let mut f = Find { main, hwnd };
+    let start = Instant::now();
+    while f.hwnd.is_null() {
+        assert!(start.elapsed() < Duration::from_secs(10), "settings window");
+        unsafe { EnumWindows(Some(each), &mut f as *mut Find as LPARAM) };
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    f.hwnd
 }
 
 fn key(vk: u16, up: bool) -> INPUT {
@@ -478,13 +505,14 @@ fn screens() {
 
     let (ctrl, shift) = (VK_CONTROL, VK_SHIFT);
     let mut failures = Vec::new();
-    let mut shot = |name: &str| {
+    let mut shot_of = |hwnd: HWND, name: &str| {
         to_front(hwnd);
         std::thread::sleep(Duration::from_millis(800));
         if let Some(f) = check(name, &capture(hwnd)) {
             failures.push(f);
         }
     };
+    let mut shot = |name: &str| shot_of(hwnd, name);
     shot("chat");
     chord(&[ctrl, shift, b'G' as u16]);
     shot("diff");
@@ -494,7 +522,8 @@ fn screens() {
     shot("terminal");
     chord(&[ctrl, b'J' as u16]);
     chord(&[ctrl, VK_OEM_COMMA]);
-    shot("settings");
+    shot_of(settings_of(hwnd), "settings");
+    let mut shot = |name: &str| shot_of(hwnd, name);
     chord(&[VK_ESCAPE]);
     chord(&[ctrl, b'K' as u16]);
     shot("palette");

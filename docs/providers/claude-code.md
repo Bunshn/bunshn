@@ -7,7 +7,7 @@ Verified against `claude` 2.1.333 (`--model haiku`). Transcripts are in `crates/
 ```
 claude -p --input-format stream-json --output-format stream-json --verbose \
   --include-partial-messages --thinking-display summarized --permission-prompt-tool stdio \
-  --permission-mode <default|acceptEdits|plan|bypassPermissions> [--model <alias>] \
+  --permission-mode <default|acceptEdits|plan|auto|bypassPermissions> [--model <alias>] \
   [--effort <level>] [--agent <name>] \
   [--mcp-config <data>/mcp/<thread>.json --allowedTools mcp__bunshn__<read-only tools>] \
   (--session-id <uuid> | --resume <session_id>)
@@ -17,18 +17,22 @@ Code: `crates/bunshn-server/src/claude.rs`. The process runs in the thread's wor
 
 - One process per thread, kept alive across turns. It exits when stdin closes. A process unused for 30 minutes is stopped (`end_unused`), unless something it started still runs, such as a development server or an agent (see Background work), or a timer it set itself has yet to go off (see Timers); the next turn resumes.
 - `--session-id` sets the id of a new session. `--resume <id>` continues one; the `session_id` stays the same. Bunshn stores the `session_id` from the `system`/`init` line and uses `--resume` from then on, including after a server restart.
-- **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again. The earlier context is lost.
+- **Resume fallback:** if a resumed process ends before `system`/`init` with "No conversation found" on stderr, or returns an error `result` saying so, Bunshn clears the stored session id, starts a new session and sends the same prompt again, with the conversation from its own log in front (`handoff.rs`). A thread that has left its worktree resumes in the main checkout: `--resume` finds the session from any folder, also when the old one is gone (tried on 2.1.358).
 - `--thinking-display summarized` makes thinking deltas carry a prose summary (see the stdout table).
-- `--effort` gets `low`, `medium`, `high`, `xhigh` or `max`: Bunshn's five levels map one to one (`polish::effort_word`).
-- `--mcp-config` names a per-thread file with Bunshn's MCP server (`mcpServers.bunshn`, stdio, with the thread's `BUNSHN_MCP_TOKEN`). It is left out when the thread's agent access is Off. `--allowedTools` lists Bunshn's read-only tools, so only those run without asking.
+- `--effort` gets `low`, `medium`, `high`, `xhigh` or `max`. Once the model's levels are known (see Models and agents) a level it lacks becomes the next lower one, else its lowest, and a model without levels (Haiku 4.5) gets no `--effort`.
+- `--settings` always says `"ultracode": true` or `false`, the thread's extra switch, so that a project's settings file cannot turn the mode on (`false` also for a model that is known to lack it, and in every one-shot call).
+- `--mcp-config` names a per-thread file with Bunshn's MCP server (`mcpServers.bunshn`, stdio, with the thread's `BUNSHN_MCP_TOKEN`). It is left out when the thread's agent access is Off. `--settings {"deniedMcpServers": [{"serverName": …}]}` keeps Claude from starting its own copy of a shared tool (2.1.355). `--allowedTools` lists Bunshn's read-only tools, so only those run without asking.
 - Nothing is printed until the first user message arrives. `system`/`init` is printed again at the start of every turn.
 - `--permission-prompt-tool stdio` is what turns permission prompts into `control_request` messages. Without a prompt-worthy tool call nothing is asked: read-only/benign commands such as `echo hi` run without a request, `touch x` asks.
-- **Restart triggers:** model, permission mode, effort and agent are fixed at spawn. If any of the four differs from the live process when the next turn starts (after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`), Bunshn kills the process and starts a new one with `--resume`. A new process also starts at the next turn after the worktree is removed, the thread is archived or deleted (`end_session`), a resume fails (see Resume fallback) or the process exits. A change of agent access takes effect only at the next spawn.
+- **Permission mode:** Claude reports it in `permissionMode` of `system`/`init` and `system`/`status`, also when it changes it itself (`EnterPlanMode`); Bunshn stores it. A mode the user picks goes to a live process as the control request `set_permission_mode`, except Bypass, which Claude refuses unless it was started for it (checked on 2.1.355).
+- **Restart triggers:** model, permission mode, effort and agent are fixed at spawn, and so are the project's other folders (`--add-dir` each). If any of these differs from the live process when the next turn starts (after `SetThreadOptions`, `SetThreadEffort` or `SetThreadAgent`), Bunshn kills the process and starts a new one with `--resume`. So does a change of the extra switch (`SetThreadExtra`). A new process also starts at the next turn after the worktree is removed, the thread is archived or deleted (`end_session`), a resume fails (see Resume fallback) or the process exits. A change of agent access takes effect only at the next spawn.
 - `--agent <name>` runs the whole session as that agent (`claude --help`: "Agent for the current session").
 
 ## Models and agents
 
 A probe (`claude -p --input-format stream-json --output-format stream-json --verbose` in the project folder, no session) answers the `initialize` control request (`{"type":"control_request","request_id":"init","request":{"subtype":"initialize"}}`) with `commands`, `agents` (`{name, description, model?}`) and `models` (`{value, resolvedModel, displayName, description, supportedEffortLevels, ...}`; `value` is what `--model` takes, `"default"` is the harness default). Server `commands.rs` caches one probe per project folder (5 min, then refreshed in the background) and answers `ListCommands`, `ListModels` (every model but `default`) and `ListAgents` (every agent, none current) from it.
+
+`HarnessModels` (`models.rs`) asks `initialize` and `get_settings` in `<data>/polish` with `--setting-sources user --strict-mcp-config`, and keeps the answer 10 min. A model has the levels in `supportedEffortLevels` if `supportsEffort`, else none (if no model says either, it is not known). The default level is not said: Bunshn takes it from Claude's documentation (5.5 and newer Medium, Opus 4.7 Extra high, else High). Ultracode is offered for models with `xhigh` when `get_settings` answers `applied.ultracodeAvailable` true (2.1.358).
 
 ## stdout (NDJSON, one object per line)
 
@@ -41,10 +45,11 @@ A probe (`claude -p --input-format stream-json --output-format stream-json --ver
 | `user` | `message.content[]` with `{type:"tool_result",tool_use_id,content,is_error}`; `content` is a string (or an array of text blocks). After an interrupt it carries `[Request interrupted by user]` text, which is ignored. |
 | `control_request` | Permission prompt, see below. |
 | `control_response` | Reply to a request Bunshn sent (interrupt). |
-| `rate_limit_event` | Ignored. |
+| `rate_limit_event {rate_limit_info: {status, resetsAt, rateLimitType}}` | `status: "rejected"` and a turn that ends in an error: the thread is stopped by that limit (`LimitStop`), and Claude's own words about it are not shown as a reply. Otherwise ignored. From the program's text and a fake, not from a real limit. |
+| `system/api_retry` with an object that holds `resets_at` | Claude waits for the limit by itself: the same card, until the next `message_start`. The field's name is not documented, so it is recognised by its contents. |
 | `result` | End of turn, see below. |
 
-Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent; Bunshn ignores them (the Task tool call is the card).
+Lines with a non-null `parent_tool_use_id` belong to a provider-internal subagent, a helper: the id is that of the `Agent` (once `Task`) call that started it, also while it works in the background, and of a helper's own helper the call inside that one (`spawn_depth` 2). They are no part of the thread; `helpers.rs` keeps their steps and texts under that id. By default only `tool_use` and `tool_result` come. With `--forward-subagent-text`, or `CLAUDE_CODE_FORWARD_SUBAGENT_TEXT=1`, text and thinking come too; Bunshn sets the variable, which a Claude without it ignores. They never stream: no `stream_event` has a parent. Recorded with 2.1.358. A web tool in one marks the thread as having used the web. A helper's call that goes to the background answers with `tool_use_result.status` `async_launched`; its step ends with the `task_notification` for it. When a turn ends, Bunshn ends the rows of its helpers as interrupted, but for background agents.
 
 ## stdin
 
@@ -93,6 +98,10 @@ After a deny the tool result is `{"is_error":true,"content":"<message>"}` and th
 
 **Plans:** a `TodoWrite` tool call also gives `PlanUpdated`. Plan mode is `--permission-mode plan`; Claude's `ExitPlanMode` tool arrives as an ordinary `can_use_tool` approval.
 
+**A project's own settings** (tested with 2.1.358): `-p` never asks whether a folder is trusted. Hooks, `env`, `apiKeyHelper` and `.mcp.json` (also of the folders above) take effect at once, in every permission mode, and a settings file that is written while Claude runs does too. `--setting-sources user` leaves out all of them, and also the project's skills, commands, agents, `CLAUDE.md`, `CLAUDE.local.md`, `.claude/rules`, and servers added with `claude mcp add` for this project alone. `--add-dir <cwd>` with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` brings back `CLAUDE.md` with its imports and the rules, and nothing that runs; it does so for the other `--add-dir` folders too. Bunshn gives the text of the folders above and of `CLAUDE.local.md` with `--append-system-prompt-file`, which Claude reads only as a conversation starts, or after it was compacted. The source `local` would bring back more, and `settings.local.json` with it. In a folder that the user trusts in Claude itself, more runs beside the settings files: a plugin in `.claude/skills/<name>` with a `.claude-plugin/plugin.json` (its hooks and servers, at the start), the `hooks` and `mcpServers` of a file in `.claude/agents` (at any depth, also of an `--add-dir` folder, once the agent works), and what `enabledPlugins` and `extraKnownMarketplaces` in the `settings.json` or `settings.local.json` of an `--add-dir` folder turn on. The `type` of a hook or server decides: with `http` a `command` beside the `url` is ignored. `headersHelper` is a command. A marketplace with a `path` runs as its files are now, without a copy; a relative path starts at the top of the repository, and in a worktree at the top of the main checkout.
+
+**Skills** (tested with 2.1.358): a prompt whose very first character is `/` runs that skill or command, with its `allowed-tools`, hooks and `` !`command` `` lines, without a question in every permission mode, also in a folder nobody trusts. A project's one takes the place of `/compact` and `/goal`. Skills come from `.claude/skills` and `.claude/commands` of the folder, those above it, `--add-dir` folders and, for a worktree without any, the main checkout; those of a folder below once Claude has worked there. A running Claude can still have the text from before a change for seconds: the control request `reload_skills` has it read them again (0.2 s) and answers `{skills: [{name, aliases?, description, source}]}`. If the agent starts one itself, or a timer does, the `Skill` tool asks. A skill's folder with a `.claude-plugin` in it is a plugin, in a folder that the user trusts: what it brings is `/plugin:name`, the plugin's name being the one in `plugin.json`, else the folder's, and also `/name` for a `name` in the settings of its file (naming tested with `--plugin-dir`).
+
 ## Interrupt
 
 stdin:
@@ -104,6 +113,8 @@ stdin:
 stdout: `{"type":"control_response","response":{"subtype":"success","request_id":"<same>","response":{"still_queued":[]}}}`, then the partial `assistant` message, a `user` line with `[Request interrupted by user]`, and finally a `result` with `subtype: "error_during_execution"`, `is_error: true`, `terminal_reason: "aborted_streaming"`. The process stays alive and accepts the next turn. Bunshn maps this to `TurnCompleted { ok: false, error: "interrupted" }`.
 
 While only background agents work, an interrupt stops those: `task_notification` with `status: "stopped"`, an empty `background_tasks_changed`, the `control_response`, and **no `result`**.
+
+**Steer** (checked with 2.1.358): another `user` line, with a `uuid`, written while a turn runs is read between two steps of that turn. If the turn ends before it was read, Claude answers it in one more `result`, so Bunshn keeps the turn open until it is. Before an interrupt, Bunshn takes unread ones back with `{"subtype":"cancel_async_message","message_uuid":…}`; else Claude would answer them after it.
 
 If the turn has not ended 5 s after the interrupt (`CANCEL_GRACE`), Bunshn kills the process; the turn ends as interrupted and the next turn resumes the session in a new process.
 
@@ -148,6 +159,22 @@ Bunshn keeps the last time each one goes off in `threads.timers`, and leaves the
 
 While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project. Snapshots leave that file out (`checkpoint.rs` `EXCLUDE`), so it is no change of the turn and a rewind does not delete it.
 
+## Goals
+
+`/goal <text>` as a user message (2.1.358, tried live; `goal_met.ndjson`, `goal_status.jsonl`). A small model judges after each round, from the conversation only.
+
+- All rounds are one turn. After a round that is not enough comes a `user` line with `goal_not_met: true` and the reason; the next round follows by itself.
+- The result does not say whether the goal was met. The session's file does (`~/.claude/projects/*/<session>.jsonl`, `attachment.type == "goal_status"` with `met` or `failed`). Bunshn reads its end; without it the goal is just "over".
+- `--max-budget-usd` ends the turn with `error_max_budget_usd`, after the reply that went over. The process then refuses every other prompt, so it is given only to a process started for the goal, with what is left, and the process ends with the goal.
+- `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP` limits the rounds: Claude stops after that many and one more.
+- `get_usage` answers while a goal works, with what the session has cost so far.
+- The goal stays in the session when its turn is interrupted or the process ends, and goes on with the next prompt. So Bunshn sends `/goal clear` first (free, answered at once).
+- The model has a tool to set a goal itself: `--disallowedTools SetGoal`, always.
+
+## Suggested prompts
+
+With `--prompt-suggestions` Claude sends `{"type":"prompt_suggestion","suggestion":"..."}` about a second after a `result` (2.1.358, tried live). It is one more request to the thread's model, mostly from the cache, and is in the next `total_cost_usd`. None came after the first two replies of a session. There is no switch for a running process: Bunshn starts it anew for the next prompt, unless something runs in its background.
+
 ## Mapping to Bunshn events
 
 | Claude | Bunshn |
@@ -173,6 +200,14 @@ While it has a timer, Claude holds `.claude/scheduled_tasks.lock` in the project
 
 - Defaults (`defaults.rs`): a separate probe of the same kind (`claude -p` stream-json, no session) sends `initialize` then `get_settings`; the `applied` model and effort are the harness defaults (cached 10 min).
 - Dictation rewrite (`polish.rs`): `claude -p --tools "" --strict-mcp-config --no-session-persistence --output-format text [--model M] [--effort E]`, prompt on stdin, run in `<data>/polish`.
+
+## Plan limits
+
+`{"type":"control_request","request_id":ID,"request":{"subtype":"get_usage"}}` (2.1.358, tried live; not documented). It runs no model, and a working Claude answers it too. The answer has `subscription_type` and `rate_limits.limits: [{kind, group, percent, percent_precise, resets_at, scope: {model: {display_name}}}]`. `kind` was `weekly_all` or `weekly_scoped` (one model); the 5-hour one was missing on the account that was tried, so its `kind` is not known and `rate_limits.five_hour` stands in for it. Recorded in `tests/fixtures/claude/usage.json`.
+
+- An API key and nobody signed in both answer `rate_limits_available: false`. `initialize` tells them apart: `account.apiKeySource`, or `account.tokenSource: "none"`.
+- Only `initialize` names the account (`account.email`, `account.organization`), so the first look starts a Claude; Bunshn keeps a hash of the two.
+- After that a thread's running Claude is asked first. Else one is started for the question: 0.8 to 3 s, up to 200 MB while it lasts, 1.2 to 1.6 CPU seconds. `--settings {"disableAllHooks":true}` keeps the user's own `SessionStart` hooks from running, `--strict-mcp-config` their MCP servers.
 
 ## Known open issues
 

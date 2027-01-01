@@ -4,7 +4,7 @@
 //! the background executor (`mermaid-rs-renderer`; pure Rust, no browser) and is
 //! shown through GPUI's SVG image path. Results are cached by source and theme.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::{
@@ -19,6 +19,7 @@ use crate::BunshnApp;
 use crate::linked_image::free;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette};
+use crate::viewer::{Shows, TOOLBAR, TOP};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -77,6 +78,15 @@ fn fence(line: &str) -> Option<(char, usize, &str)> {
     (n >= 3).then(|| (ch, n, trimmed[n..].trim()))
 }
 
+/// `src` as a code block, which no line of it ends early.
+fn fenced(lang: &str, src: &str) -> String {
+    let longest = src.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    // Longer than any run of backticks inside; the word after it may have none.
+    let fence = "`".repeat(longest.max(2) + 1);
+    let lang = lang.replace('`', "");
+    format!("{fence}{lang}\n{src}\n{fence}")
+}
+
 /// Whether a fence's source is a lone SVG document (an optional XML prolog, then `<svg`).
 fn is_svg(src: &str) -> bool {
     let mut s = src.trim_start();
@@ -92,6 +102,11 @@ fn is_svg(src: &str) -> bool {
 /// An open fence while splitting: char, length, the diagram kind and lang with the source's
 /// start offset (None for other fences), and the fence's start offset.
 type OpenFence<'a> = (char, usize, Option<(Kind, &'a str, usize)>, usize);
+
+/// Whether a fence with this word is drawn as a diagram.
+pub fn is_diagram(info: &str) -> bool {
+    Kind::from_info(info).is_some()
+}
 
 /// Splits markdown into text and closed diagram fences. Other fences are left in the text, so a
 /// diagram fence shown inside them stays code. An unclosed diagram fence stays text.
@@ -157,6 +172,8 @@ pub enum State {
 #[derive(Default)]
 pub struct Cache {
     map: std::cell::RefCell<HashMap<u64, State>>,
+    /// The entries shown since the last `sweep`.
+    used: std::cell::RefCell<HashSet<u64>>,
     /// Hash of the colours the entries were drawn with.
     colours: std::cell::Cell<u64>,
 }
@@ -165,6 +182,18 @@ impl Cache {
     /// Drop every diagram, e.g. on leaving a thread.
     pub fn clear(&self, cx: &mut App) {
         for (_, s) in self.map.borrow_mut().drain() {
+            if let State::Ready { image, .. } = s {
+                free(image, cx);
+            }
+        }
+    }
+
+    /// Drop the diagrams that were not shown since the last call. A page someone types on leaves
+    /// one behind at every pause.
+    pub fn sweep(&self, cx: &mut App) {
+        let used = self.used.take();
+        let mut map = self.map.borrow_mut();
+        for (_, s) in map.extract_if(|k, _| !used.contains(k)) {
             if let State::Ready { image, .. } = s {
                 free(image, cx);
             }
@@ -390,13 +419,16 @@ fn closed(mut svg: String) -> Result<String, String> {
 
 /// The diagram as SVG.
 fn svg(kind: Kind, src: &str, colours: &Colours) -> Result<String, String> {
+    caught(|| to_svg(kind, src, colours).and_then(closed))
+        .unwrap_or_else(|| Err("the renderer crashed on this diagram".into()))
+}
+
+/// Runs a renderer that may panic on bad input. `None`: it did.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> Option<T> {
     CATCHING.with(|c| c.set(true));
-    let r = std::panic::catch_unwind(|| to_svg(kind, src, colours).and_then(closed));
+    let r = std::panic::catch_unwind(f);
     CATCHING.with(|c| c.set(false));
-    match r {
-        Ok(r) => r,
-        Err(_) => Err("the renderer crashed on this diagram".into()),
-    }
+    r.ok()
 }
 
 /// Renders and rasterises a diagram, at 2x so it stays sharp on high-DPI screens unless that
@@ -430,6 +462,7 @@ impl BunshnApp {
         &self,
         id: String,
         text: &str,
+        play: Option<&bunshn_protocol::ThreadId>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -438,13 +471,15 @@ impl BunshnApp {
             .iter()
             .any(|s| matches!(s, Segment::Diagram { .. }))
         {
-            return self.chat_markdown(&id, text, pal, cx).into_any_element();
+            return self
+                .chat_markdown(&id, text, play, pal, cx)
+                .into_any_element();
         }
         let mut col = div().flex().flex_col().gap(px(10.));
         for (i, seg) in segments.into_iter().enumerate() {
             col = col.child(match seg {
                 Segment::Text(t) => self
-                    .chat_markdown(&format!("{id}-{i}"), t, pal, cx)
+                    .chat_markdown(&format!("{id}-{i}"), t, play, pal, cx)
                     .into_any_element(),
                 Segment::Diagram { kind, lang, src } => {
                     let id = format!("{id}-{i}");
@@ -529,6 +564,7 @@ impl BunshnApp {
             Kind::Html => key(kind, &format!("{src}\0{html_w}"), &colours),
             _ => key(kind, src, &colours),
         };
+        self.diagrams.used.borrow_mut().insert(k);
         let state = self.diagrams.map.borrow().get(&k).cloned();
         let state = match state {
             Some(s) => s,
@@ -560,6 +596,21 @@ impl BunshnApp {
             State::Ready { image, w, h } => Some((image.clone(), *w, *h)),
             _ => None,
         };
+        #[cfg(target_os = "linux")]
+        let browser = (kind == Kind::Html).then(|| {
+            let src = src.to_owned();
+            Button::new(ElementId::Name(format!("browser-{id}").into()))
+                .ghost()
+                .xsmall()
+                .icon(icon("external-link"))
+                .label("Open in browser")
+                .tooltip("Runs its scripts. It may contact hosts it names.")
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_in_browser(src.clone(), window, cx);
+                }))
+        });
+        #[cfg(not(target_os = "linux"))]
+        let browser: Option<Button> = None;
         let header = div()
             .flex()
             .items_center()
@@ -577,8 +628,8 @@ impl BunshnApp {
                         .ghost()
                         .xsmall()
                         .tooltip("Maximise")
-                        .on_click(cx.listener(move |app, _, _, cx| {
-                            app.open_viewer(kind, src.clone(), image.clone(), w, h, cx);
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.open_viewer(kind, src.clone(), image.clone(), w, h, window, cx);
                         })),
                 )
             })
@@ -595,6 +646,7 @@ impl BunshnApp {
                         })),
                 )
             })
+            .children(browser)
             .child(
                 Clipboard::new(ElementId::Name(format!("copy-{id}").into()))
                     .value(src.to_owned())
@@ -622,8 +674,8 @@ impl BunshnApp {
                         div()
                             .id(ElementId::Name(format!("img-{id}").into()))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                app.open_viewer(kind, src.clone(), full.clone(), w, h, cx);
+                            .on_click(cx.listener(move |app, _, window, cx| {
+                                app.open_viewer(kind, src.clone(), full.clone(), w, h, window, cx);
                             }))
                             .child(
                                 img(ImageSource::Render(image))
@@ -648,10 +700,7 @@ impl BunshnApp {
                 .child(crate::timeline::markdown(
                     ElementId::Name(format!("{id}-src").into()),
                     // A file can be a megabyte, and every line here is laid out.
-                    &format!(
-                        "```{lang}\n{}\n```",
-                        src[..src.floor_char_boundary(8000)].trim_end()
-                    ),
+                    &fenced(lang, src[..src.floor_char_boundary(8000)].trim_end()),
                     pal,
                 ))
                 .into_any_element(),
@@ -670,8 +719,8 @@ impl BunshnApp {
     }
 }
 
-/// A diagram shown over the whole window, to zoom and pan (the card's Maximise).
-pub struct Viewer {
+/// A diagram shown large (`viewer.rs`), to zoom and pan (the card's Maximise).
+pub(crate) struct Drawing {
     kind: Kind,
     src: String,
     image: Arc<RenderImage>,
@@ -702,6 +751,7 @@ fn hi_scale(vb: (f32, f32)) -> Option<f32> {
 }
 
 impl BunshnApp {
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn open_viewer(
         &mut self,
         kind: Kind,
@@ -709,9 +759,10 @@ impl BunshnApp {
         image: Arc<RenderImage>,
         w: f32,
         h: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.viewer = Some(Viewer {
+        let drawing = Drawing {
             kind,
             src: src.clone(),
             image,
@@ -721,8 +772,8 @@ impl BunshnApp {
             zoom: None,
             scroll: ScrollHandle::new(),
             drag: None,
-        });
-        cx.notify();
+        };
+        self.open_large(Shows::Diagram(drawing), window, cx);
         if kind == Kind::Html {
             return;
         }
@@ -739,7 +790,7 @@ impl BunshnApp {
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                if let (Some(v), Some(hi)) = (&mut app.viewer, hi)
+                if let (Some(v), Some(hi)) = (app.drawing_mut(), hi)
                     && v.src == want
                 {
                     v.hi = Some(hi);
@@ -750,43 +801,48 @@ impl BunshnApp {
         .detach();
     }
 
-    pub(crate) fn close_viewer(&mut self, cx: &mut Context<Self>) {
-        if let Some(v) = self.viewer.take() {
-            // The card's picture is the cache's, unless that was cleared under the viewer.
-            let own = (!self.diagrams.has(&v.image)).then_some(v.image);
-            for image in v.hi.into_iter().chain(own) {
-                free(image, cx);
-            }
+    pub(crate) fn free_drawing(&self, drawing: Drawing, cx: &mut App) {
+        // The card's picture is the cache's, unless that was cleared under the viewer.
+        let own = (!self.diagrams.has(&drawing.image)).then_some(drawing.image);
+        for image in drawing.hi.into_iter().chain(own) {
+            free(image, cx);
         }
-        cx.notify();
+    }
+
+    fn drawing_mut(&mut self) -> Option<&mut Drawing> {
+        match &mut self.viewer.as_mut()?.shows {
+            Shows::Diagram(drawing) => Some(drawing),
+            Shows::Picture(_) => None,
+        }
     }
 
     /// The zoom that fits the diagram in the viewer's body.
-    fn viewer_fit(&self, window: &Window) -> f32 {
-        let Some(v) = &self.viewer else { return 1. };
+    fn viewer_fit(v: &Drawing, window: &Window) -> f32 {
         let size = window.viewport_size();
         // Window margins, toolbar and body padding.
         let aw = (size.width.as_f32() - 48. - 32.).max(100.);
-        let ah = (size.height.as_f32() - 48. - 44. - 32.).max(100.);
+        let ah = (size.height.as_f32() - TOP - 24. - TOOLBAR - 32.).max(100.);
         (aw / v.w).min(ah / v.h).clamp(ZOOM_MIN, ZOOM_MAX)
     }
 
     fn viewer_zoom(&mut self, factor: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        let fit = self.viewer_fit(window);
-        if let Some(v) = &mut self.viewer {
+        if let Some(v) = self.drawing_mut() {
+            let fit = Self::viewer_fit(v, window);
             v.zoom = factor.map(|f| (v.zoom.unwrap_or(fit) * f).clamp(ZOOM_MIN, ZOOM_MAX));
             cx.notify();
         }
     }
 
-    pub(crate) fn render_viewer(
+    /// Its tools, put in `toolbar`, and the diagram.
+    pub(crate) fn render_drawing(
         &self,
-        window: &mut Window,
+        v: &Drawing,
+        toolbar: Div,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let v = self.viewer.as_ref()?;
+    ) -> (Div, AnyElement) {
         let pal = theme::palette(cx);
-        let zoom = v.zoom.unwrap_or_else(|| self.viewer_fit(window));
+        let zoom = v.zoom.unwrap_or_else(|| Self::viewer_fit(v, window));
         let image = v.hi.clone().unwrap_or_else(|| v.image.clone());
         let tool = |id: &'static str, glyph: &'static str, tip: &'static str| {
             Button::new(id)
@@ -795,16 +851,7 @@ impl BunshnApp {
                 .small()
                 .tooltip(tip)
         };
-        let toolbar = div()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .h(px(44.))
-            .px(px(12.))
-            .border_b_1()
-            .border_color(pal.border)
-            .text_size(px(theme::text::SM))
-            .text_color(pal.muted_fg)
+        let toolbar = toolbar
             .child(div().flex_1().child(v.kind.label()))
             .child(
                 tool("viewer-out", "zoom-out", "Zoom out (Ctrl+wheel)").on_click(cx.listener(
@@ -832,7 +879,7 @@ impl BunshnApp {
                     .small()
                     .tooltip("Actual size")
                     .on_click(cx.listener(|app, _, _, cx| {
-                        if let Some(v) = &mut app.viewer {
+                        if let Some(v) = app.drawing_mut() {
                             v.zoom = Some(1.);
                             cx.notify();
                         }
@@ -842,10 +889,6 @@ impl BunshnApp {
                 Clipboard::new("viewer-copy")
                     .value(v.src.clone())
                     .tooltip("Copy source"),
-            )
-            .child(
-                tool("viewer-close", "x", "Close (Esc)")
-                    .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx))),
             );
         let body = div()
             .id("viewer-body")
@@ -870,14 +913,14 @@ impl BunshnApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|app, ev: &MouseDownEvent, _, cx| {
-                    if let Some(v) = &mut app.viewer {
+                    if let Some(v) = app.drawing_mut() {
                         v.drag = Some((ev.position, v.scroll.offset()));
                         cx.notify();
                     }
                 }),
             )
             .on_mouse_move(cx.listener(|app, ev: &MouseMoveEvent, _, cx| {
-                let Some(v) = &mut app.viewer else { return };
+                let Some(v) = app.drawing_mut() else { return };
                 let Some((start, off)) = v.drag else { return };
                 if !ev.dragging() {
                     v.drag = None;
@@ -895,7 +938,7 @@ impl BunshnApp {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|app, _: &MouseUpEvent, _, cx| {
-                    if let Some(v) = &mut app.viewer {
+                    if let Some(v) = app.drawing_mut() {
                         v.drag = None;
                         cx.notify();
                     }
@@ -917,38 +960,7 @@ impl BunshnApp {
                             .h(px(v.h * zoom)),
                     ),
             );
-        Some(
-            div()
-                .id("viewer-scrim")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .p(px(24.))
-                .bg(hsla(
-                    0.,
-                    0.,
-                    0.,
-                    if cx.theme().is_dark() { 0.6 } else { 0.35 },
-                ))
-                .on_click(cx.listener(|app, _, _, cx| app.close_viewer(cx)))
-                .child(
-                    div()
-                        .id("viewer-card")
-                        .size_full()
-                        .flex()
-                        .flex_col()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(pal.border)
-                        .bg(pal.background)
-                        .overflow_hidden()
-                        // Clicks inside stay inside (the scrim closes).
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .child(toolbar)
-                        .child(body),
-                )
-                .into_any_element(),
-        )
+        (toolbar, body.into_any_element())
     }
 }
 
@@ -1007,6 +1019,24 @@ mod tests {
                 Segment::Text("\nAfter\n```rust\nlet x = 1;\n```\n~~~puml\nA -> B\n~~~\n"),
             ]
         );
+    }
+
+    #[test]
+    fn source_stays_one_code_block() {
+        use markdown::{ParseOptions, mdast::Node, to_mdast};
+        for (lang, src) in [
+            ("mermaid", "A-->B"),
+            ("mermaid", "a\n```\n# b\n``````\nc"),
+            ("mer`maid", "~~~\n  ```\nd"),
+        ] {
+            let md = super::fenced(lang, src);
+            let root = to_mdast(&md, &ParseOptions::gfm()).expect("markdown");
+            let blocks = root.children().expect("a root");
+            assert!(
+                matches!(blocks.as_slice(), [Node::Code(c)] if c.value == src),
+                "{md:?}: {blocks:?}"
+            );
+        }
     }
 
     #[test]

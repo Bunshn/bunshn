@@ -2,9 +2,10 @@
 
 use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
-use bunshn_client::words::{error_text, fmt_secs, is_report, own_tool};
+use bunshn_client::words::{PROJECT_ASK, is_report, own_tool};
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, Event, PlanEntry, Question, Role, Timeline, TurnInfo,
+    ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, GOAL_NOTE, HANDOFF, HalfAnswer,
+    HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
 };
 use gpui_kit::component::{
     Sizable as _, Size,
@@ -19,8 +20,11 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
+use crate::keymap::{Cmd, hint};
+use crate::reports::{Passed, Report, latest};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
+use crate::turns::lay;
 use crate::unsent::message;
 
 pub fn now_ms() -> i64 {
@@ -57,6 +61,8 @@ pub struct ApprovalItem {
     pub picks: Vec<Vec<String>>,
     /// "Other" text field per question that allows one; made on first render.
     pub other: Vec<Option<Entity<InputState>>>,
+    /// The keys it asks for, each with its field; made on first render.
+    pub keys: Vec<(String, Entity<InputState>)>,
     /// What it allows, laid out on first render.
     pub(crate) shown: OnceCell<Box<Ask>>,
 }
@@ -79,6 +85,7 @@ impl ApprovalItem {
             questions: Vec::new(),
             picks: Vec::new(),
             other: Vec::new(),
+            keys: Vec::new(),
             shown: OnceCell::new(),
         }
     }
@@ -86,6 +93,21 @@ impl ApprovalItem {
     fn ask(&mut self, questions: Vec<Question>) {
         self.picks = vec![Vec::new(); questions.len()];
         self.questions = questions;
+    }
+
+    /// What is filled in so far, for each question.
+    pub(crate) fn half(&self, cx: &App) -> Vec<HalfAnswer> {
+        let typed = |at: usize| {
+            let input = self.other.get(at).and_then(Option::as_ref);
+            input.map_or_else(String::new, |e| e.read(cx).value().to_string())
+        };
+        let picks = self.picks.iter().enumerate();
+        picks
+            .map(|(at, picks)| HalfAnswer {
+                picks: picks.clone(),
+                typed: typed(at),
+            })
+            .collect()
     }
 
     /// One answer list per question: the picks, then any typed "Other" text (which replaces
@@ -120,11 +142,33 @@ pub enum Item {
         text: String,
         at: i64,
         prepared: MessageCache,
+        /// The server's id; none for one that came since the page was loaded.
+        id: Option<i64>,
         /// Unique for the app's life (see [`Item::key`]).
         key: u64,
+        /// The user's, for a turn that ran already: it starts none.
+        steered: bool,
+        /// Bunshn's, about the thread's goal.
+        goal: bool,
+        /// Bunshn's, about an answer that the agent passed on to a sub-thread.
+        passed: Option<Box<Passed>>,
+        /// See [`Item::report`].
+        report: OnceCell<Option<Box<Report>>>,
     },
     Tool(ToolItem),
     Approval(ApprovalItem),
+    /// The agent got the conversation with the user message after it.
+    HandedOver {
+        info: HandedOver,
+        at: i64,
+        /// That message is on an earlier page.
+        early: bool,
+    },
+    /// What the agent did with a note.
+    Note {
+        card: NoteCard,
+        at: i64,
+    },
 }
 
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -136,8 +180,51 @@ impl Item {
             text,
             at,
             prepared: MessageCache::default(),
+            id: None,
             key: NEXT_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            steered: false,
+            goal: false,
+            passed: None,
+            report: OnceCell::new(),
         }
+    }
+
+    /// The message as a sub-thread's report, if it is one. Read once: a main thread has hundreds.
+    pub(crate) fn report(&self) -> Option<&Report> {
+        match self {
+            Self::Msg {
+                role: Role::User,
+                text,
+                report,
+                ..
+            } => report.get_or_init(|| Report::read(text)).as_deref(),
+            _ => None,
+        }
+    }
+
+    /// [`Self::message`] as the server names it.
+    fn named(role: Role, text: String, at: i64, message_id: Option<&str>) -> Self {
+        let mut item = Self::message(role, text, at);
+        if let Self::Msg { text, passed, .. } = &mut item {
+            *passed = Passed::read(role, message_id, text);
+        }
+        if let Self::Msg { steered, goal, .. } = &mut item {
+            *steered = message_id == Some(STEERED);
+            *goal = message_id == Some(GOAL_NOTE);
+        }
+        item
+    }
+
+    /// A message of the user that starts a turn.
+    pub(crate) fn is_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Msg {
+                role: Role::User,
+                steered: false,
+                ..
+            }
+        )
     }
 
     /// The item's identity, which survives older pages being put in front of it.
@@ -146,6 +233,8 @@ impl Item {
             Self::Msg { key, .. } => *key,
             Self::Tool(t) => hash(&t.call_id),
             Self::Approval(a) => hash(&a.id.0),
+            Self::HandedOver { info, .. } => hash(&format!("handoff {}", info.id)),
+            Self::Note { card, .. } => hash(&format!("note {}", card.id)),
         }
     }
 }
@@ -168,22 +257,56 @@ impl PartialEq for At {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Row {
     LoadEarlier,
-    /// Index into [`TimelineState::thinking`].
+    /// Index into [`TimelineState::thinking`]. On screen it is one of the steps of a line.
     Thinking(usize),
     Plan,
-    /// A run of tool calls: first and last.
-    Work(At, At),
+    /// A tool call, or a permission that no call came of. On screen as [`Self::Thinking`].
+    Step(At),
+    /// What was done for the text above, in one line: where its steps are in `Laid::lines`, how
+    /// many, and whether they show below it.
+    Line(At, usize, bool),
     /// A user message and its turn number (index into the turns).
     User(At, usize),
     /// Any other message, or an approval.
     Item(At),
+    /// The line over a turn, which opens and folds it: its place in `Laid::heads` with the key of
+    /// the user message, and whether it is open.
+    Turn(At, bool),
+    /// Why the turn above failed (`turns.rs` `Laid::whys`).
+    Why(At),
+    /// What a turn made or showed, to open: its first and last item, and the turn whose changed
+    /// files go on the same line.
+    Links(At, At, Option<usize>),
     /// "Changed N files" for the turn at this index.
     Changed(usize),
     Live,
-    Working,
+    /// What can be done about a turn that did not end well.
     Error,
-    /// A sub-thread's card, by the hash of its thread id.
-    Kid(u64),
+    /// What works below this chat (`crate::workers::key`).
+    Worker(u64, Edge),
+    /// A sub-thread that has asked the user, on a card of its own (`crate::reports`).
+    Asking(u64),
+    /// The older finished rows of the block that begins with this one: how many, and whether they
+    /// show.
+    Older(u64, usize, bool),
+    /// A fork or a side chat, by the hash of its thread id.
+    Beside(u64),
+    /// The card of an action that failed, by its run.
+    Failed(u64),
+    /// The first message, which waits for the worktree, and the card of what is done to it.
+    Waiting,
+    Setup,
+    /// The conflicts in the thread's checkout.
+    Merge,
+    /// The branch was rebased, which can be undone or must be pushed.
+    Rebased,
+}
+
+/// Where a row is in the frame it shares with those next to it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Edge {
+    pub first: bool,
+    pub last: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -209,14 +332,104 @@ pub fn splice<T: PartialEq>(old: &[T], new: &[T]) -> Option<(std::ops::Range<usi
     Some((p..old.len() - s, new.len() - p - s))
 }
 
-/// A sub-thread with a card in the chat.
-pub struct Kid<'a> {
-    pub id: &'a str,
-    pub created_at: i64,
-    pub title: &'a str,
+/// Where the row at the top of the view went when a splice replaces `range` of `old` and a card is
+/// in it, or it is to stay in view (`hold`): its index in `new`, and whether it is that same row.
+/// A card that was at the top is not followed; the row after it is.
+fn moved_top(
+    old: &[TlRow],
+    new: &[TlRow],
+    range: &Range<usize>,
+    top: usize,
+    hold: bool,
+) -> Option<(usize, bool)> {
+    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Asking(_) | Row::Beside(_));
+    if !range.contains(&top) || !(hold || old[range.clone()].iter().any(card)) {
+        return None;
+    }
+    old[top..].iter().enumerate().find_map(|(i, r)| {
+        let found = (!card(r)).then(|| new.iter().position(|n| n.row == r.row))??;
+        Some((found, i == 0))
+    })
 }
 
-/// `rows` with one card per sub-thread (oldest first), each put where the sub-thread was started:
+/// A thread under this one, with a row in the chat.
+pub struct Kid<'a> {
+    pub id: &'a str,
+    /// Where in time its row goes.
+    pub at: i64,
+    pub title: &'a str,
+    /// None while its report stands for it.
+    pub row: Option<Row>,
+}
+
+/// `rows` with a row for each step that began a worker (`worker` says which), in its place.
+pub fn with_workers(
+    rows: Vec<TlRow>,
+    tl: &TimelineState,
+    worker: impl Fn(&ToolItem) -> Option<u64>,
+) -> Vec<TlRow> {
+    // What waits for approval is on its card.
+    let of = |ix: usize| match &tl.items[ix] {
+        Item::Tool(t) if !tl.asked(ix) => worker(t),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let row = match r.row {
+            Row::Step(a) => of(a.ix).map_or(r.row, |key| Row::Worker(key, Edge::default())),
+            // That it was allowed shows on its row.
+            Row::Item(a) if tl.allowed(a.ix) && of(a.ix - 1).is_some() => continue,
+            row => row,
+        };
+        out.push(TlRow { row, ..r });
+    }
+    out
+}
+
+/// Workers one after another share a frame. In it the older ones that `may` fold do, unless the
+/// user opened them.
+fn blocks(
+    rows: Vec<TlRow>,
+    may: impl Fn(u64) -> bool,
+    open: &std::collections::HashSet<u64>,
+) -> Vec<TlRow> {
+    let key = |r: &TlRow| match r.row {
+        Row::Worker(key, _) => Some(key),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for block in rows.chunk_by(|a, b| key(a).is_some() && key(b).is_some()) {
+        let Some(first) = key(&block[0]) else {
+            out.extend_from_slice(block);
+            continue;
+        };
+        let start = out.len();
+        let may: Vec<bool> = block.iter().filter_map(key).map(&may).collect();
+        let folds = bunshn_client::workers::folds(&may);
+        let n = folds.iter().filter(|f| **f).count();
+        let open = open.contains(&first);
+        if n > 0 {
+            out.push(TlRow {
+                row: Row::Older(first, n, open),
+                muted: false,
+            });
+        }
+        let shown = block.iter().zip(folds).filter(|(_, folds)| open || !folds);
+        out.extend(shown.map(|(r, _)| *r));
+        let end = out.len() - 1;
+        for (ix, r) in out.iter_mut().enumerate().skip(start) {
+            if let Row::Worker(_, edge) = &mut r.row {
+                *edge = Edge {
+                    first: ix == start,
+                    last: ix == end,
+                };
+            }
+        }
+    }
+    out
+}
+
+/// `rows` with the row of each sub-thread that has one (by [`Kid::at`]), each put where its latest turn began:
 /// before the first message that came after it. What a card shows goes from the list: the steps
 /// [`TimelineState::steps`] leaves out, the "Allowed" notes of those steps, and the server's notes
 /// that a sub-thread ended (`Store::report_to_parent`).
@@ -224,49 +437,76 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
     let msg = |r: &Row| match r {
         Row::User(a, _) | Row::Item(a) => match tl.items.get(a.ix) {
             Some(Item::Msg { role, text, at, .. }) => Some((*role, text.as_str(), *at)),
+            Some(Item::HandedOver { at, .. } | Item::Note { at, .. }) => {
+                Some((Role::System, "", *at))
+            }
             _ => None,
         },
         _ => None,
     };
     let reports = |text: &str| kids.iter().any(|k| is_report(text, k.title));
-    let card = |k: &Kid| TlRow {
-        row: Row::Kid(hash(k.id)),
-        muted: false,
-    };
-    let mut out = Vec::with_capacity(rows.len() + kids.len());
+    let cards: Vec<(i64, TlRow)> = (kids.iter())
+        .filter_map(|k| Some((k.at, k.row?)))
+        .map(|(at, row)| (at, TlRow { row, muted: false }))
+        .collect();
+    let mut out = Vec::with_capacity(rows.len() + cards.len());
     let mut next = 0;
+    let mut listed = vec![false; tl.items.len()];
+    let begins = (1..tl.items.len()).filter(|ix| tl.items[*ix].is_user());
     let mut turn = 0;
+    for end in begins.chain([tl.items.len()]) {
+        for (ix, _) in tl.steps(turn..end, turn, kids) {
+            listed[ix] = true;
+        }
+        turn = end;
+    }
     for r in rows {
         let m = msg(&r.row);
-        if let Row::User(a, _) = r.row {
-            turn = a.ix;
-        }
         let on_card = match r.row {
-            Row::Work(a, b) => tl.steps(a.ix..b.ix + 1, turn, kids).next().is_none(),
-            Row::Item(a) if tl.allowed(a.ix) => {
-                tl.steps(a.ix - 1..a.ix, turn, kids).next().is_none()
-            }
+            Row::Step(a) => !listed[a.ix],
+            Row::Item(a) if tl.allowed(a.ix) => !listed[a.ix - 1],
             _ => m.is_some_and(|(role, text, _)| role == Role::System && reports(text)),
         };
         if on_card {
             continue;
         }
         // A streaming reply is newer than every card, as it will be once it is a message.
-        let tail = matches!(r.row, Row::Live | Row::Working | Row::Error);
-        while next < kids.len() && (tail || m.is_some_and(|(.., at)| at > kids[next].created_at)) {
-            out.push(card(&kids[next]));
+        let tail = matches!(r.row, Row::Live | Row::Error);
+        while next < cards.len() && (tail || m.is_some_and(|(.., at)| at > cards[next].0)) {
+            out.push(cards[next].1);
             next += 1;
-        }
-        // The steps on both sides of what went are one run.
-        if let (Some(Row::Work(_, end)), Row::Work(_, last)) =
-            (out.last_mut().map(|r| &mut r.row), r.row)
-        {
-            *end = last;
-            continue;
         }
         out.push(r);
     }
-    out.extend(kids[next..].iter().map(card));
+    out.extend(cards[next..].iter().map(|(_, card)| *card));
+    out
+}
+
+/// The cards about notes go below the reply of a turn that has ended.
+fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow> {
+    let is_note =
+        |r: &TlRow| matches!(r.row, Row::Item(a) if matches!(tl.items[a.ix], Item::Note { .. }));
+    if !rows.iter().any(is_note) {
+        return rows;
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    let mut chunks = rows
+        .chunk_by(|_, next| !matches!(next.row, Row::User(..)))
+        .peekable();
+    while let Some(chunk) = chunks.next() {
+        let reply =
+            |r: &TlRow| matches!(r.row, Row::Item(a) if matches!(tl.items[a.ix], Item::Msg { .. }));
+        let last = chunk.iter().rposition(reply);
+        match last.filter(|_| !working || chunks.peek().is_some()) {
+            None => out.extend_from_slice(chunk),
+            Some(last) => {
+                let (before, after) = chunk.split_at(last + 1);
+                out.extend(before.iter().filter(|r| !is_note(r)));
+                out.extend(before.iter().filter(|r| is_note(r)));
+                out.extend_from_slice(after);
+            }
+        }
+    }
     out
 }
 
@@ -299,8 +539,17 @@ pub struct TimelineState {
     /// Item index where the plan was first emitted (live, or from the server's record of the
     /// message it followed). `None` renders it at the end.
     pub plan_at: Option<usize>,
-    /// Work-log groups the user toggled, by first call id (default: open while a call runs).
-    pub group_open: std::collections::HashMap<String, bool>,
+    /// Reports the user opened, by the [`Item::key`] of their message.
+    pub group_open: std::collections::HashMap<u64, bool>,
+    /// Lines the user opened or folded, by the `step_key` (`turns.rs`) of `Line::id`.
+    pub line_open: std::collections::HashMap<u64, bool>,
+    /// Turns the user opened or folded, by the [`Item::key`] of their user message. Forgotten when
+    /// the turn ends.
+    pub turn_open: std::collections::HashMap<u64, bool>,
+    /// Blocks of workers whose older rows the user opened, by the first one.
+    pub older_open: std::collections::HashSet<u64>,
+    /// The message that a search went to, by its [`Item::key`]: its turn is open.
+    pub shown: Option<u64>,
     /// Older messages exist on the server; `first_id` (the oldest loaded) is the cursor for them.
     pub more: bool,
     pub first_id: Option<i64>,
@@ -310,6 +559,26 @@ pub struct TimelineState {
     pub fetching: bool,
     /// Parsed markdown per element id, so rows scrolled back into view are not parsed again.
     pub md: std::cell::RefCell<std::collections::HashMap<SharedString, Entity<TextViewState>>>,
+    /// How the turns were last laid out, so that a draw does it only for those that changed.
+    pub(crate) layouts: std::cell::RefCell<crate::turns::Layouts>,
+    /// Lines with their words, so that a draw does not read the input of their steps again.
+    pub(crate) words: std::cell::RefCell<crate::turns::Words>,
+    /// A card whose message is about to come.
+    new_note: Option<NoteCard>,
+}
+
+fn is_cleared(i: &Item) -> bool {
+    matches!(i, Item::Msg { role: Role::System, text, .. } if text == CONTEXT_CLEARED)
+}
+
+/// The number of the handoff that a message says in words.
+fn handoff_id(message_id: &str) -> Option<i64> {
+    message_id.strip_prefix(HANDOFF)?.parse().ok()
+}
+
+/// The number of the card about a note that a message says in words.
+fn note_id(message_id: &str) -> Option<i64> {
+    message_id.strip_prefix(NOTE)?.parse().ok()
 }
 
 fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) {
@@ -332,6 +601,20 @@ fn place(st: &mut TimelineState, t: &Timeline, placed: &mut [bool], after: i64) 
     }
 }
 
+impl From<bunshn_protocol::Approval> for ApprovalItem {
+    fn from(a: bunshn_protocol::Approval) -> Self {
+        let mut item = Self::new(
+            a.approval_id,
+            a.call_id,
+            a.tool_name,
+            a.input_summary,
+            a.input_json,
+        );
+        item.ask(a.questions);
+        item
+    }
+}
+
 impl TimelineState {
     /// Place tool calls after the message whose id equals `after_message_id`, in list order;
     /// pending approvals follow their tool call.
@@ -342,9 +625,31 @@ impl TimelineState {
             st.plan_at = Some(0);
         }
         place(&mut st, &t, &mut placed, 0);
-        for m in &t.messages {
-            st.items
-                .push(Item::message(m.role, m.text.clone(), m.created_at));
+        for (n, m) in t.messages.iter().enumerate() {
+            let number = m.message_id.as_deref().and_then(handoff_id);
+            if let Some(info) = t.handoffs.iter().find(|h| Some(h.id) == number) {
+                st.put_handed_over(info.clone(), m.created_at, n == 0);
+                place(&mut st, &t, &mut placed, m.id);
+                continue;
+            }
+            let number = m.message_id.as_deref().and_then(note_id);
+            let card = t.notes.iter().find(|c| Some(c.id) == number);
+            let mut item = match card {
+                Some(card) => Item::Note {
+                    card: card.clone(),
+                    at: m.created_at,
+                },
+                None => Item::named(
+                    m.role,
+                    m.text.clone(),
+                    m.created_at,
+                    m.message_id.as_deref(),
+                ),
+            };
+            if let Item::Msg { id, .. } = &mut item {
+                *id = Some(m.id);
+            }
+            st.items.push(item);
             // The plan comes straight after the message it first followed, ahead of the work
             // (agents send their plan before acting on it).
             if t.plan_after_message_id == Some(m.id) {
@@ -359,15 +664,7 @@ impl TimelineState {
             }
         }
         for a in t.approvals {
-            let mut item = ApprovalItem::new(
-                a.approval_id,
-                a.call_id,
-                a.tool_name,
-                a.input_summary,
-                a.input_json,
-            );
-            item.ask(a.questions);
-            st.add_approval(item);
+            st.add_approval(a.into());
         }
         st.plan = t.plan;
         st
@@ -398,6 +695,10 @@ impl TimelineState {
         };
         let mut earlier = Self::from_page(page, more, users_before);
         let n = earlier.items.len();
+        let early = matches!(
+            self.items.first(),
+            Some(Item::HandedOver { early: true, .. })
+        );
         self.plan_at = if plan_after.zip(old_first).is_some_and(|(p, f)| p < f) {
             earlier.plan_at
         } else {
@@ -406,11 +707,24 @@ impl TimelineState {
         for t in &mut self.thinking {
             t.at += n;
         }
+        if early && let Item::HandedOver { info, at, .. } = self.items.remove(0) {
+            earlier.put_handed_over(info, at, false);
+        }
         earlier.items.append(&mut self.items);
         self.items = earlier.items;
         self.more = more;
         self.first_id = earlier.first_id.or(old_first);
         self.users_before = earlier.users_before;
+    }
+
+    /// Its message has just begun its turn: the line goes before that.
+    fn put_handed_over(&mut self, info: HandedOver, at: i64, early: bool) {
+        let end = self.items.len();
+        let ix = self.items.iter().rposition(Item::is_user).unwrap_or(end);
+        self.items.insert(ix, Item::HandedOver { info, at, early });
+        for i in (self.thinking.iter_mut().map(|t| &mut t.at)).chain(&mut self.plan_at) {
+            *i += usize::from(*i > ix);
+        }
     }
 
     fn add_approval(&mut self, a: ApprovalItem) {
@@ -431,17 +745,37 @@ impl TimelineState {
             Item::Msg {
                 role: Role::User,
                 text,
+                steered: false,
                 ..
             } => Some(text.as_str()),
             _ => None,
         })
     }
 
+    /// The approval that Enter and Esc answer. No key answers whether a project's own settings are
+    /// loaded.
     pub fn pending_approval(&self) -> Option<&ApprovalItem> {
         self.items.iter().rev().find_map(|i| match i {
-            Item::Approval(a) if a.resolved.is_none() => Some(a),
+            Item::Approval(a) if a.resolved.is_none() && a.tool_name != PROJECT_ASK => Some(a),
             _ => None,
         })
+    }
+
+    /// The request that waits longest.
+    pub fn first_approval(&self) -> Option<&ApprovalItem> {
+        let its = self.items.iter().filter_map(|i| match i {
+            Item::Approval(a) if a.resolved.is_none() => Some(a),
+            _ => None,
+        });
+        // An id sorts by the time it was made.
+        its.min_by(|a, b| a.id.0.cmp(&b.id.0))
+    }
+
+    /// What the latest turn is known by: the [`Item::key`] of its prompt. 0 if that is on an
+    /// earlier page.
+    pub(crate) fn turn_key(&self) -> u64 {
+        let prompt = self.items.iter().rev().find(|i| i.is_user());
+        prompt.map_or(0, Item::key)
     }
 
     pub fn reasoning(&mut self, text: &str) {
@@ -478,7 +812,15 @@ impl TimelineState {
         }
     }
 
-    /// Apply a live event for this thread. Returns the token usage of a completed turn.
+    /// Drop the streamed copy of a reply, and what was parsed for it.
+    fn drop_live(&mut self) {
+        if let Some(l) = self.live.take() {
+            let tail = format!("-live-{}", l.message_id);
+            self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
+        }
+    }
+
+    /// Apply a live event for this thread.
     pub fn apply(&mut self, ev: Event) {
         if matches!(
             ev,
@@ -490,6 +832,28 @@ impl TimelineState {
             self.end_thinking();
         }
         match ev {
+            Event::HandedOver { handoff, .. } => self.put_handed_over(handoff, now_ms(), false),
+            // Its message comes next, if the card is new. One on an earlier page has none.
+            Event::NoteChanged { card, .. } => {
+                let same =
+                    |i: &&mut Item| matches!(i, Item::Note { card: c, .. } if c.id == card.id);
+                match self.items.iter_mut().find(same) {
+                    Some(Item::Note { card: c, .. }) => *c = card,
+                    _ => self.new_note = Some(card),
+                }
+            }
+            Event::MessageAppended {
+                message_id: Some(id),
+                ..
+            } if note_id(&id).is_some() => {
+                let card = self.new_note.take();
+                if let Some(card) = card.filter(|c| Some(c.id) == note_id(&id)) {
+                    self.items.push(Item::Note { card, at: now_ms() });
+                }
+            }
+            // The same in words.
+            Event::MessageAppended { message_id, .. }
+                if message_id.as_deref().and_then(handoff_id).is_some() => {}
             Event::MessageAppended {
                 role,
                 text,
@@ -501,13 +865,11 @@ impl TimelineState {
                     .as_ref()
                     .is_some_and(|l| message_id.as_ref().is_none_or(|m| m == &l.message_id))
                 {
-                    // The final message is parsed under its own key: drop the streamed copy.
-                    if let Some(l) = self.live.take() {
-                        let tail = format!("-live-{}", l.message_id);
-                        self.md.borrow_mut().retain(|k, _| !k.ends_with(&tail));
-                    }
+                    // The final message is parsed under its own key.
+                    self.drop_live();
                 }
-                self.items.push(Item::message(role, text, now_ms()));
+                let id = message_id.as_deref();
+                self.items.push(Item::named(role, text, now_ms(), id));
             }
             Event::TurnStarted { .. } => self.turn_error = None,
             Event::ToolCallStarted {
@@ -587,10 +949,13 @@ impl TimelineState {
                 }
             }
             Event::TurnCompleted { ok, error, .. } => {
-                self.live = None;
+                // Also of a turn that ends without a final message.
+                self.drop_live();
                 for t in &mut self.thinking {
                     t.open = false;
                 }
+                // It folds, also when it was opened while it worked.
+                self.turn_open.remove(&self.turn_key());
                 self.turn_error = (!ok).then(|| error.unwrap_or_else(|| "failed".into()));
             }
             Event::PlanUpdated { entries, .. } => {
@@ -604,7 +969,7 @@ impl TimelineState {
     }
 
     /// The chat list's rows, in one pass over the items (`turns` pair with user messages by order).
-    pub fn rows(&self, turns: &[TurnInfo], working: bool) -> Vec<TlRow> {
+    pub fn rows(&self, turns: &[TurnInfo]) -> Vec<TlRow> {
         let items = &self.items;
         let at = |ix: usize| At {
             ix,
@@ -625,6 +990,8 @@ impl TimelineState {
         if self.more {
             rows.push(Row::LoadEarlier);
         }
+        // Rows before this one are from before the agent forgot the conversation.
+        let mut forgotten = 0;
         // Reasoning stretches are in item order, so one cursor walks them.
         let mut th = 0;
         let mut ix = 0;
@@ -638,21 +1005,8 @@ impl TimelineState {
                 rows.push(Row::Plan);
             }
             match &items[ix] {
-                Item::Tool(_) => {
-                    let start = ix;
-                    ix += 1;
-                    while matches!(items.get(ix), Some(Item::Tool(_)))
-                        && self.plan_at != Some(ix)
-                        && self.thinking.get(th).is_none_or(|t| t.at > ix)
-                    {
-                        ix += 1;
-                    }
-                    rows.push(Row::Work(at(start), at(ix - 1)));
-                    continue;
-                }
-                Item::Msg {
-                    role: Role::User, ..
-                } => {
+                Item::Tool(_) => rows.push(Row::Step(at(ix))),
+                item if item.is_user() => {
                     if let Some(t) = changed(cur) {
                         rows.push(Row::Changed(t));
                     }
@@ -661,7 +1015,21 @@ impl TimelineState {
                     rows.push(Row::User(at(ix), user_n));
                     user_n += 1;
                 }
-                _ => rows.push(Row::Item(at(ix))),
+                // It belongs to the message below: what the turn above changed goes first.
+                Item::HandedOver { .. } if items.get(ix + 1).is_some_and(Item::is_user) => {
+                    if let Some(t) = changed(cur) {
+                        rows.push(Row::Changed(t));
+                    }
+                    muted.resize(rows.len(), reverted(cur));
+                    cur = None;
+                    rows.push(Row::Item(at(ix)));
+                }
+                item => {
+                    if is_cleared(item) {
+                        forgotten = rows.len();
+                    }
+                    rows.push(Row::Item(at(ix)));
+                }
             }
             ix += 1;
         }
@@ -676,9 +1044,6 @@ impl TimelineState {
             rows.push(Row::Changed(t));
         }
         muted.resize(rows.len(), reverted(cur));
-        if working {
-            rows.push(Row::Working);
-        }
         if self.turn_error.is_some() {
             rows.push(Row::Error);
         }
@@ -686,23 +1051,23 @@ impl TimelineState {
             .enumerate()
             .map(|(i, row)| TlRow {
                 row,
-                muted: muted.get(i).copied().unwrap_or(false),
+                muted: i < forgotten || muted.get(i).copied().unwrap_or(false),
             })
             .collect()
     }
 
+    /// The agent knows of no conversation: nothing was said since it was cleared.
+    pub fn cleared(&self) -> bool {
+        let told = |i: &&Item| is_cleared(i) || i.is_user();
+        self.items.iter().rev().find(told).is_some_and(is_cleared)
+    }
+
     /// Where the turn holding item `ix` starts: at its user message.
     pub(crate) fn turn_start(&self, ix: usize) -> usize {
-        let user = |i: &Item| {
-            matches!(
-                i,
-                Item::Msg {
-                    role: Role::User,
-                    ..
-                }
-            )
-        };
-        self.items[..ix].iter().rposition(user).unwrap_or(0)
+        self.items[..ix]
+            .iter()
+            .rposition(Item::is_user)
+            .unwrap_or(0)
     }
 
     /// The step at `ix` is on the card right below it: it waits for approval, or is a question.
@@ -715,16 +1080,22 @@ impl TimelineState {
         )
     }
 
-    /// The approval at `ix` only says that the step right above it was allowed.
-    pub(crate) fn allowed(&self, ix: usize) -> bool {
+    /// The approval at `ix` is the user's word on the step right above it.
+    pub(crate) fn told(&self, ix: usize) -> bool {
         let step = ix.checked_sub(1).and_then(|i| self.items.get(i));
         matches!(
             (step, self.items.get(ix)),
             (Some(Item::Tool(t)), Some(Item::Approval(a)))
                 if a.call_id.as_ref().is_none_or(|id| *id == t.call_id)
                     && a.questions.is_empty()
-                    && a.resolved.is_some_and(|d| d != ApprovalDecision::Deny)
+                    && a.resolved.is_some()
         )
+    }
+
+    /// The approval at `ix` only says that the step right above it was allowed.
+    pub(crate) fn allowed(&self, ix: usize) -> bool {
+        let no = |a: &ApprovalItem| a.resolved == Some(ApprovalDecision::Deny);
+        self.told(ix) && !matches!(&self.items[ix], Item::Approval(a) if no(a))
     }
 
     /// The steps the chat lists among these items of the turn starting at `turn`. Left out is what
@@ -736,10 +1107,18 @@ impl TimelineState {
         turn: usize,
         kids: &'a [Kid],
     ) -> impl Iterator<Item = (usize, &'a ToolItem)> {
-        let since = match self.items.get(turn) {
-            Some(Item::Msg { at, .. }) => *at,
-            _ => 0,
+        let asked_at = |i: &Item| match i {
+            Item::Msg {
+                role: Role::User,
+                at,
+                steered: false,
+                ..
+            } => Some(*at),
+            _ => None,
         };
+        let since = self.items.get(turn).and_then(asked_at).unwrap_or(0);
+        let next = self.items.iter().skip(turn + 1).find_map(asked_at);
+        let until = next.unwrap_or(i64::MAX);
         let plan = self.plan_at.is_some_and(|at| at >= turn)
             && self.plan.as_ref().is_some_and(|p| !p.is_empty());
         let on_card = move |t: &ToolItem| {
@@ -757,7 +1136,7 @@ impl TimelineState {
                 _ => return false,
             };
             kids.iter()
-                .any(|k| k.created_at >= since && text.contains(k.id))
+                .any(|k| k.row.is_some() && (since..until).contains(&k.at) && text.contains(k.id))
         };
         range.filter_map(move |ix| match &self.items[ix] {
             Item::Tool(t) if !self.asked(ix) && (t.ok == Some(false) || !on_card(t)) => {
@@ -767,12 +1146,13 @@ impl TimelineState {
         })
     }
 
-    /// When the current turn began: the last user message.
+    /// When the current turn began: the last user message that started one.
     pub fn working_since(&self) -> Option<i64> {
         self.items.iter().rev().find_map(|i| match i {
             Item::Msg {
                 role: Role::User,
                 at,
+                steered: false,
                 ..
             } => Some(*at),
             _ => None,
@@ -794,7 +1174,9 @@ fn md_style(pal: &theme::Palette) -> TextViewStyle {
         .border_color(pal.border)
         .rounded(px(8.))
         .px(px(12.))
-        .py(px(8.))
+        // The corner with Copy and play must not cover the first line.
+        .pt(px(32.))
+        .pb(px(8.))
         .font_family(theme::mono())
         .text_size(px(theme::code_block_size()));
     TextViewStyle {
@@ -826,22 +1208,30 @@ pub(crate) fn styled(view: TextView, pal: &theme::Palette) -> TextView {
         .image_source(|_| ImageSource::from(|_: &mut Window, _: &mut App| None))
         .style(md_style(pal))
         .inline_code_style(inline)
-        .code_block_actions(|cb, _, cx| {
-            let code = cb.code();
-            let pal = palette(cx);
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(px(crate::theme::text::XS))
-                .text_color(pal.muted_fg)
-                .children(cb.lang().filter(|l| !l.is_empty()).map(|l| div().child(l)))
-                .child(
-                    Clipboard::new(ElementId::Name(format!("copy-{}", hash(&code)).into()))
-                        .value(code)
-                        .tooltip("Copy"),
-                )
-        })
+        .code_block_actions(|cb, _, cx| block_tools(cb.lang(), cb.code(), None, cx))
+}
+
+/// The corner of a code block: its language, `play` (`play.rs`) and Copy.
+pub(crate) fn block_tools(
+    lang: Option<SharedString>,
+    code: SharedString,
+    play: Option<AnyElement>,
+    cx: &App,
+) -> Div {
+    let pal = palette(cx);
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_size(px(crate::theme::text::XS))
+        .text_color(pal.muted_fg)
+        .children(lang.filter(|l| !l.is_empty()).map(|l| div().child(l)))
+        .children(play)
+        .child(
+            Clipboard::new(ElementId::Name(format!("copy-{}", hash(&code)).into()))
+                .value(code)
+                .tooltip("Copy"),
+        )
 }
 
 /// A message's clock time, shown while the message is hovered (it keeps its space, so nothing
@@ -875,15 +1265,82 @@ impl BunshnApp {
     /// Bring the list in line with the timeline's rows in one splice, so measured heights and
     /// the scroll place survive. Cheap: one pass over the items.
     pub(crate) fn sync_timeline(&mut self, working: bool) {
-        let rows = with_cards(
-            self.tl.rows(&self.turns, working),
+        self.work = self.work_below();
+        let reported = latest(&self.tl);
+        let kids = self.kid_cards(&reported);
+        let mut rows = self.tl.rows(&self.turns);
+        // Its card stands where the error does. After a start of the app, or while the harness
+        // waits by itself, there is none.
+        if self.stop_on_screen().is_some() && !rows.iter().any(|r| r.row == Row::Error) {
+            rows.push(TlRow {
+                row: Row::Error,
+                muted: false,
+            });
+        }
+        let rows = with_workers(rows, &self.tl, |t| self.step_worker(t));
+        let rows = with_cards(rows, &self.tl, &kids);
+        let detail = self.settings.chat_detail.into();
+        let root = self.thread_root();
+        let rows = notes_last(rows, &self.tl, working);
+        let errors = &self.turn_errors;
+        let (mut rows, mut laid) = lay(
+            rows,
             &self.tl,
-            &self.kid_cards(),
+            detail,
+            working,
+            &self.turns,
+            errors,
+            |range| {
+                // Only Bunshn's own tools lead anywhere: most turns are not looked into.
+                let own = |i: &Item| matches!(i, Item::Tool(t) if own_tool(&t.name).is_some());
+                self.tl.items[range.clone()].iter().any(own)
+                    && !self.places(&range, &root).is_empty()
+            },
         );
+        // The card about it says why.
+        if self.stop_on_screen().is_some() {
+            let last = self.tl.turn_key();
+            rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
+        }
+        let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
+        let mut rows = self.setup_rows(rows);
+        rows.extend(self.failed_actions().into_iter().map(|id| TlRow {
+            row: Row::Failed(id),
+            muted: false,
+        }));
+        if self.merge_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Merge,
+                muted: false,
+            });
+        }
+        if self.rebased_on_screen().is_some() {
+            rows.push(TlRow {
+                row: Row::Rebased,
+                muted: false,
+            });
+        }
         if let Some((range, count)) = splice(&self.tl_rows, &rows) {
+            let hold = self.tl.shown.is_some();
+            // A card that moved takes the rows between with it in the splice, and the list
+            // would jump to the first of them: stay on the row that was at the top.
+            let top = self.tl_list.logical_scroll_top();
+            let keep = (!self.tl_list.is_following_tail())
+                .then(|| moved_top(&self.tl_rows, &rows, &range, top.item_ix, hold))
+                .flatten();
             self.tl_list.splice(range, count);
+            if let Some((item_ix, same)) = keep {
+                let offset_in_item = if same { top.offset_in_item } else { px(0.) };
+                self.tl_list.scroll_to(ListOffset {
+                    item_ix,
+                    offset_in_item,
+                });
+            }
         }
         self.tl_rows = rows;
+        laid.names = self.names();
+        laid.reported = reported;
+        self.tl_laid = laid;
     }
 
     /// The chat as a GPUI list: only rows on screen are built.
@@ -900,6 +1357,14 @@ impl BunshnApp {
             .flex_col()
             .flex_1()
             .min_h_0()
+            .on_scroll(cx.listener(|app, _, _, cx| {
+                app.aloud_scrolled();
+                app.asked.hold.held.set(false);
+                app.asked.cards.borrow_mut().scrolled = true;
+                // It is about the next frame, also where there was nothing left to scroll.
+                cx.notify();
+            }))
+            .children(self.render_find(cx))
             .child(
                 list(
                     self.tl_list.clone(),
@@ -913,7 +1378,7 @@ impl BunshnApp {
                 .pb_2(),
             )
             .child(visible_images.finish(self.linked_images.clone()))
-            .child(self.note_ask())
+            .child(self.note_ask(cx))
             .into_any_element()
     }
 
@@ -942,29 +1407,72 @@ impl BunshnApp {
                         .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
                 )
                 .into_any_element(),
-            Row::Thinking(i) => match self.tl.thinking.get(i) {
-                Some(t) => self.render_thinking(i, t, cx),
-                None => div().into_any_element(),
-            },
+            Row::Step(_) | Row::Thinking(_) => self.render_step(row, cx),
+            Row::Line(a, _, open) => self.render_step_line(a, open, cx),
             Row::Plan => match self.tl.plan.as_deref() {
                 Some(p) => self.render_plan(p, working, cx),
                 None => div().into_any_element(),
             },
-            Row::Work(a, b) => {
-                self.render_work_group(a.ix..b.ix + 1, &self.project_root(), working, cx)
+            Row::Turn(a, _) => self.render_turn_head(a, cx),
+            Row::Why(a) => div()
+                .text_size(px(theme::text::MD))
+                .text_color(pal.error_fg)
+                .children(self.tl_laid.whys.get(a.ix).cloned())
+                .into_any_element(),
+            Row::Links(a, b, changed) => {
+                let changed = changed.and_then(|t| self.turns.get(t));
+                self.render_links(a.ix..b.ix + 1, changed, &self.thread_root(), cx)
             }
             Row::Changed(t) => match self.turns.get(t) {
                 Some(t) => self.render_changed_row(t, cx),
                 None => div().into_any_element(),
             },
             Row::User(a, n) => match items.get(a.ix) {
+                Some(item) if let Some(report) = item.report() => {
+                    let el = self.render_report(item, report, self.is_latest(report, a), None, cx);
+                    match self.turns.get(n).is_some_and(|t| t.reverted) {
+                        true => div()
+                            .flex()
+                            .flex_col()
+                            .items_end()
+                            .gap(px(4.))
+                            .child(div().w_full().child(el))
+                            .child(crate::diff::reverted_tag(&pal))
+                            .into_any_element(),
+                        false => el,
+                    }
+                }
                 Some(Item::Msg { text, at, .. }) => {
-                    self.render_user_msg(a.ix, n as u32, text, *at, self.turns.get(n), cx)
+                    self.render_user_msg(a, n as u32, text, *at, self.turns.get(n), cx)
                 }
                 _ => div().into_any_element(),
             },
             Row::Item(a) => match items.get(a.ix) {
-                Some(Item::Approval(ap)) => self.render_approval(ap, self.selected_thread(), cx),
+                // It was sent into the turn that ran.
+                Some(item) if let Some(report) = item.report() => {
+                    self.render_report(item, report, self.is_latest(report, a), None, cx)
+                }
+                Some(Item::Msg {
+                    role: Role::User,
+                    text,
+                    at,
+                    ..
+                }) => self.render_steered_msg(a, text, *at, cx),
+                Some(Item::Approval(ap)) => {
+                    let card = self.render_approval(ap, self.selected_thread(), cx);
+                    let waits = ap.resolved.is_none();
+                    // The one that Esc answers.
+                    let next = self.tl.pending_approval().is_some_and(|p| p.id == ap.id);
+                    div()
+                        .relative()
+                        .on_key_down(cx.listener(move |app, _, _, _| app.asked.on_card = next))
+                        .child(card)
+                        .children(waits.then(|| self.note_card(&ap.id, false)))
+                        .into_any_element()
+                }
+                Some(Item::Msg {
+                    passed: Some(p), ..
+                }) => p.render(a.key, &pal),
                 // A child thread's report: a heading line, then its reply.
                 Some(Item::Msg {
                     role: Role::System,
@@ -992,9 +1500,35 @@ impl BunshnApp {
                     )
                     .child({
                         let message = prepared.prepare(body, image_workspace().as_ref(), false);
-                        self.rich_text(format!("note{}", a.key), message.markdown(body), &pal, cx)
+                        let (id, body) = (format!("note{}", a.key), message.markdown(body));
+                        // A child's script would run here, in its parent: no play.
+                        self.rich_text(id, body, None, &pal, cx)
                     })
                     .into_any_element(),
+                Some(Item::HandedOver { info, .. }) => match &self.selected {
+                    Some(id) => self.render_handed_over(id, info, cx),
+                    None => div().into_any_element(),
+                },
+                Some(Item::Note { card, .. }) => match &self.selected {
+                    Some(id) => self.render_note(id, card, cx),
+                    None => div().into_any_element(),
+                },
+                Some(item) if is_cleared(item) => {
+                    let line = || div().flex_1().h(px(1.)).bg(pal.border);
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(line())
+                        .child(CONTEXT_CLEARED)
+                        .child(line())
+                        .into_any_element()
+                }
+                Some(Item::Msg {
+                    goal: true, text, ..
+                }) => crate::goal::render_note(text, &pal),
                 Some(Item::Msg {
                     role: Role::System,
                     text,
@@ -1011,22 +1545,53 @@ impl BunshnApp {
                 }) => {
                     let group = SharedString::from(format!("amsg-{}", a.key));
                     let message = prepared.prepare(text, image_workspace().as_ref(), true);
+                    let id = format!("msg{}", a.key);
+                    let read = self.render_read(a.key, message.markdown(text), &pal, cx);
+                    let shown = read.unwrap_or_else(|| {
+                        self.gallery_message(id, text, &message, visible_images, &pal, cx)
+                    });
+                    let speaker = self.render_speaker(a.key, cx);
+                    self.mark_message(&format!("msg{}", a.key), a.key, message.markdown(text), cx);
+                    // The line of what was done stands right below: there is no room between.
+                    let lined = matches!(
+                        self.tl_rows.get(ix + 1),
+                        Some(r) if matches!(r.row, Row::Line(..))
+                    );
+                    let stays = self.speaker_stays(a.key, lined);
                     div()
                         .group(group.clone())
+                        .relative()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
-                        .child(self.gallery_message(
-                            format!("msg{}", a.key),
-                            text,
-                            &message,
-                            visible_images,
-                            &pal,
-                            cx,
-                        ))
-                        .when(self.settings.show_timestamps, |d| {
-                            d.child(hover_time(*at, group, &pal))
-                        })
+                        // Grey when said along the way. Markdown has its own text colour.
+                        .child(
+                            div()
+                                .when(self.tl_laid.past.contains(&a.key), |d| d.opacity(0.65))
+                                .child(shown),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .map(|d| match lined {
+                                    true => d.absolute().right_0().bottom_0(),
+                                    false => d.ml(px(-5.)),
+                                })
+                                .child(
+                                    div()
+                                        .when(!stays, |d| {
+                                            d.opacity(0.)
+                                                .group_hover(group.clone(), |s| s.opacity(1.))
+                                        })
+                                        .child(speaker),
+                                )
+                                .when(self.settings.show_timestamps, |d| {
+                                    d.child(hover_time(*at, group, &pal))
+                                }),
+                        )
+                        .children(self.render_voice_ask(a.key, cx))
                         .into_any_element()
                 }
                 _ => div().into_any_element(),
@@ -1034,31 +1599,45 @@ impl BunshnApp {
             Row::Live => match &self.tl.live {
                 // Image markup is prepared after completion, once the full message is available.
                 Some(live) => self
-                    .chat_markdown(&format!("live-{}", live.message_id), &live.text, &pal, cx)
+                    .chat_markdown(
+                        &format!("live-{}", live.message_id),
+                        &live.text,
+                        None,
+                        &pal,
+                        cx,
+                    )
                     .stream_fade(!theme::reduce_motion())
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            Row::Working => {
-                let secs = self
-                    .tl
-                    .working_since()
-                    .map_or(0, |t| (now_ms() - t).max(0) / 1000);
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(crate::theme::text::MD))
-                    .text_color(pal.muted_fg)
-                    .child(crate::sidebar::spinner(&pal, 14.))
-                    .child(format!("Working for {}", fmt_secs(secs)))
-                    .into_any_element()
-            }
             Row::Error => self.render_turn_error(cx),
-            Row::Kid(key) => self.render_kid(key, cx),
+            Row::Worker(key, edge) => self.render_worker(key, edge, cx),
+            Row::Asking(key) => self.render_asking(key, cx),
+            Row::Older(key, n, open) => self.render_older(key, n, open, cx),
+            Row::Beside(key) => self.render_beside(key, cx),
+            Row::Failed(run) => self.render_failed_action(run, cx),
+            Row::Waiting => self.render_waiting(cx),
+            Row::Setup => self.render_setup(cx),
+            Row::Merge => match self.merge_on_screen() {
+                Some(m) => self.render_merge(m, cx),
+                None => div().into_any_element(),
+            },
+            Row::Rebased => match self.rebased_on_screen() {
+                Some(r) => self.render_rebased(r, cx),
+                None => div().into_any_element(),
+            },
+        };
+        let above = ix.checked_sub(1).and_then(|i| self.tl_rows.get(i));
+        let gap = match (above.map(|r| r.row), row) {
+            // It goes on the frame above it, or the line.
+            (None, _) | (_, Row::Worker(_, Edge { first: false, .. })) => 0.,
+            (_, Row::Step(_) | Row::Thinking(_)) => 0.,
+            // It belongs to that text or head.
+            (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why(_)) => 4.,
+            _ => 14.,
         };
         self.chat_row()
-            .when(ix > 0, |d| d.pt(px(14.)))
+            .pt(px(gap))
             .when(muted, |d| d.opacity(0.5))
             .child(el)
             .into_any_element()
@@ -1078,15 +1657,14 @@ impl BunshnApp {
     }
 
     fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
-        let pal = palette(cx);
-        let Some(err) = &self.tl.turn_error else {
-            return div().into_any_element();
-        };
+        if let Some(s) = self.stop_on_screen() {
+            return self.render_stop(s, cx);
+        }
         // Resend the turn's prompt as it was, or put it in the composer to change first.
         let actions = self
             .tl
             .last_prompt()
-            .filter(|_| self.idle() && self.connected())
+            .filter(|_| self.tl.turn_error.is_some() && self.idle() && self.connected())
             .map(|p| {
                 let (retry, edit) = (p.to_owned(), p.to_owned());
                 [
@@ -1117,16 +1695,14 @@ impl BunshnApp {
             .flex()
             .items_center()
             .gap(px(6.))
-            .text_size(px(crate::theme::text::MD))
-            .text_color(pal.error_fg)
-            .child(icon("circle-x").with_size(Size::Size(px(crate::theme::glyph::MD))))
-            .child(error_text(err))
+            // The words of the first button are in line with the texts.
+            .ml(px(-8.))
             .children(actions.into_iter().flatten())
             .into_any_element()
     }
 
     pub(crate) fn render_no_thread(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.projects.is_empty() {
+        if self.projects.iter().all(|p| p.main_thread().is_none()) {
             return self.render_onboarding(cx);
         }
         let pal = palette(cx);
@@ -1145,11 +1721,10 @@ impl BunshnApp {
                     .text_color(pal.foreground)
                     .child("No thread selected"),
             )
-            .child(
-                div()
-                    .text_size(px(crate::theme::text::MD))
-                    .child("Pick one from the sidebar, or press Ctrl+N to start a new thread."),
-            )
+            .child(div().text_size(px(crate::theme::text::MD)).child(format!(
+                "Pick one from the sidebar, or press {} to start a new thread.",
+                hint(Cmd::NewThread, cx).unwrap_or_default()
+            )))
             .into_any_element()
     }
 
@@ -1160,12 +1735,10 @@ impl BunshnApp {
         }
         let pal = palette(cx);
         let project = self
-            .project_root()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        let key = |k: &'static str, what: &'static str| {
+            .cview()
+            .and_then(|v| self.project(&v.project_id))
+            .map(|p| p.name.as_str());
+        let key = |k: String, what: &'static str| {
             div()
                 .flex()
                 .items_center()
@@ -1203,17 +1776,16 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.foreground)
-                    .child(if project.is_empty() {
-                        "What should we work on?".to_owned()
-                    } else {
-                        format!("What should we work on in {project}?")
+                    .child(match project {
+                        Some(name) => format!("What should we work on in {name}?"),
+                        None => "What should we work on?".to_owned(),
                     }),
             )
-            .child(
+            .children(project.map(|_| {
                 div()
                     .text_size(px(crate::theme::text::MD))
-                    .child("Describe a task, or mention files with @."),
-            )
+                    .child("Describe a task, or mention files with @.")
+            }))
             .child(
                 div()
                     .mt(px(14.))
@@ -1221,9 +1793,9 @@ impl BunshnApp {
                     .flex_col()
                     .gap(px(8.))
                     .text_size(px(crate::theme::text::SM))
-                    .child(key("Ctrl+N", "New thread"))
-                    .child(key("Enter", "Send, Shift+Enter for a new line"))
-                    .child(key("Ctrl+K", "Command palette")),
+                    .children(hint(Cmd::NewThread, cx).map(|k| key(k, "New thread")))
+                    .child(key("Enter".into(), "Send, Shift+Enter for a new line"))
+                    .children(hint(Cmd::Palette, cx).map(|k| key(k, "Command palette"))),
             )
             .into_any_element()
     }
@@ -1232,7 +1804,9 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bunshn_protocol::{Approval, Message, ThreadId, ToolCall};
+    use crate::settings::ChatDetail;
+    use bunshn_client::turn::Detail;
+    use bunshn_protocol::{Approval, Message, Provider, ThreadId, ToolCall};
 
     #[core::prelude::v1::test]
     fn clock_times() {
@@ -1262,11 +1836,12 @@ mod tests {
         }
     }
 
-    fn kid<'a>(id: &'a str, created_at: i64, title: &'a str) -> Kid<'a> {
+    fn kid<'a>(id: &'a str, at: i64, title: &'a str) -> Kid<'a> {
         Kid {
             id,
-            created_at,
+            at,
             title,
+            row: Some(Row::Worker(hash(id), Edge::default())),
         }
     }
 
@@ -1301,6 +1876,8 @@ mod tests {
             }],
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         let seq: Vec<String> = st
             .items
@@ -1309,10 +1886,173 @@ mod tests {
                 Item::Msg { text, .. } => text.clone(),
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Note { card, .. } => format!("note:{}", card.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m5", "a", "b", "ap:ap", "m9", "c"]);
         assert!(st.pending_approval().is_some());
+    }
+
+    #[core::prelude::v1::test]
+    fn a_handoff_stands_over_the_message_it_went_with() {
+        let info = |id| HandedOver {
+            id,
+            from: Provider::ClaudeCode,
+            to: Provider::Codex,
+            reason: bunshn_protocol::HandoffReason::Harness,
+            messages: 2,
+            tokens: 9,
+        };
+        let asks = |id| Message {
+            role: Role::User,
+            ..msg(id)
+        };
+        let marks = |id| Message {
+            role: Role::System,
+            message_id: Some(format!("{HANDOFF}7")),
+            ..msg(id)
+        };
+        let page = |messages: Vec<Message>, handoffs| Timeline {
+            messages,
+            tool_calls: vec![call("a", 4)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs,
+            notes: Vec::new(),
+        };
+        let seen = |st: &TimelineState| -> Vec<String> {
+            let name = |i: &Item| match i {
+                Item::Msg { text, .. } => text.clone(),
+                Item::Tool(t) => t.call_id.clone(),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Approval(_) | Item::Note { .. } => String::new(),
+            };
+            st.items.iter().map(name).collect()
+        };
+        let all = vec![asks(1), msg(2), asks(3), marks(4), msg(5)];
+        let whole = ["m1", "m2", "over:7", "m3", "a", "m5"];
+        let st = TimelineState::from_timeline(page(all.clone(), vec![info(7)]));
+        assert_eq!(seen(&st), whole);
+        // What the turn above changed stays with that turn.
+        let turns = [turn(2, false), turn(0, false)];
+        let rows: Vec<Row> = st.rows(&turns).iter().map(|r| r.row).collect();
+        assert_eq!(rows[2], Row::Changed(0));
+        assert!(matches!(rows[3], Row::Item(a) if a.ix == 2));
+        assert!(matches!(rows[4], Row::User(a, 1) if a.ix == 3));
+
+        // Its message may be on an earlier page.
+        let mut st = TimelineState::from_page(page(all[3..].to_vec(), vec![info(7)]), true, 2);
+        assert_eq!(seen(&st), ["over:7", "a", "m5"]);
+        let mut first = page(all[..3].to_vec(), Vec::new());
+        first.tool_calls.clear();
+        st.prepend(first, false, 0);
+        assert_eq!(seen(&st), whole);
+
+        // Live, the words that follow say nothing more.
+        let mut st = TimelineState::from_timeline(page(all[..3].to_vec(), Vec::new()));
+        let thread_id = ThreadId("t".into());
+        st.apply(Event::HandedOver {
+            thread_id: thread_id.clone(),
+            handoff: info(7),
+        });
+        st.apply(Event::MessageAppended {
+            thread_id,
+            role: Role::System,
+            text: "Codex took over".into(),
+            message_id: Some(format!("{HANDOFF}7")),
+        });
+        assert_eq!(seen(&st), ["m1", "m2", "over:7", "m3", "a"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn the_card_of_a_note_follows_the_reply() {
+        use bunshn_protocol::{CardState, NoteAct, NoteScope};
+        let card = |id, state| NoteCard {
+            id,
+            note: 1,
+            scope: NoteScope::You,
+            act: NoteAct::Added,
+            state,
+            why: None,
+            title: "t".into(),
+            text: String::new(),
+            files: Vec::new(),
+            version: 1,
+        };
+        let asks = Message {
+            role: Role::User,
+            ..msg(1)
+        };
+        let says = |id| Message {
+            role: Role::System,
+            message_id: Some(format!("{NOTE}7")),
+            ..msg(id)
+        };
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![asks, says(2), msg(3)],
+            notes: vec![card(7, CardState::Applied)],
+            ..Default::default()
+        });
+        let order = |st: &TimelineState, working| -> Vec<bool> {
+            let rows = st.rows(&[]);
+            let rows = notes_last(rows, st, working);
+            let rows = lay(rows, st, Detail::ShowAll, working, &[], &NONE, |_| false).0;
+            let its = rows.iter().filter_map(|r| match r.row {
+                Row::Item(a) => Some(matches!(st.items[a.ix], Item::Note { .. })),
+                _ => None,
+            });
+            its.collect()
+        };
+        assert_eq!(order(&st, false), [false, true]);
+        assert_eq!(order(&st, true), [true, false]);
+
+        // What becomes of it shows on the same card; one that is not loaded stays away.
+        let thread_id = ThreadId("t".into());
+        for card in [card(7, CardState::Declined), card(3, CardState::Past)] {
+            let thread_id = thread_id.clone();
+            st.apply(Event::NoteChanged { thread_id, card });
+        }
+        assert_eq!(st.items.len(), 3);
+        assert!(
+            matches!(&st.items[1], Item::Note { card, .. } if card.state == CardState::Declined)
+        );
+        st.apply(Event::NoteChanged {
+            thread_id: thread_id.clone(),
+            card: card(8, CardState::Waiting),
+        });
+        st.apply(Event::MessageAppended {
+            thread_id,
+            role: Role::System,
+            text: "in words".into(),
+            message_id: Some(format!("{NOTE}8")),
+        });
+        assert!(matches!(&st.items[3], Item::Note { card, .. } if card.id == 8));
+    }
+
+    #[core::prelude::v1::test]
+    fn a_steer_is_no_turn_of_its_own() {
+        let said = |text: &str, id: Option<&str>| Event::MessageAppended {
+            thread_id: ThreadId("t".into()),
+            role: Role::User,
+            text: text.into(),
+            message_id: id.map(Into::into),
+        };
+        let mut st = TimelineState::default();
+        st.apply(said("go", None));
+        if let Some(Item::Msg { at, .. }) = st.items.last_mut() {
+            *at = 5;
+        }
+        st.apply(said("left", Some(STEERED)));
+        assert_eq!(
+            (st.last_prompt(), st.working_since()),
+            (Some("go"), Some(5))
+        );
+        st.apply(said("next", None));
+        let begins: Vec<bool> = st.items.iter().map(Item::is_user).collect();
+        assert_eq!(begins, [true, false, true]);
+        assert_eq!(st.last_prompt(), Some("next"));
     }
 
     #[core::prelude::v1::test]
@@ -1371,6 +2111,8 @@ mod tests {
             plan: Some(Vec::new()),
             // The plan followed message 2, which only the older page holds.
             plan_after_message_id: Some(2),
+            handoffs: Vec::new(),
+            notes: Vec::new(),
         };
         let mut st =
             TimelineState::from_page(page(vec![msg(5), msg(9)], vec![call("c", 5)]), true, 3);
@@ -1386,6 +2128,8 @@ mod tests {
                 Item::Msg { text, .. } => text.clone(),
                 Item::Tool(t) => t.call_id.clone(),
                 Item::Approval(a) => format!("ap:{}", a.id.0),
+                Item::HandedOver { info, .. } => format!("over:{}", info.id),
+                Item::Note { card, .. } => format!("note:{}", card.id),
             })
             .collect();
         assert_eq!(seq, ["z", "m1", "m2", "m5", "c", "m9"]);
@@ -1419,23 +2163,34 @@ mod tests {
 
     /// Rows with item positions instead of keys, for asserting.
     fn shape(rows: &[TlRow]) -> Vec<String> {
+        let arrow = |open| if open { "v" } else { ">" };
         rows.iter()
             .map(|r| {
                 let s = match r.row {
                     Row::LoadEarlier => "load".to_owned(),
                     Row::Thinking(i) => format!("think{i}"),
                     Row::Plan => "plan".to_owned(),
-                    Row::Work(a, b) => format!("work{}-{}", a.ix, b.ix),
+                    Row::Step(a) => format!("step{}", a.ix),
+                    Row::Line(_, n, open) => format!("line{n}{}", arrow(open)),
                     Row::User(a, n) => format!("user{}#{n}", a.ix),
                     Row::Item(a) => format!("item{}", a.ix),
+                    Row::Turn(_, open) => format!("turn{}", arrow(open)),
+                    Row::Why(_) => "why".to_owned(),
+                    Row::Links(a, b, None) => format!("links{}-{}", a.ix, b.ix),
+                    Row::Links(a, b, Some(t)) => format!("links{}-{}+changed{t}", a.ix, b.ix),
                     Row::Changed(t) => format!("changed{t}"),
                     Row::Live => "live".to_owned(),
-                    Row::Working => "working".to_owned(),
                     Row::Error => "error".to_owned(),
-                    Row::Kid(k) => {
+                    Row::Failed(_) => "failed".into(),
+                    Row::Waiting => "waiting".into(),
+                    Row::Setup => "setup".into(),
+                    Row::Worker(k, _) | Row::Asking(k) | Row::Beside(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }
+                    Row::Older(_, n, _) => format!("older{n}"),
+                    Row::Merge => "merge".to_owned(),
+                    Row::Rebased => "rebased".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })
@@ -1443,7 +2198,7 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn rows_group_work_place_the_plan_and_mark_turns() {
+    fn rows_place_the_plan_and_mark_turns() {
         let mut st = TimelineState::from_page(
             Timeline {
                 messages: vec![user(1), msg(2), user(3), msg(4)],
@@ -1454,11 +2209,13 @@ mod tests {
                     status: bunshn_protocol::PlanStatus::Pending,
                 }]),
                 plan_after_message_id: Some(2),
+                handoffs: Vec::new(),
+                notes: Vec::new(),
             },
             true,
             0,
         );
-        // Items: u1 m2 a b u3 m4 c; a reasoning stretch before c splits nothing (c is alone).
+        // Items: u1 m2 a b u3 m4 c; a reasoning stretch before c.
         st.thinking.push(Thinking {
             at: 6,
             text: "t".into(),
@@ -1471,24 +2228,409 @@ mod tests {
         // Turn 0 changed files and was rewound; turn 1 changed files.
         let turns = [turn(2, true), turn(1, false)];
         assert_eq!(
-            shape(&st.rows(&turns, true)),
+            shape(&st.rows(&turns)),
             [
                 "load",
                 "~user0#0",
                 "~item1",
                 "~plan",
-                "~work2-3",
+                "~step2",
+                "~step3",
                 "~changed0",
                 "user4#1",
                 "item5",
                 "think0",
-                "work6-6",
+                "step6",
                 "live",
                 "changed1",
-                "working",
                 "error"
             ]
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn what_the_agent_forgot_is_muted() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                user(1),
+                msg(2),
+                Message {
+                    role: Role::System,
+                    text: CONTEXT_CLEARED.into(),
+                    ..msg(3)
+                },
+            ],
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
+        });
+        assert!(st.cleared());
+        assert_eq!(shape(&st.rows(&[])), ["~user0#0", "~item1", "item2"]);
+        st.items.push(Item::message(Role::User, "more".into(), 4));
+        assert!(!st.cleared());
+        assert_eq!(
+            shape(&st.rows(&[])),
+            ["~user0#0", "~item1", "item2", "user3#1"]
+        );
+    }
+
+    static NONE: std::sync::LazyLock<crate::turns::Errors> =
+        std::sync::LazyLock::new(Default::default);
+
+    /// The rows `detail` shows of `st`, with no changed files and no sub-threads.
+    fn view(st: &TimelineState, detail: ChatDetail, working: bool) -> Vec<String> {
+        let rows = lay(st.rows(&[]), st, detail.into(), working, &[], &NONE, |_| {
+            false
+        })
+        .0;
+        shape(&rows)
+    }
+
+    /// Two turns. Items: u0 m1 a2(failed) m3 b4(ok) m5 | u6 m7 c8(ok) d9(running).
+    fn two_turns() -> TimelineState {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2), msg(3), msg(4), user(5), msg(6)],
+            tool_calls: vec![call("a", 2), call("b", 3), call("c", 6), call("d", 6)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
+        });
+        for (ix, ok) in [(2, false), (4, true), (8, true)] {
+            let Item::Tool(t) = &mut st.items[ix] else {
+                panic!("a step")
+            };
+            t.ok = Some(ok);
+        }
+        st.thinking.push(Thinking {
+            at: 3,
+            text: "t".into(),
+            started: 0,
+            ended: Some(1),
+            open: false,
+        });
+        st
+    }
+
+    #[core::prelude::v1::test]
+    fn ended_turns_fold_and_the_running_one_shows_its_work() {
+        use ChatDetail::*;
+        let st = two_turns();
+        let folded = ["user0#0", "turn>", "item5"];
+        // The thought led to the words after it.
+        let all = [
+            "user0#0", "turnv", "item1", "line1v", "step2", "item3", "line2v", "think0", "step4",
+            "item5",
+        ];
+        let cases: [(ChatDetail, &[&str], &[&str]); 3] = [
+            (ShowAll, &all, &["user6#1", "item7", "line1v", "step8"]),
+            (Summarised, &folded, &["user6#1", "item7", "line1>"]),
+            (Minimal, &folded, &["user6#1", "turn>"]),
+        ];
+        for (detail, first, second) in cases {
+            assert_eq!(view(&st, detail, true), [first, second].concat());
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_line_has_only_steps_that_ended_and_stays_as_the_user_left_it() {
+        let mut st = two_turns();
+        let last = |st: &TimelineState| view(st, ChatDetail::Summarised, true).split_off(5);
+        assert_eq!(last(&st), ["line1>"]);
+        st.delta("m", "and");
+        assert_eq!(last(&st), ["line1>", "live"]);
+        // Minimal shows that reply only once its turn has ended.
+        assert_eq!(
+            view(&st, ChatDetail::Minimal, true)[3..],
+            ["user6#1", "turn>"]
+        );
+        st.live = None;
+        let end = |st: &mut TimelineState, ix: usize, ok| {
+            if let Item::Tool(t) = &mut st.items[ix] {
+                t.ok = ok;
+            }
+        };
+        end(&mut st, 8, None);
+        assert!(last(&st).is_empty());
+        // The second of two ends first, and the user opens the line.
+        end(&mut st, 9, Some(true));
+        assert_eq!(last(&st), ["line1>"]);
+        let line = |st: &TimelineState| {
+            let rows = lay(
+                st.rows(&[]),
+                st,
+                Detail::Summarised,
+                true,
+                &[],
+                &NONE,
+                |_| false,
+            )
+            .0;
+            let key = |r: &TlRow| match r.row {
+                Row::Line(a, ..) => Some(a.key),
+                _ => None,
+            };
+            rows.iter().rev().find_map(key).expect("a line")
+        };
+        let key = line(&st);
+        st.line_open.insert(key, true);
+        assert_eq!(last(&st), ["line1v", "step9"]);
+        end(&mut st, 8, Some(true));
+        assert_eq!(line(&st), key);
+        assert_eq!(last(&st), ["line2v", "step8", "step9"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_turn_opened_while_it_worked_folds_when_it_ends() {
+        let mut st = two_turns();
+        for ix in [0, 6] {
+            st.turn_open.insert(st.items[ix].key(), true);
+        }
+        st.apply(Event::TurnCompleted {
+            thread_id: ThreadId("t".into()),
+            turn_id: bunshn_protocol::TurnId("u".into()),
+            ok: true,
+            error: None,
+            usage: None,
+        });
+        let rows = view(&st, ChatDetail::Minimal, false);
+        // The one before stays as the user left it.
+        assert_eq!(rows[..2], ["user0#0", "turnv"]);
+        assert_eq!(rows[rows.len() - 3..], ["user6#1", "turn>", "item7"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn a_search_opens_the_turn_of_what_it_found() {
+        let mut st = two_turns();
+        for detail in [ChatDetail::Summarised, ChatDetail::Minimal] {
+            st.shown = Some(st.items[3].key());
+            let opened = [
+                "user0#0", "turnv", "item1", "line1>", "item3", "line2>", "item5",
+            ];
+            assert_eq!(view(&st, detail, true)[..7], opened);
+            // Also one that the user folded.
+            st.turn_open.insert(st.items[0].key(), false);
+            assert_eq!(view(&st, detail, true)[..7], opened);
+            // The answer shows anyway.
+            st.shown = Some(st.items[5].key());
+            assert_eq!(view(&st, detail, true)[1..3], ["turn>", "item5"]);
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn the_head_says_how_the_turn_went() {
+        let mut st = two_turns();
+        let turns = |ok| {
+            let took = |ok| TurnInfo {
+                started_at: 1000,
+                finished_at: Some(373_000),
+                ok: Some(ok),
+                ..turn(0, false)
+            };
+            [took(true), took(ok)]
+        };
+        let heads = |st: &TimelineState, ok, working| -> Vec<(String, bool)> {
+            let turns = turns(ok);
+            let detail = Detail::Summarised;
+            let (_, laid) = lay(st.rows(&turns), st, detail, working, &turns, &NONE, |_| {
+                false
+            });
+            laid.heads.into_iter().map(|h| (h.text, h.bad)).collect()
+        };
+        let well = ("Worked for 6m 12s".to_owned(), false);
+        // One of its steps failed, but the turn did not.
+        assert_eq!(heads(&st, true, true), std::slice::from_ref(&well));
+        assert_eq!(heads(&st, true, false), [well.clone(), well.clone()]);
+        // The server does not keep why it ended.
+        let bad = |text: &str| [well.clone(), (text.to_owned(), true)];
+        assert_eq!(heads(&st, false, false), bad("Unfinished after 6m 12s"));
+        st.turn_error = Some("interrupted".into());
+        assert_eq!(heads(&st, false, false), bad("Stopped after 6m 12s"));
+        assert!(!view(&st, ChatDetail::Minimal, false).contains(&"why".to_owned()));
+        st.turn_error = Some("no credit".into());
+        assert_eq!(heads(&st, false, false), bad("Failed after 6m 12s"));
+        assert_eq!(
+            view(&st, ChatDetail::Minimal, false)[3..],
+            ["user6#1", "turn>", "why", "error"]
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn what_was_said_along_the_way_is_grey() {
+        let st = two_turns();
+        let rows = st.rows(&[]);
+        let (_, laid) = lay(rows, &st, Detail::ShowAll, true, &[], &NONE, |_| false);
+        let past = |ix: usize| laid.past.contains(&st.items[ix].key());
+        assert_eq!([1, 3, 5, 7].map(past), [true, true, false, false]);
+    }
+
+    #[core::prelude::v1::test]
+    fn workers_take_the_place_of_their_steps_and_share_a_frame() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2)],
+            tool_calls: ["x", "a", "b", "y"].map(|id| call(id, 1)).to_vec(),
+            ..Timeline::default()
+        });
+        let begins = |t: &ToolItem| ["a", "b"].contains(&&*t.call_id).then(|| hash(&t.call_id));
+        let rows = |st: &TimelineState| with_workers(st.rows(&[]), st, begins);
+        assert_eq!(
+            shape(&rows(&st)),
+            ["user0#0", "step1", "kid-a", "kid-b", "step4", "item5"]
+        );
+        // What waits for the user is on its card, and what was allowed on its row.
+        let ask = ApprovalItem::new(
+            ApprovalId("q".into()),
+            Some("b".into()),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        st.add_approval(ask);
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "step3", "item4"]);
+        if let Item::Approval(a) = &mut st.items[4] {
+            a.resolved = Some(ApprovalDecision::AllowOnce);
+        }
+        assert_eq!(shape(&rows(&st))[2..5], ["kid-a", "kid-b", "step5"]);
+
+        // The older finished ones of a block fold.
+        let row = |row| TlRow { row, muted: false };
+        let mut all: Vec<_> = (0..6)
+            .map(|key| row(Row::Worker(key, Edge::default())))
+            .collect();
+        all.insert(0, row(Row::Plan));
+        let edges = |rows: &[TlRow]| -> Vec<String> {
+            let one = |r: &TlRow| match r.row {
+                Row::Worker(key, e) => format!("{key}{}", if e.last { "." } else { "" }),
+                Row::Older(first, n, open) => format!("older {first} {n} {open}"),
+                _ => "-".into(),
+            };
+            rows.iter().map(one).collect()
+        };
+        let mut open = std::collections::HashSet::new();
+        // The second one failed.
+        let folded = blocks(all.clone(), |key| key != 1, &open);
+        assert_eq!(
+            edges(&folded),
+            ["-", "older 0 2 false", "1", "3", "4", "5."]
+        );
+        open.insert(0);
+        let shown = blocks(all, |key| key != 1, &open);
+        assert_eq!(edges(&shown)[1..4], ["older 0 2 true", "0", "1"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn an_ended_turn_opens_by_a_click_or_when_it_was_stopped() {
+        use ChatDetail::*;
+        let mut st = two_turns();
+        let opened = [
+            "user0#0", "turnv", "item1", "line1v", "step2", "item3", "line2v", "think0", "step4",
+            "item5",
+        ];
+        st.turn_open.insert(st.items[0].key(), true);
+        assert_eq!(view(&st, ShowAll, false)[..10], opened);
+        assert_eq!(
+            view(&st, Summarised, false)[..6],
+            ["user0#0", "turnv", "item1", "line1>", "item3", "line2>"]
+        );
+        // Stopped: open while it is the latest turn, unless the user folds it.
+        let turns = [
+            turn(0, false),
+            TurnInfo {
+                ok: Some(false),
+                ..turn(0, false)
+            },
+        ];
+        let second = |st: &TimelineState| {
+            let rows = st.rows(&turns);
+            let rows = lay(rows, st, Detail::Summarised, false, &turns, &NONE, |_| {
+                false
+            })
+            .0;
+            shape(&rows)[7..].to_vec()
+        };
+        assert_eq!(second(&st), ["user6#1", "turnv", "item7", "line2>"]);
+        st.turn_open.insert(st.items[6].key(), false);
+        assert_eq!(second(&st), ["user6#1", "turn>"]);
+    }
+
+    #[core::prelude::v1::test]
+    fn what_a_turn_led_to_ends_it_in_every_option() {
+        let st = two_turns();
+        for detail in ChatDetail::ALL {
+            let turns = [turn(1, false), turn(1, false)];
+            let rows = st.rows(&turns);
+            // The first turn led somewhere.
+            let rows = lay(rows, &st, detail.into(), false, &turns, &NONE, |r| {
+                r.start == 1
+            })
+            .0;
+            let rows = shape(&rows);
+            let at = rows.iter().position(|r| r == "links1-5+changed0").unwrap();
+            assert_eq!(rows[at - 1], "item5");
+            assert!(!rows.iter().any(|r| r == "changed0"));
+            assert_eq!(rows.iter().filter(|r| r.starts_with("links")).count(), 1);
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn what_waits_and_what_is_not_work_always_shows() {
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                user(1),
+                msg(2),
+                msg(3),
+                Message {
+                    role: Role::System,
+                    ..msg(4)
+                },
+            ],
+            tool_calls: vec![call("a", 2)],
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
+        });
+        st.items.push(Item::Approval(ApprovalItem::new(
+            ApprovalId("q".into()),
+            None,
+            "Bash".into(),
+            "ls".into(),
+            "{}".into(),
+        )));
+        st.turn_error = Some("failed".into());
+        // The question, the reply before it, notes and errors, in every option.
+        for detail in ChatDetail::ALL {
+            let rows = view(&st, detail, false);
+            assert_eq!(rows[rows.len() - 4..], ["item3", "item4", "item5", "error"]);
+        }
+        // A reply with no work has no head, and a rewound turn's head is muted with it.
+        let mut st = TimelineState::from_timeline(Timeline {
+            messages: vec![user(1), msg(2)],
+            tool_calls: Vec::new(),
+            approvals: Vec::new(),
+            plan: None,
+            plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
+        });
+        assert_eq!(view(&st, ChatDetail::ShowAll, false), ["user0#0", "item1"]);
+        place(
+            &mut st,
+            &Timeline {
+                tool_calls: vec![call("a", 2)],
+                ..Timeline::default()
+            },
+            &mut [false],
+            2,
+        );
+        let rows = st.rows(&[turn(0, true)]);
+        let rows = lay(rows, &st, Detail::Summarised, false, &[], &NONE, |_| false).0;
+        assert_eq!(shape(&rows), ["~user0#0", "~turn>", "~item1"]);
     }
 
     #[core::prelude::v1::test]
@@ -1523,6 +2665,8 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         st.live = Some(Live {
             message_id: "8".into(),
@@ -1530,16 +2674,50 @@ mod tests {
         });
         // One started between the first prompt and the reply, one after every message.
         let kids = [kid("a", 15, "A"), kid("b", 99, "B")];
-        let rows = with_cards(st.rows(&[], true), &st, &kids);
-        // The three calls are one run. The last card stays above the reply being streamed, where
+        let rows = with_cards(st.rows(&[]), &st, &kids);
+        // The last card stays above the reply being streamed, where
         // it will be once that is a message.
         assert_eq!(
             shape(&rows),
             [
-                "user0#0", "kid-a", "item1", "work2-6", "item7", "item8", "user9#1", "kid-b",
-                "live", "working"
+                "user0#0", "kid-a", "item1", "step2", "step4", "step6", "item7", "item8",
+                "user9#1", "kid-b", "live"
             ]
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn a_card_moves_to_its_latest_turn_and_the_view_stays() {
+        let at = |id: i64, role: Role| Message {
+            role,
+            created_at: id * 10,
+            ..msg(id)
+        };
+        let st = TimelineState::from_timeline(Timeline {
+            messages: vec![
+                at(1, Role::User),
+                at(2, Role::Assistant),
+                at(3, Role::User),
+                at(4, Role::Assistant),
+            ],
+            ..Timeline::default()
+        });
+        let rows = |when| with_cards(st.rows(&[]), &st, &[kid("a", when, "A")]);
+        let (old, new) = (rows(15), rows(35));
+        assert_eq!(
+            shape(&old),
+            ["user0#0", "kid-a", "item1", "user2#1", "item3"]
+        );
+        assert_eq!(
+            shape(&new),
+            ["user0#0", "item1", "user2#1", "kid-a", "item3"]
+        );
+        let (range, _) = splice(&old, &new).unwrap();
+        // Reading at the second prompt, which stays at the top.
+        assert_eq!(moved_top(&old, &new, &range, 3, false), Some((2, true)));
+        // The card itself was at the top: the view does not go with it.
+        assert_eq!(moved_top(&old, &new, &range, 1, false), Some((1, false)));
+        assert_eq!(moved_top(&old, &new, &range, 0, false), None);
     }
 
     #[core::prelude::v1::test]
@@ -1571,6 +2749,8 @@ mod tests {
                 status: bunshn_protocol::PlanStatus::Pending,
             }]),
             plan_after_message_id: Some(1),
+            handoffs: Vec::new(),
+            notes: Vec::new(),
         });
         let kids = [kid("a", 15, "A")];
         // The first turn has both cards. In the next one they are far up, so its steps stay.
@@ -1580,11 +2760,11 @@ mod tests {
         };
         assert_eq!(steps(&st, 1..4, st.turn_start(1)), ["read"]);
         assert_eq!(steps(&st, 7..9, st.turn_start(7)), ["again", "plan2"]);
-        let rows = |st: &TimelineState| shape(&with_cards(st.rows(&[], false), st, &kids));
+        let rows = |st: &TimelineState| shape(&with_cards(st.rows(&[]), st, &kids));
         assert_eq!(
             rows(&st),
             [
-                "user0#0", "plan", "work1-3", "kid-a", "item4", "user6#1", "work7-8"
+                "user0#0", "plan", "step2", "kid-a", "item4", "user6#1", "step7", "step8"
             ]
         );
         // A start that has not returned is not listed either; a wait that failed is.
@@ -1594,7 +2774,7 @@ mod tests {
             }
         }
         assert_eq!(steps(&st, 1..4, 0), ["read"]);
-        assert_eq!(rows(&st)[5], "work5-5");
+        assert_eq!(rows(&st)[5], "step5");
         // What waits for approval is on its card, and a step again once allowed.
         for call in ["read", "start"] {
             st.add_approval(ApprovalItem::new(
@@ -1617,7 +2797,7 @@ mod tests {
         assert_eq!(after[..2], ["item3", "kid-a"]);
         let (listed, after) = decide(3, ApprovalDecision::AllowOnce);
         assert_eq!(listed, ["read"]);
-        assert_eq!(after[..3], ["work1-2", "item3", "kid-a"]);
+        assert_eq!(after[..3], ["step2", "item3", "kid-a"]);
     }
 
     #[core::prelude::v1::test]
@@ -1636,15 +2816,17 @@ mod tests {
             approvals: Vec::new(),
             plan: None,
             plan_after_message_id: None,
+            handoffs: Vec::new(),
+            notes: Vec::new(),
         };
         let mut st = TimelineState::from_page(page(vec![user(5), msg(6)]), true, 1);
-        let old = st.rows(&[], false);
+        let old = st.rows(&[]);
         st.prepend(page(vec![user(1), msg(2)]), true, 0);
-        let new = st.rows(&[], false);
+        let new = st.rows(&[]);
         assert_eq!(splice(&old, &new), Some((1..1, 2)));
         // A streamed reply only adds at the end.
         st.delta("m", "x");
-        assert_eq!(splice(&new, &st.rows(&[], false)), Some((5..5, 1)));
+        assert_eq!(splice(&new, &st.rows(&[])), Some((5..5, 1)));
     }
 
     /// Row building is one pass: 2000 messages (plus tool calls) take well under a frame.
@@ -1665,13 +2847,15 @@ mod tests {
                 approvals: Vec::new(),
                 plan: None,
                 plan_after_message_id: None,
+                handoffs: Vec::new(),
+                notes: Vec::new(),
             },
             false,
             0,
         );
         for i in 0..50 {
             st.thinking.push(Thinking {
-                at: i * 60,
+                at: i * 60 + 1,
                 text: String::new(),
                 started: 0,
                 ended: Some(0),
@@ -1680,11 +2864,47 @@ mod tests {
         }
         let turns: Vec<TurnInfo> = (0..n / 2).map(|_| turn(1, false)).collect();
         let t = std::time::Instant::now();
-        let rows = st.rows(&turns, false);
+        let rows = st.rows(&turns);
         let took = t.elapsed();
-        // One row per message and tool run, plus reasoning and "Changed" rows: no more.
+        // One row per message and step, plus reasoning and "Changed" rows: no more.
         assert_eq!(rows.len(), 3000 + 50 + 1000);
-        assert_eq!(splice(&rows, &st.rows(&turns, false)), None);
+        assert_eq!(splice(&rows, &st.rows(&turns)), None);
         eprintln!("rows for {} items: {took:?}", st.items.len());
+        let t = std::time::Instant::now();
+        let (rows, _) = lay(rows, &st, Detail::Summarised, false, &turns, &NONE, |_| {
+            false
+        });
+        eprintln!("laid out: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let again = lay(
+            st.rows(&turns),
+            &st,
+            Detail::Summarised,
+            false,
+            &turns,
+            &NONE,
+            |_| false,
+        )
+        .0;
+        eprintln!("laid out again, with rows for it: {:?}", t.elapsed());
+        assert_eq!(splice(&rows, &again), None);
+        // What each draw costs while the last turn streams.
+        for (keep, name) in [(false, "without"), (true, "with")] {
+            let t = std::time::Instant::now();
+            for _ in 0..100 {
+                st.delta("m", "word ");
+                if !keep {
+                    st.layouts.take();
+                }
+                let rows = st.rows(&turns);
+                lay(rows, &st, Detail::Summarised, true, &turns, &NONE, |_| {
+                    false
+                });
+            }
+            let each = t.elapsed() / 100;
+            eprintln!("TIME a draw of 1000 turns, {name} kept layouts: {each:?}");
+        }
+        // Of each turn: the prompt, the head and the answer, then its changed files.
+        assert_eq!(rows.len(), 4000);
     }
 }

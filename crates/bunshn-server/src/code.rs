@@ -15,12 +15,15 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use crate::near;
 use crate::store::lock;
 use bunshn_protocol::{CodeFile, CodeSymbol};
 use tree_sitter::{Language, Parser, Query, QueryCursor, StreamingIterator as _};
 
 /// Files listed per workspace, at most.
 const MAX_FILES: usize = 20_000;
+/// The same for finding files by name.
+const MAX_PATHS: usize = 100_000;
 /// Larger files are skipped (generated or vendored, usually).
 const MAX_SIZE: u64 = 512 * 1024;
 const SIGNATURE_MAX: usize = 160;
@@ -158,6 +161,8 @@ struct Workspace {
     files: HashMap<String, Entry>,
     /// The last listing and when it was taken.
     listed: Option<(Instant, Vec<String>)>,
+    /// The same with every file, and every folder that holds one (`/` at its end).
+    paths: Option<(Instant, Arc<Vec<String>>)>,
 }
 
 fn kind_of(capture: &str) -> &'static str {
@@ -274,36 +279,21 @@ fn nesting(node: tree_sitter::Node) -> u32 {
 }
 
 /// Workspace files: git's view (tracked plus untracked, ignores applied), or a plain walk.
-fn list_files(root: &Path) -> Vec<String> {
-    let mut cmd = std::process::Command::new("git");
-    cmd.arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.quotepath=false",
-            "ls-files",
-            "-co",
-            "--exclude-standard",
-            "-z",
-        ])
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    if let Ok(out) = cmd.output()
-        && out.status.success()
+/// `source`: only those of a language the map knows.
+fn list_files(root: &Path, source: bool) -> Vec<String> {
+    let max = if source { MAX_FILES } else { MAX_PATHS };
+    let keep = |p: &str| !source || Lang::of(p).is_some();
+    let args = ["ls-files", "-co", "--exclude-standard", "-z"];
+    if let Ok(out) = crate::git::run_git(root, &args, crate::git::LOCAL)
+        && out.ok
     {
         return out
             .stdout
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
             .map(|p| String::from_utf8_lossy(p).into_owned())
-            .filter(|p| Lang::of(p).is_some())
-            .take(MAX_FILES)
+            .filter(|p| keep(p))
+            .take(max)
             .collect();
     }
     let mut out = Vec::new();
@@ -325,14 +315,17 @@ fn list_files(root: &Path) -> Vec<String> {
                     "__pycache__",
                     "venv",
                 ];
-                if !name.starts_with('.') && !SKIP.contains(&name.as_str()) {
+                if !name.starts_with('.')
+                    && !SKIP.contains(&name.as_str())
+                    && !(source && linked_worktree(&e.path()))
+                {
                     stack.push(rel.join(&name));
                 }
             } else if ft.is_file() {
                 let p = rel.join(&name).to_string_lossy().replace('\\', "/");
-                if Lang::of(&p).is_some() {
+                if keep(&p) {
                     out.push(p);
-                    if out.len() >= MAX_FILES {
+                    if out.len() >= max {
                         return out;
                     }
                 }
@@ -340,6 +333,67 @@ fn list_files(root: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+/// A linked git worktree: a copy of a repository, whose `.git` file points into `worktrees/`.
+fn linked_worktree(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(".git")).is_ok_and(|s| {
+        s.strip_prefix("gitdir:").is_some_and(|git| {
+            let parent = Path::new(git.trim()).parent();
+            parent.and_then(Path::file_name) == Some("worktrees".as_ref())
+        })
+    })
+}
+
+fn with_folders(mut files: Vec<String>) -> Vec<String> {
+    let mut folders = std::collections::BTreeSet::new();
+    for f in &files {
+        for (i, _) in f.match_indices('/').collect::<Vec<_>>().into_iter().rev() {
+            if !folders.insert(f[..=i].to_owned()) {
+                break; // Its parents are there too.
+            }
+        }
+    }
+    files.extend(folders);
+    files
+}
+
+/// Where `query` fits best: at the start of the name, in it, anywhere in the path, or only its
+/// letters in that order. Among equals the shortest path.
+fn best_paths(paths: &[String], query: &str, limit: usize) -> Vec<String> {
+    let query = query.to_lowercase().replace('\\', "/");
+    let rank = |p: &str| {
+        let p = p.to_lowercase();
+        let name = p.trim_end_matches('/').rfind('/').map_or(0, |i| i + 1);
+        let mut left = p.chars();
+        if p[name..].starts_with(&query) || p.starts_with(&query) {
+            Some(0)
+        } else if p[name..].contains(&query) {
+            Some(1)
+        } else if p.contains(&query) {
+            Some(2)
+        } else {
+            query.chars().all(|c| left.any(|l| l == c)).then_some(3)
+        }
+    };
+    let depth = |p: &str| p.trim_end_matches('/').matches('/').count();
+    let mut hits: Vec<_> = paths
+        .iter()
+        .filter_map(|p| {
+            Some((
+                rank(p)?,
+                depth(p) * usize::from(query.is_empty()),
+                p.len(),
+                p,
+            ))
+        })
+        .collect();
+    if hits.len() > limit && limit > 0 {
+        hits.select_nth_unstable(limit - 1);
+    }
+    hits.truncate(limit);
+    hits.sort_unstable();
+    hits.into_iter().map(|(.., p)| p.clone()).collect()
 }
 
 pub struct CodeIndex {
@@ -363,30 +417,54 @@ impl CodeIndex {
         lock(&self.spaces).retain(|_, (used, _)| used.elapsed() < idle);
     }
 
+    fn space(&self, root: &Path) -> Arc<Mutex<Workspace>> {
+        let mut spaces = lock(&self.spaces);
+        let now = Instant::now();
+        let (used, ws) = spaces
+            .entry(root.to_path_buf())
+            .or_insert_with(|| (now, Arc::default()));
+        *used = now;
+        ws.clone()
+    }
+
+    /// The files and folders in `root` whose path fits `query`, best first. Blocking.
+    pub fn find_files(&self, root: &Path, query: &str, limit: usize) -> Vec<String> {
+        let ws = self.space(root);
+        let paths = {
+            let mut ws = lock(&ws);
+            match &ws.paths {
+                Some((at, paths)) if at.elapsed() < LIST_TTL => paths.clone(),
+                _ => {
+                    let paths = Arc::new(with_folders(list_files(root, false)));
+                    ws.paths = Some((Instant::now(), paths.clone()));
+                    paths
+                }
+            }
+        };
+        best_paths(&paths, query, limit)
+    }
+
     /// Re-list `root`, re-parse what changed, and return every file's symbols. Blocking.
     fn refresh(&self, root: &Path) -> Snapshot {
-        let ws = {
-            let mut spaces = lock(&self.spaces);
-            let now = Instant::now();
-            let (used, ws) = spaces
-                .entry(root.to_path_buf())
-                .or_insert_with(|| (now, Arc::default()));
-            *used = now;
-            ws.clone()
-        };
+        let ws = self.space(root);
         let mut ws = lock(&ws);
         let files = match &ws.listed {
             Some((at, files)) if at.elapsed() < LIST_TTL => files.clone(),
             _ => {
-                let files = list_files(root);
+                let files = list_files(root, true);
                 ws.listed = Some((Instant::now(), files.clone()));
                 files
             }
         };
         let stamp = |rel: &str| {
-            std::fs::metadata(root.join(rel))
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_SIZE)
+            let path = root.join(rel);
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            // A link can lead to another computer.
+            let meta = match meta.is_symlink() {
+                true => near::opened([root.to_path_buf()], || near::metadata(&path)).ok(),
+                false => Some(meta),
+            };
+            meta.filter(|m| m.is_file() && m.len() <= MAX_SIZE)
                 .map(|m| (m.len(), m.modified().ok()))
         };
         let mut todo = Vec::new();
@@ -554,6 +632,36 @@ impl CodeIndex {
             }
         }
         out
+    }
+
+    /// `map` of the folder `dir` in `root` alone: nothing else is indexed. Paths, `focus` too,
+    /// stay relative to `root`.
+    pub fn map_under(
+        &self,
+        root: &Path,
+        dir: &str,
+        focus: &[String],
+    ) -> Result<Vec<CodeFile>, String> {
+        let resolve = |rel| crate::files::resolve(root, rel).map_err(|e| format!("{e:#}"));
+        let (top, sub) = (resolve("")?, resolve(dir.trim_end_matches(['/', '\\']))?);
+        let prefix: String = sub
+            .strip_prefix(&top)
+            .map_err(|e| e.to_string())?
+            .components()
+            .map(|c| format!("{}/", c.as_os_str().to_string_lossy()))
+            .collect();
+        let focus: Vec<String> = focus
+            .iter()
+            .filter_map(|f| f.strip_prefix(&prefix).map(str::to_owned))
+            .collect();
+        let mut files = self.map(&sub, &focus);
+        for f in &mut files {
+            f.path.insert_str(0, &prefix);
+            for s in &mut f.symbols {
+                s.path.insert_str(0, &prefix);
+            }
+        }
+        Ok(files)
     }
 
     /// Every indexed file ranked by importance (PageRank over cross-file references), with its
@@ -743,6 +851,45 @@ mod tests {
         assert_eq!(lock(&idx.spaces).len(), 1);
         idx.drop_unused(Duration::ZERO);
         assert!(lock(&idx.spaces).is_empty());
+    }
+
+    #[test]
+    fn linked_worktrees_are_skipped_unless_asked_for() {
+        let root = crate::temp::temp_dir("code-worktree");
+        for (dir, git) in [("wt", "worktrees"), ("sub", "modules")] {
+            std::fs::create_dir(root.join(dir)).unwrap();
+            let link = format!("gitdir: /repo/.git/{git}/{dir}\n");
+            std::fs::write(root.join(dir).join(".git"), link).unwrap();
+            std::fs::write(root.join(dir).join("a.rs"), "fn a() {}\n").unwrap();
+        }
+        assert_eq!(list_files(&root, true), ["sub/a.rs"]);
+        assert_eq!(list_files(&root.join("wt"), true), ["a.rs"]);
+        let idx = CodeIndex::new();
+        let files = idx.map_under(&root, "wt/", &[]).unwrap();
+        assert_eq!(files[0].path, "wt/a.rs");
+        assert_eq!(files[0].symbols[0].path, "wt/a.rs");
+        assert!(idx.map_under(&root, "..", &[]).is_err());
+    }
+
+    #[test]
+    fn files_are_found_by_name_path_or_letters() {
+        let files = [
+            "README.md",
+            "src/main.rs",
+            "src/ui/main_menu.rs",
+            "docs/domain.md",
+        ];
+        let paths = with_folders(files.map(str::to_owned).to_vec());
+        let find = |q| best_paths(&paths, q, 3);
+        assert_eq!(
+            find("main"),
+            ["src/main.rs", "src/ui/main_menu.rs", "docs/domain.md"]
+        );
+        assert_eq!(find("SRC/"), ["src/", "src/ui/", "src/main.rs"]);
+        assert_eq!(find("ui/ma"), ["src/ui/main_menu.rs"]);
+        assert_eq!(find("srmn"), ["src/main.rs", "src/ui/main_menu.rs"]);
+        assert_eq!(find(""), ["src/", "docs/", "README.md"]);
+        assert!(find("nothing").is_empty());
     }
 
     #[test]

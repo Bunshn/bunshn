@@ -1,9 +1,10 @@
-//! Environments: machines running a Bunshn server. "Local" is always there (it reads the local
+//! Environments: machines running a Bunshn server. "This computer" is always there (it reads the local
 //! `pairing.json`); remote ones are paired QUIC servers or SSH hosts, kept in `desktop.json`.
 //! Each has its own connection; requests go to the environment that owns their project.
 
 use async_channel::Sender;
 use bunshn_client::choices::{default_label, effort_word};
+use bunshn_protocol::Secret;
 use serde::{Deserialize, Serialize};
 
 use crate::net::{Cmd, Reply, Status};
@@ -21,7 +22,7 @@ pub enum Kind {
     Quic {
         addr: String,
         cert_sha256: String,
-        token: String,
+        token: Secret,
     },
     /// `ssh <host> <command>`; SSH does encryption and auth.
     Ssh {
@@ -38,11 +39,20 @@ pub struct EnvConfig {
     pub kind: Kind,
 }
 
+/// A computer paired before the own one was called "This computer" may have that name, and the
+/// composer picks by name: it is shown under another one.
+pub(crate) fn not_the_own_name(mut cfg: EnvConfig) -> EnvConfig {
+    if cfg.name == EnvConfig::local().name {
+        cfg.name.push_str(" 2");
+    }
+    cfg
+}
+
 impl EnvConfig {
     pub fn local() -> Self {
         Self {
             id: LOCAL.to_owned(),
-            name: "Local".to_owned(),
+            name: "This computer".to_owned(),
             kind: Kind::Local,
         }
     }
@@ -65,6 +75,68 @@ impl EnvConfig {
     }
 }
 
+impl Kind {
+    /// The state while there is no connection yet: the local server may have to start first.
+    pub fn connecting(&self) -> &'static str {
+        match self {
+            Kind::Local => "Starting…",
+            _ => "Connecting…",
+        }
+    }
+
+    /// Both reach the same server: a list with it twice would show its projects twice.
+    fn same_server(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Kind::Quic { cert_sha256: a, .. }, Kind::Quic { cert_sha256: b, .. }) => {
+                a.eq_ignore_ascii_case(b)
+            }
+            _ => self == other,
+        }
+    }
+}
+
+/// Keep a remote environment in `list`. A server that is there already gets the new address and
+/// token, and keeps its id and, unless a new one is `typed`, its name.
+pub fn put(list: &mut Vec<EnvConfig>, kind: Kind, typed: &str) -> EnvConfig {
+    let typed = typed.trim();
+    if let Some(i) = list.iter().position(|e| e.kind.same_server(&kind)) {
+        list[i].kind = kind;
+        if !typed.is_empty() {
+            list[i].name = free_name(list, typed, Some(&list[i].id));
+        }
+        return list[i].clone();
+    }
+    let name = match &kind {
+        _ if !typed.is_empty() => typed.to_owned(),
+        Kind::Quic { addr, .. } => default_name(addr),
+        Kind::Ssh { host, .. } => default_name(host),
+        Kind::Local => LOCAL.to_owned(),
+    };
+    let taken: Vec<&str> = list.iter().map(|e| e.id.as_str()).collect();
+    let cfg = EnvConfig {
+        id: new_id(&name, &taken),
+        name: free_name(list, &name, None),
+        kind,
+    };
+    list.push(cfg.clone());
+    cfg
+}
+
+/// `name`, with a number if another environment than `own` has it: the composer picks them by
+/// name.
+pub fn free_name(list: &[EnvConfig], name: &str, own: Option<&str>) -> String {
+    let local = EnvConfig::local();
+    let taken = |n: &str| {
+        let others = list.iter().filter(|e| Some(e.id.as_str()) != own);
+        others.chain([&local]).any(|e| e.name == n)
+    };
+    let numbered = (2..).map(|n| format!("{name} {n}"));
+    std::iter::once(name.to_owned())
+        .chain(numbered)
+        .find(|n| !taken(n))
+        .unwrap_or_default()
+}
+
 /// A live environment: its config, connection state and command queue.
 pub struct Env {
     pub cfg: EnvConfig,
@@ -80,6 +152,23 @@ pub struct Env {
         Option<bunshn_protocol::ModelInfo>,
         Option<String>,
     )>,
+    /// What that server said new threads run on (`runs.rs`); says nothing with an older server.
+    pub runs: bunshn_client::choices::ServerRuns,
+    /// The models of each harness there (`HarnessModels`), once asked; `None` until answered.
+    pub lists: Vec<(
+        bunshn_protocol::Provider,
+        Option<Vec<bunshn_protocol::HarnessModel>>,
+    )>,
+    /// The lists that did not come, and when: asked again when a picker is opened later.
+    pub failed: Vec<(bunshn_protocol::Provider, std::time::Instant)>,
+    /// The last reading of each harness's plan there.
+    pub limits: Vec<bunshn_client::limits::Reading>,
+    /// Its threads go on by themselves after a usage limit (`Request::SetAutoResume`).
+    pub auto_resume: bool,
+    /// Where a new goal stops there.
+    pub goal_cap: bunshn_protocol::GoalCap,
+    /// Claude Code suggests the next prompt there; `None` until asked.
+    pub suggests: Option<bool>,
 }
 
 impl Env {
@@ -95,17 +184,17 @@ impl Env {
         let (_, _, e) = self.defaults.iter().find(|(x, ..)| *x == p)?;
         e.as_deref().map(effort_word)
     }
-}
 
-impl Env {
     /// Whether `p` is installed there: `None` while unknown.
     pub fn has(&self, p: bunshn_protocol::Provider) -> Option<bool> {
         let list = self.harnesses.as_ref()?;
         Some(list.iter().any(|h| h.provider == p && h.version.is_some()))
     }
-}
 
-impl Env {
+    pub fn reading(&self, p: bunshn_protocol::Provider) -> Option<&bunshn_client::limits::Reading> {
+        self.limits.iter().find(|r| r.limits.provider == p)
+    }
+
     pub fn connected(&self) -> bool {
         matches!(self.status, Status::Connected)
     }
@@ -190,6 +279,52 @@ pub fn new_id(name: &str, taken: &[&str]) -> EnvId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quic(addr: &str, cert: &str, token: &str) -> Kind {
+        Kind::Quic {
+            addr: addr.into(),
+            cert_sha256: cert.into(),
+            token: token.into(),
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn a_token_is_saved_as_it_was_and_not_printed() {
+        let kind = quic("a:1", "ff", "s3cret");
+        let was = r#"{"kind":"quic","addr":"a:1","cert_sha256":"ff","token":"s3cret"}"#;
+        assert_eq!(serde_json::to_string(&kind).unwrap(), was);
+        assert_eq!(serde_json::from_str::<Kind>(was).unwrap(), kind);
+        assert!(!format!("{kind:?}").contains("s3cret"));
+    }
+
+    #[core::prelude::v1::test]
+    fn several_servers_are_kept_and_a_known_one_is_paired_again() {
+        let mut list = Vec::new();
+        let a = put(&mut list, quic("10.0.0.5:7878", "aa", "t1"), "Tower");
+        let b = put(&mut list, quic("devbox.lan:7878", "bb", "t2"), "");
+        assert_eq!((&*a.name, &*b.name), ("Tower", "devbox"));
+
+        // The same certificate at a new address: no second entry, and it is still "Tower".
+        let again = put(&mut list, quic("100.64.0.1:7878", "AA", "t3"), "");
+        assert_eq!((&again.id, &*again.name), (&a.id, "Tower"));
+        assert_eq!(list, [again.clone(), b.clone()]);
+        assert_eq!(again.kind, quic("100.64.0.1:7878", "AA", "t3"));
+        assert_eq!(
+            put(&mut list, again.kind.clone(), "Tower").name,
+            "Tower",
+            "its own name is free to it"
+        );
+
+        // Names stay apart, also from this computer's.
+        let c = put(&mut list, quic("10.0.0.6:7878", "cc", "t4"), "Tower");
+        assert_eq!(c.name, "Tower 2");
+        assert_eq!(
+            free_name(&list, "This computer", Some(&c.id)),
+            "This computer 2"
+        );
+        let ids: std::collections::HashSet<_> = list.iter().map(|e| &e.id).collect();
+        assert_eq!(ids.len(), 3);
+    }
 
     #[core::prelude::v1::test]
     fn names_ids_and_fingerprints() {

@@ -90,7 +90,7 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 
 ### M3 checkpoints (done)
 
-- A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/bunshn/<thread>/<turn>/{before,after}`; the commits have no parent, so a deleted thread takes its files along. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`).
+- A shadow bare git repo per project (`<data>/checkpoints/<project_id>.git`, `GIT_WORK_TREE` = the project, private index) snapshots the work tree before each turn is sent and after it completes (ok, failed or interrupted). Refs: `refs/bunshn/<thread>/<turn>/{before,after}`; the commits have no parent, so a deleted thread takes its files along. The user's own `.git` is never written; its object store is an alternate of the shadow. `.gitignore`d files are not tracked, so diffs, reverts and rewinds ignore them. If a snapshot fails or takes too long (5 s before the turn, 15 s after it) the turn still runs and has no checkpoint (`TurnInfo.has_checkpoint = false`). Each other folder of the project gets a commit and an index of its own, named in the message of the main commit; a repository directly inside a folder is captured with it. The object store of every repository in the project is an alternate, and the folders are captured at the same time.
 - `TurnCompleted` and the thread's return to Idle are held until the after-snapshot is done; `TurnCheckpointed` follows `TurnCompleted`. Rewind to a turn restores the tree to that turn's before-state and marks it and later turns `reverted`; it is refused while the thread is Working. The discarded state is kept at `refs/bunshn/<thread>/rewound-<ms>`.
 - **Limitation:** the provider conversation cannot be truncated generically, so the provider session is kept. The next prompt after a rewind is prefixed server-side with "Note: the workspace was rewound to before turn N; files changed after that point were reverted." (the timeline shows the original text). The model still remembers the reverted turns. Fork (§9) can later start a fresh provider session from a checkpoint.
 
@@ -124,7 +124,7 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
 3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
 4. ~~Theme/visual direction~~ → decided, see §8.
-5. Keyboard shortcuts: one fixed table (`keymap.rs`), listed in Settings > Keybindings. Rebinding is open.
+5. Keyboard shortcuts: one table of defaults (`keymap.rs`), changed in Settings > Keybindings.
 
 ## 8. UI design (decided)
 
@@ -141,7 +141,7 @@ Threads form a tree. A child thread records `parent_id` and an `origin`:
 - **Fork**: created from a message in the parent. Built as a transcript seed: the child's first prompt carries the parent's conversation up to that message (`thread-nesting-options.md` "First cut").
 - **Spawn**: a fresh thread started from inside the parent, sharing no history. Built; it can get its own worktree.
 - **Agent**: a thread an agent starts through Bunshn's MCP tools (`spawn_thread`; `docs/agent-tools.md`). Built.
-- Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. They stay tool-call cards.
+- Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. The UI calls them helpers and shows them as rows beside sub-threads and commands (`STATUS.md` "What works below a chat"); a click opens their steps, to read only.
 
 UI:
 - Children are indented under their parent in every sidebar grouping (collapsible, depth guides).

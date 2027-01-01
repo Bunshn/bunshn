@@ -23,6 +23,13 @@ pub const RATE: u32 = 24_000;
 pub const MODEL_BYTES: u64 = 327_212_226;
 /// The model reads at most this many phonemes at once.
 const MAX_PHONEMES: usize = 500;
+/// A shorter sentence is read with the next one.
+const MIN_PHONEMES: usize = 30;
+/// A sample no louder than this is silence (-40 dB).
+const QUIET: u16 = 300;
+/// The silence kept before and after a piece: a tenth and two fifths of a second.
+const LEAD: usize = RATE as usize / 10;
+const TRAIL: usize = RATE as usize * 2 / 5;
 /// The most phonemes one request speaks, so its audio fits one frame (`MAX_FRAME`) with room
 /// to spare: prose speaks about 1,300 samples a sound (2,000 characters gave 2,108 sounds,
 /// 112 s), so 3,000 sounds is about 160 s, 3.8 M samples, under 12 MB even at postcard's
@@ -109,6 +116,11 @@ pub enum Error {
 /// have pinned files, and no other string can name a file outside the voices folder.
 pub fn valid_voice(voice: &str) -> bool {
     VOICES.iter().any(|(v, ..)| *v == voice)
+}
+
+/// The ids of all voices.
+pub fn voices() -> impl Iterator<Item = &'static str> {
+    VOICES.iter().map(|(v, ..)| *v)
 }
 
 fn british(voice: &str) -> bool {
@@ -238,10 +250,25 @@ impl Speaker {
                 .model
                 .forward(&padded, &style[row * STYLE..(row + 1) * STYLE])
                 .map_err(|e| Error::Model(e.to_string()))?;
-            pcm.extend(wave.iter().map(|s| (s.clamp(-1., 1.) * 32767.) as i16));
+            let wave: Vec<i16> = wave
+                .iter()
+                .map(|s| (s.clamp(-1., 1.) * 32767.) as i16)
+                .collect();
+            pcm.extend_from_slice(trimmed(&wave));
         }
         Ok(pcm)
     }
+}
+
+/// `wave` without most of the silence the model puts around what it reads: about a third of a
+/// second before and three quarters after, which between two sentences is a long wait.
+fn trimmed(wave: &[i16]) -> &[i16] {
+    let loud = |s: &i16| s.unsigned_abs() > QUIET;
+    let (Some(first), Some(last)) = (wave.iter().position(loud), wave.iter().rposition(loud))
+    else {
+        return wave;
+    };
+    &wave[first.saturating_sub(LEAD)..wave.len().min(last + 1 + TRAIL)]
 }
 
 /// `phonemes`, unless they are more than `MAX_SOUNDS`: checked before any model work, since
@@ -254,23 +281,28 @@ fn bounded(phonemes: String) -> Result<String, Error> {
     Ok(phonemes)
 }
 
-/// Phonemes in pieces the model accepts, cut after a pause where possible, else at a space.
+/// Phonemes a sentence at a time, so the memory the model needs does not grow with the text. A
+/// sentence too long for the model is cut after a pause where possible, else at a space.
 fn chunks(phonemes: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest: Vec<char> = phonemes.chars().collect();
-    while rest.len() > MAX_PHONEMES {
-        let head = &rest[..MAX_PHONEMES];
-        let cut = head
-            .iter()
-            .rposition(|c| ".!?;:,".contains(*c))
-            .or_else(|| head.iter().rposition(|c| *c == ' '))
-            .map_or(MAX_PHONEMES, |i| i + 1);
-        out.push(rest[..cut].iter().collect::<String>().trim().to_owned());
-        rest.drain(..cut);
-    }
-    let tail: String = rest.into_iter().collect();
-    if !tail.trim().is_empty() {
-        out.push(tail.trim().to_owned());
+    while !rest.is_empty() {
+        let head = &rest[..rest.len().min(MAX_PHONEMES)];
+        let sentence =
+            (MIN_PHONEMES..head.len()).find(|&i| ".!?".contains(head[i - 1]) && head[i] == ' ');
+        let cut = sentence.unwrap_or_else(|| {
+            if rest.len() <= MAX_PHONEMES {
+                return rest.len();
+            }
+            head.iter()
+                .rposition(|c| ".!?;:,".contains(*c))
+                .or_else(|| head.iter().rposition(|c| *c == ' '))
+                .map_or(MAX_PHONEMES, |i| i + 1)
+        });
+        let piece: String = rest.drain(..cut).collect();
+        if !piece.trim().is_empty() {
+            out.push(piece.trim().to_owned());
+        }
     }
     out
 }
@@ -308,14 +340,28 @@ mod tests {
     }
 
     #[test]
-    fn long_text_is_cut_at_pauses() {
+    fn text_is_read_a_sentence_at_a_time() {
         let sentence = format!("{}.", "a".repeat(199));
         let text = [sentence.as_str(); 4].join(" ");
-        let parts = chunks(&text);
-        assert_eq!(parts.len(), 2);
-        assert!(parts.iter().all(|p| p.chars().count() <= MAX_PHONEMES));
-        assert!(parts[0].ends_with('.'));
+        assert_eq!(chunks(&text), [sentence.as_str(); 4]);
+        // Short ones go together; a long one without a full stop is cut at a space.
+        assert_eq!(chunks("jˈɛs. nˈO."), ["jˈɛs. nˈO."]);
+        let long = chunks(&"word ".repeat(150));
+        assert_eq!(long.len(), 2);
+        assert!(long.iter().all(|p| p.chars().count() <= MAX_PHONEMES));
         assert_eq!(chunks("  "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn silence_around_a_sentence_is_cut_short() {
+        let mut wave = vec![0i16; 20_000];
+        wave.extend([1000, 0, -1000]);
+        wave.extend([0; 30_000]);
+        let cut = trimmed(&wave);
+        assert_eq!(cut.len(), LEAD + 3 + TRAIL);
+        assert_eq!(cut[LEAD], 1000);
+        assert_eq!(trimmed(&[0, 5]), [0, 5]);
+        assert_eq!(trimmed(&[900]), [900]);
     }
 
     #[test]

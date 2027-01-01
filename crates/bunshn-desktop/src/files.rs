@@ -1,20 +1,24 @@
 //! Files tab: the thread's workspace as a lazy tree (one `ListDir` per opened folder), with
-//! uncommitted files marked from git status, and a read-only viewer (gpui-kit `Editor`) that
-//! takes the wide dock while a file is open. Supported languages get the server's language
-//! diagnostics (squiggles plus a problems strip) and hover. Markdown opens as a page, and
-//! Mermaid, SVG and HTML files as a picture; a toggle shows their source.
+//! uncommitted files marked from git status, and a viewer (gpui-kit `Editor`) with a tab for each
+//! open file, which can be edited there (`edits.rs`). Supported languages get the server's language diagnostics (squiggles
+//! plus a problems strip) and hover. Markdown opens as a page, and Mermaid, SVG and HTML files
+//! as a picture; a toggle shows their source.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
+use bunshn_client::edit::plain;
+use bunshn_client::review::Comment;
+use bunshn_client::words::shorten;
 use bunshn_protocol::{
-    CodeSymbol, DirEntry, DirtyStatus, LspDiagnostic, Request, Response, Severity, ThreadId,
+    CodeSymbol, DirEntry, DirtyStatus, FileText, LANGUAGE_SERVERS_OFF, LspDiagnostic, Request,
+    Response, Severity, ShownPlace, ThreadId,
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     highlighter::{Diagnostic, DiagnosticSeverity},
-    input::{Editor, EditorState, HoverProvider, Position, Rope},
+    input::{Editor, EditorState, HoverProvider, Position, Rope, RopeExt as _},
     text::{
         FrontmatterPlugin, MarkdownExtensions, MarkdownNode, TextView, TextViewState, markdown_ast,
     },
@@ -29,6 +33,30 @@ fn no_pictures(md: &str) -> String {
     // `<image>` counts as `<img>`; `< img` is plain text.
     for (i, _) in out.to_ascii_lowercase().rmatch_indices("<im") {
         out.insert(i + 1, ' ');
+    }
+    out
+}
+
+/// `text` as Markdown that shows it as it is, line breaks kept: gpui-kit's diagnostic popover
+/// draws a message as Markdown.
+fn as_markdown(text: &str) -> String {
+    let mut out = String::new();
+    for (i, line) in text.trim_end().lines().enumerate() {
+        if i > 0 {
+            // A hard line break.
+            out.push_str("\\\n");
+        }
+        let words = line.trim_start_matches([' ', '\t']);
+        // As references, so that an indent is neither dropped nor makes a code block.
+        for c in line[..line.len() - words.len()].chars() {
+            out.push_str(if c == '\t' { "&#9;" } else { "&#32;" });
+        }
+        for c in words.chars() {
+            if c.is_ascii_punctuation() {
+                out.push('\\');
+            }
+            out.push(c);
+        }
     }
     out
 }
@@ -100,7 +128,7 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
     };
     let mut out = Diagnostic::new(
         Position::new(d.line, d.column)..Position::new(d.end_line, d.end_column),
-        d.message.clone(),
+        as_markdown(&d.message),
     )
     .with_severity(severity);
     out.source = d.source.clone().map(Into::into);
@@ -108,10 +136,23 @@ fn to_editor(d: &LspDiagnostic) -> Diagnostic {
     out
 }
 
+fn put_diags(e: &mut EditorState, diags: &[LspDiagnostic], cx: &mut Context<EditorState>) {
+    if let Some(set) = e.diagnostics_mut() {
+        set.clear();
+        for d in diags {
+            set.push(to_editor(d));
+        }
+    }
+    e.refresh(cx);
+}
+
 use crate::BunshnApp;
 use crate::diagram::Kind;
+use crate::edits::put_text;
 use crate::image_gallery::label_pictures;
 use crate::linked_image;
+use crate::net::Reply;
+use crate::open_in::Place;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
@@ -140,11 +181,17 @@ impl Markup {
     }
 }
 
-/// How pages are read: front matter as a list, and diagram fences drawn by `app`.
-pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions {
+/// How pages are read: front matter as a list, and diagram fences drawn by `app` on a page
+/// `room` px wide.
+pub(crate) fn page_extensions(
+    app: WeakEntity<BunshnApp>,
+    room: fn(&BunshnApp) -> f32,
+) -> MarkdownExtensions {
     MarkdownExtensions::default()
         .frontmatter()
         .plugin(FrontmatterPlugin::new())
+        .plugin(crate::math::Math::inline())
+        .plugin(crate::math::Math::block())
         .block_parser(|node, cx| {
             let markdown_ast::Node::Code(code) = node else {
                 return None;
@@ -161,7 +208,7 @@ pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions 
             let drawn = node.data::<(Kind, String, String)>().and_then(|d| {
                 let id = format!("page-{}", node.source_range()?.start);
                 app.update(cx, |app, cx| {
-                    let width = app.file_room() - 2. * PAGE_PAD;
+                    let width = room(app) - 2. * PAGE_PAD;
                     app.render_diagram(id, d.0, &d.1, &d.2, width, &palette(cx), cx)
                 })
                 .ok()
@@ -170,8 +217,13 @@ pub(crate) fn page_extensions(app: WeakEntity<BunshnApp>) -> MarkdownExtensions 
         })
 }
 
+/// Width of the tree beside the viewer in a Files tab of `width` px.
+fn tree_width(width: f32) -> f32 {
+    (width * 0.32).clamp(150., 280.)
+}
+
 /// Room at the sides of a page, px.
-const PAGE_PAD: f32 = 16.;
+pub(crate) const PAGE_PAD: f32 = 16.;
 
 /// Where the heading that `#name` links to starts in Markdown `text`. Named as on GitHub: in
 /// small letters, spaces as dashes, other marks left out.
@@ -206,20 +258,99 @@ fn heading(text: &str, name: &str) -> Option<usize> {
     None
 }
 
+/// Scroll a page of `text` to the heading a `#name` link leads to.
+pub(crate) fn scroll_to_heading(
+    page: &Entity<TextViewState>,
+    text: &str,
+    name: &str,
+    cx: &mut App,
+) {
+    let Some(at) = heading(text, name) else {
+        return;
+    };
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    page.update(cx, |p, cx| {
+        if let Some(r) = p.rendered_text().range_for_source(at..end) {
+            // Scrolled to from the end, a heading comes to the top, as in a browser.
+            let list = p.list_state();
+            list.scroll_to(ListOffset {
+                item_ix: list.item_count(),
+                offset_in_item: px(0.),
+            });
+            let _ = p.reveal_range(r, cx);
+        }
+    });
+}
+
 #[derive(Default)]
 pub(crate) struct FilesState {
+    /// Files changed on disk while the tab was hidden; reloaded when it is shown.
+    pub stale: bool,
     /// The thread the tree belongs to; another selection reloads it.
     pub(crate) thread: Option<ThreadId>,
     /// Loaded folders by path ("" is the root).
     dirs: HashMap<String, Vec<DirEntry>>,
     open: HashSet<String>,
     error: Option<String>,
-    pub(crate) view: Option<Viewing>,
+    /// The open files, a tab each. One is read when its tab is first shown, and again each time
+    /// it is shown after that.
+    views: Vec<Viewing>,
+    /// The one shown, by its place in `views`.
+    shown: usize,
+    tabs: ScrollHandle,
+    /// The files open in other threads, and the one shown.
+    pub(crate) kept: HashMap<ThreadId, (Vec<At>, usize)>,
+    /// Documents of sub-threads that are not there any more, by the thread that showed them.
+    pub(crate) gone: HashSet<(ThreadId, String)>,
     /// The tree column shows the viewed file's outline instead of the folders.
     outline: bool,
 }
 
-pub(crate) struct Viewing {
+/// An open file: its path, and the sub-thread in whose folder it is, if not in the open thread's.
+type At = (Option<ThreadId>, String);
+
+impl FilesState {
+    /// The thread in whose folder the file of a tab is.
+    fn owner<'a>(&'a self, v: &'a Viewing) -> Option<&'a ThreadId> {
+        v.of.as_ref().or(self.thread.as_ref())
+    }
+
+    fn view(&self) -> Option<&Viewing> {
+        self.views.get(self.shown)
+    }
+
+    fn view_mut(&mut self) -> Option<&mut Viewing> {
+        self.views.get_mut(self.shown)
+    }
+
+    /// The path of the shown file, if it is one of the open thread's own.
+    pub(crate) fn shown_path(&self) -> Option<String> {
+        let v = self.view().filter(|v| v.of.is_none())?;
+        Some(v.path.clone())
+    }
+
+    /// The shown page's text, once it is made.
+    #[cfg(test)]
+    pub(crate) fn page_text(&self) -> Option<&str> {
+        let v = self.view()?;
+        v.page.as_ref().map(|_| v.text.as_ref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn no_folders(&mut self) {
+        self.dirs.insert(String::new(), Vec::new());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_list(&self, cx: &App) -> Option<ListState> {
+        Some(self.view()?.page.as_ref()?.read(cx).list_state().clone())
+    }
+}
+
+#[derive(Default)]
+struct Viewing {
+    /// The sub-thread in whose folder it is, if not in the open thread's.
+    of: Option<ThreadId>,
     path: String,
     size: u64,
     truncated: bool,
@@ -229,6 +360,10 @@ pub(crate) struct Viewing {
     text: SharedString,
     /// A Markdown file's page.
     page: Option<Entity<TextViewState>>,
+    /// The page follows its end, as it is being written.
+    follows: bool,
+    /// The file's text that `page` is, or is being, made from.
+    page_from: Option<SharedString>,
     /// Shown as source though it could be drawn.
     source: bool,
     binary: bool,
@@ -244,7 +379,6 @@ pub(crate) struct Viewing {
     symbols: Option<Result<Vec<CodeSymbol>, String>>,
     /// Line and column to put the cursor on once the text is in.
     goto: Option<(u32, u32)>,
-    loaded: bool,
 }
 
 impl Viewing {
@@ -256,8 +390,42 @@ impl Viewing {
     }
 }
 
+/// A Markdown file up to this long is made into its page at once (a few ms).
+const PAGE_AT_ONCE: usize = 16 * 1024;
+
+/// Put the cursor at a line and column, and the keyboard too if `focus`. The line is marked
+/// either way, unless it is the first: that is the whole file.
+fn put_cursor(
+    editor: &Entity<EditorState>,
+    (line, column): (u32, u32),
+    focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    editor.update(cx, |e, cx| {
+        let at = e.text().position_to_offset(&Position::new(line, column));
+        e.set_selected_range(at..at, cx);
+        e.set_active_line_only_when_focused(line == 0, window, cx);
+        if focus {
+            e.focus(window, cx);
+        }
+    });
+}
+
+/// The folder of `folders` that the full path `path` lies in, and the path inside it.
+pub(crate) fn in_folder<'a>(folders: &'a [String], path: &'a str) -> Option<(&'a str, &'a str)> {
+    folders.iter().find_map(|f| {
+        let rest = path.strip_prefix(f.as_str())?.strip_prefix('/')?;
+        Some((f.as_str(), rest))
+    })
+}
+
 fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -278,7 +446,7 @@ fn language(path: &str) -> String {
     }
 }
 
-fn size_label(n: u64) -> String {
+pub(crate) fn size_label(n: u64) -> String {
     match n {
         0..=1023 => format!("{n} B"),
         1024..=1_048_575 => format!("{:.1} KB", n as f64 / 1024.),
@@ -286,21 +454,127 @@ fn size_label(n: u64) -> String {
     }
 }
 
+/// The server's word for a file or folder that is not there, and for no other failure.
+fn not_there(error: &str) -> bool {
+    error.contains("no such path") || error.contains("workspace is missing")
+}
+
 impl BunshnApp {
-    /// Load the root of the selected thread's tree when it is not loaded yet.
-    pub(crate) fn files_sync(&mut self, cx: &mut Context<Self>) {
-        if self.settings.panel_tab != PanelTab::Files || !self.settings.details_open {
+    /// The other folders of the open thread's project, as the server begins the paths in them.
+    pub(crate) fn thread_folders(&self) -> Vec<String> {
+        let project = self
+            .selected_thread()
+            .and_then(|t| self.project(&t.project_id));
+        let slashed = |f: &String| {
+            // Not this machine's rule: the server can run elsewhere.
+            let f = if f.starts_with('/') {
+                f.clone()
+            } else {
+                f.replace('\\', "/")
+            };
+            f.trim_end_matches('/').to_owned()
+        };
+        project.map_or_else(Vec::new, |p| p.folders.iter().map(slashed).collect())
+    }
+
+    /// Load the root of the selected thread's tree when it is not loaded yet, and the file that
+    /// was shown in it.
+    pub(crate) fn files_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings.places.on_show(PanelTab::Files) {
             return;
         }
+        if !self.at_home(PanelTab::Files, window, cx) {
+            // The editors are the window's that has the tool: it goes on when it is drawn.
+            self.files.stale = true;
+            return cx.notify();
+        }
         if self.files.thread != self.selected {
-            self.files = FilesState {
-                thread: self.selected.clone(),
-                ..Default::default()
-            };
+            self.put_files_away(window, cx);
+            let old = std::mem::take(&mut self.files);
+            let mut kept = old.kept;
+            if let Some(id) = old.thread.filter(|_| !old.views.is_empty()) {
+                let paths = old.views.into_iter().map(|v| (v.of, v.path)).collect();
+                kept.insert(id, (paths, old.shown));
+            }
+            let back = self.selected.as_ref().and_then(|id| kept.remove(id));
+            self.files.kept = kept;
+            self.files.thread = self.selected.clone();
+            // With those that are not saved, also from the last run of the app.
+            let mut back = back;
+            for path in self.selected.iter().flat_map(|id| self.unsaved_of(id)) {
+                let (paths, _) = back.get_or_insert_default();
+                let at = (None, path);
+                if !paths.contains(&at) {
+                    paths.push(at);
+                }
+            }
+            if let Some((paths, shown)) = back {
+                let (of, path) = paths[shown].clone();
+                let views = paths.into_iter();
+                self.files.views = views.map(|(of, p)| self.new_view(of, p)).collect();
+                self.open_file_in(of, path, window, cx);
+            }
         }
         // Also retries a root that never arrived (asked before the connection was up).
         if !self.files.dirs.contains_key("") {
             self.files_fetch(String::new(), cx);
+        }
+        if std::mem::take(&mut self.files.stale) {
+            self.files_refresh(window, cx);
+        }
+    }
+
+    /// Reload what changed on disk in the Files or Code tab, if it is on screen.
+    pub(crate) fn reload_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.files.stale && self.in_sight(PanelTab::Files) {
+            self.files_sync(window, cx);
+        }
+        if self.code.stale && self.in_sight(PanelTab::Code) {
+            self.code_sync(cx);
+        }
+    }
+
+    /// The editors are drawn in `window` from now on, with what is typed in them.
+    pub(crate) fn files_house(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.own_house(window, cx);
+        let Some(id) = self.files.thread.clone() else {
+            return;
+        };
+        for ix in 0..self.files.views.len() {
+            let v = &mut self.files.views[ix];
+            let Some(old) = v.editor.take() else { continue };
+            let key = (v.of.clone().unwrap_or_else(|| id.clone()), v.path.clone());
+            let (text, picked, scroll) = {
+                let e = old.read(cx);
+                (e.value(), e.selected_range(), e.scroll_offset())
+            };
+            // The line it was opened at is behind it: the cursor may have moved since.
+            let goto = v.goto.take();
+            self.file_text(&key, text.into(), window, cx);
+            let v = &mut self.files.views[ix];
+            v.goto = goto;
+            if let Some(e) = v.editor.clone() {
+                e.update(cx, |e, cx| {
+                    e.set_selected_range(picked, cx);
+                    e.set_scroll_offset(scroll, cx);
+                    put_diags(e, &v.diags, cx);
+                });
+            }
+            self.edit_marks(&key, cx);
+        }
+    }
+
+    /// Another thread's files take the place of these: what is typed in them stays, and is saved.
+    fn put_files_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.files.thread.clone() else {
+            return;
+        };
+        for ix in 0..self.files.views.len() {
+            let v = &mut self.files.views[ix];
+            let Some(e) = v.editor.take() else { continue };
+            let key = (v.of.clone().unwrap_or_else(|| id.clone()), v.path.clone());
+            self.edit_put_away(&key, plain(&e.read(cx).value()));
+            self.save_file(&key, false, window, cx);
         }
     }
 
@@ -322,6 +596,8 @@ impl BunshnApp {
                     Some(Ok(Response::Dir(entries))) => {
                         app.files.dirs.insert(dir, entries);
                     }
+                    // One folder that is gone does not hide the tree.
+                    Some(Err(e)) if !dir.is_empty() => app.error = Some(e),
                     Some(Err(e)) => app.files.error = Some(e),
                     _ => {}
                 }
@@ -351,148 +627,469 @@ impl BunshnApp {
         for d in dirs {
             self.files_fetch(d, cx);
         }
-        if let Some(path) = self.files.view.as_ref().map(|v| v.path.clone()) {
-            self.open_file(path, window, cx);
+        if let Some((of, path)) = self.files.view().map(|v| (v.of.clone(), v.path.clone())) {
+            self.open_file_in(of, path, window, cx);
         }
     }
 
-    /// The viewed file while it is still this one: other threads have files with the same path.
+    /// The open file `path` of this thread: other threads have files with the same path.
     fn viewing(&mut self, id: &ThreadId, path: &str) -> Option<&mut Viewing> {
-        let same = self.files.thread.as_ref() == Some(id);
-        let view = self.files.view.as_mut();
-        view.filter(|v| same && v.path == path)
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| self.files.owner(v) == Some(id) && v.path == path)?;
+        self.files.views.get_mut(ix)
     }
 
+    fn new_view(&self, of: Option<ThreadId>, path: String) -> Viewing {
+        let kinds = &self.settings.markup_source;
+        let source = Markup::of(&path).is_some_and(|m| kinds.iter().any(|k| k == m.key()));
+        Viewing {
+            of,
+            path,
+            source,
+            ..Default::default()
+        }
+    }
+
+    /// The file that is shown, by its thread and path.
+    pub(crate) fn shown_file(&self) -> Option<(ThreadId, String)> {
+        let v = self.files.view()?;
+        Some((self.files.owner(v)?.clone(), v.path.clone()))
+    }
+
+    /// The editor of an open file.
+    pub(crate) fn file_editor(&self, id: &ThreadId, path: &str) -> Option<Entity<EditorState>> {
+        let mut views = self.files.views.iter();
+        let v = views.find(|v| self.files.owner(v) == Some(id) && v.path == path)?;
+        v.editor.clone()
+    }
+
+    /// Show `path` in its tab, or in a new one, and read it. A file read before keeps what it
+    /// shows until the answer is in, and its scroll after that.
     pub(crate) fn open_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.files.thread.clone() else {
+        self.open_file_in(None, path, window, cx)
+    }
+
+    /// The same for a file in the folder of the sub-thread `of`.
+    fn open_file_in(
+        &mut self,
+        of: Option<ThreadId>,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = of.clone().or(self.files.thread.clone()) else {
             return;
         };
-        let markup = Markup::of(&path);
-        // Keep the editor and the page (and their scroll) when reloading the same file.
-        let old = self.files.view.take().filter(|v| v.path == path);
-        let source = match &old {
-            Some(v) => v.source,
-            None => markup.is_some_and(|m| {
-                let kinds = &self.settings.markup_source;
-                kinds.iter().any(|k| k == m.key())
-            }),
-        };
-        let fresh = old.is_none();
-        let (editor, page) = old.map_or((None, None), |v| (v.editor, v.page));
-        self.files.view = Some(Viewing {
-            path: path.clone(),
-            size: 0,
-            truncated: false,
-            editor,
-            text: SharedString::default(),
-            page,
-            source,
-            binary: false,
-            error: None,
-            diags: Vec::new(),
-            checking: false,
-            lsp_note: None,
-            hover_diags: Rc::default(),
-            symbols: None,
-            goto: None,
-            loaded: false,
+        if let Some(left) = self
+            .shown_file()
+            .filter(|l| *l != (id.clone(), path.clone()))
+        {
+            self.save_file(&left, false, window, cx);
+        }
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| v.of == of && v.path == path);
+        let ix = ix.unwrap_or_else(|| {
+            let view = self.new_view(of.clone(), path.clone());
+            self.files.views.push(view);
+            self.files.views.len() - 1
         });
+        self.files.shown = ix;
+        self.files.tabs.scroll_to_item(ix);
+        let v = &mut self.files.views[ix];
+        v.goto = None;
+        v.error = None;
         cx.notify();
-        self.request_in(
-            Request::ReadFile {
-                thread_id: id.clone(),
-                path: path.clone(),
-            },
-            window,
-            cx,
-            move |app, reply, window, cx| {
-                let cmds = app
-                    .route(&Request::LspHover {
-                        thread_id: id.clone(),
-                        path: path.clone(),
-                        line: 0,
-                        column: 0,
-                    })
-                    .cmds
-                    .clone();
-                let wrap = app.settings.wrap_code;
-                let root = app.image_workspace();
-                let Some(v) = app.viewing(&id, &path) else {
-                    return;
-                };
-                match reply {
-                    Some(Ok(Response::File(f))) => {
-                        v.size = f.size;
-                        v.truncated = f.truncated;
-                        v.binary = f.text.is_none();
-                        if let Some(text) = f.text {
-                            if markup == Some(Markup::Page) {
-                                // shortcut: on the window's thread, 60 ms for 200 KB, 0.8 s for the
-                                // 1 MB limit; in the background if such pages are common.
-                                let page = label_pictures(&text, |url| {
-                                    linked_image::drawn(
-                                        &linked_image::from_root(url, folder(&path)),
-                                        root.as_deref(),
-                                    )
-                                });
-                                match &v.page {
-                                    Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
-                                    None => {
-                                        v.page =
-                                            Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
-                                    }
-                                }
-                                v.text = page.into_owned().into();
-                            } else if let Some(Markup::Picture(kind)) = markup {
-                                v.text = text.clone().into();
-                                // A drawn page runs no scripts, so one that needs them may be empty.
-                                v.source |= fresh && kind == Kind::Html && text.contains("<script");
+        if of.is_none() && self.places_left(&path) > 0 {
+            self.solve_sync(window, cx);
+        }
+        self.read_file(&(id, path), window, cx);
+    }
+
+    /// The same for a file that an agent went on with: it stays where the user is in it.
+    pub(crate) fn read_grown(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.viewing(&key.0, &key.1);
+        if let Some(v) = v.filter(|v| v.editor.is_some()) {
+            v.goto = None;
+        }
+        self.read_file(key, window, cx);
+    }
+
+    /// Read the file again. Its tab shows what it is now, with what is typed and not saved.
+    pub(crate) fn read_file(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key.clone();
+        let req = Request::ReadFile {
+            thread_id: key.0.clone(),
+            path: key.1.clone(),
+        };
+        self.request_in_files(req, window, cx, move |app, reply, window, cx| {
+            match reply {
+                Some(Ok(Response::File(f))) => app.file_read(&key, f, window, cx),
+                Some(Err(e)) if not_there(&e) && app.look_above(&key, window, cx) => {}
+                Some(Err(e)) => {
+                    let kept = app.edit_unread(&key, &e);
+                    // Text from the last run, with no editor yet.
+                    let text = app.unsaved_text(&key).filter(|_| kept);
+                    if let Some(v) = app.viewing(&key.0, &key.1) {
+                        match text {
+                            Some(text) if v.editor.is_none() => {
+                                app.file_text(&key, text, window, cx)
                             }
-                            let lang = language(&path);
-                            match &v.editor {
-                                Some(e) => e.update(cx, |s, cx| {
-                                    s.set_highlighter(lang, cx);
-                                    s.set_value(text, window, cx)
-                                }),
-                                None => {
-                                    v.editor = Some(cx.new(|cx| {
-                                        EditorState::new(window, cx)
-                                            .language(lang)
-                                            .line_number(true)
-                                            .searchable(true)
-                                            .soft_wrap(wrap)
-                                            .default_value(text)
-                                    }));
-                                }
-                            }
-                            if let Some(e) = &v.editor {
-                                let hover = Rc::new(ServerHover {
-                                    cmds,
-                                    thread: id.clone(),
-                                    path: path.clone(),
-                                    diags: v.hover_diags.clone(),
-                                });
-                                e.update(cx, |s, cx| {
-                                    s.lsp_mut().hover_provider = Some(hover);
-                                    s.refresh(cx);
-                                });
-                            }
-                            v.loaded = true;
-                            if let (Some(e), Some((l, c))) = (&v.editor, v.goto.take()) {
-                                e.update(cx, |s, cx| {
-                                    s.set_cursor_position(Position::new(l, c), window, cx)
-                                });
-                            }
-                            app.outline_fetch(id.clone(), path.clone(), cx);
-                            app.check_file(id, path, window, cx);
+                            Some(_) => {}
+                            None => v.error = Some(e),
                         }
                     }
-                    Some(Err(e)) => v.error = Some(e),
-                    _ => {}
                 }
-                cx.notify();
-            },
-        );
+                _ => {}
+            }
+            cx.notify();
+        });
+    }
+
+    /// The document of a sub-thread that was in its folder may be in the open thread's by now: that
+    /// folder goes when its work is merged. False if there is nowhere else to look.
+    fn look_above(
+        &mut self,
+        (kid, path): &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let project = |id: &ThreadId| {
+            let t = self.threads.iter().find(|t| t.id == *id);
+            t.map(|t| t.project_id.clone())
+        };
+        let up = self.files.thread.clone();
+        let same = up.as_ref().is_some_and(|up| project(up) == project(kid));
+        if !same || self.unsaved(kid, path) {
+            return false;
+        }
+        let mut views = self.files.views.iter();
+        let open = views.any(|v| v.of.as_ref() == Some(kid) && v.path == *path);
+        let Some(up) = up.filter(|_| open) else {
+            return false;
+        };
+        let at = (kid.clone(), path.clone());
+        let req = Request::ReadFile {
+            thread_id: up,
+            path: path.clone(),
+        };
+        self.request_in_files(req, window, cx, move |app, reply, window, cx| {
+            let Some(Ok(Response::File(_))) = reply else {
+                let error = match reply {
+                    Some(Err(e)) if !not_there(&e) => Some(e),
+                    Some(_) => {
+                        app.files.gone.insert(at.clone());
+                        Some("No longer there".to_owned())
+                    }
+                    None => None,
+                };
+                if let Some(v) = app.viewing(&at.0, &at.1).filter(|_| error.is_some()) {
+                    v.error = error;
+                }
+                return cx.notify();
+            };
+            let shown = app.shown_file().as_ref() == Some(&at);
+            let mut views = app.files.views.iter();
+            let Some(ix) = views.position(|v| v.of.as_ref() == Some(&at.0) && v.path == at.1)
+            else {
+                return;
+            };
+            // Its tab becomes that of the file up there, if there is none yet.
+            let twin = |v: &Viewing| v.of.is_none() && v.path == at.1;
+            if app.files.views.iter().any(twin) {
+                app.files.views.remove(ix);
+                if app.files.shown > ix {
+                    app.files.shown -= 1;
+                }
+            } else {
+                app.files.views[ix] = app.new_view(None, at.1.clone());
+            }
+            if shown {
+                app.open_file(at.1, window, cx);
+            }
+        });
+        true
+    }
+
+    /// The path of a file that a sub-thread showed, from its folder.
+    pub(crate) fn document_path(&self, kid: &ThreadId, path: &str) -> String {
+        let its = self.threads.iter().find(|t| t.id == *kid);
+        let root = its.map(|t| self.thread_dir(t)).unwrap_or_default();
+        let path = shorten(path, &root).replace('\\', "/");
+        path.trim_start_matches("./").to_owned()
+    }
+
+    /// Open what a sub-thread showed, beside the chat.
+    pub(crate) fn open_document(
+        &mut self,
+        kid: &ThreadId,
+        place: ShownPlace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ShownPlace::File { path, line } = place else {
+            return self.go_to(place, window, cx);
+        };
+        let its = self.threads.iter().find(|t| t.id == *kid);
+        let root = its.map(|t| self.thread_dir(t));
+        let path = self.document_path(kid, &path);
+        // It may be there again: it is looked for now.
+        self.files.gone.remove(&(kid.clone(), path.clone()));
+        let line = line.unwrap_or(1).saturating_sub(1);
+        // It works in the same folder.
+        if root.is_none_or(|root| root == self.thread_root()) {
+            return self.open_file_at(path, line, 0, window, cx);
+        }
+        let kid = kid.clone();
+        self.set_panel_tab(PanelTab::Files, window, cx);
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            if !app.review.writing() {
+                window.focus(&app.panel_focus, cx);
+            }
+            if app.files.thread != app.selected {
+                app.files_sync(window, cx);
+            }
+            app.open_file_in(Some(kid), path, window, cx);
+            if let Some(v) = app.files.view_mut() {
+                v.goto = Some((line, 0));
+                v.source |= line > 0;
+            }
+        });
+    }
+
+    /// Like `request_in`: the answer goes on in the window that has the editors.
+    pub(crate) fn request_in_files(
+        &self,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Option<Reply>, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.request_in(req, window, cx, |app, reply, window, cx| {
+            app.in_tool(PanelTab::Files, window, cx, |app, window, cx| {
+                done(app, reply, window, cx)
+            })
+        });
+    }
+
+    /// The server's answer to `read_file`.
+    fn file_read(
+        &mut self,
+        key: &(ThreadId, String),
+        f: FileText,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        if self.viewing(id, path).is_none() {
+            // Its tab is not here, but there may be text that is not saved.
+            if self.unsaved(id, path) {
+                self.edit_arrived(key, &f, window, cx);
+                self.edit_go_on(key, window, cx);
+            }
+            return;
+        }
+        let known = self.editing(key);
+        let text = f
+            .text
+            .is_some()
+            .then(|| self.edit_read(key, &f, window, cx));
+        let new = self.editing(key) && !known;
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        if new {
+            // One made only for reading does not tell what is typed.
+            v.editor = None;
+        }
+        let fresh = v.editor.is_none();
+        v.size = f.size;
+        v.truncated = f.truncated;
+        v.binary = text.is_none();
+        let Some(text) = text else {
+            if self.edit_unread(key, "it is no longer text") {
+                self.viewing(id, path)
+                    .into_iter()
+                    .for_each(|v| v.binary = false);
+            }
+            return;
+        };
+        // A drawn page runs no scripts, so one that needs them may be empty.
+        let html = Markup::of(path) == Some(Markup::Picture(Kind::Html));
+        v.source |= fresh && html && text.contains("<script");
+        self.file_text(key, text, window, cx);
+        self.file_drawn_again(key, window, cx);
+        self.edit_marks(key, cx);
+        self.edit_go_on(key, window, cx);
+    }
+
+    /// Put the text in the file's editor, at the place that was asked for.
+    fn file_text(
+        &mut self,
+        key: &(ThreadId, String),
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        let cmds = self
+            .route(&Request::LspHover {
+                thread_id: id.clone(),
+                path: path.clone(),
+                line: 0,
+                column: 0,
+            })
+            .cmds
+            .clone();
+        let wrap = self.settings.wrap_code;
+        // `open_file_at` put it there: the user has not gone on elsewhere.
+        let waits = self.panel_focus.is_focused(window) && window.is_window_active();
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        let had = v.editor.as_ref();
+        let had = had.is_some_and(|e| e.focus_handle(cx).is_focused(window));
+        let lang = language(path);
+        // An editor puts its cursor in the middle when it is first laid out; later it only
+        // brings it into view.
+        v.editor = v.editor.take().filter(|_| v.goto.is_none());
+        let fresh = v.editor.is_none();
+        let e = match v.editor.take() {
+            Some(e) => {
+                put_text(&e, &text, window, cx);
+                e
+            }
+            None => cx.new(|cx| {
+                EditorState::new(window, cx)
+                    .language(lang)
+                    .line_number(true)
+                    .searchable(true)
+                    .soft_wrap(wrap)
+                    // As many as half the view has.
+                    .cursor_surrounding_lines(Some(1000))
+                    .active_line_only_when_focused(true)
+                    .default_value(text)
+            }),
+        };
+        v.editor = Some(e.clone());
+        let hover = Rc::new(ServerHover {
+            cmds,
+            thread: id.clone(),
+            path: path.clone(),
+            diags: v.hover_diags.clone(),
+        });
+        e.update(cx, |s, cx| {
+            s.lsp_mut().hover_provider = Some(hover);
+            s.refresh(cx);
+        });
+        // Kept for the next answer, if the place was asked for twice.
+        if let Some(at) = v.goto {
+            put_cursor(&e, at, waits || had, window, cx);
+        }
+        if fresh {
+            self.edit_shown(key, &e, window, cx);
+        }
+    }
+
+    /// The file has another text on the server, which the editor has too: draw its page or
+    /// picture, and look for problems and definitions.
+    pub(crate) fn file_drawn_again(
+        &mut self,
+        key: &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, path) = key;
+        let Some(v) = self.viewing(id, path) else {
+            return;
+        };
+        let Some(text) = v.editor.as_ref().map(|e| e.read(cx).value()) else {
+            return;
+        };
+        let mut changed = None;
+        match Markup::of(path) {
+            Some(Markup::Page) => {
+                if v.page_from.as_ref() != Some(&text) {
+                    v.page_from = Some(text.clone());
+                    changed = Some(text);
+                }
+            }
+            Some(Markup::Picture(_)) => v.text = text,
+            None => {}
+        }
+        if let Some(source) = changed {
+            self.page_make(id.clone(), path.clone(), source, cx);
+        }
+        self.outline_fetch(id.clone(), path.clone(), cx);
+        self.check_file(id.clone(), path.clone(), window, cx);
+    }
+
+    /// Make a Markdown file's page. Finding the pictures parses the whole text (0.8 s for 1 MB),
+    /// so a long one is prepared in the background.
+    fn page_make(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        source: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.image_workspace();
+        let (dir, text) = (folder(&path).to_owned(), source.clone());
+        let label = move || {
+            let drawn = |url: &str| {
+                linked_image::drawn(&linked_image::from_root(url, &dir), root.as_deref())
+            };
+            SharedString::from(label_pictures(&text, drawn).into_owned())
+        };
+        if source.len() <= PAGE_AT_ONCE {
+            return self.page_put(&id, &path, &source, label(), cx);
+        }
+        let page = cx.background_spawn(async move { label() });
+        cx.spawn(async move |this, cx| {
+            let page = page.await;
+            this.update(cx, |app, cx| app.page_put(&id, &path, &source, page, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    fn page_put(
+        &mut self,
+        id: &ThreadId,
+        path: &str,
+        source: &SharedString,
+        page: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let written = self.being_written(&(id.clone(), path.to_owned()));
+        // A newer text may be on its way.
+        let Some(v) = self
+            .viewing(id, path)
+            .filter(|v| v.page_from.as_ref() == Some(source))
+        else {
+            return;
+        };
+        match &v.page {
+            Some(p) => p.update(cx, |p, cx| p.set_text(&page, cx)),
+            None => {
+                v.page = Some(cx.new(|cx| TextViewState::markdown(&page, cx)));
+                v.follows = false;
+            }
+        }
+        if let Some(p) = &v.page {
+            crate::plans::follow_end(p, &mut v.follows, written, cx);
+        }
+        v.text = page;
+        cx.notify();
     }
 
     /// Ask the server's language server about the viewed file.
@@ -503,7 +1100,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(v) = self.files.view.as_mut() {
+        if let Some(v) = self.viewing(&id, &path) {
             v.checking = true;
         }
         let req = Request::LspDiagnostics {
@@ -519,15 +1116,7 @@ impl BunshnApp {
                 Some(Ok(Response::Diagnostics { diagnostics, .. })) => {
                     v.lsp_note = None;
                     if let Some(e) = &v.editor {
-                        e.update(cx, |s, cx| {
-                            if let Some(set) = s.diagnostics_mut() {
-                                set.clear();
-                                for d in &diagnostics {
-                                    set.push(to_editor(d));
-                                }
-                            }
-                            s.refresh(cx);
-                        });
+                        e.update(cx, |s, cx| put_diags(s, &diagnostics, cx));
                     }
                     v.hover_diags.borrow_mut().clone_from(&diagnostics);
                     v.diags = diagnostics;
@@ -538,6 +1127,28 @@ impl BunshnApp {
                 _ => {}
             }
             cx.notify();
+        });
+    }
+
+    fn allow_language_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.files.view();
+        let Some((id, path)) =
+            view.and_then(|v| Some((self.files.owner(v)?.clone(), v.path.clone())))
+        else {
+            return;
+        };
+        let req = Request::AllowLanguageServers {
+            thread_id: id.clone(),
+        };
+        self.request_in(req, window, cx, move |app, reply, window, cx| match reply {
+            Some(Ok(_)) => app.check_file(id, path, window, cx),
+            Some(Err(e)) => {
+                if let Some(v) = app.viewing(&id, &path) {
+                    v.lsp_note = Some(e);
+                    cx.notify();
+                }
+            }
+            None => {}
         });
     }
 
@@ -560,6 +1171,48 @@ impl BunshnApp {
         });
     }
 
+    /// Close the file in tab `ix`. When it was the one shown, the one before it takes its place.
+    fn close_file(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(v) = self.files.views.get(ix) else {
+            return;
+        };
+        let (of, path) = (v.of.clone(), v.path.clone());
+        if let Some(id) = self.files.owner(v).cloned()
+            && !self.edit_close(&(id, path.clone()), window, cx)
+        {
+            // It goes once it is saved. Until then, and if it cannot be, the user sees why.
+            if ix != self.files.shown {
+                self.open_file_in(of, path, window, cx);
+            }
+            return;
+        }
+        let files = &mut self.files;
+        files.views.remove(ix);
+        let was_shown = ix == files.shown;
+        if ix < files.shown || was_shown {
+            files.shown = files.shown.saturating_sub(1);
+        }
+        let next = files.view().filter(|_| was_shown);
+        match next.map(|v| (v.of.clone(), v.path.clone())) {
+            Some((of, path)) => self.open_file_in(of, path, window, cx),
+            None => cx.notify(),
+        }
+    }
+
+    /// Close the file's tab, wherever it is now.
+    pub(crate) fn close_path(
+        &mut self,
+        (id, path): &(ThreadId, String),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut views = self.files.views.iter();
+        let ix = views.position(|v| self.files.owner(v) == Some(id) && v.path == *path);
+        if let Some(ix) = ix {
+            self.close_file(ix, window, cx);
+        }
+    }
+
     /// Open `path` in the Files tab with the cursor at `line`, `column` (0-based), showing its
     /// folders in the tree.
     pub(crate) fn open_file_at(
@@ -571,8 +1224,60 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.set_panel_tab(PanelTab::Files, window, cx);
-        let mut dir = String::new();
-        for part in path
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            // The user may be typing a comment on a file.
+            if !app.review.writing() {
+                window.focus(&app.panel_focus, cx);
+            }
+            app.show_file_at(path, line, column, window, cx)
+        });
+    }
+
+    /// The same for an answer, which takes no keyboard.
+    pub(crate) fn bring_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(PanelTab::Files, window, cx);
+        self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
+            app.show_file_at(path, 0, 0, window, cx)
+        });
+    }
+
+    /// The same for a file of thread `id`, which may be a sub-thread.
+    pub(crate) fn bring_file_of(
+        &mut self,
+        id: ThreadId,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.files.thread != self.selected {
+            self.files_sync(window, cx);
+        }
+        let of = Some(id).filter(|id| self.files.thread.as_ref() != Some(id));
+        self.open_file_in(of, path, window, cx);
+    }
+
+    fn show_file_at(
+        &mut self,
+        path: String,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Its window has not been drawn since another thread was opened.
+        if self.files.thread != self.selected {
+            self.files_sync(window, cx);
+        }
+        let folders = self.thread_folders();
+        let (mut dir, rest) = match in_folder(&folders, &path) {
+            Some((folder, rest)) => (folder.to_owned(), rest),
+            None => (String::new(), path.as_str()),
+        };
+        let mut open = Vec::new();
+        if !dir.is_empty() {
+            open.push(dir.clone());
+        }
+        for part in rest
             .split('/')
             .collect::<Vec<_>>()
             .iter()
@@ -581,60 +1286,90 @@ impl BunshnApp {
             .rev()
         {
             dir = join(&dir, part);
+            open.push(dir.clone());
+        }
+        for dir in open {
             self.files.open.insert(dir.clone());
             if !self.files.dirs.contains_key(&dir) {
-                self.files_fetch(dir.clone(), cx);
+                self.files_fetch(dir, cx);
             }
         }
-        match &self.files.view {
-            Some(v) if v.path == path && v.loaded => self.files_goto(line, column, window, cx),
-            _ => {
-                self.open_file(path, window, cx);
-                if let Some(v) = self.files.view.as_mut() {
-                    v.goto = Some((line, column));
-                    v.source |= line > 0;
-                }
-            }
+        // Read again even if it is open: it is a line of the file as it is now.
+        self.open_file(path, window, cx);
+        if let Some(v) = self.files.view_mut() {
+            v.goto = Some((line, column));
+            v.source |= line > 0;
         }
     }
 
     /// Put the viewed file's cursor at `line`, `column` (scrolling to it).
-    fn files_goto(&mut self, line: u32, column: u32, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(v) = self.files.view.as_mut() else {
+    pub(crate) fn files_goto(
+        &mut self,
+        line: u32,
+        column: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(v) = self.files.view_mut() else {
             return;
         };
         // A page has no line numbers: to show a line, show the source.
         v.source |= line > 0;
-        if let Some(e) = v.editor.clone() {
-            e.update(cx, |s, cx| {
-                s.set_cursor_position(Position::new(line, column), window, cx)
-            });
+        if let Some(e) = &v.editor {
+            put_cursor(e, (line, column), true, window, cx);
         }
         cx.notify();
     }
 
+    /// The file in the viewer, at its cursor.
+    pub(crate) fn file_place(&self, cx: &App) -> Place {
+        let Some(v) = self.files.view() else {
+            return Place::default();
+        };
+        let at = v.editor.as_ref().map(|e| e.read(cx).cursor_position());
+        Place {
+            path: Some(v.path.clone()),
+            at: Some(at.map_or((1, 1), |p| (p.line + 1, p.character + 1))),
+        }
+    }
+
     /// Scroll the shown page to the heading a `#name` link leads to.
     pub(crate) fn files_heading(&mut self, name: &str, cx: &mut Context<Self>) {
-        let Some(v) = &self.files.view else { return };
-        if let (Some(page), Some(at)) = (&v.page, heading(&v.text, name)) {
-            let end = v.text[at..].find('\n').map_or(v.text.len(), |i| at + i);
-            page.update(cx, |p, cx| {
-                if let Some(r) = p.rendered_text().range_for_source(at..end) {
-                    // Scrolled to from the end, a heading comes to the top, as in a browser.
-                    let list = p.list_state();
-                    list.scroll_to(ListOffset {
-                        item_ix: list.item_count(),
-                        offset_in_item: px(0.),
-                    });
-                    let _ = p.reveal_range(r, cx);
-                }
-            });
+        let Some(v) = self.files.view() else { return };
+        if let Some(page) = &v.page {
+            scroll_to_heading(page, &v.text, name, cx);
         }
     }
 
     /// Show the viewed markup file drawn or as source, and open its kind that way from now on.
+    fn comment_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, e)) = self
+            .files
+            .view()
+            .and_then(|v| Some((v.path.clone(), v.editor.clone()?)))
+        else {
+            return;
+        };
+        let e = e.read(cx);
+        let picked = e.selected_range();
+        let [from, to] = [picked.start, picked.end].map(|at| e.text().offset_to_position(at));
+        // A selection that ends at the start of a line leaves that line out.
+        let part = u32::from(to.line > from.line && to.character == 0);
+        let (first, last) = (from.line, to.line - part);
+        let (skip, count) = (first as usize, (last - first + 1) as usize);
+        let text = e.value();
+        let code = text.lines().skip(skip).take(count);
+        let c = Comment::new(
+            &path,
+            first + 1..=last + 1,
+            false,
+            code.map(str::to_owned).collect(),
+        );
+        self.start_comment(PanelTab::Files, c, window, cx);
+    }
+
     fn files_toggle_source(&mut self, cx: &mut Context<Self>) {
-        let Some(v) = self.files.view.as_mut() else {
+        let Some(v) = self.files.view_mut() else {
             return;
         };
         let Some(markup) = Markup::of(&v.path) else {
@@ -654,7 +1389,7 @@ impl BunshnApp {
     pub(crate) fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let on = !self.settings.wrap_code;
         self.settings.wrap_code = on;
-        if let Some(e) = self.files.view.as_ref().and_then(|v| v.editor.clone()) {
+        for e in self.files.views.iter().filter_map(|v| v.editor.as_ref()) {
             e.update(cx, |s, cx| s.set_soft_wrap(on, window, cx));
         }
         self.diff.list.remeasure();
@@ -672,16 +1407,6 @@ impl BunshnApp {
             .on_click(cx.listener(|app, _, window, cx| app.toggle_wrap(window, cx)))
     }
 
-    /// Width of the tree beside the viewer, px.
-    fn tree_width(&self) -> f32 {
-        (self.panel_w * 0.32).clamp(150., 280.)
-    }
-
-    /// Width of the file viewer, px.
-    fn file_room(&self) -> f32 {
-        self.panel_w - self.tree_width()
-    }
-
     /// Uncommitted status of `path` (a file), or of something under it (a folder).
     fn dirty(&self, path: &str, dir: bool) -> Option<DirtyStatus> {
         let git = self.git.get(self.files.thread.as_ref()?)?;
@@ -697,7 +1422,26 @@ impl BunshnApp {
             .map(|f| if dir { DirtyStatus::Modified } else { f.status })
     }
 
-    pub(crate) fn render_files(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The Files tab, `width` px wide.
+    pub(crate) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let tree = tree_width(width);
+        self.file_room.set(width - tree);
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_tree_and_file(tree, cx)),
+            )
+            .children(self.render_comment_dock(PanelTab::Files, &pal, cx))
+            .into_any_element()
+    }
+
+    fn render_tree_and_file(&self, tree_w: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         if let Some(e) = &self.files.error {
             return div()
@@ -716,17 +1460,17 @@ impl BunshnApp {
                 .into_any_element();
         };
         let mut rows = Vec::new();
-        match self.files.view.as_ref().filter(|_| self.files.outline) {
+        match self.files.view().filter(|_| self.files.outline) {
             Some(v) => self.outline_rows(&pal, v, &mut rows, cx),
             None => self.file_rows(&pal, "", root, 0, &mut rows, cx),
         }
         let right = self.settings.files_tree_right;
         let tree = div()
-            .id("files-tree")
+            .flex()
+            .flex_col()
             .flex_none()
-            .w(px(self.tree_width()))
+            .w(px(tree_w))
             .h_full()
-            .overflow_y_scroll()
             .map(|d| {
                 if right {
                     d.border_l_1()
@@ -735,17 +1479,25 @@ impl BunshnApp {
                 }
             })
             .border_color(pal.border)
-            .py_2()
-            .px_1()
-            .text_size(px(crate::theme::text::MD))
-            .children(rows);
+            .child(self.render_tree_actions(cx))
+            .child(
+                div()
+                    .id("files-tree")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .py_2()
+                    .px_1()
+                    .text_size(px(crate::theme::text::MD))
+                    .children(rows),
+            );
         let viewer = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .h_full()
-            .child(self.render_files_actions(cx))
+            .child(self.render_file_tabs(cx))
             .child(
                 div()
                     .flex_1()
@@ -770,23 +1522,34 @@ impl BunshnApp {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        for e in entries {
-            let path = join(dir, &e.name);
-            let open = e.is_dir && self.files.open.contains(&path);
-            let viewing = self.files.view.as_ref().is_some_and(|v| v.path == path);
-            let dirty = self.dirty(&path, e.is_dir);
+        let own = entries.iter();
+        let own = own.map(|e| (join(dir, &e.name), e.name.clone(), e.is_dir));
+        // The project's other folders stand below its own files.
+        let folders = if dir.is_empty() {
+            self.thread_folders()
+        } else {
+            Vec::new()
+        };
+        let first = entries.len();
+        let more = folders.into_iter();
+        let more = more.map(|f| (f.clone(), crate::picker::leaf(&f).to_owned(), true));
+        for (i, (path, name, is_dir)) in own.chain(more).enumerate() {
+            let folder = i >= first;
+            let open = is_dir && self.files.open.contains(&path);
+            let viewing = (self.files.view()).is_some_and(|v| v.of.is_none() && v.path == path);
+            let dirty = self.dirty(&path, is_dir);
             let tone = dirty.map(|s| match s {
                 DirtyStatus::Added | DirtyStatus::Untracked => pal.success,
                 DirtyStatus::Deleted | DirtyStatus::Conflicted => pal.error,
                 _ => pal.warning_fg,
             });
-            let glyph = match (e.is_dir, open) {
+            let glyph = match (is_dir, open) {
+                _ if folder => "folder-git-2",
                 (true, true) => "folder-open",
                 (true, false) => "folder",
                 _ => "file",
             };
-            let p = path.clone();
-            let is_dir = e.is_dir;
+            let (p, pointed) = (path.clone(), path.clone());
             out.push(
                 div()
                     .id(SharedString::from(format!("f:{path}")))
@@ -798,6 +1561,7 @@ impl BunshnApp {
                     .pr_2()
                     .rounded(px(5.))
                     .cursor_pointer()
+                    .when(folder, |d| d.tooltip(crate::panel::tip(path.clone())))
                     .when(viewing, |d| d.bg(pal.accent))
                     .when(!viewing, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
                     .child(div().w(px(12.)).flex_none().when(is_dir, |d| {
@@ -822,11 +1586,21 @@ impl BunshnApp {
                             .min_w_0()
                             .truncate()
                             .text_color(tone.unwrap_or(pal.foreground))
-                            .child(e.name.clone()),
+                            .child(name),
                     )
                     .when_some(tone, |d, t| {
                         d.child(div().flex_none().size(px(6.)).rounded_full().bg(t))
                     })
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                            let place = Place {
+                                path: Some(pointed.clone()),
+                                at: (!is_dir).then_some((1, 1)),
+                            };
+                            app.open_in_menu(place, None, ev.position, window, cx)
+                        }),
+                    )
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if is_dir {
                             app.files_toggle(p.clone(), cx);
@@ -909,37 +1683,91 @@ impl BunshnApp {
         }
     }
 
-    /// The viewer's toolbar: the viewed file's path and size, and Reload.
-    fn render_files_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The viewer's toolbar: a tab for each open file, and how the shown one is drawn.
+    fn render_file_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let view = self.files.view.as_ref();
+        let view = self.files.view();
         let drawn = view.is_some_and(|v| v.drawn().is_some());
-        crate::panel::toolbar(&pal)
-            .min_w_0()
-            .when_some(view, |d, v| {
-                d.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(crate::theme::mono())
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(v.path.clone()),
-                )
-                .when(v.size > 0, |d| {
+        let views = &self.files.views;
+        let tabs = views.iter().enumerate().map(|(ix, v)| {
+            let name = file_name(&v.path);
+            // Two files of the same name also say where they are.
+            let twin = views.iter().filter(|o| file_name(&o.path) == name).count() > 1;
+            let place = Some(folder(&v.path)).filter(|f| twin && !f.is_empty());
+            let unsaved = self.files.owner(v);
+            let unsaved = unsaved.is_some_and(|id| self.unsaved(id, &v.path));
+            let label = div()
+                .flex()
+                .items_baseline()
+                .gap(px(6.))
+                .min_w_0()
+                .child(name.to_owned())
+                .children(self.conflict_dot(&v.path, &pal))
+                .when_some(place, |d, place| {
                     d.child(
                         div()
-                            .flex_none()
-                            .text_size(px(crate::theme::text::SM))
+                            .text_size(px(crate::theme::text::XS))
                             .text_color(pal.muted_fg)
-                            .child(size_label(v.size)),
+                            .child(crate::shell::ellipsize_middle(place, 20)),
                     )
                 })
-                .when(!drawn, |d| d.child(problems_summary(&pal, v)))
+                .when(unsaved, |d| {
+                    let dot = div().flex_none().size(px(7.)).rounded_full();
+                    d.items_center().child(dot.bg(pal.warning_fg))
+                });
+            let tip = match v.size {
+                0 => v.path.clone(),
+                n => format!("{}  ({})", v.path, size_label(n)),
+            };
+            let (of, path) = (v.of.clone(), v.path.clone());
+            let owner = of.as_ref().map_or("", |id| &*id.0);
+            crate::panel::page_tab(
+                format!("file-tab-{owner}-{path}").into(),
+                label,
+                ix == self.files.shown,
+                &pal,
+                Some(
+                    move |app: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                        app.close_file(ix, window, cx)
+                    },
+                ),
+                cx,
+            )
+            .tooltip(crate::panel::tip(tip))
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_file_in(of.clone(), path.clone(), window, cx)
+            }))
+        });
+        let tabs = crate::panel::page_tabs("file-tabs", &self.files.tabs).children(tabs);
+        crate::panel::toolbar(&pal)
+            .flex_nowrap()
+            .child(tabs)
+            .when_some(view.filter(|_| !drawn), |d, v| {
+                d.child(language_note(&pal, v, cx))
+                    .child(self.render_wrap_toggle(cx))
             })
-            .child(div().flex_1())
-            .when(view.is_some() && !drawn, |d| {
-                d.child(self.render_wrap_toggle(cx))
+            .when(!drawn && view.is_some_and(|v| v.editor.is_some()), |d| {
+                d.child(
+                    Button::new("files-comment")
+                        .icon(icon("message-square-plus"))
+                        .ghost()
+                        .small()
+                        .tooltip("Comment on the selected lines")
+                        .on_click(cx.listener(|app, _, window, cx| app.comment_file(window, cx))),
+                )
+            })
+            .when(view.is_some(), |d| {
+                d.child(
+                    self.open_in_button(
+                        Button::new("files-open-in")
+                            .icon(icon("square-arrow-out-up-right"))
+                            .ghost()
+                            .small()
+                            .tooltip("Open in"),
+                        |app, cx| app.file_place(cx),
+                        cx,
+                    ),
+                )
             })
             .when(view.is_some_and(|v| Markup::of(&v.path).is_some()), |d| {
                 d.child(
@@ -956,6 +1784,14 @@ impl BunshnApp {
                         .on_click(cx.listener(|app, _, _, cx| app.files_toggle_source(cx))),
                 )
             })
+            .into_any_element()
+    }
+
+    /// The tree's toolbar: outline or folders, reload, and the side the tree is on.
+    fn render_tree_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        crate::panel::toolbar(&palette(cx))
+            .flex_nowrap()
+            .px_2()
             .child(
                 Button::new("files-outline")
                     .icon(icon("list-tree"))
@@ -972,6 +1808,15 @@ impl BunshnApp {
                         cx.notify();
                     })),
             )
+            .child(
+                Button::new("files-reload")
+                    .icon(icon("refresh-cw"))
+                    .ghost()
+                    .small()
+                    .tooltip("Reload")
+                    .on_click(cx.listener(|app, _, window, cx| app.files_refresh(window, cx))),
+            )
+            .child(div().flex_1())
             .child(
                 Button::new("files-side")
                     .icon(icon(if self.settings.files_tree_right {
@@ -992,18 +1837,10 @@ impl BunshnApp {
                         cx.notify();
                     })),
             )
-            .child(
-                Button::new("files-reload")
-                    .icon(icon("refresh-cw"))
-                    .ghost()
-                    .small()
-                    .tooltip("Reload")
-                    .on_click(cx.listener(|app, _, window, cx| app.files_refresh(window, cx))),
-            )
             .into_any_element()
     }
 
-    /// The viewed file in a read-only editor, or a hint.
+    /// The viewed file in its editor, or a hint.
     fn render_file_view(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let note = |text: String| {
             div()
@@ -1013,20 +1850,33 @@ impl BunshnApp {
                 .child(text)
                 .into_any_element()
         };
-        let Some(v) = &self.files.view else {
+        let (Some(v), Some(key)) = (self.files.view(), self.shown_file()) else {
             return note("No file open".into());
         };
+        if let Some(solving) = self.render_solving(cx) {
+            return solving;
+        }
         let body: AnyElement = match (&v.editor, &v.error) {
             (_, Some(e)) => note(e.clone()),
+            _ if v.binary => note("Binary file, not shown.".into()),
             _ if v.drawn().is_some() => self.render_drawn(v, pal, cx),
+            // A page still being made: not its source in the meantime.
+            _ if v.page_from.is_some() && v.page.is_none() && !v.source => note("Loading…".into()),
             (Some(ed), None) => div()
+                .relative()
+                .overflow_hidden()
                 .flex_1()
                 .min_h_0()
                 .font_family(crate::theme::mono())
                 .text_size(px(crate::theme::text::SM))
-                .child(Editor::new(ed).readonly(true).bordered(false).h_full())
+                .child(
+                    Editor::new(ed)
+                        .readonly(self.read_only(&key))
+                        .bordered(false)
+                        .h_full(),
+                )
+                .children(self.render_clash(&key, ed, pal, cx))
                 .into_any_element(),
-            (None, None) if v.binary => note("Binary file, not shown.".into()),
             (None, None) => note("Loading…".into()),
         };
         div()
@@ -1041,10 +1891,15 @@ impl BunshnApp {
                         .text_size(px(crate::theme::text::SM))
                         .bg(pal.muted)
                         .text_color(pal.warning_fg)
-                        .child("Large file: showing the first 1 MB."),
+                        .child(format!(
+                            "{}, read only. Only the start is shown",
+                            size_label(v.size)
+                        )),
                 )
             })
             .child(body)
+            .children(self.render_edit_note(&key, pal, cx))
+            .children((self.being_written(&key)).then(|| crate::plans::written_foot(pal)))
             .when(!v.diags.is_empty(), |d| {
                 d.child(problems_list(pal, &v.diags, cx))
             })
@@ -1055,7 +1910,7 @@ impl BunshnApp {
     fn render_drawn(&self, v: &Viewing, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if let Some(Markup::Picture(kind)) = v.drawn() {
             let kind = kind.for_source(&v.text);
-            let (lang, width) = (language(&v.path), self.file_room() - 2. * PAGE_PAD);
+            let (lang, width) = (language(&v.path), self.file_room.get() - 2. * PAGE_PAD);
             return div()
                 .id("file-picture")
                 .flex_1()
@@ -1071,10 +1926,11 @@ impl BunshnApp {
                 .scrollable(true)
                 .px(px(PAGE_PAD))
                 .py(px(12.));
-            self.linked(page, Some(folder(&v.path)), pal, cx)
+            self.linked(page, Some((PanelTab::Files, folder(&v.path))), pal, cx)
         });
         // A page looks like a reply in the chat.
         self.chat_row()
+            .debug_selector(|| "file-page".into())
             .flex_1()
             .min_h_0()
             .px_0()
@@ -1091,60 +1947,36 @@ fn severity_color(pal: &Palette, s: Severity) -> Hsla {
     }
 }
 
-/// "2 errors · 1 warning", "No problems", "Checking…" or why there is no language server.
-fn problems_summary(pal: &Palette, v: &Viewing) -> AnyElement {
-    let label = |text: String, color: Hsla| {
-        div()
-            .flex_none()
-            .text_size(px(crate::theme::text::SM))
-            .text_color(color)
-            .child(text)
-            .into_any_element()
-    };
-    if v.checking {
-        return label("Checking…".into(), pal.muted_fg);
-    }
-    if let Some(note) = &v.lsp_note {
-        return div()
-            .id("lsp-note")
-            .min_w_0()
-            .truncate()
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .child("No language server")
-            .tooltip({
-                let note = note.clone();
-                move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(note.clone()).build(window, cx)
-                }
-            })
-            .into_any_element();
-    }
-    let count = |s: Severity| v.diags.iter().filter(|d| d.severity == s).count();
-    let (errors, warnings) = (count(Severity::Error), count(Severity::Warning));
-    let others = v.diags.len() - errors - warnings;
-    let plural = |n: usize, w: &str| format!("{n} {w}{}", if n == 1 { "" } else { "s" });
-    let mut parts = Vec::new();
-    if errors > 0 {
-        parts.push(plural(errors, "error"));
-    }
-    if warnings > 0 {
-        parts.push(plural(warnings, "warning"));
-    }
-    if others > 0 {
-        parts.push(plural(others, "note"));
-    }
-    match (parts.is_empty(), v.editor.is_some() && v.diags.is_empty()) {
-        (true, true) if !v.binary => label("No problems".into(), pal.success_fg),
-        (true, _) => div().into_any_element(),
-        (false, _) => {
-            let color = if errors > 0 {
-                pal.error_fg
-            } else {
-                pal.warning_fg
-            };
-            label(parts.join(" · "), color)
-        }
+/// That the file is still being checked, or that nothing can check it. The problems themselves
+/// are listed under the file. Always as wide, so the tabs beside it stay where they are.
+fn language_note(pal: &Palette, v: &Viewing, cx: &mut Context<BunshnApp>) -> impl IntoElement {
+    let size = crate::theme::glyph::MD;
+    let slot = div().id("lsp-note").flex_none().size(px(size));
+    match &v.lsp_note {
+        _ if v.checking => slot
+            .child(crate::sidebar::spinner(pal, size))
+            .tooltip(crate::panel::tip("Checking for problems".into())),
+        Some(why) if why.starts_with(LANGUAGE_SERVERS_OFF) => slot
+            .cursor_pointer()
+            .child(
+                icon("unplug")
+                    .with_size(Size::Size(px(size)))
+                    .text_color(pal.muted_fg),
+            )
+            .tooltip(crate::panel::tip(
+                "Errors and hints are off: a language server can run this project's code. Click \
+                 to turn them on for this project."
+                    .into(),
+            ))
+            .on_click(cx.listener(|app, _, window, cx| app.allow_language_servers(window, cx))),
+        Some(why) => slot
+            .child(
+                icon("unplug")
+                    .with_size(Size::Size(px(size)))
+                    .text_color(pal.muted_fg),
+            )
+            .tooltip(crate::panel::tip(format!("No language server: {why}"))),
+        None => slot,
     }
 }
 
@@ -1210,9 +2042,57 @@ fn problems_list(
 
 #[cfg(test)]
 mod tests {
-    use bunshn_protocol::{FileText, Request, Response};
+    use bunshn_protocol::{FileText, Request, Response, ShownPlace};
+    use gpui_kit::Focusable as _;
 
     use super::{Kind, Markup, heading};
+    use crate::settings::PanelTab;
+
+    #[test]
+    fn a_diagnostic_message_shows_as_written() {
+        use markdown::mdast::Node;
+        // What gpui-kit's popover parses with.
+        let mut options = markdown::ParseOptions::gfm();
+        options.constructs.math_text = true;
+        options.constructs.math_flow = true;
+        fn shown(node: &Node, out: &mut String) {
+            match node {
+                Node::Text(t) => out.push_str(&t.value),
+                Node::Break(_) => out.push('\n'),
+                Node::Root(_) | Node::Paragraph(_) => {
+                    for child in node.children().into_iter().flatten() {
+                        shown(child, out);
+                    }
+                }
+                other => panic!("not plain text: {other:?}"),
+            }
+        }
+        for message in [
+            "expected `Array<string>`, found **_none_**",
+            "![a](https://example.com/a.png) <img src=a.png> <b>b</b> <!-- c -->",
+            "[a](https://example.com) [a][b]\n[b]: https://example.com",
+            "<https://example.com> <a@example.com>",
+            "see https://example.com/a_b, www.example.com or a@example.com",
+            "mailto:a@example.com xmpp:a@example.com",
+            "&lt; &amp; &#35; a\\b \\",
+            "```\n~~~\ncode\n```",
+            "# a\n- b\n+ c\n* d\n1. e\n2) f\n> g\n- [ ] h\n---\n===",
+            "a | b\n--|--\n1 | 2",
+            "$a$ and $$b$$ ~~c~~ [^1]",
+            "a\n    indented\n\ttab\n\nafter an empty line  \nlast",
+            "    starts indented",
+        ] {
+            let md = super::as_markdown(message);
+            let root = markdown::to_mdast(&md, &options).expect("markdown");
+            let mut out = String::new();
+            for (i, block) in root.children().into_iter().flatten().enumerate() {
+                assert_eq!(i, 0, "one paragraph: {message:?}");
+                shown(block, &mut out);
+            }
+            assert_eq!(out, message, "{md:?}");
+        }
+        assert_eq!(super::as_markdown("a\r\nb\n"), "a\\\nb");
+    }
 
     #[gpui_kit::test]
     fn markup_opens_drawn_until_its_kind_is_turned_off(cx: &mut gpui_kit::TestAppContext) {
@@ -1241,12 +2121,13 @@ mod tests {
                         size,
                         text,
                         truncated,
+                        version: None,
                     };
                     let _ = cmd.reply.try_send(Ok(Response::File(file)));
                 }
             }
             cx.run_until_parked();
-            app.read_with(cx, |app, _| app.files.view.as_ref()?.drawn())
+            app.read_with(cx, |app, _| app.files.view()?.drawn())
         };
         let svg = Some(Markup::Picture(Kind::Svg));
         assert_eq!(open("src/main.rs", 0), None);
@@ -1264,9 +2145,270 @@ mod tests {
         let next = app.update_in(cx, |app, window, cx| {
             app.files_toggle_source(cx);
             app.open_file("c.md".into(), window, cx);
-            app.files.view.as_ref().map(|v| v.source)
+            app.files.view().map(|v| v.source)
         });
         assert_eq!(next, Some(true), "the next Markdown file opens as source");
+    }
+
+    /// A sub-thread's document is read in its own folder. When that is gone after a merge, the same
+    /// file is in the folder of the open thread, or nowhere.
+    #[gpui_kit::test]
+    fn a_sub_threads_document_is_found_after_a_merge(cx: &mut gpui_kit::TestAppContext) {
+        use bunshn_protocol::{ThreadId, Workspace};
+        // Whose folder has it, whose file is shown then, and whether the card says it is gone.
+        let cases = [
+            (Some("t2"), Some("t2"), false),
+            (Some("t1"), Some("t1"), false),
+            (None, Some("t2"), true),
+        ];
+        for (has, shows, lost) in cases {
+            let (app, cx) = crate::drawn::app(cx);
+            let (cmds, asked) = async_channel::unbounded();
+            let kid = ThreadId("t2".into());
+            app.update_in(cx, |app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                app.envs[0].cmds = cmds;
+                app.put_project(env, crate::drawn::project("p", "t1"));
+                app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+                app.threads[1].workspace = Workspace::Worktree {
+                    path: "/work/t2".into(),
+                    branch: "t2".into(),
+                };
+                app.selected = Some(app.threads[0].id.clone());
+                let place = ShownPlace::File {
+                    path: "/work/t2/docs/plan.md".into(),
+                    line: None,
+                };
+                app.open_document(&kid, place, window, cx);
+            });
+            let mut read = Vec::new();
+            for _ in 0..4 {
+                cx.run_until_parked();
+                while let Ok(cmd) = asked.try_recv() {
+                    let Request::ReadFile { path, thread_id } = cmd.req else {
+                        std::mem::forget(cmd.reply);
+                        continue;
+                    };
+                    let answer = match has == Some(&*thread_id.0) {
+                        true => Ok(Response::File(FileText {
+                            path: path.clone(),
+                            size: 4,
+                            text: Some("# Hi".into()),
+                            truncated: false,
+                            version: None,
+                        })),
+                        false => Err(format!("no such path: {path}")),
+                    };
+                    read.push(path);
+                    let _ = cmd.reply.try_send(answer);
+                }
+            }
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            assert!(read.iter().all(|p| p == "docs/plan.md"), "{read:?}");
+            app.read_with(cx, |app, _| {
+                let shown = app.shown_file().map(|(id, _)| id.0);
+                assert_eq!(shown.as_deref(), shows, "{has:?}");
+                assert_eq!(app.files.views.len(), 1);
+                let v = app.files.view().unwrap();
+                let error = v.error.as_deref();
+                assert_eq!(error, lost.then_some("No longer there"));
+                assert_eq!(!app.files.gone.is_empty(), lost);
+                let at = (
+                    kid.clone(),
+                    app.document_path(&kid, "/work/t2/docs/plan.md"),
+                );
+                assert_eq!(app.files.gone.contains(&at), lost, "as its card asks");
+            });
+            // Another click looks for it again.
+            app.update_in(cx, |app, window, cx| {
+                let place = ShownPlace::File {
+                    path: "docs/plan.md".into(),
+                    line: None,
+                };
+                app.open_document(&kid, place, window, cx);
+                assert!(app.files.gone.is_empty());
+            });
+        }
+    }
+
+    #[gpui_kit::test]
+    fn each_open_file_has_a_tab_until_it_is_closed(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.selected = Some(app.threads[0].id.clone());
+            for path in ["src/a.rs", "b.md", "src/c.rs", "b.md"] {
+                app.open_file_at(path.into(), 0, 0, window, cx);
+            }
+        });
+        // The files that were asked for, answered, and the tabs with the shown one in brackets.
+        let tabs = |cx: &mut gpui_kit::VisualTestContext| {
+            let mut read = Vec::new();
+            while let Ok(cmd) = asked.try_recv() {
+                if let Request::ReadFile { path, .. } = cmd.req {
+                    read.push(path.clone());
+                    let _ = cmd.reply.try_send(Ok(Response::File(FileText {
+                        path,
+                        size: 4,
+                        text: Some("# Hi".into()),
+                        truncated: false,
+                        version: None,
+                    })));
+                }
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let shown = app.read_with(cx, |app, _| {
+                let views = app.files.views.iter().enumerate();
+                let names = views.map(|(ix, v)| match ix == app.files.shown {
+                    true => format!("[{}]", v.path),
+                    false => v.path.clone(),
+                });
+                names.collect::<Vec<_>>().join(" ")
+            });
+            (read, shown)
+        };
+        let (_, shown) = tabs(cx);
+        assert_eq!(shown, "src/a.rs [b.md] src/c.rs");
+        // A file keeps its page while it is read again.
+        let page = app.update_in(cx, |app, window, cx| {
+            app.open_file("src/a.rs".into(), window, cx);
+            app.open_file("b.md".into(), window, cx);
+            app.files.view().and_then(|v| v.drawn())
+        });
+        assert_eq!(page, Some(Markup::Page));
+        tabs(cx);
+
+        // Another thread has its own files; back here, only the shown one is read.
+        let select = |n: usize, cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                app.selected = Some(app.threads[n].id.clone());
+                app.files_sync(window, cx);
+            });
+        };
+        select(1, cx);
+        assert_eq!(tabs(cx), (vec![], String::new()));
+        select(0, cx);
+        let (read, shown) = tabs(cx);
+        assert_eq!(read, ["b.md"]);
+        assert_eq!(shown, "src/a.rs [b.md] src/c.rs");
+
+        // Closing the shown one reads and shows the one before it.
+        let close = |ix, cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| app.close_file(ix, window, cx));
+        };
+        close(1, cx);
+        assert_eq!(
+            tabs(cx),
+            (vec!["src/a.rs".into()], "[src/a.rs] src/c.rs".into())
+        );
+        close(1, cx);
+        assert_eq!(tabs(cx), (vec![], "[src/a.rs]".into()));
+        close(0, cx);
+        assert_eq!(tabs(cx), (vec![], String::new()));
+    }
+
+    #[gpui_kit::test]
+    fn a_line_that_an_agent_shows_waits_behind_a_dot(cx: &mut gpui_kit::TestAppContext) {
+        let (app, cx) = crate::drawn::app(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.selected = Some(app.threads[0].id.clone());
+            app.input.update(cx, |i, cx| i.focus(window, cx));
+            // The panel was closed while it covered the chat.
+            app.settings.panel_max = true;
+            app.settings.places.show_dock(false);
+        });
+        // Every file has this many lines.
+        let serve = |lines: usize, cx: &mut gpui_kit::VisualTestContext| {
+            cx.run_until_parked();
+            while let Ok(cmd) = asked.try_recv() {
+                let answer = match cmd.req {
+                    Request::ListDir { .. } => Response::Dir(vec![]),
+                    Request::ReadFile { path, .. } => Response::File(FileText {
+                        path,
+                        size: 4,
+                        text: Some("one\n".repeat(lines)),
+                        truncated: false,
+                        version: None,
+                    }),
+                    _ => continue,
+                };
+                let _ = cmd.reply.try_send(Ok(answer));
+            }
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let show = |thread: usize, path: &str, line, cx: &mut gpui_kit::VisualTestContext| {
+            app.update(cx, |app, cx| {
+                let id = app.threads[thread].id.clone();
+                let place = ShownPlace::File {
+                    path: path.into(),
+                    line: Some(line),
+                };
+                app.agent_shows(&id, place, cx);
+            });
+        };
+        // The line on show, whether the message box still has the keyboard, and the dots.
+        let seen = |cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                let s = &app.settings;
+                let file = app
+                    .files
+                    .view()
+                    .filter(|_| s.places.dock_open() && !s.panel_max);
+                let file = file.map(|v| {
+                    let e = v.editor.as_ref().unwrap().read(cx);
+                    let line = e.cursor_position().line as usize;
+                    let rows = e.visible_row_range().unwrap();
+                    let off = line.abs_diff((rows.start + rows.end) / 2);
+                    let place = if off < 3 { "" } else { ", not in the middle" };
+                    format!("{}:{}{place}", v.path, line + 1)
+                });
+                let typing = app.input.read(cx).focus_handle(cx).is_focused(window);
+                (file.unwrap_or_default(), typing, app.offers.dots.len())
+            })
+        };
+        // Another thread's agent has to wait until the user is there.
+        show(1, "src/a.rs", 150, cx);
+        serve(200, cx);
+        assert_eq!(seen(cx), (String::new(), true, 0));
+        // Nothing opens, and the user types on.
+        show(0, "src/a.rs", 150, cx);
+        serve(200, cx);
+        assert_eq!(seen(cx), (String::new(), true, 1));
+        let pick = |cx: &mut gpui_kit::VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                app.pick_tab(PanelTab::Files, window, cx)
+            });
+            serve(300, cx);
+        };
+        app.update(cx, |app, _| app.settings.panel_max = false);
+        pick(cx);
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), false, 0));
+        // The turn ends, and the file is read again: the line stays where it is.
+        app.update_in(cx, |app, window, cx| app.files_refresh(window, cx));
+        serve(200, cx);
+        assert_eq!(seen(cx), ("src/a.rs:150".into(), false, 0));
+        // A line that the file did not have before, and one that is asked for twice.
+        show(0, "src/a.rs", 250, cx);
+        pick(cx);
+        assert_eq!(seen(cx), ("src/a.rs:250".into(), false, 0));
+        app.update_in(cx, |app, window, cx| {
+            for _ in 0..2 {
+                app.open_file_at("src/a.rs".into(), 99, 0, window, cx);
+            }
+        });
+        serve(300, cx);
+        assert_eq!(seen(cx), ("src/a.rs:100".into(), false, 0));
+        // A line that is not there leads to the end.
+        show(0, "src/b.rs", 5000, cx);
+        pick(cx);
+        assert_eq!(seen(cx).0, "src/b.rs:301, not in the middle");
     }
 
     #[core::prelude::v1::test]

@@ -23,6 +23,15 @@ use crate::settings::{DiagramFont, PaletteChoice, Settings, ThemeChoice};
 use bunshn_brand::{AI_DARK, AI_LIGHT, FONTS, LATTE, MOCHA, Roles, SUMI_DARK, SUMI_LIGHT};
 pub use bunshn_brand::{MONO, SANS};
 
+/// The bundled reading face of agent replies (assets/fonts/NotoSerif-OFL.txt).
+pub const SERIF: &str = "Noto Serif";
+const SERIF_FONTS: [&[u8]; 4] = [
+    include_bytes!("../assets/fonts/NotoSerif-Regular.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-Italic.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/NotoSerif-SemiBoldItalic.ttf"),
+];
+
 /// Layout scale (px).
 /// Text sizes: every UI text size is one of these (code views and the terminal have their own).
 pub mod text {
@@ -242,8 +251,9 @@ pub const SYNTAX_MATCH: &str = "Match palette";
 /// The chosen syntax theme; empty matches the palette family.
 static SYNTAX: Mutex<String> = Mutex::new(String::new());
 
-/// Syntax colours for code blocks and the Files viewer. Names are gpui-kit highlight names.
-fn highlight(dark: bool) -> Value {
+/// Syntax colours for code blocks and the editors, which are as the panel around them. Names are
+/// gpui-kit highlight names.
+fn highlight(dark: bool, background: &str, line: &str) -> Value {
     let chosen = SYNTAX.lock().map(|s| s.clone()).unwrap_or_default();
     let name = match (chosen.as_str(), family()) {
         ("", PaletteChoice::Catppuccin) => "Catppuccin",
@@ -271,7 +281,8 @@ fn highlight(dark: bool) -> Value {
         var,
     ] = if dark { *d } else { *l };
     let c = |v: u32| json!({ "color": format!("#{v:06X}") });
-    json!({ "syntax": {
+    // gpui-kit without tree-sitter reads this name, not the documented `editor.background`.
+    json!({ "editor_background": background, "editor_active_line": line, "syntax": {
         "keyword": c(kw), "preproc": c(kw), "tag": c(kw),
         "string": c(string), "string.special": c(string), "text.literal": c(string),
         "comment": { "color": format!("#{comment:06X}"), "font_style": "italic" },
@@ -394,10 +405,35 @@ fn config(name: &str, dark: bool, r: &Roles) -> ThemeConfig {
         "radius.lg": bunshn_brand::radius::LG,
         "shadow": false,
         "colors": colors,
-        "highlight": highlight(dark),
+        "highlight": highlight(dark, &h("background"), &a("accent", 0xCC)),
     }))
     .expect("valid theme config")
 }
+
+macro_rules! tool_marks {
+    ($($name:literal),* $(,)?) => {
+        /// Marks of the well-known tools (assets/tools/NOTICE.txt), by asset path.
+        const TOOL_MARKS: &[(&str, &[u8])] = &[$((
+            concat!("icons/tool-", $name, ".svg"),
+            include_bytes!(concat!("../assets/tools/", $name, ".svg")),
+        )),*];
+    };
+}
+tool_marks!(
+    "airtable",
+    "atlassian",
+    "clickup",
+    "cloudflare",
+    "digitalocean",
+    "github",
+    "gitlab",
+    "linear",
+    "notion",
+    "sentry",
+    "stripe",
+    "supabase",
+    "vercel",
+);
 
 /// gpui-kit's assets, plus the bundled Inter and JetBrains Mono under the two paths GPUI's SVG
 /// renderer loads its fonts from. That renderer has its own font database (system fonts and
@@ -424,7 +460,13 @@ impl AssetSource for Assets {
             "icons/harness-opencode.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/harness/opencode.svg"
             )))),
-            _ => assets::AllAssets.load(path),
+            "icons/harness-antigravity.svg" => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/harness/antigravity.svg"
+            )))),
+            _ => match TOOL_MARKS.iter().find(|(p, _)| *p == path) {
+                Some((_, svg)) => Ok(Some(Cow::Borrowed(*svg))),
+                None => assets::AllAssets.load(path),
+            },
         }
     }
 
@@ -436,10 +478,13 @@ impl AssetSource for Assets {
 /// Register the bundled fonts and the light and dark themes of `family`, then apply `choice`.
 /// Empty font names are the bundled ones. Call after `init`.
 pub fn install(s: &Settings, cx: &mut App) {
-    if let Err(e) = cx
-        .text_system()
-        .add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect())
-    {
+    if let Err(e) = cx.text_system().add_fonts(
+        FONTS
+            .iter()
+            .chain(&SERIF_FONTS)
+            .map(|f| Cow::Borrowed(*f))
+            .collect(),
+    ) {
         eprintln!("font registration failed: {e:#}");
     }
     set_style(s, cx);
@@ -478,10 +523,11 @@ pub fn set_style(s: &Settings, cx: &mut App) {
     apply(choice, cx);
 }
 
-/// Font families installed on this machine, plus the bundled UI font, sorted.
+/// Font families installed on this machine, plus the bundled UI and reply fonts, sorted.
 pub fn ui_fonts(cx: &App) -> Vec<String> {
     let mut v = cx.text_system().all_font_names();
     v.push(SANS.to_owned());
+    v.push(SERIF.to_owned());
     v.sort_unstable();
     v.dedup();
     v

@@ -15,6 +15,7 @@ pub fn parse_version(out: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[allow(clippy::disallowed_methods)]
 async fn detect(provider: Provider, bin: OsString) -> HarnessInfo {
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.arg("--version")
@@ -63,6 +64,7 @@ mod tests {
             Some("2.1.5")
         );
         assert_eq!(parse_version("opencode v0.4.12").as_deref(), Some("0.4.12"));
+        assert_eq!(parse_version("1.5.18\n").as_deref(), Some("1.5.18"));
         assert_eq!(parse_version("no digits"), None);
     }
 }

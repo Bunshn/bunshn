@@ -1,15 +1,28 @@
 // No console window when started from Explorer (release builds; debug keeps stderr).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+mod actions;
+mod active;
 mod activity;
+mod add_tool;
+mod aloud;
 mod ask;
+mod attach;
 mod automations;
+mod below;
+mod beyond;
+mod branchmenu;
+#[cfg(target_os = "linux")]
+mod browser;
 mod cards;
 mod children;
 mod chrome;
 mod codemap;
 mod complete;
 mod composer;
+mod computer;
+mod conflict;
 mod context;
 mod delete;
 mod diagram;
@@ -17,49 +30,110 @@ mod dictate;
 mod diff;
 #[cfg(test)]
 mod drawn;
+mod edits;
 mod env;
+mod facts;
 mod files;
+mod find;
+mod flow;
 mod forge;
 mod git;
+mod goal;
+mod helpers;
 mod html;
 mod image_gallery;
+mod image_view;
+mod image_zoom;
+mod join;
 mod keymap;
+mod keys;
 mod layout;
+mod limitlens;
+mod limits;
+mod limitstop;
 mod linked_image;
+mod links;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "macos", test))]
+mod mac;
+mod math;
+mod memory;
+mod menus;
 mod modelpick;
+mod moving;
+mod msgbox;
 mod net;
+mod notes;
 mod notify;
+mod open_in;
 mod overview;
 mod pairphone;
 mod palette;
 mod panel;
+mod panes;
 mod picker;
+mod picks;
+mod place;
+mod places_grid;
+mod plans;
+mod play;
 mod prefs;
 mod preview;
+mod projects;
 mod providers;
+mod pull;
+mod rebase;
 mod remote;
+mod reports;
+mod review;
+mod runs;
+mod scratchpad;
+mod search;
+mod serverupdate;
+mod session;
 mod settings;
+mod settings_window;
+mod setup;
 mod shell;
 mod sidebar;
+mod skills;
 mod subthread;
+mod suggest;
+mod takeover;
 mod terminal;
 mod theme;
 mod timeline;
+mod tool_paste;
+mod tools;
+mod toolwin;
 #[cfg(windows)]
 mod tray;
+mod trust;
+mod turns;
 mod unsent;
+mod update;
+mod updater;
+mod viewer;
+mod whatsnew;
+mod window_place;
+mod windows;
+mod workers;
 mod zoom;
 
+use crate::msgbox::{MsgBox, Seat};
+use crate::windows::{KeepWindow as _, UpdateAt as _};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
 };
 
 use async_channel::Sender;
-use bunshn_client::choices::{MODES, mode_label};
+use bunshn_client::words::tokens;
+use bunshn_client::workers::Kind;
 use bunshn_protocol::{
     ApprovalDecision, ChildOf, EphemeralEvent, Event, GitStatus, MessageTo, PermissionMode,
-    Project, ProjectId, Provider, Request, Response, Role, Snapshot, Thread, ThreadId,
+    Project, ProjectId, Provider, Request, Response, Role, Run, Snapshot, Stash, Thread, ThreadId,
     ThreadStatus, TurnInfo, Unsent, Usage,
 };
 use gpui_kit::component::{
@@ -74,7 +148,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use keymap::Cmd as Key;
 use net::{NetEvent, Reply, Status};
-use settings::{Group, Settings, ThemeChoice};
+use settings::{Group, PanelTab, Settings, ThemeChoice};
 use sidebar::Filter;
 use timeline::TimelineState;
 
@@ -88,11 +162,10 @@ const TIMELINE_PAGE: u32 = 200;
 
 type Choice = SelectState<SearchableVec<composer::Opt>>;
 
-/// What fills the window: the thread view, the settings screen or the Overview.
+/// What fills the main window: the thread view or the Overview.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Chat,
-    Settings,
     Overview,
 }
 
@@ -103,6 +176,8 @@ struct Draft {
     model: Option<String>,
     mode: PermissionMode,
     effort: Option<bunshn_protocol::Effort>,
+    /// The harness's own extra mode.
+    extra: bool,
     /// Set when the draft becomes a child of another thread.
     child: Option<ChildOf>,
 }
@@ -118,10 +193,20 @@ impl Draft {
 }
 
 struct BunshnApp {
+    /// The open chat's message box; `input` is its text area.
+    main_box: MsgBox,
     /// Local first, then the remote ones in `settings.environments` order.
     envs: Vec<env::Env>,
     /// Which environment each project lives in.
     project_env: HashMap<ProjectId, env::EnvId>,
+    /// The projects on several computers that show as one (`join.rs`).
+    joined: join::Joined,
+    /// Each project's remote, once its computer said; asked only with several computers.
+    remotes: HashMap<ProjectId, Option<String>>,
+    /// The projects asked for on the present connection.
+    asked_remotes: HashSet<ProjectId>,
+    facts: facts::Facts,
+    links: links::Links,
     /// Where each environment's network loop sends its updates.
     net_tx: Sender<(env::EnvId, NetEvent)>,
     /// Environment that "Add project" adds to.
@@ -132,70 +217,114 @@ struct BunshnApp {
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
     queued: HashMap<ThreadId, Vec<bunshn_protocol::QueuedPrompt>>,
+    /// The worktrees that are being made ready (`setup.rs`).
+    setups: HashMap<ThreadId, bunshn_protocol::SetupState>,
+    /// The actions that repositories bring.
+    brought: trust::Brought,
+    /// The threads that a usage limit stops.
+    stops: limitstop::Stops,
+    goals: goal::Goals,
     auto_forms: HashMap<ThreadId, automations::AutoForm>,
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
+    /// What each helper did last (`helpers.rs`).
+    helpers: bunshn_client::helpers::Known,
+    /// The chats whose helpers were asked about.
+    helpers_asked: std::collections::HashSet<ThreadId>,
+    /// The environments whose server answers about helpers.
+    helper_servers: std::collections::HashSet<env::EnvId>,
+    /// Servers that run a script of the chat (`EphemeralEvent::RunsScripts`).
+    script_servers: std::collections::HashSet<env::EnvId>,
+    flow: flow::Flow,
+    /// What works below the open chat, as of the last render.
+    work: bunshn_client::workers::Work,
+    /// Where the working line shows it, a line each.
+    work_open: bunshn_client::workers::Opened,
+    /// The lines under the pointer, of this chat.
+    work_held: Option<(ThreadId, workers::Lines)>,
+    /// The chat whose Work list shows more of what is finished, and how many.
+    work_more: Option<(ThreadId, usize)>,
+    below: below::Below,
     usage: HashMap<ThreadId, Usage>,
+    tools: session::Tools,
+    limits: limits::Limits,
     /// History fetch in flight; live events for the thread are covered by its response.
     loading: bool,
     error: Option<String>,
     input: Entity<TextareaState>,
     unsent: unsent::UnsentState,
+    edits: edits::Edits,
+    /// Files attached to message boxes, and thumbnails of sent ones.
+    attached: attach::Attachments,
     host_sel: Entity<Choice>,
     project_sel: Entity<Choice>,
-    mode_sel: Entity<Choice>,
     /// The harness, model, effort and agent picker.
     pick: modelpick::PickState,
     /// Agents per thread from `ListAgents`, with the harness they were listed for.
     agents: HashMap<ThreadId, composer::Agents>,
-    agents_loading: Option<ThreadId>,
+    agents_loading: std::collections::HashSet<ThreadId>,
     /// Models per thread from `ListModels`.
     models: HashMap<ThreadId, composer::Models>,
-    models_loading: Option<ThreadId>,
+    models_loading: std::collections::HashSet<ThreadId>,
     /// Composer completions per project and harness (`ListCommands`).
     cmds: HashMap<(ProjectId, &'static str), Vec<bunshn_protocol::CommandInfo>>,
     cmds_loading: HashSet<(ProjectId, &'static str)>,
-    /// The `/`, `$` or `@` word being completed in the composer.
-    complete: Option<complete::Complete>,
-    complete_scroll: ScrollHandle,
     draft: Option<Draft>,
     last_provider: Provider,
-    last_model: Option<String>,
+    /// What was pasted into each message box and is not sent (`NotTyped`).
+    pasted: std::collections::HashMap<MessageTo, Vec<String>>,
+    /// Texts that came from storage or another device: what of them is still in a box is not
+    /// typed either.
+    came: std::collections::HashMap<MessageTo, Vec<String>>,
     settings: Settings,
     data_dir: PathBuf,
     /// A failed `desktop.json` read or write waiting to be shown, and whether this failure run
     /// was shown.
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
+    /// A reply was lost with its connection; said in a notice at the next render.
+    reply_lost: bool,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
     collapsed: HashSet<ThreadId>,
-    collapsed_projects: HashSet<ProjectId>,
+    /// A project's menu was opened from its name: no tooltip over it until the pointer leaves.
+    no_path_tip: bool,
     filter: Filter,
     group_sel: Entity<Choice>,
     search: Entity<InputState>,
     searching: bool,
+    /// What the palette and the sidebar search for, by [`search::Place`].
+    lookups: [search::Lookup; 2],
+    find: find::Find,
     /// The sidebar also lists archived threads.
     show_archived: bool,
     /// The chat list and the rows it was last given (`timeline.rs`).
     tl_list: ListState,
     side_list: ListState,
     tl_rows: Vec<timeline::TlRow>,
+    tl_laid: turns::Laid,
+    /// Why turns did not end well, of those that ended while the app ran: the server does not
+    /// keep it.
+    turn_errors: turns::Errors,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
     page: prefs::Page,
+    /// The computer of Settings' computer page.
+    computer: env::EnvId,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
-    /// Project shown in Settings > "New thread opens".
-    opens_project: Option<ProjectId>,
+    keys: keys::KeysPage,
+    /// The project that is unfolded in Settings > Projects.
+    open_project: Option<ProjectId>,
     /// Keeps keyboard focus inside the window so shortcuts always reach the root.
     focus: FocusHandle,
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
     chat_focus: FocusHandle,
     panel_focus: FocusHandle,
+    activity_scroll: ScrollHandle,
     renaming: bool,
     focus_rename: bool,
     rename_input: Entity<InputState>,
@@ -204,9 +333,27 @@ struct BunshnApp {
     /// Turns of the selected thread, oldest first.
     turns: Vec<TurnInfo>,
     diff: diff::DiffPanel,
+    review: review::Review,
+    open_in: open_in::OpenIn,
+    offers: panel::Offers,
+    /// The documents that agents began while this app ran: each opens by itself once.
+    plans: HashSet<edits::Key>,
+    /// The documents that a thread writes, by that thread, until its turn is over.
+    writing: HashSet<(ThreadId, edits::Key)>,
+    takeover: takeover::Takeover,
+    pull: pull::Pull,
+    /// The thread whose failing checks a message is being written about.
+    fixing: Option<ThreadId>,
+    pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
+    /// The main window: it holds the chat and all connections, and only hides while Bunshn runs.
+    main: AnyWindowHandle,
+    /// The window that a tool's text boxes were made in, if not the main one (`toolwin.rs`).
+    homes: HashMap<PanelTab, AnyWindowHandle>,
     turn_sel: Entity<Choice>,
+    /// The branch that the changes are compared with.
+    diff_base_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
     /// The turn the Activity tab is narrowed to; `None` covers the whole thread.
@@ -219,10 +366,20 @@ struct BunshnApp {
     ws: git::WsDraft,
     /// Branches for the base picker.
     branches: Vec<String>,
+    branch_menu: branchmenu::BranchMenu,
+    /// Every stash, of all environments, oldest first in each project.
+    stashes: Vec<Stash>,
+    conflicts: conflict::Conflicts,
+    /// Every rebase with something left to do, of all environments.
+    rebased: Vec<bunshn_protocol::Rebased>,
     ws_sel: Entity<Choice>,
+    /// What `ws_sel` offers.
+    ws_items: Vec<&'static str>,
     base_sel: Entity<Choice>,
-    /// Resizable shell panels, kept to read the sidebar width.
-    /// Panel sizes per layout (sidebar shown x dock), so each layout keeps its own sizes.
+    /// The sidebar was on screen in the last frame (open, and the window had room for it).
+    sidebar_shown: bool,
+    /// The resizable shell panels, read for the widths the user dragged the sidebar and the tool
+    /// panel to. One per layout (sidebar shown x dock), so each layout keeps its own sizes.
     /// The resizable group does not apply `visible` changes reliably, so a layout only ever
     /// holds the panels it shows.
     shells: HashMap<String, Entity<ResizableState>>,
@@ -231,21 +388,33 @@ struct BunshnApp {
     chat_w: f32,
     /// Width of the tool panel in the last render.
     panel_w: f32,
-    /// How the Files tab reads Markdown pages (`files::page_extensions`).
+    /// Width of the file viewer, and of the Scratchpad's drawn page, from their last render: their
+    /// diagrams are drawn after it.
+    file_room: std::cell::Cell<f32>,
+    scratch_room: std::cell::Cell<f32>,
+    /// How the Files tab reads Markdown pages (`files::page_extensions`), and the Scratchpad.
     page_ext: gpui_kit::component::text::MarkdownExtensions,
+    scratch_ext: gpui_kit::component::text::MarkdownExtensions,
     /// Mermaid diagrams rendered for the timeline.
     diagrams: diagram::Cache,
-    /// A diagram maximised over the window.
-    viewer: Option<diagram::Viewer>,
+    /// A diagram or a picture shown large over a window.
+    viewer: Option<viewer::Viewer>,
+    /// What had the keyboard before the last press of the mouse.
+    pressed_from: Option<FocusHandle>,
     /// The webview that snapshots HTML fences, open only while drawing.
     html: html::Host,
-    /// The content open in the Preview tab.
-    preview: Option<preview::Preview>,
+    /// The Preview tab has a page.
+    preview: bool,
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
-    /// Terminals seen this session, by thread.
-    terms: HashMap<ThreadId, terminal::TermView>,
+    /// Terminals seen this session.
+    terms: HashMap<terminal::TermId, terminal::TermView>,
+    /// The commands that agents run, by thread.
+    runs: HashMap<ThreadId, Vec<Run>>,
+    /// The one of a thread's terminals that is in front, if it is not the user's own.
+    term_front: HashMap<ThreadId, u64>,
+    term_tabs: ScrollHandle,
     /// The terminal drawer is shown (for whichever thread is selected).
     term_open: bool,
     term_focus: FocusHandle,
@@ -253,11 +422,29 @@ struct BunshnApp {
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
     /// Dragging the drawer's top edge: (pointer y, height) at the start.
     term_drag: Option<(f32, f32)>,
+    /// What the windows are told now is about the chat alone (`settings_window.rs`).
+    only_chat: bool,
+    /// See `draw_chat`.
+    chat_text: Entity<()>,
+    /// Each second while something runs: for the tools that count its time, in their windows.
+    clock: Entity<()>,
     /// Terminal output redraws are spaced out (see `terminal::TERM_FRAME`).
     term_drawn: std::time::Instant,
     term_redraw_pending: bool,
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
+    aloud: aloud::Aloud,
+    updates: updater::Updates,
+    news: whatsnew::News,
+    /// Whether Bunshn may quit is being asked.
+    #[cfg(any(target_os = "macos", test))]
+    quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
+    /// What the other computers' servers said about their updates.
+    server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
+    /// The agent limits of each connected computer whose server has them.
+    agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
+    /// Computers whose server answers `ListSkills`.
+    pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
 
 fn choice(
@@ -289,23 +476,10 @@ impl BunshnApp {
     ) -> Self {
         let linked_images = cx.new(|_| linked_image::Cache::default());
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
-        let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 6)
-                .placeholder("Ask anything, / for commands, @ for agents, $ for skills")
-                .submit_on_enter(true)
-        });
-        cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::Change = ev {
-                this.complete_typed(cx);
-            }
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.enter(window, cx);
-            }
-        })
-        .detach();
-        let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
-        cx.subscribe_in(
+        let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
+        let input = main_box.input.clone();
+        let host_sel = choice(opts(["This computer", composer::ADD_HOST]), window, cx);
+        cx.subscribe_at(
             &host_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -316,8 +490,7 @@ impl BunshnApp {
         )
         .detach();
         let project_sel = choice(opts([]), window, cx);
-        let mode_sel = choice(opts(MODES.map(|(l, _)| l)), window, cx);
-        cx.subscribe_in(
+        cx.subscribe_at(
             &project_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
@@ -327,59 +500,54 @@ impl BunshnApp {
             },
         )
         .detach();
-        cx.subscribe_in(&mode_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev
-                && let Some((_, m)) = MODES.iter().find(|(l, _)| *l == v.as_ref())
-            {
-                this.set_options(None, Some(*m), cx);
-            }
-        })
-        .detach();
         let group_sel = choice(opts(Group::ALL.map(Group::label)), window, cx);
         group_sel.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(settings.group.label()), window, cx)
         });
-        cx.subscribe_in(
+        cx.subscribe_at(
             &group_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
                 if let SelectEvent::Confirm(Some(v)) = ev
                     && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
                 {
-                    // Keeps Settings > Default grouping in step.
+                    // Keeps Settings > Group threads in step.
                     this.set_group(*g, window, cx);
                 }
             },
         )
         .detach();
-        let turn_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(&turn_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev {
-                this.pick_turn(v.as_ref(), cx);
-            }
-        })
-        .detach();
+        let (turn_sel, diff_base_sel) = diff::selects(window, cx);
         let ws_sel = choice(opts([git::LOCAL]), window, cx);
-        cx.subscribe_in(
+        cx.subscribe_at(
             &ws_sel,
             window,
             |this, _, ev: &SelectEvent<_>, window, cx| {
                 if let SelectEvent::Confirm(Some(v)) = ev {
-                    this.set_new_worktree(v.as_ref() == git::NEW_WORKTREE, window, cx);
+                    let to = v.as_ref();
+                    if this.can_move() && to != this.ws_label() {
+                        if let Some(id) = this.selected.clone() {
+                            this.press_move(id, window, cx);
+                        }
+                        // It shows where the thread is, not where it may go.
+                        return this.sync_selects(window, cx);
+                    }
+                    this.set_new_worktree(to == git::NEW_WORKTREE, window, cx);
                 }
             },
         )
         .detach();
         let base_sel = choice(opts([]), window, cx);
-        cx.subscribe_in(&base_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
+        cx.subscribe_at(&base_sel, window, |this, _, ev: &SelectEvent<_>, _, cx| {
             if let SelectEvent::Confirm(Some(v)) = ev {
                 this.set_base(v.as_ref(), cx);
             }
         })
         .detach();
         let prefs = prefs::PrefSelects::new(window, cx, &settings);
+        let keys = keys::KeysPage::new(window, cx);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Thread title"));
-        cx.subscribe_in(
+        cx.subscribe_at(
             &rename_input,
             window,
             |this, _, ev: &InputEvent, _, cx| match ev {
@@ -392,8 +560,15 @@ impl BunshnApp {
             },
         )
         .detach();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search threads"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search threads and messages"));
+        cx.observe(&search, |app, _, cx| {
+            let typed = app.search_text(cx);
+            app.look_up(search::Place::Sidebar, &typed, cx);
+            cx.notify();
+        })
+        .detach();
+        let find = find::Find::new(window, cx);
         cx.observe_window_appearance(window, |this, _, cx| {
             if this.settings.theme == ThemeChoice::System {
                 theme::apply(ThemeChoice::System, cx);
@@ -402,25 +577,42 @@ impl BunshnApp {
         .detach();
         // Each second: save what was typed, and re-render so "Working for Ns" and running
         // durations tick.
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let mut tick = 0u64;
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
                 tick += 1;
-                let alive = this.update(cx, |app, cx| {
+                let alive = this.update_at(cx, |app, window, cx| {
                     app.save_unsent(cx);
+                    app.in_tool(PanelTab::Scratch, window, cx, Self::save_pads);
+                    app.tend_edits(window, cx);
+                    app.restart_if_asked(window, cx);
                     let busy = |s| app.threads.iter().any(|t| t.status == s);
-                    if app
-                        .cview()
-                        .is_some_and(|v| v.status == ThreadStatus::Working)
-                        // The Overview's "now" and running bars move slowly: every 10 s.
-                        || (app.view == View::Overview
-                            && tick.is_multiple_of(10)
-                            && (busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)))
+                    if app.cview().is_some_and(|v| {
+                        v.status == ThreadStatus::Working
+                            // The rows of what works below count their time too.
+                            || app.work.working().any(|w| w.kind() != Kind::Command)
+                    })
+                        || app.setup_here().is_some_and(|s| s.ended_at.is_none())
+                        // The Overview's "now" and running bars move slowly: every 10 s. So do
+                        // the time of a command, and how long a request waits.
+                        || (tick.is_multiple_of(10)
+                            && match app.view {
+                                View::Overview => {
+                                    busy(ThreadStatus::Working) || busy(ThreadStatus::NeedsYou)
+                                }
+                                _ => {
+                                    app.runs_here().iter().any(|r| r.ended_at.is_none())
+                                        || app.cview().is_some_and(|v| {
+                                            v.status == ThreadStatus::NeedsYou
+                                        })
+                                }
+                            })
                     {
-                        cx.notify();
+                        app.draw_chat(cx);
+                        app.clock.update(cx, |_, cx| cx.notify());
                     }
                 });
                 if alive.is_err() {
@@ -431,20 +623,35 @@ impl BunshnApp {
         .detach();
         cx.on_app_quit(|app, cx| app.save_unsent_at_quit(cx))
             .detach();
+        // The windows of the tools follow what `Places` says.
+        cx.observe_self(Self::sync_windows).detach();
+        cx.on_app_quit(|app, cx| app.save_settings_at_quit(cx))
+            .detach();
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
-            .chain(settings.environments.iter().cloned())
+            .chain(
+                settings
+                    .environments
+                    .iter()
+                    .cloned()
+                    .map(env::not_the_own_name),
+            )
             .map(|cfg| start_env(cfg, &data_dir, &net_tx, cx))
             .collect();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self {
+        let unsent_dir = data_dir.clone();
+        let pair_phone = pairphone::PairPhone::new(settings.listen_public);
+        let mut app = Self {
+            main_box,
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
+            computer: env::LOCAL.to_owned(),
             palette: None,
             prefs,
-            opens_project: None,
+            keys,
+            open_project: None,
             focus,
             renaming: false,
             focus_rename: false,
@@ -452,39 +659,76 @@ impl BunshnApp {
             usage_sum: HashMap::new(),
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
+            open_in: Default::default(),
+            offers: Default::default(),
+            plans: Default::default(),
+            writing: Default::default(),
+            takeover: Default::default(),
+            pull: Default::default(),
+            fixing: None,
+            pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
+            main: window.window_handle(),
+            homes: HashMap::new(),
             turn_sel,
+            diff_base_sel,
             latest: None,
             activity_turn: None,
             activity_subs: HashMap::new(),
             git: HashMap::new(),
             ws: git::WsDraft::default(),
             branches: Vec::new(),
+            branch_menu: branchmenu::BranchMenu::new(window, cx),
+            stashes: Vec::new(),
+            conflicts: conflict::Conflicts::new(),
+            rebased: Vec::new(),
             ws_sel,
+            ws_items: Vec::new(),
             base_sel,
             shells: HashMap::new(),
             shell_key: String::new(),
+            sidebar_shown: true,
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
-            page_ext: files::page_extensions(cx.weak_entity()),
+            file_room: Default::default(),
+            scratch_room: Default::default(),
+            page_ext: files::page_extensions(cx.weak_entity(), |app| app.file_room.get()),
+            scratch_ext: files::page_extensions(cx.weak_entity(), |app| app.scratch_room.get()),
             diagrams: Default::default(),
             viewer: None,
+            pressed_from: None,
             html: Default::default(),
-            preview: None,
+            preview: false,
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
+            runs: HashMap::new(),
+            term_front: HashMap::new(),
+            term_tabs: ScrollHandle::new(),
             term_open: false,
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
+            activity_scroll: ScrollHandle::new(),
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
+            only_chat: false,
+            chat_text: cx.new(|_| ()),
+            clock: cx.new(|_| ()),
             term_redraw_pending: false,
             dictation: Default::default(),
+            aloud: Default::default(),
+            updates: Default::default(),
+            news: Default::default(),
+            #[cfg(any(target_os = "macos", test))]
+            quit_asked: Default::default(),
+            server_updates: Default::default(),
+            agent_limits: Default::default(),
+            skill_servers: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
+            reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
                     "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
@@ -494,46 +738,70 @@ impl BunshnApp {
             settings,
             data_dir,
             notes: Default::default(),
-            pair_phone: Default::default(),
+            pair_phone,
             collapsed: HashSet::new(),
-            collapsed_projects: HashSet::new(),
+            no_path_tip: false,
             filter: Filter::All,
             group_sel,
             search,
             searching: false,
+            lookups: Default::default(),
+            find,
             show_archived: false,
             envs,
             project_env: HashMap::new(),
+            joined: Default::default(),
+            remotes: HashMap::new(),
+            asked_remotes: HashSet::new(),
+            facts: Default::default(),
+            links: Default::default(),
             net_tx,
             add_env: env::LOCAL.to_owned(),
             projects: Vec::new(),
             automations: Vec::new(),
             queued: HashMap::new(),
+            setups: HashMap::new(),
+            brought: Default::default(),
+            stops: Default::default(),
+            goals: Default::default(),
+            attached: Default::default(),
             auto_forms: HashMap::new(),
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
+            helpers: Default::default(),
+            helpers_asked: Default::default(),
+            helper_servers: Default::default(),
+            script_servers: Default::default(),
+            flow: flow::Flow::default(),
+            work: Default::default(),
+            work_open: Default::default(),
+            work_held: None,
+            work_more: None,
+            below: Default::default(),
             usage: HashMap::new(),
+            tools: session::Tools::default(),
+            limits: limits::Limits::new(window.is_window_active()),
             loading: false,
             error: None,
             input,
             unsent: Default::default(),
+            edits: Default::default(),
+            review: Default::default(),
             host_sel,
             project_sel,
             pick: modelpick::PickState::new(window, cx),
             agents: HashMap::new(),
-            agents_loading: None,
+            agents_loading: Default::default(),
             models: HashMap::new(),
-            models_loading: None,
+            models_loading: Default::default(),
             cmds: HashMap::new(),
             cmds_loading: HashSet::new(),
-            complete: None,
-            complete_scroll: ScrollHandle::new(),
-            mode_sel,
             draft: None,
             last_provider: Provider::ClaudeCode,
-            last_model: None,
+            pasted: Default::default(),
+            came: Default::default(),
             side_list: ListState::new(0, ListAlignment::Top, px(300.)),
             tl_list: {
                 let list = ListState::new(0, ListAlignment::Top, px(600.));
@@ -555,8 +823,26 @@ impl BunshnApp {
                 list
             },
             tl_rows: Vec::new(),
+            tl_laid: Default::default(),
+            turn_errors: Default::default(),
             asked: Default::default(),
+        };
+        // Tests have folders of their own.
+        if !cfg!(test) {
+            app.load_unsent(&unsent_dir);
         }
+        app.restore_seen();
+        // "Last seen" is of a computer that was still there at the end.
+        cx.on_app_quit(|app: &mut Self, _| {
+            let there = app.envs.iter().filter(|e| e.connected());
+            let there: Vec<_> = there.map(|e| e.cfg.id.clone()).collect();
+            for env in there {
+                app.remember_seen(&env);
+            }
+            async {}
+        })
+        .detach();
+        app
     }
 
     /// Scroll to the newest content and follow it as it grows, until the user scrolls up.
@@ -594,6 +880,39 @@ impl BunshnApp {
             .unwrap_or(&self.envs[0])
     }
 
+    /// The project with this id. `None` for "No project": nothing names it beside a thread.
+    pub(crate) fn project(&self, id: &ProjectId) -> Option<&Project> {
+        self.projects
+            .iter()
+            .find(|p| &p.id == id && p.main_thread().is_some())
+    }
+
+    /// The projects a new thread in `env` can be for, "No project" first.
+    pub(crate) fn projects_on(&self, env: &env::EnvId) -> Vec<&Project> {
+        let its = |p: &&Project| self.project_env.get(&p.id) == Some(env);
+        let mut list: Vec<_> = self.projects.iter().filter(its).collect();
+        list.sort_by_key(|p| p.main_thread().is_some());
+        list
+    }
+
+    /// The main thread of a project, for "No project" the newest one.
+    pub(crate) fn leading_thread(&self, p: &Project) -> Option<ThreadId> {
+        let newest = || {
+            let its = self.threads.iter().filter(|t| t.project_id == p.id);
+            its.filter(|t| t.parent_id.is_none() && !t.archived)
+                .max_by_key(|t| t.updated_at)
+                .map(|t| &t.id)
+        };
+        // What is kept of a computer that is off names a thread that is not here.
+        let main = p.main_thread().filter(|_| !self.kept_only(&p.id));
+        main.or_else(newest).cloned()
+    }
+
+    /// The thread to open when none is asked for.
+    pub(crate) fn first_thread(&self) -> Option<ThreadId> {
+        self.projects.iter().find_map(|p| self.leading_thread(p))
+    }
+
     pub(crate) fn status(&self) -> &Status {
         &self.current_env().status
     }
@@ -611,7 +930,43 @@ impl BunshnApp {
                 to: MessageTo::New(project_id),
                 ..
             })
-            | Request::SetProjectSingleThread { project_id, .. } => Some(project_id.clone()),
+            | Request::StartWithFiles {
+                start:
+                    Unsent {
+                        to: MessageTo::New(project_id),
+                        ..
+                    },
+                ..
+            }
+            | Request::Upload {
+                to: MessageTo::New(project_id),
+                ..
+            }
+            | Request::FindFiles {
+                to: MessageTo::New(project_id),
+                ..
+            }
+            | Request::ReadAttached {
+                to: MessageTo::New(project_id),
+                ..
+            }
+            | Request::SetProjectFolders { project_id, .. }
+            | Request::RenameProject { project_id, .. }
+            | Request::SetProjectSteering { project_id, .. }
+            | Request::SetProjectRuns { project_id, .. }
+            | Request::SetProjectActions { project_id, .. }
+            | Request::SetProjectSetup { project_id, .. }
+            | Request::SuggestActions { project_id }
+            | Request::ForgetActionsTrust { project_id }
+            | Request::SetUpdateMethod { project_id, .. }
+            | Request::SetProjectSingleThread { project_id, .. }
+            | Request::RemoveProjectStashed { project_id, .. } => Some(project_id.clone()),
+            // An automation can be for another computer than the open thread's.
+            Request::SaveAutomation(a) => Some(a.project_id.clone()),
+            Request::DeleteAutomation { id } | Request::RunAutomation { id } => {
+                let found = self.automations.iter().find(|a| &a.id == id);
+                found.map(|a| a.project_id.clone())
+            }
             r => r
                 .thread_id()
                 .and_then(|id| self.threads.iter().find(|t| &t.id == id))
@@ -643,7 +998,7 @@ impl BunshnApp {
         };
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Response::Harnesses(list))) = rx.recv().await {
-                this.update_in(cx, |app, window, cx| {
+                this.update_at(cx, |app, window, cx| {
                     if let Some(e) = app.env_mut(&env_id) {
                         e.harnesses = Some(list);
                         // Ask again after a reconnect: the server may have changed.
@@ -713,14 +1068,6 @@ impl BunshnApp {
         );
     }
 
-    /// In one-main-thread mode a new thread is a sub-thread of the project's main thread.
-    pub(crate) fn main_parent(&self, project: &ProjectId) -> Option<ChildOf> {
-        self.projects
-            .iter()
-            .find(|p| &p.id == project && p.single_thread)
-            .map(|p| ChildOf::Spawn(p.default_thread_id.clone()))
-    }
-
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
         self.fire(
             Request::SettleThread {
@@ -784,18 +1131,29 @@ impl BunshnApp {
         let Some(rx) = self.env(env).and_then(|e| e.dispatch(req)) else {
             return;
         };
-        cx.spawn_in(window, async move |this, cx| {
+        let (asks, main) = (window.window_handle(), self.main);
+        cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update_in(cx, |app, window, cx| done(app, reply, window, cx))
-                .ok();
+            // A tool's window can close meanwhile.
+            let open = cx.update(|cx| cx.windows().contains(&asks));
+            let window = if open { asks } else { main };
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| done(app, reply, window, cx))
+            });
         })
         .detach();
     }
 
     pub(crate) fn select(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        let there = id.clone();
+        if self.to_main(window, cx, |app, window, cx| app.select(there, window, cx)) {
+            return;
+        }
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
         };
+        self.leave_thread(Some(&id), cx);
+        self.leave_find(cx);
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
@@ -811,13 +1169,22 @@ impl BunshnApp {
         self.fetch_turns(window, cx);
         self.activity_sync(cx);
         self.fetch_git(cx);
-        self.files_sync(cx);
+        self.files_sync(window, cx);
         self.code_sync(cx);
+        self.pad_sync(window, cx);
+        self.runs_sync(cx);
+        self.tools_sync(cx);
+        self.takeover_sync(window, cx);
+        self.pull_sync(cx);
+        self.below_sync(cx);
         cx.notify();
     }
 
     /// Show the composer's host, project, harness, model and permission mode in its selects.
     fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.to_main(window, cx, Self::sync_selects) {
+            return;
+        }
         let Some(v) = self.cview() else {
             return;
         };
@@ -828,57 +1195,43 @@ impl BunshnApp {
             .map(|p| SharedString::from(p.name.clone()));
         // Only the projects of the thread's environment.
         let env = self.env_of_project(&v.project_id).cfg.id.clone();
-        let names = opts(
-            self.projects
-                .iter()
-                .filter(|p| self.project_env.get(&p.id) == Some(&env))
-                .map(|p| p.name.as_str()),
-        );
+        let names = opts(self.projects_on(&env).iter().map(|p| p.name.as_str()));
+        // A computer that is off cannot be picked for the project it has a part of.
+        let off: HashSet<&env::EnvId> = self
+            .envs
+            .iter()
+            .filter(|e| !e.connected() && self.joined.is_joined(&v.project_id))
+            .filter(|e| self.member_on(&v.project_id, &e.cfg.id).is_some())
+            .map(|e| &e.cfg.id)
+            .collect();
+        let hosts: Vec<composer::Opt> = self
+            .envs
+            .iter()
+            .map(|e| composer::Opt {
+                dot: e.connected(),
+                disabled: off.contains(&e.cfg.id),
+                ..composer::Opt::new(e.cfg.name.as_str())
+            })
+            .chain([composer::Opt::new(composer::ADD_HOST)])
+            .collect();
         self.project_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(names), window, cx);
             if let Some(p) = &project {
                 s.set_selected_value(p, window, cx);
             }
         });
-        self.sync_models(window, cx);
-        self.sync_agents(window, cx);
+        self.sync_models(&Seat::Main, window, cx);
+        self.sync_agents(&Seat::Main, window, cx);
         // Warm the composer completions before the first `/`, `@` or `$`.
-        self.fetch_commands(false, cx);
-        let mode = SharedString::from(mode_label(v.mode));
-        self.mode_sel
-            .update(cx, |s, cx| s.set_selected_value(&mode, window, cx));
+        self.fetch_commands(&Seat::Main, false, cx);
+        self.sync_box_mode(&Seat::Main, window, cx);
         let host = SharedString::from(self.env_of_project(&v.project_id).cfg.name.clone());
-        let hosts: Vec<composer::Opt> = self
-            .envs
-            .iter()
-            .map(|e| composer::Opt {
-                dot: e.connected(),
-                ..composer::Opt::new(e.cfg.name.as_str())
-            })
-            .chain([composer::Opt::new(composer::ADD_HOST)])
-            .collect();
         self.host_sel.update(cx, |s, cx| {
             s.set_items(SearchableVec::new(hosts), window, cx);
             s.set_selected_value(&host, window, cx)
         });
-        let ws_items = if self.can_new_worktree() {
-            opts([git::LOCAL, git::NEW_WORKTREE])
-        } else if v.worktree {
-            opts([git::WORKTREE])
-        } else {
-            opts([git::LOCAL])
-        };
-        let ws_cur = SharedString::from(if self.new_worktree() {
-            git::NEW_WORKTREE
-        } else if v.worktree {
-            git::WORKTREE
-        } else {
-            git::LOCAL
-        });
-        self.ws_sel.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(ws_items), window, cx);
-            s.set_selected_value(&ws_cur, window, cx);
-        });
+        self.sync_places(window, cx);
+        self.sync_diff_base(window, cx);
         let base = self.base_label();
         let items = git::branch_opts(&self.branches, base.as_deref());
         self.base_sel.update(cx, |s, cx| {
@@ -889,13 +1242,37 @@ impl BunshnApp {
         });
     }
 
+    /// What the picker of the workspace offers now.
+    fn ws_places(&self) -> Vec<&'static str> {
+        if self.can_new_worktree() {
+            vec![git::LOCAL, git::NEW_WORKTREE]
+        } else if self.can_move() {
+            vec![git::LOCAL, moving::OWN]
+        } else {
+            vec![self.ws_label()]
+        }
+    }
+
+    fn sync_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ws_items = self.ws_places();
+        let (items, now) = (opts(self.ws_items.iter().copied()), self.ws_label());
+        self.ws_sel.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(items), window, cx);
+            s.set_selected_value(&SharedString::from(now), window, cx);
+        });
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else {
             return;
         };
         self.loading = true;
         self.kids.tl.clear();
-        self.load_kids(cx);
+        self.kids.brief.clear();
+        self.kids.turns.clear();
+        self.helpers_asked.clear();
+        let open = id.clone();
+        // Before all else, so that the chat does not wait for its sub-threads.
         self.request(
             Request::GetTimelinePage {
                 thread_id: id.clone(),
@@ -920,9 +1297,12 @@ impl BunshnApp {
                 }
                 app.loading = false;
                 app.stick_bottom();
+                app.seek(cx);
                 cx.notify();
             },
         );
+        self.load_kids(cx);
+        self.look_at_brought(&open, cx);
     }
 
     /// Fetch the page before the oldest loaded message and put it on top.
@@ -979,59 +1359,126 @@ impl BunshnApp {
                     Some(Ok(_)) | None => {}
                     Some(Err(e)) => app.error = Some(e),
                 }
+                if app.tl.first_id != Some(before) {
+                    app.seek(cx);
+                }
                 cx.notify();
             },
         );
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_as(false, window, cx);
+    }
+
+    /// `other`: while a turn runs, steer it where Enter would queue, and the other way round.
+    fn send_as(&mut self, other: bool, window: &mut Window, cx: &mut Context<Self>) {
         // While a draft's first message is on its way, the next one waits in the box.
         let ready = !self.cview().is_some_and(|v| v.starting());
         if let Some(to) = self.unsent.to.clone().filter(|_| ready) {
-            self.send_typed(&to, window, cx);
+            self.send_typed(&to, other, window, cx);
+        }
+    }
+
+    /// The send button and Ctrl+Enter of a box.
+    fn send_from(&mut self, seat: &Seat, other: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match seat {
+            Seat::Main => self.send_as(other, window, cx),
+            Seat::Panel(id) => self.send_typed(&MessageTo::Thread(id.clone()), other, window, cx),
         }
     }
 
     /// Send what is typed for a thread.
-    fn send_typed(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
+    fn send_typed(
+        &mut self,
+        to: &MessageTo,
+        other: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut u = self.typed(to, cx);
         u.text = u.text.trim().to_owned();
-        if u.text.is_empty() || !self.connected() {
+        if (u.is_empty() && !self.has_attached(to)) || !self.connected() {
             return;
         }
+        if self.attach_blocks(to, window, cx) {
+            return;
+        }
+        if let Some(p) = self.project_of(to).cloned() {
+            self.note_used(&p);
+        }
+        // Before the message, on the same connection.
+        self.tell_pasted(to, cx);
         // The server keeps the text until it has the message, whatever happens in between.
         self.save_unsent(cx);
+        self.pad_seen(cx);
+        if self.send_aside(&u, window, cx) {
+            return;
+        }
         self.put_typed(Unsent::nothing(to.clone()), window, cx);
-        self.send_message(u, window, cx);
+        if let (MessageTo::Thread(id), "/mcp", true) = (to, u.text.as_str(), u.files.is_empty()) {
+            return self.refresh_tools(id.clone(), cx);
+        }
+        if self.send_goal(&u, window, cx) {
+            return;
+        }
+        let steer = match to {
+            MessageTo::Thread(id) => self.busy_action(id, &u.text, other),
+            _ => None,
+        };
+        let steer = !matches!(steer, None | Some(flow::Busy::Queue));
+        self.send_with(u, steer, window, cx);
     }
 
     /// Send a message, or queue it while a turn runs. The first one of a new thread makes the
     /// thread. If that fails or the reply is lost, the text goes back into its box.
     fn send_message(&mut self, u: Unsent, window: &mut Window, cx: &mut Context<Self>) {
-        let req = match (&u.to, &u.setup) {
-            (MessageTo::Thread(id), None) => {
-                let mut busy = self
-                    .threads
-                    .iter()
-                    .filter(|t| t.status != ThreadStatus::Idle);
-                prompt_request(busy.any(|t| &t.id == id), id, &u.text)
+        self.send_with(u, false, window, cx);
+    }
+
+    /// [`Self::send_message`]. `steer`: a running turn takes it at once.
+    fn send_with(&mut self, u: Unsent, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
+        let queue = match &u.to {
+            MessageTo::Thread(id) => {
+                let busy = |t: &Thread| &t.id == id && t.status != ThreadStatus::Idle;
+                self.threads.iter().any(busy)
             }
-            _ => Request::StartThread(u.clone()),
+            _ => false,
         };
-        let starts = matches!(req, Request::StartThread(_));
+        let req = match bunshn_client::unsent::message_request(&u, queue) {
+            Request::QueuePrompt { thread_id, text } if steer => Request::SteerPrompt {
+                thread_id,
+                text,
+                files: Vec::new(),
+            },
+            Request::SendWithFiles {
+                files,
+                thread_id,
+                text,
+                queue: true,
+            } if steer => Request::SteerPrompt {
+                thread_id,
+                text,
+                files,
+            },
+            req => req,
+        };
         if !matches!(u.to, MessageTo::Thread(_)) {
             // Shown at once: a worktree and an agent can take a while.
-            let shown = timeline::Item::message(Role::User, u.text.clone(), timeline::now_ms());
+            let names: Vec<_> = u.files.iter().map(|f| f.name.clone()).collect();
+            let shown = bunshn_protocol::with_attachments(&names, &u.text);
+            let shown = timeline::Item::message(Role::User, shown, timeline::now_ms());
             self.tl.items.push(shown);
         }
         self.unsent.saved.sending(&u.to);
-        let reply = self.dispatch(req);
+        let reply = self.start_in_steps(&u, cx).or_else(|| self.dispatch(req));
         cx.spawn_in(window, async move |this, cx| {
             let reply = match reply {
                 Some(rx) => rx.recv().await.ok(),
                 None => None,
             };
-            this.update_in(cx, |app, window, cx| {
+            this.update_at(cx, |app, window, cx| {
                 app.unsent.saved.sent(&u.to);
                 match reply {
                     Some(Ok(Response::Thread(t))) => return app.started(&u, t, window, cx),
@@ -1056,7 +1503,10 @@ impl BunshnApp {
     /// The draft on screen shows this message, on its way.
     fn starts_here(&self, u: &Unsent) -> bool {
         self.draft.as_ref().is_some_and(|d| d.to() == u.to)
-            && self.tl.last_prompt() == Some(u.text.as_str())
+            && self
+                .tl
+                .last_prompt()
+                .is_some_and(|p| bunshn_protocol::split_attachments(p).1 == u.text.as_str())
     }
 
     /// A new thread has its first message: show it, unless the user has moved on.
@@ -1065,6 +1515,10 @@ impl BunshnApp {
         // Events may have said more about it already.
         if !self.threads.iter().any(|x| x.id == id) {
             self.threads.push(t);
+        }
+        if self.settings.draft_extras.contains(&u.to) {
+            self.settings.draft_extras.retain(|to| *to != u.to);
+            self.write_settings();
         }
         if !self.starts_here(u) {
             return;
@@ -1084,10 +1538,19 @@ impl BunshnApp {
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
-        if let Some(Err(e)) = reply {
-            self.error = Some(e);
-            cx.notify();
+        match reply {
+            Some(Ok(_)) => return,
+            Some(Err(e)) => self.error = Some(e),
+            // Not `error`: the reconnect clears that.
+            None => self.reply_lost = true,
         }
+        cx.notify();
+    }
+
+    /// The chat has more text, or a terminal more output. That is for the main window alone: it draws
+    /// again, while `cx.notify` would draw every window for each word.
+    pub(crate) fn draw_chat(&self, cx: &mut Context<Self>) {
+        self.chat_text.update(cx, |_, cx| cx.notify());
     }
 
     fn apply_ephemeral(&mut self, ev: EphemeralEvent, cx: &mut Context<Self>) {
@@ -1104,7 +1567,7 @@ impl BunshnApp {
                     .last()
                     .is_some_and(|t| t.open || t.text == *text)
                 {
-                    cx.notify();
+                    self.draw_text(None, cx);
                 }
             }
             return;
@@ -1119,15 +1582,33 @@ impl BunshnApp {
         };
         if !self.loading && self.selected.as_ref() == Some(&thread_id) {
             self.tl.delta(&message_id, &text);
-            cx.notify();
-        } else if self.kids.panel.as_ref() == Some(&thread_id)
+            self.draw_text(None, cx);
+        } else if self.kids.panes.has(&thread_id)
             && let Some(kid) = self.kids.tl.get_mut(&thread_id)
         {
             kid.delta(&message_id, &text);
             self.sync_kid_list();
-            if self.kid_beside(&thread_id) {
-                cx.notify();
+            // Out of sight it is kept, and drawn once it is seen.
+            let key = panes::Key::Thread(thread_id);
+            if self.pane_in_sight(&key, cx) {
+                self.draw_text(Some(key), cx);
             }
+        }
+    }
+
+    /// What the servers said since the last time.
+    fn hear(
+        &mut self,
+        batch: Vec<(env::EnvId, NetEvent)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let only_chat = batch.iter().all(|(_, ev)| settings_window::only_chat(ev));
+        for (env, ev) in batch {
+            self.apply(env, ev, window, cx);
+        }
+        if only_chat {
+            self.is_only_chat(cx);
         }
     }
 
@@ -1142,10 +1623,22 @@ impl BunshnApp {
             // A removed environment's last words.
             return;
         }
+        match &ev {
+            NetEvent::Event(ev) => self.below_hears(ev),
+            NetEvent::Status(_) | NetEvent::Snapshot(_) => self.below_unknown(&env_id),
+            _ => {}
+        }
         match ev {
             NetEvent::Version(v) => {
+                // A server that has them says so again.
+                self.agent_limits.remove(&env_id);
+                self.skill_servers.remove(&env_id);
+                self.helper_servers.remove(&env_id);
+                self.script_servers.remove(&env_id);
+                self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
+                    (e.runs, e.lists, e.failed) = Default::default();
                 }
             }
             NetEvent::Token(new) => {
@@ -1154,20 +1647,37 @@ impl BunshnApp {
                 let live = self.envs.iter_mut().map(|e| &mut e.cfg);
                 for cfg in saved.chain(live).filter(|c| c.id == env_id) {
                     if let env::Kind::Quic { token, .. } = &mut cfg.kind {
-                        token.clone_from(&new);
+                        token.0.clone_from(&new);
                     }
                 }
                 self.save_settings();
             }
             NetEvent::Status(s) => {
+                let was_there = self.env(&env_id).is_some_and(|e| e.connected());
                 if let Some(e) = self.env_mut(&env_id) {
                     e.status = s;
                 }
+                if was_there && !self.env(&env_id).is_some_and(|e| e.connected()) {
+                    // When it was last seen.
+                    self.remember_seen(&env_id);
+                    self.forget_facts_server(&env_id);
+                }
+                if !self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.helper_servers.remove(&env_id);
+                    self.script_servers.remove(&env_id);
+                    self.forget_asked(&env_id);
+                }
+                self.ask_remotes(cx);
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
+                    self.pads_back(&env_id, window, cx);
+                    self.memory_changed(cx);
+                    self.tell_of_memory(&env_id, window, cx);
+                    self.upload_waiting(&env_id, window, cx);
                     self.fetch_harnesses(env_id.clone(), window, cx);
                     self.overview_queue(cx);
                     self.send_auto_archive(Some(&env_id));
                     if env_id == self.envs[0].cfg.id {
+                        update::works();
                         self.ensure_orchestrator(cx);
                     }
                 }
@@ -1178,13 +1688,19 @@ impl BunshnApp {
                     self.load(cx);
                     self.fetch_turns(window, cx);
                     self.fetch_git(cx);
-                    self.files_sync(cx);
+                    self.pull_sync(cx);
+                    self.files_sync(window, cx);
                     self.code_sync(cx);
-                    self.sync_agents(window, cx);
-                    self.sync_models(window, cx);
+                    self.pad_sync(window, cx);
+                    self.runs_sync(cx);
+                    self.sync_agents(&Seat::Main, window, cx);
+                    self.sync_models(&Seat::Main, window, cx);
                 }
                 if self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.terminals_back(&env_id, cx);
+                    // Not with the snapshot: what is asked before this is dropped, and a short
+                    // break brings none.
+                    self.edits_live(&env_id, window, cx);
                 }
             }
             NetEvent::Snapshot(Snapshot {
@@ -1192,13 +1708,33 @@ impl BunshnApp {
                 threads,
                 automations,
                 queued,
+                limited,
+                auto_resume,
+                stashes,
+                setups,
+                goals,
+                goal_cap,
+                merges,
+                rebased,
             }) => {
+                self.put_stashes(&env_id, stashes);
+                self.put_merges(&env_id, merges);
+                self.put_rebased(&env_id, rebased);
                 let ids: HashSet<ThreadId> = threads.iter().map(|t| t.id.clone()).collect();
                 self.queued.retain(|id, _| !ids.contains(id));
+                self.flow.suggested.retain(|id, _| !ids.contains(id));
+                self.put_stops(&ids, limited);
+                self.put_setups(&ids, setups);
+                self.put_goals(&ids, goals);
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = auto_resume;
+                    e.goal_cap = goal_cap;
+                }
                 for p in queued {
                     self.queued.entry(p.thread_id.clone()).or_default().push(p);
                 }
                 self.replace_env_state(&env_id, projects, threads);
+                self.remember_seen(&env_id);
                 // Keep the other environments' automations.
                 let envs = &self.project_env;
                 self.automations
@@ -1206,18 +1742,86 @@ impl BunshnApp {
                 self.automations.extend(automations);
                 if self.selected.is_none()
                     && self.draft.is_none()
-                    && let Some(p) = self.projects.first()
+                    && let Some(id) = self.first_thread()
                 {
-                    let id = p.default_thread_id.clone();
                     self.write_to(MessageTo::Thread(id.clone()), window, cx);
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
                 }
-                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
+            // A remote ask: only the app that started the server that says so restarts.
+            NetEvent::Ephemeral(ev @ EphemeralEvent::RunDefaults(_)) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.runs.hear(&ev);
+                }
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
+                self.agent_limits.insert(env_id, limits);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ListsSkills) => {
+                self.skill_servers.insert(env_id);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ShowsHelpers) => {
+                self.helpers_shown_by(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ProjectLinks(said)) => {
+                self.links_told(env_id, said, cx)
+            }
+            NetEvent::Ephemeral(EphemeralEvent::TellsProjects) => {
+                self.tells_projects(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
+                self.script_servers.insert(env_id);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
+                return self.helper_changed(thread_id, helper, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RestartToUpdate) => {
+                if env_id == self.envs[0].cfg.id && net::owns_server() {
+                    self.updates.asked = Some(std::time::Instant::now());
+                    self.restart_if_asked(window, cx);
+                }
+            }
             NetEvent::Ephemeral(EphemeralEvent::UnsentChanged(u)) => {
                 return self.unsent_changed(u, false, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchChanged { thread_id, page }) => {
+                return self.in_tool(PanelTab::Scratch, window, cx, move |app, window, cx| {
+                    app.pad_page(&thread_id, page, false, window, cx)
+                });
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ScratchDeleted { thread_id, id }) => {
+                return self.pad_gone(&thread_id, id, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::Shown { thread_id, place }) => {
+                return self.agent_shows(&thread_id, place, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunChanged { thread_id, run }) => {
+                return self.run_changed(thread_id, run, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::PromptSuggested { thread_id, text }) => {
+                return self.suggested(thread_id, text, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::PlanLimitsChanged(l)) => {
+                return self.limits_got(&env_id, l, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::VoiceProgress(s)) => {
+                return self.voice_progress(&env_id, s, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::RunRemoved { thread_id, id }) => {
+                return self.run_removed(thread_id, id, window, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::FileChanged {
+                thread_id,
+                path,
+                version,
+            }) => {
+                return self.file_changed((thread_id, path), version, window, cx);
             }
             NetEvent::Ephemeral(ev) => return self.apply_ephemeral(ev, cx),
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p))
@@ -1225,17 +1829,40 @@ impl BunshnApp {
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t))
                 if !remote::shown(&env_id, &t.project_id) => {}
             NetEvent::Event(Event::ProjectAdded(p) | Event::ProjectUpdated(p)) => {
-                self.project_env.insert(p.id.clone(), env_id);
-                upsert(&mut self.projects, p, |p| &p.id);
+                self.put_project(env_id.clone(), p);
+                self.remember_seen(&env_id);
+                self.ask_remotes(cx);
                 self.sync_selects(window, cx);
-                self.sync_prefs_projects(window, cx);
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
                 let is_selected = self.selected.as_ref() == Some(&t.id);
+                let on_show = is_selected || t.parent_id == self.selected;
+                // Delegated by the open chat just now: its panel opens by itself.
+                let new = t.parent_id == self.selected
+                    && self.selected.is_some()
+                    && bunshn_client::workers::is_worker(&t)
+                    && !t.archived
+                    && !self.threads.iter().any(|x| x.id == t.id);
+                let id = new.then(|| t.id.clone());
+                let had = self.has_threads();
                 upsert(&mut self.threads, t, |t| &t.id);
+                // The first one here: the tool panel does not turn to it by itself.
+                if !had && self.has_threads() {
+                    self.settings.places.stay_off(PanelTab::Thread);
+                }
                 self.load_kids(cx);
+                if let Some(id) = id {
+                    self.in_window(self.main, cx, |app, window, cx| {
+                        app.ensure_panes(window, cx);
+                        app.open_by_itself(id, window, cx);
+                    });
+                }
                 if is_selected {
                     self.sync_selects(window, cx);
+                    self.takeover_sync(window, cx);
+                }
+                if on_show {
+                    self.pull_sync(cx);
                 }
             }
             NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
@@ -1243,20 +1870,69 @@ impl BunshnApp {
                 self.automations.retain(|a| a.id != id);
             }
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
+                self.edits_of_gone(&thread_id);
                 self.thread_deleted(&thread_id, window, cx);
             }
             NetEvent::Event(Event::ProjectRemoved { project_id }) => {
                 self.project_removed(&project_id, window, cx);
             }
-            NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
-                if prompts.is_empty() {
-                    self.queued.remove(&thread_id);
-                } else {
-                    self.queued.insert(thread_id, prompts);
+            NetEvent::Event(Event::LimitStopChanged { thread_id, stop }) => {
+                let was = self.stop_changed(thread_id.clone(), stop);
+                self.notify_limit(&thread_id, was, window, cx);
+            }
+            NetEvent::Event(Event::SetupChanged { thread_id, setup }) => {
+                self.setup_changed(thread_id, setup);
+            }
+            NetEvent::Event(Event::SharedActionsChanged { project_id }) => {
+                self.trust_changed(&project_id, cx);
+            }
+            NetEvent::Event(Event::AutoResumeChanged { on }) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.auto_resume = on;
                 }
             }
+            NetEvent::Event(Event::GoalChanged { thread_id, goal }) => {
+                let was = self.goal_changed(thread_id.clone(), goal);
+                self.notify_goal(&thread_id, was, window, cx);
+            }
+            NetEvent::Event(Event::GoalRound {
+                thread_id,
+                round,
+                cents,
+                tokens,
+            }) => self.goal_round(&thread_id, round, cents, tokens),
+            NetEvent::Event(Event::GoalDefaultsChanged(cap)) => {
+                if let Some(e) = self.env_mut(&env_id) {
+                    e.goal_cap = cap;
+                }
+            }
+            NetEvent::Event(Event::QueueChanged { thread_id, prompts }) => {
+                self.queue_changed(thread_id, prompts, window, cx);
+            }
+            NetEvent::Event(Event::StashesChanged {
+                project_id,
+                stashes,
+            }) => self.stashes_changed(&project_id, stashes, cx),
+            NetEvent::Event(Event::MergesChanged { project_id, merges }) => {
+                self.merges_changed(&project_id, merges, window, cx);
+            }
+            NetEvent::Event(Event::RebasedChanged {
+                project_id,
+                rebased,
+            }) => self.rebased_changed(&project_id, rebased, cx),
             NetEvent::Event(Event::GitStatusChanged { thread_id, status }) => {
+                let shown = self.selected.as_ref() == Some(&thread_id);
+                let branch = self.git.get(&thread_id).map(|g| &g.branch);
+                if shown && branch != Some(&status.branch) {
+                    self.fetch_branch_list(false, cx);
+                }
+                if shown {
+                    self.look_at_brought(&thread_id, cx);
+                }
                 self.git.insert(thread_id, status);
+                if shown && self.diff.view.git() {
+                    self.refresh_diff(cx);
+                }
             }
             NetEvent::Event(
                 ev @ (Event::TurnCheckpointed { .. }
@@ -1279,17 +1955,16 @@ impl BunshnApp {
                         Event::FilesReverted { paths, .. } => {
                             self.diff.reverted.extend(paths.iter().cloned())
                         }
-                        Event::ThreadRewound { .. } => self.diff.reverted.clear(),
+                        Event::ThreadRewound { .. } => self.diff.forget_reverts(),
                         _ => {}
                     }
                     self.fetch_turns(window, cx);
+                    self.look_at_brought(thread_id, cx);
                     // A turn, revert or rewind changed files on disk.
-                    if self.files.thread.as_ref() == Some(thread_id) {
-                        self.files_refresh(window, cx);
-                    }
-                    if self.code.thread.as_ref() == Some(thread_id) {
-                        self.code_refresh(cx);
-                    }
+                    self.files.stale |= self.files.thread.as_ref() == Some(thread_id);
+                    self.agent_acted(thread_id, window, cx);
+                    self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
+                    self.reload_stale(window, cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -1302,9 +1977,29 @@ impl BunshnApp {
                     | Event::ApprovalResolved { thread_id, .. }
                     | Event::QuestionAsked { thread_id, .. }
                     | Event::PlanUpdated { thread_id, .. }
+                    | Event::HandedOver { thread_id, .. }
+                    | Event::NoteChanged { thread_id, .. }
                     | Event::TurnCompleted { thread_id, .. } => thread_id.clone(),
                     _ => return,
                 };
+                self.memory_event(&ev, cx);
+                if let Event::ToolCallFinished { .. } = &ev {
+                    self.agent_acted(&thread_id, window, cx);
+                }
+                if matches!(
+                    ev,
+                    Event::TurnStarted { .. } | Event::MessageAppended { .. }
+                ) {
+                    self.flow.suggested.remove(&thread_id);
+                }
+                if let Event::HandedOver { handoff, .. } = &ev {
+                    self.handed_over(&thread_id, handoff.id, window, cx);
+                }
+                if let Event::TurnCompleted { turn_id, error, .. } = &ev
+                    && let Some(error) = error
+                {
+                    self.turn_errors.insert(turn_id.clone(), error.clone());
+                }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
                     let sum = self.usage_sum.entry(thread_id.clone()).or_insert((
@@ -1322,7 +2017,24 @@ impl BunshnApp {
                     sum.0.cost_usd += u.cost_usd;
                     sum.1 += 1;
                 }
+                // `/clear` emptied the context: how full it was is stale.
+                if matches!(&ev, Event::MessageAppended { role: Role::System, text, .. }
+                    if text == bunshn_protocol::CONTEXT_CLEARED)
+                {
+                    self.usage.remove(&thread_id);
+                    if self.selected.as_ref() == Some(&thread_id) {
+                        self.fetch_turns(window, cx);
+                    }
+                    self.overview_queue(cx);
+                }
                 if matches!(ev, Event::TurnCompleted { .. }) {
+                    let ran = self.threads.iter().find(|t| t.id == thread_id);
+                    if let Some(p) = ran.map(|t| t.provider) {
+                        self.limits_ask(&env_id, p, false, false, cx);
+                    }
+                    if self.selected.as_ref() == Some(&thread_id) {
+                        self.fetch_tools(thread_id.clone(), false, cx);
+                    }
                     self.activity_refresh(&thread_id, cx);
                 }
                 if matches!(
@@ -1333,7 +2045,23 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                if let Event::ApprovalResolved { approval_id, .. } = &ev {
+                    let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
+                    self.unsent.texts.remove(&begun);
+                }
+                let acted = match &ev {
+                    Event::ToolCallFinished { call_id, ok, .. } => {
+                        Some(ok.then(|| call_id.clone()))
+                    }
+                    Event::TurnCompleted { .. } => Some(None),
+                    _ => None,
+                };
+                let over = matches!(ev, Event::TurnCompleted { .. });
                 self.notify_event(&ev, window, cx);
+                // A change to the open helper may have been lost: ask as its call ends.
+                if let Event::ToolCallFinished { call_id, .. } = &ev {
+                    self.helper_call_ended(&thread_id, call_id, cx);
+                }
                 let started = matches!(ev, Event::TurnStarted { .. });
                 if !self.loading && self.selected.as_ref() == Some(&thread_id) {
                     if started {
@@ -1342,13 +2070,35 @@ impl BunshnApp {
                         // unless the user scrolled up.
                         self.stick_bottom();
                     }
+                    if matches!(ev, Event::TurnCompleted { .. }) {
+                        self.fetch_thread_notes(cx);
+                    }
+                    let ended = matches!(ev, Event::TurnCompleted { ok: true, .. });
                     self.tl.apply(ev);
+                    if ended {
+                        self.read_new(cx);
+                    }
                 } else if let Some(kid) = self.kids.tl.get_mut(&thread_id) {
+                    let ended = matches!(ev, Event::TurnCompleted { .. });
                     kid.apply(ev);
                     self.sync_kid_list();
+                    if started || ended {
+                        self.load_kid_turns(thread_id.clone(), cx);
+                    }
+                }
+                // Its last row says how its call stands.
+                if self.kids.panes.open.iter().any(|p| p.agent.is_some()) {
+                    self.sync_kid_list();
+                }
+                if started {
+                    self.writing.retain(|(by, _)| *by != thread_id);
+                }
+                if let Some(call) = acted {
+                    self.writer_acted(&thread_id, call.as_deref(), over, window, cx);
                 }
             }
         }
+        self.below_sync(cx);
         cx.notify();
     }
 }
@@ -1377,6 +2127,13 @@ fn start_env(
         cmds: cmd_tx,
         harnesses: None,
         defaults: Vec::new(),
+        runs: Default::default(),
+        lists: Vec::new(),
+        failed: Vec::new(),
+        limits: Vec::new(),
+        auto_resume: false,
+        goal_cap: Default::default(),
+        suggests: None,
     }
 }
 
@@ -1384,6 +2141,40 @@ fn upsert<T, K: PartialEq>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) 
     match items.iter().position(|i| key(i) == key(&item)) {
         Some(ix) => items[ix] = item,
         None => items.push(item),
+    }
+}
+
+impl BunshnApp {
+    /// For a dialog that an answer opens: the user may be writing in a text box or the terminal by
+    /// now, and then that keeps the keyboard.
+    pub(crate) fn open_beside(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        match self.writes(window, cx) {
+            true => self.open_quietly(window, cx, open),
+            false => open(window, cx),
+        }
+    }
+
+    /// For a dialog that nobody here asked for: it never takes the keyboard. Only who writes keeps
+    /// it, as the next key would press a button that has it.
+    pub(crate) fn open_quietly(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+        open: impl FnOnce(&mut Window, &mut App),
+    ) {
+        let at = window.focused(cx).filter(|_| self.writes(window, cx));
+        open(window, cx);
+        window.focus(at.as_ref().unwrap_or(&self.focus), cx);
+    }
+
+    /// The user is in a text box or the terminal.
+    pub(crate) fn writes(&self, window: &mut Window, cx: &mut App) -> bool {
+        window.has_focused_input(cx) || self.term_focus.is_focused(window)
     }
 }
 
@@ -1401,37 +2192,23 @@ fn click_focus(
     })
 }
 
-/// Send the prompt now, or queue it while a turn runs.
-fn prompt_request(busy: bool, thread_id: &ThreadId, text: &str) -> Request {
-    let (thread_id, text) = (thread_id.clone(), text.to_owned());
-    if busy {
-        Request::QueuePrompt { thread_id, text }
-    } else {
-        Request::SendPrompt { thread_id, text }
-    }
-}
-
-/// `950`, `18.9k`, `1.2M`; whole numbers drop the `.0` (`200k`, `1M`).
-fn tokens(n: u64) -> String {
-    let short = |v: f64, unit: &str| {
-        let s = format!("{v:.1}");
-        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
-    };
-    if n >= 1_000_000 {
-        short(n as f64 / 1e6, "M")
-    } else if n >= 1000 {
-        short(n as f64 / 1000.0, "k")
-    } else {
-        n.to_string()
-    }
-}
-
 impl Render for BunshnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Drawn with it, this window draws again when it changes.
+        self.chat_text.read(cx);
+        self.mark_read(window, cx);
+        self.sync_placeholder(&Seat::Main, window, cx);
+        self.sync_panes(window, cx);
+        self.goal_sync(window, cx);
+        // The git status, the messages and the agent's state come after the thread was opened.
+        if self.ws_places() != self.ws_items {
+            self.sync_places(window, cx);
+        }
+        self.say_updated(window, cx);
         if std::mem::take(&mut self.settings.look_reset) {
             // Saved now, at the new version, so the notice shows once.
             self.save_settings();
-            cx.defer_in(window, |_, window, cx| {
+            cx.defer_at(window, |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::info(
                         "Bunshn has a new look. Palette, sidebar grouping and density were reset \
@@ -1442,10 +2219,26 @@ impl Render for BunshnApp {
                 );
             });
         }
-        if let Some(e) = self.settings_err.take() {
-            cx.defer_in(window, move |_, window, cx| {
+        for e in self
+            .settings_err
+            .take()
+            .into_iter()
+            .chain(self.unsent.note.take())
+        {
+            cx.defer_at(window, move |_, window, cx| {
                 window.push_notification(
                     gpui_kit::component::notification::Notification::error(e).autohide(false),
+                    cx,
+                );
+            });
+        }
+        if std::mem::take(&mut self.reply_lost) {
+            cx.defer_at(window, |_, window, cx| {
+                window.push_notification(
+                    gpui_kit::component::notification::Notification::error(
+                        "Connection lost, this may not have been done",
+                    )
+                    .autohide(false),
                     cx,
                 );
             });
@@ -1454,24 +2247,26 @@ impl Render for BunshnApp {
         // Only when nothing has focus: a select's open list lives in an overlay outside the root,
         // and pulling focus from it closed the select at once.
         if !self.renaming && window.focused(cx).is_none() {
-            cx.defer_in(window, |app, window, cx| window.focus(&app.focus, cx));
+            cx.defer_at(window, |app, window, cx| window.focus(&app.focus, cx));
+        }
+        if self.settings.places.dock_open() && self.view == View::Chat {
+            self.ready(place::Strip::Dock, window, cx);
         }
         self.sync_preview(window, cx);
+        self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
+        self.ensure_say(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
-        // One user-sized dock for every tab; maximised, it takes the chat's place.
         let in_overview = self.view == View::Overview;
         // The Overview has its own inspector instead of the tool panel.
-        let open = self.settings.details_open && !in_overview;
+        let open = self.settings.places.dock_open() && !in_overview;
         let max = open && self.settings.panel_max;
-        let dock_kind = (open && !max).then_some(layout::Dock {
-            min: PANEL_MIN,
-            max: PANEL_MAX,
-        });
+        let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
+        self.sidebar_shown = plan.sidebar;
         self.remember_panel_width(plan.dock_max, cx);
         let dock_w = match dock_kind {
             Some(d) => self
@@ -1512,10 +2307,23 @@ impl Render for BunshnApp {
         };
         let view = self.cview();
         if let Some(v) = &view {
+            self.sync_find(cx);
+            self.aloud_sync();
+            self.follow_read();
+            self.hold_still(window);
             self.sync_timeline(v.status == ThreadStatus::Working);
+            self.ask_helpers(cx);
+            self.asks_came(cx);
         }
+        if max || in_overview {
+            self.asked.cards.borrow_mut().hidden();
+            self.leave_lines();
+        }
+        // Hidden views are not built: the chat behind a maximised panel, the closed panel
+        // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
-            _ if in_overview => self.render_overview(cx),
+            _ if max => Empty.into_any_element(),
+            _ if in_overview => self.render_overview(window, cx),
             (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
@@ -1543,7 +2351,8 @@ impl Render for BunshnApp {
                         div()
                             .w_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
-                            .child(self.render_composer(&view, cx)),
+                            .children(self.render_active(window, cx))
+                            .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )
                 .when(self.term_open && !view.draft, |d| {
@@ -1566,66 +2375,73 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = self.render_panel(selected.as_ref(), !max && dock_w < PANEL_LABELS, cx);
+        let panel = open.then(|| {
+            let compact = !max && dock_w < PANEL_LABELS;
+            self.render_panel(selected.as_ref(), compact, self.panel_w, cx)
+        });
         let status_bar = self.render_status_bar(usage, cx);
-        let content: AnyElement = match self.view {
-            View::Settings => self.render_settings(window, cx),
-            View::Chat | View::Overview => {
-                let sidebar = self.render_sidebar(cx);
-                let range = |min: f32, max: f32| {
-                    let top = plan.dock_max.min(max);
-                    px(min.min(top))..px(top)
-                };
-                let dock = match (open, max) {
-                    (false, _) => "none",
-                    (true, true) => "max",
-                    (true, false) => "dock",
-                };
-                let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
-                let state = self
-                    .shells
-                    .entry(key.clone())
-                    .or_insert_with(|| {
-                        let s = cx.new(|_| ResizableState::default());
-                        // Save the dragged width once, when the drag ends.
-                        cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
-                            this.save_settings()
-                        })
-                        .detach();
-                        s
+        let content: AnyElement = {
+            let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
+            let range = |min: f32, max: f32| {
+                let top = plan.dock_max.min(max);
+                px(min.min(top))..px(top)
+            };
+            let dock = match (open, max) {
+                (false, _) => "none",
+                (true, true) => "max",
+                (true, false) => "dock",
+            };
+            let key = format!("shell-{}-{dock}", u8::from(plan.sidebar));
+            let state = self
+                .shells
+                .entry(key.clone())
+                .or_insert_with(|| {
+                    let s = cx.new(|_| ResizableState::default());
+                    // Save the dragged width once, when the drag ends.
+                    cx.subscribe(&s, |this, _, _: &ResizablePanelEvent, _| {
+                        this.save_settings()
                     })
-                    .clone();
-                self.shell_key = key.clone();
-                let mut group = h_resizable(SharedString::from(key)).with_state(&state);
-                if plan.sidebar {
-                    group = group.child(
-                        resizable_panel()
-                            .size(px(theme::layout::SIDEBAR))
-                            .size_range(px(200.)..px(420.))
-                            .fixed()
-                            .child(sidebar),
-                    );
-                }
-                if !max {
-                    group = group.child(
-                        resizable_panel()
-                            .size_range(px(layout::MIN_CHAT)..px(f32::MAX / 4.))
-                            .child(main),
-                    );
-                }
-                match dock {
-                    "dock" => group.child(
-                        resizable_panel()
-                            .size(px(dock_w))
-                            .size_range(range(PANEL_MIN, PANEL_MAX))
-                            .fixed()
-                            .child(panel),
-                    ),
-                    "max" => group.child(resizable_panel().child(panel)),
-                    _ => group,
-                }
-                .into_any_element()
+                    .detach();
+                    s
+                })
+                .clone();
+            self.shell_key = key.clone();
+            // One name whatever is beside the chat: with another, all that is open or has the
+            // focus in it would be made anew as an agent's plan opens the dock.
+            let mut group = h_resizable("shell").with_state(&state);
+            if let Some(sidebar) = sidebar {
+                group = group.child(
+                    resizable_panel()
+                        .size(px(theme::layout::SIDEBAR))
+                        .size_range(px(200.)..px(420.))
+                        .fixed()
+                        .child(sidebar),
+                );
             }
+            if !max {
+                group = group.child(
+                    resizable_panel()
+                        // The smallest window is narrower than both beside each other.
+                        .size_range(
+                            px(layout::MIN_CHAT
+                                .min(win_w - if plan.sidebar { sidebar_w } else { 0. }))
+                                ..px(f32::MAX / 4.),
+                        )
+                        .child(main),
+                );
+            }
+            match panel {
+                Some(panel) if max => group.child(resizable_panel().child(panel)),
+                Some(panel) => group.child(
+                    resizable_panel()
+                        .size(px(dock_w))
+                        .size_range(range(PANEL_MIN, PANEL_MAX))
+                        .fixed()
+                        .child(panel),
+                ),
+                None => group,
+            }
+            .into_any_element()
         };
         let palette = self.render_palette(window, cx);
         let viewer = self.render_viewer(window, cx);
@@ -1633,7 +2449,7 @@ impl Render for BunshnApp {
             // The title field exists now; focus it (focusing before it is rendered gets undone).
             self.focus_rename = false;
             let input = self.rename_input.clone();
-            cx.defer_in(window, move |_, window, cx| {
+            cx.defer_at(window, move |_, window, cx| {
                 input.update(cx, |i, cx| i.focus(window, cx))
             });
         }
@@ -1644,33 +2460,39 @@ impl Render for BunshnApp {
             .size_full()
             .key_context("Bunshn")
             .track_focus(&self.focus)
+            .capture_any_mouse_down(cx.listener(|app, _, window, cx| app.note_press(window, cx)))
             .bg(pal.background)
             .text_color(pal.foreground)
             .text_size(px(self.settings.ui_font_size))
+            .capture_key_down(cx.listener(|app, _, _, _| app.asked.on_card = false))
             .on_key_down(cx.listener(|app, ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key != "escape" {
                     return;
                 }
-                if app.viewer.is_some() {
-                    app.close_viewer(cx);
+                if app.close_viewer_in(app.main, cx) {
+                } else if app.find.open && app.view == View::Chat && app.palette.is_none() {
+                    app.close_find(window, cx);
                 } else if app.renaming {
                     app.renaming = false;
                     cx.notify();
                 } else if app.searching {
                     app.searching = false;
                     app.search.update(cx, |i, cx| i.set_value("", window, cx));
+                    app.look_up(search::Place::Sidebar, "", cx);
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
-                } else if matches!(app.view, View::Settings | View::Overview) {
+                } else if app.view == View::Overview {
                     app.view = View::Chat;
                     cx.notify();
                 } else if let Some(id) = app.tl.pending_approval().map(|a| a.id.clone())
-                    // Only from the chat: Esc elsewhere (editor, diff, terminal, root) is not a deny.
-                    && (app.chat_focus.contains_focused(window, cx)
+                    // Only from its card, the chat itself or the message box: Esc elsewhere (editor,
+                    // diff, terminal, root, the card of a sub-thread) is not a deny.
+                    && (app.asked.on_card
+                        || app.chat_focus.is_focused(window)
                         || app.input.read(cx).focus_handle(cx).is_focused(window))
                     && !ev.is_held
-                    && app.ask_seen()
+                    && app.ask_seen(window, cx)
                 {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
                 }
@@ -1679,12 +2501,36 @@ impl Render for BunshnApp {
             .children(status_bar)
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
-            .children(viewer);
+            .children(viewer)
+            .children(self.render_open_in(window));
         keymap::handlers(root, cx)
     }
 }
 
 impl BunshnApp {
+    /// The tool panel as a dock beside the chat: one user-sized dock for every tab. Maximised it
+    /// takes the chat's place instead, and the Overview has none.
+    fn dock_kind(&self) -> Option<layout::Dock> {
+        let s = &self.settings;
+        (s.places.dock_open() && !s.panel_max && self.view != View::Overview).then_some(
+            layout::Dock {
+                min: PANEL_MIN,
+                max: PANEL_MAX,
+            },
+        )
+    }
+
+    /// With the dock beside the chat, the sidebar stays if it is there.
+    fn dock_leaves_sidebar(&self, window: &Window, cx: &App) -> bool {
+        let dock = layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        };
+        let (win_w, open) = (window.viewport_size().width, self.settings.sidebar_open);
+        let plan = layout::plan(win_w.as_f32(), self.sidebar_width(cx), open, Some(dock));
+        plan.sidebar == open
+    }
+
     /// Current sidebar width (the user can drag it); the default until it has been measured.
     fn sidebar_width(&self, cx: &App) -> f32 {
         self.shells
@@ -1716,9 +2562,14 @@ impl BunshnApp {
     fn save_settings(&self) {
         // Chat font, size, width or theme may have changed: off-screen rows keep stale heights.
         self.tl_list.remeasure();
-        self.kids.list.remeasure();
-        #[cfg(windows)]
-        tray::set_close_to_tray(self.settings.close_to_tray);
+        for p in &self.kids.panes.open {
+            p.list.remeasure();
+        }
+        self.write_settings();
+    }
+
+    /// For what changes nothing in the chat.
+    fn write_settings(&self) {
         match self.settings.save(&self.data_dir) {
             Ok(()) => self.settings_err_shown.set(false),
             // Shown once per run of failures (next render), not on every save.
@@ -1729,8 +2580,38 @@ impl BunshnApp {
         }
     }
 
+    fn window_event(&mut self, event: windows::Event, cx: &mut Context<Self>) {
+        match event {
+            windows::Event::Front(front) => {
+                self.limits_front(front, cx);
+                self.keys_front(cx);
+                if front {
+                    // The chat beside the window in front is read now.
+                    cx.notify();
+                }
+            }
+            windows::Event::Moved(name, place) => {
+                self.settings.windows.insert(name.to_owned(), place);
+                self.write_settings();
+            }
+        }
+    }
+
     /// Run a keymap command (from a shortcut or the palette).
     pub(crate) fn run(&mut self, cmd: Key, window: &mut Window, cx: &mut Context<Self>) {
+        // Another window has no panels: the keys do there what they do without them.
+        if cmd == Key::ClosePanel && !self.in_main_window(window) {
+            return cx.propagate();
+        }
+        let every = cmd.for_every_window();
+        // Behind it nobody sees what the key does.
+        if (!every || cmd == Key::MoveTool) && self.viewer_over(window.window_handle()) {
+            return;
+        }
+        if !every && !self.in_main_window(window) {
+            self.close_viewer_in(self.main, cx);
+            return self.show_in_main(window, cx, move |app, window, cx| app.run(cmd, window, cx));
+        }
         match cmd {
             Key::NewThread => self.new_draft_here(window, cx),
             Key::Palette => {
@@ -1746,23 +2627,38 @@ impl BunshnApp {
             }
             Key::ToggleTheme => self.toggle_theme(cx),
             Key::ToggleSidebar => {
-                self.settings.sidebar_open = !self.settings.sidebar_open;
+                // By what is on screen: beside a wide tool panel an open sidebar may be hidden.
+                self.settings.sidebar_open = !self.sidebar_shown;
+                let win_w = window.viewport_size().width.as_f32();
+                let (side_w, dock) = (self.sidebar_width(cx), self.dock_kind());
+                if self.settings.sidebar_open && !layout::plan(win_w, side_w, true, dock).sidebar {
+                    self.hide_panel();
+                }
+                self.save_settings();
+                cx.notify();
+            }
+            Key::ToggleDetails if self.settings.places.dock_open() => {
+                self.hide_panel();
                 self.save_settings();
                 cx.notify();
             }
             Key::ToggleDetails => {
-                self.settings.details_open = !self.settings.details_open;
-                if self.settings.panel_tabs.is_empty() {
-                    self.settings.panel_tabs.push(settings::PanelTab::Context);
-                    self.settings.panel_tab = settings::PanelTab::Context;
-                }
-                self.save_settings();
-                self.refresh_latest(cx);
-                cx.notify();
+                let places = &self.settings.places;
+                let docked = |t: &PanelTab| places.place(*t) == Some(place::Strip::Dock);
+                let new = self.offers.dots.iter().map(|(t, _)| *t).find(docked);
+                let last = !places.tabs(place::Strip::Dock).is_empty();
+                let last = last.then(|| places.front(place::Strip::Dock));
+                let tab = new.or(last).unwrap_or_default();
+                self.pick_tab(tab, window, cx);
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
+            Key::MoveTool => self.move_tool(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
-            Key::Dictate => self.toggle_dictation(window, cx),
+            Key::Dictate => {
+                let seat = self.keyboard_seat(window, cx);
+                self.toggle_dictation(&seat, window, cx)
+            }
+            Key::ReadAloud => self.read_last(cx),
             Key::ZoomIn => self.zoom_step(1, cx),
             Key::ZoomOut => self.zoom_step(-1, cx),
             Key::ZoomReset => self.set_zoom(1., cx),
@@ -1775,21 +2671,36 @@ impl BunshnApp {
                 }
             }
             Key::Stop => {
-                if self
-                    .selected_thread()
-                    .is_some_and(|t| t.status != ThreadStatus::Idle)
-                {
-                    self.interrupt(cx);
+                let seat = self.keyboard_seat(window, cx);
+                if (self.seat_thread(&seat)).is_some_and(|t| t.status != ThreadStatus::Idle) {
+                    self.interrupt(&seat, cx);
                 }
             }
             Key::PickModel => self.open_model_pick(window, cx),
+            Key::Find => self.open_find(window, cx),
+            Key::NextNeeding => self.next_needing(window, cx),
+            Key::NextPanel => self.step_pane(true, window, cx),
+            Key::PrevPanel => self.step_pane(false, window, cx),
+            Key::EnlargePanel => self.enlarge_pane(window, cx),
+            Key::ClosePanel => match self.keyboard_pane(window, cx) {
+                Some(pane) => {
+                    self.close_pane(&pane, window, cx);
+                }
+                // On macOS these keys close the window (`mac.rs`).
+                None => cx.propagate(),
+            },
+            Key::SideChat => self.ask_aside(window, cx),
+            Key::OpenEditor => self.open_editor(window, cx),
+            Key::SaveFile => self.save_shown(window, cx),
         }
     }
 
     /// Show a thread in the chat view.
     fn open_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
-        self.view = View::Chat;
-        self.select(id, window, cx);
+        self.show_in_main(window, cx, |app, window, cx| {
+            app.view = View::Chat;
+            app.select(id, window, cx);
+        });
     }
 
     /// Edit the selected thread's title in the header (double-click, or the palette).
@@ -1855,54 +2766,77 @@ fn append_log(path: &std::path::Path, text: &str, max: u64) -> std::io::Result<(
         .write_all(text.as_bytes())
 }
 
-fn data_dir() -> PathBuf {
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--data-dir"
-            && let Some(dir) = args.next()
-        {
-            return dir.into();
-        }
-    }
-    bunshn_client::default_data_dir().expect("no platform data dir; pass --data-dir")
+/// What follows `flag` on the command line.
+fn arg(flag: &str) -> Option<String> {
+    std::env::args().skip_while(|a| a != flag).nth(1)
 }
 
-/// Close hides the window to the tray (or quits, per Settings > General > Close button); the
+fn data_dir() -> PathBuf {
+    if let Some(dir) = arg("--data-dir") {
+        return dir.into();
+    }
+    let dir = bunshn_client::default_data_dir().expect("no platform data dir; pass --data-dir");
+    match chrome::instance() {
+        Some(name) => dir.with_file_name(format!("bunshn-{name}")),
+        None => dir,
+    }
+}
+
+/// It becomes part of a folder name.
+fn valid_instance(name: &str) -> bool {
+    let ok = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    (1..=20).contains(&name.len()) && name.chars().all(ok)
+}
+
+/// The main window's close button: the windows of tools stay when it only hides, and end with Bunshn
+/// when it quits. Never closes the window itself.
+#[cfg(windows)]
+fn main_closes(
+    app: WeakEntity<BunshnApp>,
+    hide: impl Fn() + 'static,
+    window: &Window,
+    cx: &mut App,
+) {
+    windows::on_close(window, cx, move |window, cx| {
+        let hidden = app.update(cx, |app, cx| {
+            let hides = app.settings.close_to_tray;
+            if hides {
+                hide();
+                app.window_hidden(window, cx);
+            }
+            hides
+        });
+        if !hidden.unwrap_or(false) {
+            settings_window::quit(cx, |_| true);
+        }
+        false
+    });
+}
+
+/// Close hides the window to the tray (or quits, per Settings > Appearance > tray); the
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    let Some(hwnd) = window.window_handle().ok().and_then(|h| match h.as_raw() {
-        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as windows_sys::Win32::Foundation::HWND),
-        _ => None,
-    }) else {
+    let Some(hwnd) = tray::hwnd(window) else {
         return;
     };
     let (tx, rx) = async_channel::unbounded();
     tray::start(hwnd, tx);
-    let app = view.clone();
-    window.on_window_should_close(cx, move |window, cx| {
-        if tray::close_to_tray() {
-            tray::hide(hwnd);
-            let _ = app.update(cx, |app, cx| app.window_hidden(window, cx));
-        } else {
-            tray::remove();
-            cx.quit();
-        }
-        false
-    });
+    main_closes(view.clone(), move || tray::hide(hwnd), window, cx);
     window
         .spawn(cx, async move |cx| {
             while let Ok(ev) = rx.recv().await {
                 match ev {
                     tray::TrayEvent::Quit => {
-                        tray::remove();
-                        cx.update(|_, cx| cx.quit()).ok();
+                        cx.update(|_, cx| settings_window::quit(cx, |_| true)).ok();
                     }
-                    // A notification balloon was clicked: show its thread.
-                    tray::TrayEvent::Open(id) => {
-                        view.update_in(cx, |app, window, cx| app.open_thread(id, window, cx))
-                            .ok();
+                    // A notification balloon was clicked: show its request, or its thread.
+                    tray::TrayEvent::Open(id, ask) => {
+                        view.update_at(cx, |app, window, cx| match ask {
+                            Some(ask) => app.go_to_ask((id, Some(ask)), window, cx),
+                            None => app.open_thread(id, window, cx),
+                        })
+                        .ok();
                     }
                 }
             }
@@ -1911,12 +2845,26 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
 }
 
 fn main() {
-    // One Bunshn on the default data dir: a second launch shows the first (from the tray, say).
+    update::program();
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        return println!("bunshn-desktop {}", update::CURRENT);
+    }
+    if std::env::args().any(|a| a == "--instance") {
+        let name = arg("--instance").filter(|n| valid_instance(n));
+        chrome::set_instance(name.expect("--instance needs a name of letters, digits and -"));
+    }
+    let dir = data_dir();
+    update::wait_for_quit(&dir);
+    // One Bunshn on the default data dir, and one for each instance: a second launch shows the
+    // first (from the tray, say).
     #[cfg(windows)]
     if !std::env::args().any(|a| a == "--data-dir") && tray::show_running_instance() {
         return;
     }
-    let dir = data_dir();
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && linux::show_running_instance() {
+        return;
+    }
     // Release builds have no console, so panics go to `<data>/desktop.log`.
     let log = dir.join("desktop.log");
     let default_hook = std::panic::take_hook();
@@ -1925,25 +2873,69 @@ fn main() {
             return;
         }
         let bt = std::backtrace::Backtrace::force_capture();
-        let _ = append_log(&log, &format!("panic: {info}\n{bt}\n"), 1 << 20);
+        let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+        let version = env!("CARGO_PKG_VERSION");
+        let text = format!("{at} {version} panic: {info}\n{bt}\n");
+        let _ = append_log(&log, &text, 1 << 20);
         default_hook(info);
     }));
+    let note = |text: &str| {
+        drop(append_log(
+            &dir.join("desktop.log"),
+            &format!("{text}\n"),
+            1 << 20,
+        ))
+    };
+    if update::at_start(&dir, &note) {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !std::env::args().any(|a| a == "--data-dir") && !linux::be_found() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(browser::clear_old);
+    // Before anything writes it: a first install is not an update.
+    whatsnew::note_start(&dir);
     let settings = Settings::load(&dir);
-    #[cfg(windows)]
-    tray::set_close_to_tray(settings.close_to_tray);
     net::set_listen_public(settings.listen_public);
-    application().with_assets(theme::Assets).run(move |cx| {
+    let program = application().with_assets(theme::Assets);
+    program.run(move |cx| {
         init(cx);
         theme::install(&settings, cx);
         zoom::apply(settings.zoom);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(settings.ui_font_size);
         let (tx, rx) = async_channel::unbounded();
-        open_window(chrome::window_options(), cx, |window, cx| {
+        let app = std::rc::Rc::new(std::cell::OnceCell::<WeakEntity<BunshnApp>>::new());
+        let hears = app.clone();
+        let tell = move |event, cx: &mut App| {
+            if let Some(app) = hears.get() {
+                let _ = app.update(cx, |app, cx| app.window_event(event, cx));
+            }
+        };
+        windows::install(settings.windows.clone(), tell, cx);
+        let options = chrome::window_options();
+        windows::open(windows::MAIN, None, options, cx, |window, cx| {
             let view = cx.new(|cx| BunshnApp::new(tx, dir, settings, window, cx));
+            view.update(cx, |app, cx| app.start_updates(cx));
+            view.update(cx, |app, cx| app.tell_updated(cx));
             let weak = view.downgrade();
-            keymap::bind(cx);
+            let _ = app.set(weak.clone());
+            #[cfg(target_os = "macos")]
+            mac::keys(cx);
+            #[cfg(all(target_os = "macos", not(test)))]
+            mac::on_dock_click(cx);
+            keymap::bind(&view.read(cx).settings.keys.clone(), cx);
             #[cfg(windows)]
             install_tray(weak.clone(), window, cx);
+            // Those of the last time, once this one is open.
+            view.update(cx, |app, cx| app.sync_windows(cx));
+            #[cfg(not(windows))]
+            notify::listen(weak.clone(), window, cx);
+            #[cfg(target_os = "linux")]
+            linux::install(weak.clone(), window, cx);
+            #[cfg(target_os = "macos")]
+            mac::install(weak.clone(), window, cx);
             window
                 .spawn(cx, async move |cx| {
                     while let Ok(first) = rx.recv().await {
@@ -1956,11 +2948,8 @@ fn main() {
                                 Err(_) => break,
                             }
                         }
-                        let applied = weak.update_in(cx, |app, window, cx| {
-                            for (env, ev) in batch {
-                                app.apply(env, ev, window, cx);
-                            }
-                        });
+                        let applied =
+                            weak.update_at(cx, |app, window, cx| app.hear(batch, window, cx));
                         if applied.is_err() {
                             break;
                         }
@@ -1992,19 +2981,18 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn prompt_queues_while_busy() {
-        use bunshn_protocol::{Request, ThreadId};
-        let request = |busy| super::prompt_request(busy, &ThreadId("t".into()), "go");
-        assert!(matches!(request(false), Request::SendPrompt { .. }));
-        assert!(matches!(request(true), Request::QueuePrompt { .. }));
-    }
-
-    #[core::prelude::v1::test]
-    fn token_counts() {
-        assert_eq!(super::tokens(950), "950");
-        assert_eq!(super::tokens(18_870), "18.9k");
-        assert_eq!(super::tokens(200_000), "200k");
-        assert_eq!(super::tokens(1_048_576), "1M");
-        assert_eq!(super::tokens(1_250_000), "1.2M");
+    fn an_instance_name_stays_one_folder() {
+        assert!(super::valid_instance("test-2"));
+        for bad in [
+            "",
+            "..",
+            "a/b",
+            "a\\b",
+            "a b",
+            "--data-dir=x",
+            &"x".repeat(21),
+        ] {
+            assert!(!super::valid_instance(bad), "{bad}");
+        }
     }
 }

@@ -14,7 +14,7 @@ fn home() -> Option<PathBuf> {
 }
 
 /// Absolute, with links resolved, and without Windows' `\\?\` prefix.
-fn canonical(p: &Path) -> Result<PathBuf> {
+pub(crate) fn canonical(p: &Path) -> Result<PathBuf> {
     let c = std::fs::canonicalize(p).with_context(|| format!("no such folder: {}", p.display()))?;
     let s = c.to_string_lossy();
     Ok(match s.strip_prefix(r"\\?\") {

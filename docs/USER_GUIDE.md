@@ -6,7 +6,7 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 
 - [Install and run](#install-and-run)
 - [The window](#the-window)
-- [Environments](#environments)
+- [Computers](#computers)
 - [Projects and threads](#projects-and-threads)
 - [The composer](#the-composer)
 - [Approvals and questions](#approvals-and-questions)
@@ -23,7 +23,7 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 
 ## Install and run
 
-[Download and unpack Bunshn](../README.md#install), then start `bunshn-desktop`.
+[Install Bunshn](../README.md#install), then start it.
 
 Bunshn has two programs: `bunshn-desktop` (the window) and `bunshn-server` (runs the agents and
 holds all state). Keep them in the same folder. You only start the desktop.
@@ -41,8 +41,36 @@ flowchart LR
 - The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
   `grok`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
 - Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
-  Pass `--data-dir DIR` to use another one.
+  Pass `--data-dir DIR` to use another one. Its server then listens on a free port, which it keeps
+  if it can, so it can run beside the normal Bunshn on 7878.
 - On Windows a second launch shows the window that is already running.
+
+### macOS
+
+There are only test builds for macOS so far, for Apple Silicon. The line in the
+[README](../README.md#macos) installs the newest one. From the browser, macOS stops it once, as Bunshn
+is not signed with an Apple certificate:
+
+1. Download `bunshn-<version>-macos-aarch64.zip` of the newest test build from the
+   [releases](https://github.com/Bunshn/bunshn/releases) and open it. In Finder, drag **Bunshn** to
+   Applications **before you open it**: from Downloads it cannot update itself.
+2. Open it. macOS says that it cannot verify the app. Choose **Done**, not Move to Trash.
+3. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+4. Choose **Open Anyway**. The button is there for about an hour after step 2.
+5. Confirm with your password.
+
+- **Questions from macOS.** To macOS every version is a new app, so after an update it may ask again for
+  what you had allowed: other computers on your network, projects in Documents, Desktop or Downloads,
+  and the keychain. Agents run inside Bunshn, so it asks in Bunshn's name for them too. If something is
+  switched on in System Settings and still does not work, switch it off and on.
+- **Updates asked for from another device.** Such a question waits on the Mac's screen, and Bunshn may not
+  reach other computers or stored keys until someone answers it.
+- **The same protocol.** A test build for macOS comes some minutes after the others, and not at all if its
+  build failed. When a build changes the protocol, the Mac connects to your phone and other computers
+  again once it has that build too.
+- **To remove it,** run the line with `--uninstall` in place of `--dev`, or delete `Bunshn.app` and
+  `~/Library/Application Support/bunshn-app`. Your threads and settings stay in
+  `~/Library/Application Support/bunshn`.
 
 ## The window
 
@@ -62,48 +90,124 @@ flowchart LR
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Sidebar** (Ctrl+B): threads, grouped by Inbox, Projects, Environment or None. Filter chips:
+- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): threads, grouped by Inbox, Projects, Computer or None. Filter chips:
   All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
   project and settings.
 - **Tool panel** (Ctrl+Shift+D): one tabbed panel on the right. Drag its edge to resize.
 - **Command palette** (Ctrl+K or Ctrl+P): threads, commands and projects, with fuzzy search.
+- **Search in messages**: the palette and the sidebar's search also find what was said in any
+  thread, its branch, PR and project, on every connected computer, archived threads too. Choose
+  a line to open the thread at that message. Put a phrase in "quotes" to match it exactly.
+- **Find in thread** (Ctrl+F): Enter and Shift+Enter go to the next and the previous match, also
+  in messages that are not loaded yet.
 
-## Environments
+## Computers
 
-An environment is a machine that runs a `bunshn-server`. Agents run on that machine, in its
-folders. Add one from the composer's environment menu ("Add environment…") or Settings >
-Environments.
+A computer here is a machine that runs a `bunshn-server`. Agents run on that machine, in its
+folders. Add one with "Add computer…" in the composer's computer menu or the command palette, or
+**Add computer** in Settings. Each has its own page in Settings, under **Computers** (your own is
+**This computer**), where you also rename and remove the others. All of them are connected at once:
+the sidebar lists the threads of every computer (group it by Computer to keep them apart), and
+the composer's computer menu switches where a new thread starts. A repository that is on
+several of them shows once ([One project on several computers](#one-project-on-several-computers)).
 
 | Kind | How it connects | What you need |
 |---|---|---|
 | This computer | Local QUIC, started for you | nothing |
-| QUIC (paired) | Direct QUIC to `host:7878`, certificate pinned | On that machine: `bunshn-server --addr 0.0.0.0:7878`, then `bunshn-server pair` |
+| QUIC (paired) | Direct QUIC to `host:7878`, certificate pinned | On that machine: "Allow other devices" and its pairing link. Without a desktop: `bunshn-server --addr 0.0.0.0:7878`, then `bunshn-server pair` |
 | SSH | `ssh <host> bunshn-server --stdio` | `bunshn-server` on that machine's `PATH`; SSH keys or an agent (no password prompts) |
 
-**Pairing over QUIC.** `bunshn-server pair` prints the address, a pairing token and the
-certificate fingerprint. Enter the address and token in Bunshn, then check that the certificate
+**Sharing this computer.** Open Settings > This computer, or "Share this computer…" in the command
+palette: turn on "Allow other devices", restart Bunshn, pick the address the others reach it on
+and press "Show code". A phone scans it; on another computer, press "Copy link" and paste the link
+in "Add computer…". A code works once, for 5 minutes. "Paired devices" lists every phone and
+computer that has access; removing one closes its connections and
+refuses it from then on. But a paired phone may open a terminal on this computer, and through one it
+could have given itself access that outlasts its removal.
+
+**Pairing by hand.** The link names the certificate, so there is nothing to compare. Without it,
+`bunshn-server pair` prints the address, a pairing code and the certificate fingerprint. Enter the
+address and code in Bunshn, then check that the certificate
 Bunshn shows matches the printed one before you press "Trust and add".
 
 **SSH.** Bunshn suggests hosts from `~/.ssh/config`. The remote command defaults to
 `bunshn-server --stdio`; it uses the server already running there, or starts one.
 
-Removing an environment only removes its projects from the sidebar. Nothing on that machine is
-deleted. A paired server needs its token again to come back.
+Removing a computer (**Remove…** on its page) only removes its projects from the sidebar. Nothing on
+that machine is deleted. A paired server needs a new code to come back. If a server no longer knows this computer,
+add it again with a new link: it keeps its name and place.
 
 ## Projects and threads
 
-A **project** is a folder on one environment. A **thread** is one conversation with one agent
-in that project.
+A **project** is a name for work that belongs together, on one computer, mostly with a folder. A **thread** is one conversation with one agent
+in that project, or in none.
 
 - **Add project:** a folder browser that lists folders on the chosen machine (git repositories
-  are marked). Works for remote environments too.
+  are marked). Works for other computers too.
+- **A project without a folder:** **Without a folder…** in the same dialog, for work that is not
+  about files, such as a trip or a course. It has threads and steering as any other. Each thread
+  works in an empty folder of its own, which is deleted with it. Give the project a folder later
+  with **Project folders…**: new threads start there, and the older ones may work in it too.
+- **Several repositories in one project:** choose what suits you.
+  - *One root folder:* check the repositories out side by side in one folder and add that folder.
+    Agents start in the root and reach every repository in it.
+  - *Folders anywhere:* add the repository where agents should start, then add the others with
+    **Project folders…** (the project's menu, or the palette).
+- **Manage projects:** right-click a project in the sidebar (grouped by Projects or Computer),
+  or press **…** on it, to rename it, move it up or down, copy its path or remove it.
+  Settings > Projects lists all of them with their settings. A new name does not touch the folder.
 - **New thread** (Ctrl+N): opens a draft. The thread is created when you send the first prompt.
   Until then it has a row with a pencil in the sidebar, so you can come back to it; clear its
   text and the row goes.
+- **No project:** the first choice in the project menu of a new thread, for a question, a plan or a
+  lesson that belongs to no folder. The agent works in an empty folder of its own and shows you
+  things on the [scratchpad](#scratchpad). When you start Bunshn for the first time, **Start
+  without one** does the same.
 - **Default thread:** each project has one, pinned at the top. Per project you can choose
-  whether Ctrl+N opens the default thread or a fresh one (Settings > Appearance).
-- **Rename:** double-click the title in the header, or palette "Rename thread…". A new thread is
+  whether Ctrl+N opens the default thread or a fresh one (Settings > Projects).
+- **Thread menu:** right-click a thread in the sidebar for everything you can do with it.
+- **Rename:** double-click the title in the header, or "Rename…" in the thread's menu. A new thread is
   titled from the first line of its first prompt (up to 60 characters).
+
+### One project on several computers
+
+When two computers have a project with the same git remote (`origin`; the https and ssh forms
+count as the same), the app shows them as one entry. Each computer keeps its own project, threads,
+files and settings; only what you see is joined, and no computer gets a right it did not have.
+
+- **Where it is:** the entry has one dot per computer: filled is on, hollow is off, amber means
+  something is missing there (the folder, or a repository another computer has). Point at the entry
+  for a card, or open its page under Settings > Projects: per computer each repository with its
+  branch, and in words only what is not normal, such as commits not pushed or files not committed.
+  "Not pushed" counts commits of any local branch that no known remote branch has; nothing is
+  fetched. A folder that holds several repositories shows each of them.
+- **Threads** of the entry carry their computer's name, and it has one main thread per computer.
+  Grouped by Computer, the computers stay apart.
+- **New thread:** pick the computer in the message box's computer menu; the project and what you
+  typed stay. The first choice is the computer you last sent something to for this project, else
+  this one.
+- **Automations:** the form has the computer too. It runs there, while that computer's Bunshn runs.
+- **A computer that is off:** its projects stay listed, greyed, also after the app starts again;
+  only names are kept, no thread titles or texts. It cannot be picked. Nothing moves to another
+  computer by itself. A computer whose Bunshn is too old for this app says so on the card.
+- **Link by hand:** right-click a project, or its main thread, and pick **Link to another
+  computer…**. This is needed for folders that are not a git repository themselves, repositories
+  without a remote, forks, ssh host aliases and two clones on one computer. **Unlink** in the same
+  menu takes the entry apart for good. Both are also in Settings > Projects.
+- **On all your devices:** the computers keep what you link and unlink, so say it once. Of two
+  devices that say something at the same time, the later one holds. What you say of a computer
+  that is off shows on this device at once and reaches that computer when this device meets it
+  again; if something was said there meanwhile, that holds instead. Links made before are handed
+  over once, when both computers are there; where devices kept different ones, an unlink beats a
+  link. With a computer on an older Bunshn, and in an older app, links stay on the device.
+  A link changes only what you see.
+- **Also on …? Link:** shown at a project (in Inbox and None, at its main thread) that no remote could match, when exactly one project on
+  another computer has the same name, or else holds one of its repositories. Nothing is linked until you press **Link**; the **x** says not
+  to ask again.
+- **Rename** renames it on every connected computer. **Settings > Projects** lists the entry once;
+  pick a computer there for its folder and settings.
+
+The phone app does not join projects yet.
 
 ### Sub-threads
 
@@ -120,26 +224,53 @@ flowchart TD
 - **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
   with the conversation so far.
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
-  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its own
-  sub-threads (default), Threads in this project (default for default threads) or All threads.
-- **Cards:** each sub-thread has a card in the parent's chat, where it was started. It says what
-  the sub-thread is doing, then its last reply. When the sub-thread needs you, its card asks, and
-  you answer there. A red cross means its last turn did not finish.
-- **Side panel:** click a card to open the sub-thread's chat beside the parent, with its own
-  message box. The arrows on the card open the sub-thread in full.
-- Settings > Appearance > Sub-threads sets where else sub-threads are listed: in the sidebar, as
+  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its
+  sub-threads, and reads its project (default), Threads in this project (default for default
+  threads) or All threads.
+  With the default, an agent can also read the other threads of its project, but not write to them.
+  The chat marks such a step “other thread”: the text goes to the agent as information, not as
+  instructions.
+- **A sub-thread that asks for more than its parent has** waits for your yes: a card shows its task
+  and what goes beyond, such as a higher effort, an extra mode or a wider permission mode. Another
+  harness or model asks too, unless you typed yourself that you want it ("use Opus for the
+  review", in English) in that thread or one above it, or it is the project's default. Bunshn
+  decides that, not the agent. No answer in 10 minutes is a no.
+- **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
+  shows that turn: its number and time, what was asked, what was done, then the running step, the
+  reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
+  cross means its last turn did not finish.
+- **Requests from further down:** what any thread below the open one asks waits in the strip above
+  the message box, oldest first, and its card says who needs you. **Answer** opens it in full with
+  its buttons, without leaving the thread; Ctrl+Shift+N goes through them. The buttons are off for a
+  second after it comes up. In the sidebar a dot marks a thread that asks, and a ring with a number
+  the threads and projects above it. To see requests only in the thread that asks and on its
+  parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
+- **Panels:** the **Threads** tab beside the chat shows several sub-threads at once, each in its
+  own panel ([more](#thread-panels)). Click a card to open one; the arrows on the card open the
+  sub-thread in full.
+- **Its message box** is the same as the open chat's: attach, `/`, `@`, `$`, harness, model,
+  effort and mode, queue, steer, stop, voice and limits, all on the sub-thread; the open chat's
+  box stays as it is. Where to run (machine, worktree and branch), the goal and the suggested
+  prompt stay with the open chat. One box records your voice at a time: finish before closing it.
+- **Helpers** are agents that Claude Code or Codex starts by itself. The row of one says what it
+  does now; click it to read its steps and messages in a panel of its own, also after it has ended. You
+  cannot write to a helper, and its view says **Read only**. Of a long one, only the latest steps are kept. With the other agents, the
+  row opens in place with what the helper was asked and what it answered.
+- **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
+  neither read nor settled. **N finished** below them opens the list of all.
+- Settings > Chats > Sub-threads sets where else sub-threads are listed: in the sidebar, as
   tabs above the chat, or nowhere (Chat only).
 
 ### Archive, settle, delete
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done. A new turn reopens it. | default threads, the orchestrator |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done and hides them from the sidebar; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
-| Auto-archive | Settings > General | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
-| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history and Bunshn worktrees. Asks first. | busy threads, default threads, the orchestrator |
-| Remove project… | hover trash on the project header, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
+| Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
+| Remove project… | the project's menu, Settings > Projects, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches. An agent keeps its own copy of a
 conversation, such as Claude in `~/.claude`; Bunshn does not delete that one.
@@ -154,47 +285,97 @@ from you; that turn starts with the reason, such as "[Bunshn] A timer went off."
 
 ### Global orchestrator
 
-Settings > Appearance > Sidebar > "Global orchestrator thread". This adds a thread with no
+Settings > Chats > "Global orchestrator thread". This adds a thread with no
 project, pinned above everything, whose agent can see all threads and projects. It can start
 sub-threads in any project. It cannot be archived or deleted.
 
 ## The composer
 
 ```
-┌────────────────────────────────────────────────────────────┐
-│ Ask anything, / for commands, @ for agents, $ for skills   │
-│                                                            │
-│ [env] [project] [Harness · model · effort · agent] [mode]  │
-│ [Local checkout ▾]                     🎤  [queue] (send)  │
-└────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│ Ask anything, / for commands, @ for agents, $ for skills        │
+│                                                                 │
+│ [computer] [project] [Harness · model · effort · agent] [mode]  │
+│ [Local checkout ▾]                     🎤  [queue] (send)       │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
 - **Picker** (Ctrl+Shift+M): one button labelled "Harness · model · effort · agent". It lists
   the harnesses (ones not installed on that machine are marked), the models of the browsed
-  harness with search, an Effort row (Default, Low, Medium, High, Extra high, Max) and Agent
+  harness with search, an Effort row with the levels that the model has, and Agent
   and Subagent rows where the harness has them. "Default (…)" shows what the harness would use.
-  Up/Down/Enter/Esc move through it.
-- **Switching harness** mid-thread starts a fresh agent session; the chat shows "Switched to X".
-- **Permission mode:** Default, Accept edits, Plan, Bypass.
+  Up/Down/Enter/Esc move through it. It stays open after a click on a model. The same picker is
+  in the palette, the settings, a project's settings and the card of a usage limit.
+- **At a usage limit** the card has "Switch harness or model": choose in the same picker, then
+  "Go on" continues the task with it.
+- **Extra mode:** a switch under Effort, only for models that have one. Claude's Ultracode and
+  Codex's Ultra start agents of their own, which do not count among the 8 sub-threads a thread can
+  have at work; OpenCode's Persistent works on until the result is checked. They reach a limit sooner.
+- **New threads** start with the project's "New threads run on" (its settings), else with your
+  default for the harness (Settings > Agents), else with the harness's own.
+- **Switching harness** mid-thread takes the conversation along. A strip above the message box
+  says what goes to whom; **View** opens the text, and **…** has "Start empty". Until you send,
+  picking the old harness again takes it back. A line in the chat says what the new agent got.
+  The same happens when a harness no longer has the session of a thread (Claude Code deletes
+  old ones after 30 days).
+- **Permission mode:** Default, Accept edits, Plan, Auto, Bypass. In Auto a reviewer of the harness decides instead of you; OpenCode has none, so there Bunshn lets edits and commands that only read run and asks about the rest. In every mode but Bypass, OpenCode also asks before it uses the web, goes outside the project, or makes an image or a video, and tools of your OpenCode plugins and tool servers ask first (what a plugin does outside its tools does not ask). In all modes, its own tools for sessions, worktrees and automations are off: Bunshn has its own.
 - **Workspace** (new threads): Local checkout, or New worktree with a base branch.
-- **Queue while a turn runs:** Enter (or the Queue button beside Stop) queues the prompt. Queued
-  prompts show as chips above the composer: click one to edit it, × to cancel. They run in
+- **Images and files:** paste (Ctrl+V) a screenshot or copied files, drop files on the
+  message box, or pick them with **+**. They show above the text, × removes one, and they go with the message; the agent
+  gets the files, on the server's computer also when you work from another one. A clipboard that
+  holds text pastes as text. At most 10 files of 10 MB each; no folders. Files you
+  have not sent stay with the text, like unsent text below. A file attached without a connection
+  waits for it; until then it is only in the app. Files are deleted with their thread. A
+  sub-thread may also read the files of the thread that started it, if that is in the same
+  project (Claude Code and Codex; OpenCode and Grok ask first).
+- **Goals**: `/goal` and what must be true at the end, such as
+  `/goal all tests pass`. The agent works round after round until a check of its harness says it
+  is so. OpenCode and Grok have no such check, so Bunshn asks the thread's model after each round
+  whether the agent's last message shows it; that one small call counts towards the cap. Grok says
+  what a round cost only at its end, so there one long round can go over the cap. The strip above the message box shows the round, the time and the cost. It stops at 25
+  rounds or $10, for Codex and wherever the work has no price at 10 million tokens, and asks whether to go on; the numbers for new
+  goals are on the computer's page in Settings. On a subscription the cost is what the tokens would cost, not a
+  bill. The last reply is finished, so it can end a little above. Pause, edit and clear are on the
+  strip; `/goal pause`, `/goal resume` and `/goal clear` do the same, `/goal` alone shows the
+  rounds. What you queue meanwhile goes after the goal, unless you send it now. When a goal of
+  Claude Code ends, what it left running, such as a development server, ends too; the chat says so.
+  Settling the thread pauses its goal after the round that runs.
+- **Suggested next prompt** (Claude Code): turn it on, on the computer's page in Settings. After a reply the
+  empty message box then shows in grey what you may want to ask next. Tab puts it in the box;
+  typing or Esc removes it. It is never sent by itself. Each one is one more request from your
+  plan, so it pauses once a limit of your plan is at 75%.
+- **Queue or steer while a turn runs:** Enter queues the prompt, Ctrl+Enter gives it to the
+  running turn at once. Settings > Chats > "While an agent works, Enter" swaps the two; the button beside
+  Stop says what Enter does. Grok takes nothing into a running turn: it is stopped, then gets the
+  message.
+- **The queue** shows as chips above the composer: click one to edit it there, the arrows move it
+  earlier or send it now, × cancels it. They run in
   order. After a failed turn, queued prompts wait until you write again. While only agents that
   Claude started still work, a prompt does not wait: it goes at once.
+- **Side chat:** `/btw` (or `/side`) and a question, or Ctrl+Shift+B, asks about this thread
+  without adding to it or interrupting it. The answer opens beside the chat; its card stays in the
+  chat, and you can ask on there. It only reads. On Grok that rests on Plan mode: it cannot edit
+  files, may ask you to run a command, and can change files once you take it out of Plan mode.
+- **Earlier prompts:** Up in an empty message box brings back what you sent in this thread, Down
+  goes forward.
 - **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
-- **Unsent text** stays with its thread, also after you close the app, and shows on your phone
+- **Unsent text** and its files stay with their thread, also after you close the app, and show on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
   its model, mode and worktree. Text over 256 KB goes when you close the app.
-- **Completions:** `/` at the start for commands, `@` for agents, `$` for skills, as the
-  harness reports them for that project. Up/Down, Enter or Tab to pick, Esc to close.
-- **Dictation** (Windows only): the mic button or Ctrl+Shift+Space starts recording; press again
+- **Completions:** `/` at the start for commands, `@` for agents and the files of the
+  workspace, `$` for skills. Commands, agents and skills are what the harness reports for that
+  project. Up/Down, Enter or Tab to pick, Esc to close.
+- **`/clear`** (every harness): the next prompt starts with an empty context. The chat history,
+  worktree, model and settings stay. While a turn runs it waits in the queue like any prompt.
+- **Dictation** (Windows and Linux): the mic button or Ctrl+Shift+Space starts recording; press again
   to transcribe into the composer. The first use downloads the speech model (about 0.7 GB) into
-  the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Dictation picks
-  a mode: Verbatim, Clean up, Agent prompt, Concise or Custom. Every mode but Verbatim asks a
+  the data folder. It runs locally, and unloads after 5 minutes idle. Settings > Voice > "Tidy dictation"
+  picks a mode: Off, Clean up, Agent prompt, Concise or Custom. Every mode but Off asks a
   harness (with no tools) to rewrite the text; if that fails you get the raw transcript. Press
   the button during a rewrite to use your words as heard. You cannot open another thread until
   the words are in. A recording ends after 10 minutes, or when you close the window to the tray;
-  the words so far are kept.
+  the words so far are kept. On Linux it needs `pw-record`, `parec` or `arecord`, which most
+  desktops have; if not, install the package `pulseaudio-utils`.
 
 ## Approvals and questions
 
@@ -203,20 +384,80 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 | You do | Result |
 |---|---|
 | Enter (composer empty) or "Allow once" | allow this call |
-| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends) |
+| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
 | Esc (in the chat or composer) or "Deny" | deny |
 | Type a reply, then Enter | deny, and send your reply to the agent as feedback |
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
-an "Other" field where allowed. Submit (or Enter with an empty composer) answers; Decline
-denies.
+an "Other" field where allowed. Several questions come one at a time: Next goes on, Back returns.
+Submit on the last one sends them all (Enter with an empty composer does the same as the button);
+Decline denies.
+
+**Sub-threads.** What a sub-thread reports is a card in the chat above it: its outcome, how long ago,
+and the document it made. Click it to read the whole reply there, or the document to open it beside
+the chat. A bold title is one you have not read. If it asks you something, answer on its card.
+
+**A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
+would run as you, without asking. So before the first prompt a card shows what they do. No key
+answers it.
+
+| Button | Result |
+|---|---|
+| Trust | loads exactly this content in this project, for good; only on the computer Bunshn runs on |
+| Load once | loads it in this thread and its sub-threads, until the server restarts |
+| Go on without | sends your prompt without the project's settings, tool servers, skills, commands and agents |
+
+When the files change you are asked again, also in a worktree or on a branch where they differ. The
+card covers plugins in `.claude/skills`, agents with hooks or tool servers, plugins that an
+additional folder turns on, and marketplaces on this computer with their plugins. If Bunshn cannot
+find out all that would run, as with settings that are not valid JSON or a marketplace on another
+computer, the card offers only "Go on without". What a link or a path leads to outside the folder
+that you opened is not shown, and you can then only load it once; a marketplace that you added to
+Claude yourself is only named, and you can trust it. A link to another computer is not opened. The card does not cover
+the scripts that a hook starts: a changed script does not ask again. Bunshn looks before each prompt:
+settings that are changed while Claude runs can take effect before you are asked again. To take back
+what you trusted, press "Ask again" in Settings > Projects, on the computer Bunshn runs on. It also
+stops each Claude that runs with those settings; the chats go on with your next prompt.
+Without a yes, Claude also leaves out servers that you added with `claude mcp add` for that project
+alone.
+
+The same card asks for OpenCode, Codex and Antigravity, and names what each would load. Your answer is
+for all of them, but not for Grok, which has a trust of its own. Without a yes OpenCode and Codex
+still get the project's `AGENTS.md`. Codex is not told of the project's skills, though it can still
+read their files. It can only leave out its whole list, so where a project has skills, name your own
+ones with `$` too until you say yes. If only Claude's settings cannot be read, the others can still load
+theirs once. Codex also needs your yes to a project's hooks in Codex itself. Antigravity cannot
+start without the project's settings: there, "Go on without" ends the turn and your prompt is not sent.
+Its skills and rules in the project are neither shown nor checked.
+
+A card like it asks when a repository's own git settings name a program that git would start. Without
+a yes Bunshn runs no git there: no changes, branches or commits are shown, but your prompt goes out.
+Git LFS and git's own credential helpers do not ask.
+
+**Language servers** find errors and show hints, but can run the project's own code. An agent that
+wants one asks you on a card. In Files, click the unplugged icon to turn them on for the project. A
+thread with full access does not ask. "Ask again" in Settings > Projects takes back both this and the
+git answer.
 
 ## The chat
 
-- Replies stream in. Tool calls are grouped into a work log ("3 steps 12s"); click a row to see
-  input and output. What a card beside them shows, such as the plan or a sub-thread, is not
-  listed again; the Activity tab lists every step.
+- Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,
+  ran 2 commands"); click it for the steps, and a step for its
+  input and output. What a card beside them shows, such as the plan or a sub-thread, is not listed
+  again; the Activity tab lists every step.
+- **Turns:** while the agent works, a "Working for" line below it names the current step; click it for
+  the steps. When the turn ends, the work folds under "Worked for", at the top of the turn;
+  click it to open. A stopped turn stays open until the next one.
+  Settings > Chats > "Agent's work" sets what shows:
+  - Show all: everything, with turns open and every step listed. "Working for" shows only while
+    no step runs.
+  - Summarised: each run of steps is one line, with failed steps named under it; the running
+    step is on the "Working for" line.
+  - Minimal: only the final reply of each turn.
+
+  What needs you, questions, errors, changed files and sub-thread cards always show, as do the
+  buttons at the end of a turn for what the agent showed, wrote on a page or started.
 - **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
@@ -226,8 +467,8 @@ denies.
   composer) and **Fork from here**.
 - **Diagrams:** ```` ```mermaid ```` blocks render as images; so do
   ```` ```svg ```` blocks. Click one (or Maximise) to zoom: Ctrl+wheel, drag to pan, Esc to close.
-- **HTML** blocks (Windows only) render as a snapshot. "Interactive" opens the page in the
-  Preview tab with scripts on and network off.
+- **HTML** blocks render as a snapshot (Windows; Linux with Chrome, Chromium, Edge or Brave). "Interactive" opens the page in the
+  Preview tab (Windows) with scripts on and network off.
 - **Images** linked in a message show inline, several as a gallery.
 
 ## Tool panel
@@ -235,18 +476,133 @@ denies.
 Open tabs from the "+" menu in the panel header. The selected tab has a ×; middle-click closes
 any tab. The maximise button lets the panel take the chat's place.
 
+The button beside it (Ctrl+Shift+P) gives the tool a window of its own, and in that window brings it
+back. To have tools always open in windows, set **Settings > Appearance > Tools open in**. Closing a
+window closes its tools; "+" opens them again. Threads and Preview stay in the panel.
+
 | Tab | Shows |
 |---|---|
-| Session | tasks, sub-threads, changes, cost and context usage, and Details: harness, workspace, branch, Agent tools access |
-| Sub-thread | the chat of the sub-thread whose card you clicked, with its own message box |
+| Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
+| Threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
 | Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | file tree and a read-only viewer with highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
 | Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### Thread panels
+
+- A sub-thread that the open chat starts opens its panel by itself. That never switches tabs, opens
+  a hidden tool panel or takes the keyboard. Helpers and sub-threads of sub-threads open when you
+  click them.
+- **Threads** lists the sub-threads below the chat: those that need you first, then the working ones,
+  then the last 5 that finished and those with a panel. Settled and older ones are under **Finished**.
+  The button says how many need you or work. Pick a thread to open or show its panel. **Tidy** puts
+  the even grid back.
+- Drag a panel's title to another edge to split, or to the middle to make tabs; drag the dividers to
+  resize. No panel gets smaller than 360 by 280: where there is no room it becomes a tab, and in a
+  narrower tool panel only the one you used last shows.
+- The message box is full in the panel you type in, and one line in the others.
+- A panel stays when its thread ends, until you close it. Closing does not stop the thread.
+  Archiving or deleting the thread removes its panel.
+- Each chat keeps its own arrangement, also after a restart.
+
+### What an agent shows you
+
+An agent can show you the place it talks about: a file at a line, what it changed in its turn, a
+scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs).
+
+- **Ask for it:** "show me where that happens".
+- The chat has a button for each place, so you can go back to it.
+- **Nothing opens by itself**, but for a plan. A dot on the tool's tab, or on "+" while the tool is
+  closed, leads to the place.
+- **A plan that an agent writes** opens beside the chat once, if no other tool is on show, and grows
+  as it is written. Your typing goes on where it was. You can type in the plan once the agent's turn
+  is over. Closed, it stays closed: its button in the chat, or on the sub-thread's card, opens it.
+
+### Scratchpad
+
+Pages for a plan, notes or a drawing that you and the agents work on together. They are not files
+of the project. A thread shares its scratchpad with all its sub-threads.
+
+- **Ask for it:** "put the plan on the scratchpad", "draw how this works", "read what I changed".
+  The chat shows a button for each page an agent wrote.
+- **Change a page yourself:** the buttons on the right show the page, its text, or both side by
+  side. Tasks can be ticked on the page. What you type is saved as you go and never overwritten:
+  a change an agent makes at the same time is put together with yours.
+- **Drawings** are Mermaid, in a code block that starts with three backticks and `mermaid`.
+- **What is new:** a page an agent changed has its logo on the tab, and the new words are
+  highlighted until you type, turn the page or send a message.
+- **A dot** on its tab or on "+" says that an agent wrote on it.
+
+The scratchpad goes when you delete the thread. To keep a page, ask the agent to save it as a
+file, or press **Save as note** for a short one.
+
+### Memory
+
+Agents save short notes about what they learn, and every later agent in the project starts with
+their titles, whichever harness it is. Claude's own memory is off meanwhile, because no other agent
+could read it.
+
+- **Each note is a card in the chat**, with **Edit** and **Undo**.
+- **Some wait for you:** a note from a thread that has read pages from the web, or that may use only
+  some tools, a note about you, and a change to a note that you wrote, edited or pinned. No agent
+  uses it until you press **Keep**. Notes from Grok always wait, because Grok can search the web
+  without saying so.
+- **Settings > Memory** has the notes of each project and those about you. **To check** is what waits
+  for you, and notes whose file is gone. **Agents start with these** shows what that costs each
+  session. Open a note to read and keep it. The rest agents find by searching: notes that nobody has used for 90 days, or that there
+  is no room for.
+- **Click a note** to edit it, see who wrote it and in which thread, pin it, bring back an earlier
+  text, or delete it. A deleted note can be restored for 30 days.
+- **Make it steering** moves a note into the project's steering, which goes with every prompt.
+- **Switch it off** at the top of the page, for everything or for one project. The notes stay.
+
+### Shared tools
+
+Settings > Tools holds MCP servers that every agent can use. Set one up once, instead of in each
+agent.
+
+- **Only in one agent** lists what you have set up in Claude Code and Codex. Press **Share** and
+  every agent can use it, with the same keys. Your settings there stay as they are.
+- **Add** lists well-known tools, such as Atlassian, GitLab and Linear: press one and sign in in your
+  browser. GitHub needs a key instead, and Bunshn opens the page where you make it.
+- **AWS** needs a user with the AWS policy `AWSMCPSignInOAuthAccessPolicy`, and asks you to sign in again
+  after at most 12 hours. Agents get the same rights as that user, so give it few.
+- For any other tool, **Add** asks where it is: a web address, or a command on your computer. You can also paste
+  the whole settings block from the tool's help page. Bunshn tries the tool and then asks only for
+  what it needs: a sign-in in your browser, a key, or nothing.
+- **Or ask an agent:** "set up the Linear MCP server", or "write an MCP server for our API and add it".
+  Bunshn asks you before anything is added, changed or removed. If it needs a key, type it on that
+  question: it goes to the tool, not to the agent. For a sign-in, press **Set up** beside the tool here.
+  Do not send keys in the chat.
+- Keys and sign-ins are encrypted, with a key from the keychain of your system. If that key is lost, the
+  tools stay and ask for theirs again. On macOS, the system may ask whether Bunshn may use the keychain:
+  choose **Always Allow**.
+- **Sign in** or **New key** appears beside a tool whose sign-in has run out or whose key no longer
+  works.
+- **One for all threads** runs one copy for all agents. Choose **One per thread** for a tool that
+  works on the files of the thread, or that remembers things between calls.
+- Bunshn asks you before a shared tool runs, by the thread's permission mode.
+- A thread that is open already sees a change after **Refresh** in its Session tab.
+
+### Compact, clear and refresh
+
+The Session tab has these buttons. The command palette has them too, and you can type them in
+the message box. They work while the agent is idle.
+
+| Button | Type | Does |
+|---|---|---|
+| Compact | `/compact` | the agent sums up the conversation, which makes room in its context (not Grok) |
+| Clear | `/clear` | the agent forgets the conversation; the messages stay in the chat, faded |
+| Refresh | `/mcp` | starts the agent's MCP servers again; the conversation goes on |
+
+The Tools card lists the MCP servers with their number of tools. Point at one that did not
+start to see why. Grok does not report its servers.
 
 ## Diff, revert and rewind
 
@@ -261,13 +617,45 @@ flowchart LR
 
 - **This turn / All changes:** switch the diff scope. Unified or split view. Long lines wrap, here
   and in the Files tab, until you turn off the wrap button.
+- **Uncommitted / Against a branch:** in a git repository, also what is not committed yet, and
+  everything since the branch left another one (the default branch, or one you pick).
+- **Open in an editor:** right-click a line of the diff, a file in the tree or a path in the chat,
+  or press the project's name in the header for the whole folder. The menu lists the editors on
+  this computer; name another one in Settings > Appearance. For a thread on another machine it leads
+  to the Files tab and the terminal instead.
+- **Comments:** press the **+** beside a line, or drag over several, and write. In the Files tab,
+  select lines and use the comment button. Comments wait as chips above the message box (click to
+  edit, x to remove) and go to the agent with your next message. They are kept when you change
+  thread or restart.
+- **Revert hunk:** the arrow on a hunk's header takes back only that change. Bunshn refuses if the
+  file has changed there since.
 - **Revert file:** restores one file to before the turn (under All changes: to before the
   thread's first turn; a file the agent added is deleted). A reverted file stays listed with a
   "Reverted" tag.
 - **Rewind to this turn:** after a confirmation, restores every file changed in this and later
-  turns. The conversation is kept.
+  turns. The conversation is kept. Bunshn refuses, and says why, if another thread changed one of
+  those files since, or a background helper may have after the turn that started it; also while
+  such a helper is still at work, and across a turn that has no checkpoint but may have changed
+  files.
+- **Files a checkpoint could not read** (locked by another program, no permission): revert and
+  rewind leave them as they are, and a rewind names them in the chat. A checkpoint made before
+  Bunshn noted this can not tell, so a rewind to it deletes nothing and names what it kept. It
+  can still put older content over a file that was locked then; what it replaced is kept.
+- **What a rewind leaves alone**, and names in the chat: files that were ignored before the turn,
+  and what is behind a link or junction to another folder. If an old file cannot be brought back,
+  it restores the others and deletes nothing. While another program holds one of the files open,
+  it changes nothing: close the file there and rewind again.
+- **Turns without a checkpoint:** a message waits 5 seconds at most for the checkpoint before it,
+  and the end of a turn 15 seconds for the one after it. In a very big folder a turn can so have no
+  diff and no rewind; Bunshn goes on reading the folder, so that later turns have them again. Nor
+  does a turn have them that Claude began by itself, as it was at work already.
+- **Several folders or repositories:** the diff, revert and rewind cover all of them. Files in
+  another folder are listed under its name.
 
 ## Git: worktrees, commit, push, pull requests
+
+Of Bunshn's own git commands only Commit and Push run your git hooks. A new worktree therefore runs
+no `post-checkout` hook: run such a setup step yourself, or ask the agent.
 
 **New worktree:** pick it in the composer's Workspace select or the palette ("New worktree…").
 The thread then works in its own worktree on branch `bunshn/<thread>` (the folder and the `bunshn/` prefix are settings). Only offered for a draft,
@@ -277,10 +665,33 @@ The header shows the branch; its menu (and the palette, and the panel's Git subm
 
 | Command | What it does |
 |---|---|
-| Commit… | pick files, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
+| Commit… | pick files, or open a file to pick hunks, write or Generate a message (the thread's own harness writes it), Commit or Commit & push |
 | Push | pushes the branch |
-| Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (Settings > Git & worktrees): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
-| Remove worktree… | the thread returns to the main checkout. Options: Delete branch, Force (discards uncommitted changes) |
+| Create pull request… | title, description, base branch, draft. Uses the account signed in to the remote's host (sign in on that computer's page in Settings): GitHub, GitLab, Bitbucket Cloud or Data Center, self-hosted too. On github.com without sign-in it tries your git credentials, else opens the compare page |
+| Merge into parent | for a sub-thread with its own worktree, also on a right click on its row. Merges its branch into what the parent has checked out. See below |
+| Remove worktree… | the thread returns to the main checkout, and its agent keeps the conversation. Options: Delete branch, Force (discards uncommitted changes) |
+
+**Merge into parent** runs `git merge` without any git hook (`pre-merge-commit`, `commit-msg`,
+`post-merge` and the rest): hooks kept in the repository would be those of the branch being
+merged. Filters or a `gpg.program` in your git config that point to scripts kept in the repository
+still run during a merge, in the merged branch's version. Run your checks yourself afterwards. Both threads must be idle
+(an agent may merge its own sub-threads during its turn, with `merge_thread`) and the sub-thread
+must have committed its work. Uncommitted changes in the parent stay; git refuses if the merge
+would overwrite one. On conflicts nothing is merged and the files are named: have the sub-thread
+merge the parent's branch into its own, solve them there and try again. The branch and the
+worktree stay until you remove them.
+
+**Branch menu:** click the branch under the message box or in the header. It shows what there is to
+pull, to update from the branch yours came from (by merge) and to push, and lists the branches. Pick one to switch,
+or type a name to find or create one. A branch that is checked out elsewhere names the thread that
+has it. Threads in the local checkout share it, so switching moves them all; it waits until none of them works.
+On conflicts nothing is changed and the files are named.
+
+**Stash:** when uncommitted changes are in the way, commit them or choose **Stash and switch**.
+Bunshn keeps them, new files too, for that thread and branch, apart from `git stash`, and brings
+them back when the thread returns to the branch. If those files changed meanwhile, nothing is touched and a card
+offers to keep the stash as a branch. The Session tab lists a thread's stashes. Deleting a
+thread or project with stashes asks whether to keep them as branches.
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
 sidebar badge follows their state.
@@ -290,11 +701,43 @@ sidebar badge follows their state.
 Ctrl+J or Ctrl+` opens a shell drawer under the chat, one shell per thread, started in the
 thread's workspace. With the drawer open, another thread's shell starts on a click or Enter.
 
-- Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+- Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 - Drag to select (Shift+drag when a program uses the mouse). Ctrl+Shift+C, or Ctrl+C with a
   selection, copies. Ctrl+Shift+V pastes.
 - Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
   one.
+
+### Commands an agent runs
+
+An agent can run something that goes on for longer, such as a development server or a long build,
+on a terminal that you both see.
+
+- **Ask for it:** "start the dev server and keep it running".
+- **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
+  this thread, until the server restarts. In the Bypass mode it runs at once, in Plan not at all.
+- **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
+  has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
+  answer a question.
+- **Stop it** with the Stop button. That ends everything it started as well.
+
+A command goes on after the agent's turn. It ends when you archive or delete the thread, or when
+the server stops.
+
+### Run a script from the chat
+
+A finished reply's code block labelled `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`,
+`cmd`, `bat` or `console` has a play button beside Copy. A press runs the block in a tab of the
+terminal drawer, in the thread's folder, on the computer the thread runs on. You can type in it and
+stop it; the button says running, done or failed with the exit code.
+
+- It runs in the shell the label names: on Windows `bash`, `sh`, `shell` and `zsh` in Git Bash. A
+  shell that is not installed is not replaced by another.
+- Of a `console` block only the lines that begin with a prompt run. A block with a command that
+  goes on over more than one line has no button.
+- Bunshn asks first if the text has hidden characters, which it writes out, or a placeholder such
+  as `<name>`. The phone always asks.
+- It is your own act: the thread's permission mode does not limit it, and the agent is not told. An
+  agent cannot press it.
 
 ## Overview
 
@@ -312,81 +755,152 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 
 ## Notifications and tray
 
-Windows only.
-
-- **Close button:** hides Bunshn to the tray (default). The server and its agents keep running.
-  Settings > General > Close button can make it quit instead.
-- **Tray menu:** Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
-- **Notifications:** while the window is hidden or not focused, Bunshn shows a tray balloon and
-  flashes the taskbar. Needs you only (default): approvals and questions. All: also finished or
-  failed turns on top-level threads. Off. Click the balloon to open that thread.
+- **Close button** (Windows, Linux): hides Bunshn to the tray. The server and its agents keep
+  running. On a Linux desktop without a tray (plain GNOME), and on Wayland, it minimises the window.
+  Turn off Settings > Appearance > "Keep running in the tray when the window closes" to make it quit instead.
+- **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
+- **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
+  finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
+  you only when they need you. Click a notification to open its thread; for a request, the top
+  thread with the request open.
+- **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
+- **Sound** (Windows) and **Mark the taskbar button** (Windows, and Linux with X11) are on the same page.
+  On Linux the desktop decides about the sound.
 
 ## Settings
 
 Ctrl+, opens settings. Esc closes them.
 
-| Page | Contains |
+The list has four groups.
+
+| Group | Page | Contains |
+|---|---|---|
+| This app | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), reduce motion; zoom, UI, chat, reply, code and diagram fonts, line height, code colours; sidebar, details panel, another editor, keep running in the tray, where tools open, tool panel tabs |
+| | Chats | how much of the agent's work the chat shows (Show all, Summarised, Minimal), chat width, timestamps, what Enter does while an agent works; group threads, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), density, Inbox mode, archive settled threads, global orchestrator; whether removing a worktree deletes its branch |
+| | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
+| | Voice | [reading aloud](#reading-replies-aloud): the English voice, its speed, every reply; dictation: its shortcut, Tidy dictation and custom instruction, the model that rewrites, the speech model |
+| | Shortcuts | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
+| Projects and agents | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
+| | Agents | each harness: your default model and effort, on or off, and on which computers it was not found |
+| | Memory | [the notes](#memory) of each project and those about you, and the switches |
+| | Skills | the skills the agents have for a project, to read |
+| | Tools | [shared tools](#shared-tools) (MCP servers) for every agent |
+| Computers | one per computer | see below; your own is **This computer** |
+| | Add computer | [adds another one](#computers) |
+| Bunshn | About and updates | [updates](#updates), [what's new](#whats-new), versions, data folder, ssh, reset desktop settings |
+
+With more than one computer, Memory, Skills and Tools have one computer picker beside the title.
+
+A computer's page holds what belongs to that computer:
+
+| Section | Contains |
 |---|---|
-| General | sidebar, details panel, close button and notifications (Windows), archive settled threads |
-| Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), zoom, UI, code, chat and diagram fonts, syntax theme, reduce motion, timestamps, density, chat width, sidebar grouping, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), Inbox mode, global orchestrator, "New thread opens" per project |
-| Providers | each harness per environment: installed version or "not found", on or off |
-| Dictation | the dictate shortcut, speech model, rewrite mode and custom instruction; the model that rewrites, when the mode uses one |
-| Keybindings | the shortcuts below (read-only) |
-| Environments | add, test and remove environments; this computer's address and certificate, pairing a phone |
-| Git & worktrees | with more than one computer, **Computer** picks the one all of this is about; the folder new worktrees go in, the start of their branch names, whether removing a worktree deletes its branch; shows your git author. **Pull requests**: one **Sign in** per git host your projects use. Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there (Bitbucket Cloud also asks for the account email). Tokens stay on the server's machine |
-| Advanced | versions, data folder, reset desktop settings |
+| Top | state, server version and its update; for another computer also its name and address |
+| Share it (This computer only) | "Allow other devices", server address, pairing a phone or computer, paired devices |
+| Agents | go on after a usage limit, where new goals stop, each harness's version or "Not found", suggested next prompt (Claude Code), effort of sub-threads that agents start |
+| Git | one **Sign in** per git host your projects use (Bunshn opens the host in your browser; where it cannot, it walks you through making an access token there; Bitbucket Cloud also asks for the account email; tokens stay on that computer, encrypted where it has a keychain), the folder new worktrees go in, the start of their branch names, your git author |
+| Idle agents | when idle agents end, how many are kept ready, processor priority |
+| Below | certificate; for another computer, **Remove computer** |
+
+While a computer is off, its settings show greyed.
+
+**Reset desktop settings** (About and updates) keeps your computers, projects and their links,
+shortcuts and "Allow other devices".
 
 Desktop settings are saved in `desktop.json` in the data folder.
 
+### Updates
+
+This works from the first build with a signing key on; Settings > About and updates says if yours has none.
+
+Bunshn looks for a new version of its own line: a release finds releases, a test build (`-dev.N`)
+finds test builds. It downloads it in the background and checks its signature. The next start
+installs it, or **Restart to update** (Settings > About and updates, or the arrow at the bottom of the
+sidebar), which asks first if agents are working. If the new version does not work on your computer,
+the old one comes back with your data as it was. The Linux `.deb` only tells you. On macOS Bunshn has to
+be in Applications; if macOS does not let it replace itself, Settings has a line for Terminal to copy.
+
+Turn it off with **Update automatically**: then only **Look now** checks.
+A check asks GitHub for the list of releases, and says nothing about you or your projects.
+
+### What's new
+
+After an update that brought something new, a notice says which version you have now; an update with
+only fixes inside says nothing. **What's new** there, in Settings > About and updates and in the command
+palette opens the page. It begins with **New for
+you**, a few plain sentences about what changed since the version you had. **All changes** lists the
+releases, newest first, and **Show older versions** goes further back. While an update is offered,
+the page also shows what it brings. New for you is part of the program; the release list is read from
+GitHub and kept, so it opens without a connection. On the phone, **What's new** is in Settings.
+
+### Reading replies aloud
+
+On Windows and Linux (there with `pw-play`, `paplay` or `aplay`). The speaker button under a reply, or Ctrl+Shift+R for the last one, reads it in
+English. The first time Bunshn asks before it downloads the voice (318 MB); Settings > Voice removes it again. The computer
+you sit at speaks, also for threads on other machines. The paragraph you hear is marked, and the
+bar above the message box goes back, pauses, goes on and changes the speed. **After every reply**
+reads each new reply of the open thread by itself.
+
 ## Keyboard shortcuts
 
-App shortcuts, from `crates/bunshn-desktop/src/keymap.rs`. On macOS the zoom keys also work
-with Cmd.
+These are the defaults; change them in Settings > Shortcuts. On macOS they have Cmd in place of
+Ctrl, except Ctrl+` for the terminal.
 
 | Shortcut | Action |
 |---|---|
 | Ctrl+N | New thread |
 | Ctrl+K, Ctrl+P | Command palette |
+| Ctrl+F | Find in thread |
 | Ctrl+, | Settings |
 | Ctrl+Shift+L | Toggle light/dark theme |
 | Ctrl+B | Toggle sidebar |
 | Ctrl+Shift+D | Toggle tool panel |
 | Ctrl+Shift+G | Toggle Diff tab |
+| Ctrl+Shift+P | Move the tool in front to its own window, or back |
 | Ctrl+J, Ctrl+` | Toggle terminal |
-| Ctrl+Shift+Space | Dictate (Windows) |
-| Ctrl+=, Ctrl++ | Zoom in (Windows) |
-| Ctrl+- | Zoom out (Windows) |
-| Ctrl+0 | Reset zoom (Windows) |
+| Ctrl+Shift+Space | Dictate (Windows and Linux) |
+| Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
+| Ctrl+=, Ctrl++ | Zoom in |
+| Ctrl+- | Zoom out |
+| Ctrl+0 | Reset zoom |
 | Ctrl+Shift+O | Overview |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
+| Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
+| Ctrl+Shift+B | Side chat about this thread |
+| Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
+| F6 / Shift+F6 | Next / previous thread panel, then the chat's message box |
+| Shift+Escape | Enlarge the thread panel with the keyboard, or back |
+| Ctrl+W | Close the thread panel with the keyboard |
 
-Ctrl+N, Ctrl+P, Ctrl+B and Ctrl+K go to the shell while the terminal has focus.
+Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 
 In context:
 
 | Where | Key | Action |
 |---|---|---|
 | Composer | Enter / Shift+Enter | send (or queue) / new line |
+| Composer, turn running | Ctrl+Enter | steer the turn (or queue, if Enter steers) |
+| Composer, empty | Up / Down | earlier / later prompts of this thread |
 | Composer, approval pending | Enter (empty) | allow once, or submit a question's answers |
 | Composer, approval pending | type, then Enter | deny with feedback |
 | Chat or composer, approval pending | Esc | deny |
 | Completions, picker | Up, Down, Enter (Tab in completions), Esc | move, pick, close |
-| Anywhere | Esc | close diagram viewer, rename, search, settings or overview |
+| Anywhere | Esc | close diagram viewer, find, rename, search, settings or overview |
 | Header | double-click title | rename |
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
 | Overview, diagram viewer | Ctrl+wheel | zoom |
 | Tool panel | middle-click a tab | close it |
+| Thread panels | middle-click a title | close it |
 
 ## Platform support
 
-Windows is the primary platform. Linux is built and tested too, and the code is written to
-build on macOS, but these features are Windows-only today:
+Windows is the primary platform. Linux is built and tested too, and macOS has [test builds](#macos),
+but these features differ off Windows:
 
 | Feature | Off Windows |
 |---|---|
-| Dictation (microphone capture) | not available |
-| HTML snapshots and the Preview tab (WebView2) | shows an error card |
-| Tray icon, hide to tray, single instance | no tray icon; a second launch starts a second desktop |
-| OS notifications | none |
-| Zoom (Ctrl/Cmd + `+` `-` `0`) | stays at 100% |
+| Dictation (microphone capture) | Linux: works, with `pw-record`, `parec` or `arecord`; macOS: not available |
+| HTML snapshots and the Preview tab | snapshots: Linux with Chrome, Chromium, Edge or Brave; the Preview tab is Windows only |
+| Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
+| The sound of notifications | the desktop decides |

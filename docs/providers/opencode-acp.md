@@ -34,7 +34,7 @@ Result `agentCapabilities`: `loadSession: true`, `promptCapabilities {embeddedCo
 - Bunshn maps `Thread.model` to the `model` option (a `provider/model` id; `None` keeps OpenCode's default). An unknown model fails the turn with the agent's message.
 - **Modes are OpenCode agents** (upstream `acp/catalog.ts`: primary, non-hidden agents; `session/set_config_option mode` switches the session's agent). Agents are user-configurable and plugins change them, so Bunshn never assumes one exists: it reads the `mode` option from `session/new`/`session/load` (`Request::ListAgents`, which starts a session without a prompt if there is none), the user picks one in the composer (`Request::SetThreadAgent`, stored as `Thread.agent`, cleared on a harness switch), and the pick is set on the next session start. Without a pick, Plan mode selects `plan` if offered, and leaving Plan returns to the first other agent; otherwise the session keeps its default agent.
 - `ListModels` reads the session's `model` option (values and current value).
-- Effort: the `effort` option (category `thought_level`) is set to the offered value nearest Bunshn's level, after the model (`acp_adapter::pick_effort`; with `none`/`high`/`default` offered, Low → `none`, Medium → `default`, High and up → `high`).
+- Effort: the `effort` option (category `thought_level`) is set to the word of Bunshn's level, or of the next lower one offered, else the lowest, after the model (`acp_adapter::pick_effort`; with `none`/`high`/`default` offered, Low → `none`, Medium → `default`, High and up → `high`). `persistent`, the extra mode, is set only while the thread's switch is on. A `#variant` in the model's name is cut off.
 
 ## Permissions
 
@@ -47,6 +47,10 @@ By default OpenCode allows edits and shell commands, so no `session/request_perm
 | Bypass | allow | allow |
 
 Bunshn's MCP tools (`bunshn_*`) are `ask` too, `allow` in Bypass; the adapter answers its read-only ones `allow_once` itself. The config also sets `agent.build.disable = false` (see the end of this page).
+
+Over ACP, Bunshn cannot confirm its check for tools of plugins and tool servers (`opencode-http.md`). So outside Bypass the user's plugins are not loaded (`plugins: ["-*", "opencode.*", …]`), and a tool that is not OpenCode's own asks (`permission` begins with `"*": "ask"`; the last rule that fits wins). OpenCode also gets `OPENCODE_FILEWATCHER_DISABLE=1` and `OPENCODE_DISABLE_FILEWATCHER=1`.
+
+The web, what is outside the project, images, videos and OpenCode's own session, worktree and automation tools are handled as over HTTP (`opencode-http.md`), but by the config only, for the `build` and `plan` agents: a rule of one of these actions with `"*"` alone is written as one word, or OpenCode drops the agent's block. Bunshn cannot read the user's settings first here, so what they deny asks instead.
 
 **Restart triggers:** a change of model, permission mode, effort or picked agent kills the process at the next turn; the new one runs `session/load`.
 
@@ -95,9 +99,9 @@ Reply `{"outcome":{"outcome":"selected","optionId":"once"}}` (Bunshn picks by `k
 
 ## Resume
 
-`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Bunshn ignores all updates while a load is in flight. Bunshn stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails with an agent error (agent forgot the session), or the agent does not advertise `loadSession`, it starts a new session and the earlier context is lost. Verified end to end against the real agent (it remembered a word across processes).
+`session/load {sessionId, cwd, mcpServers}` works. The agent first **replays the whole history as `session/update` notifications** (`user_message_chunk`, `agent_message_chunk`, `tool_call`, ...), then answers with `configOptions` whose current values (model, mode) are those of the stored session. Bunshn ignores all updates while a load is in flight. Bunshn stores the session id on the thread (`threads.session_id`) and loads it after a server restart or process restart; if the load fails with an agent error (agent forgot the session), or the agent does not advertise `loadSession`, it starts a new session, and the prompt has the conversation from Bunshn's log in front (`handoff.rs`). Verified end to end against the real agent (it remembered a word across processes).
 
-Switching a thread's harness clears the stored session id and records a "Switched to X" system message; context does not carry over.
+Switching a thread's harness starts a new session, whose first prompt has the conversation from Bunshn's log in front (`handoff.rs`). So does a move to another folder: over ACP nothing can move a session.
 
 ## Known open issues
 
@@ -117,4 +121,4 @@ Example: OpenCode v2.0.6 with the `oh-my-opencode-slim` plugin, whose config dis
 
 `opencode acp` starts sessions on `build` and does not load plugin agents (`session/set_mode` to a plugin agent fails with "mode not found"). With `agent.build.disable: true` in the user's config (e.g. oh-my-opencode-slim setups), the session has no agent: OpenCode logs `AgentNotFoundError: Agent not found: "build"` and `session/prompt` never answers. Bunshn's `OPENCODE_CONFIG_CONTENT` therefore sets `agent.build.disable = false` for its own sessions.
 
-Other MCP tools from `mcpServers` run without a permission request; only `edit`, `bash` and `bunshn_*` ask.
+In Bypass, other MCP tools from `mcpServers` run without a permission request; in the other modes they ask (Permissions).

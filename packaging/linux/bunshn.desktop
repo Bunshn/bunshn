@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Bunshn
+Comment=Run coding agents
+Exec=bunshn-desktop
+Icon=bunshn
+Terminal=false
+Categories=Development;

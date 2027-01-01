@@ -22,6 +22,7 @@ pub fn start(path: &Path) -> Result<Child, Error> {
 }
 
 /// `start` for any file: `url`, `bytes` long, saved as `path`. Then call `finish_file`.
+#[allow(clippy::disallowed_methods)]
 pub fn start_url(url: &str, path: &Path, bytes: u64) -> Result<Child, Error> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
@@ -32,7 +33,9 @@ pub fn start_url(url: &str, path: &Path, bytes: u64) -> Result<Child, Error> {
         let _ = std::fs::remove_file(&part);
     }
     let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "-C", "-", "-o"])
+    // A connection that stays silent for a minute is over.
+    cmd.args(["-fsSL", "-C", "-", "--connect-timeout", "30"])
+        .args(["--speed-limit", "1", "--speed-time", "60", "-o"])
         .arg(&part)
         .arg(url)
         .stdin(Stdio::null())

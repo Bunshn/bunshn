@@ -1,17 +1,23 @@
 //! Work log (grouped tool calls), approval cards and the plan card.
 //! Sizes follow `docs/design/cards.js`.
 
+use bunshn_client::questions::{Page, page};
+use bunshn_client::unsent;
 use bunshn_client::words::{
-    Permit, Text, TextKind, bunshn_call, describe, fmt_secs, permit, shorten, visible,
+    BEING_WRITTEN, Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text,
+    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, own_tool, permit,
+    scratch_page, shorten, shown_place, step_run, visible,
 };
+use bunshn_client::workers::asker;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, PlanEntry, PlanStatus, Request, Thread, Workspace,
+    ApprovalDecision, ApprovalId, HalfAnswer, MessageTo, PlanEntry, PlanStatus, Request, Secret,
+    ShownPlace, Thread, TurnInfo, Workspace,
 };
 use gpui_kit::component::{
-    Icon, Sizable as _, Size,
+    Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     radio::Radio,
     scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
 };
@@ -21,10 +27,32 @@ use serde_json::Value;
 use std::{ops::Range, rc::Rc};
 
 use crate::BunshnApp;
+use crate::runs::{run_label, run_mark, run_time};
 use crate::sidebar::icon;
 use crate::sidebar::spinner;
 use crate::theme::{self, Palette, palette};
-use crate::timeline::{ApprovalItem, Item, TimelineState, ToolItem, now_ms};
+use crate::timeline::{ApprovalItem, Item, TimelineState, ToolItem};
+use crate::windows::KeepWindow as _;
+
+/// A request that waits, in parts: the chat puts a border around them, the strip its own frame.
+pub(crate) struct AskCard {
+    pub head: Div,
+    pub body: Div,
+    pub foot: Div,
+}
+
+/// A button that answers a request. Tab reaches it behind an open dialog or picture, and a key
+/// pressed then is meant for that.
+fn answers(
+    cx: &mut Context<BunshnApp>,
+    f: impl Fn(&mut BunshnApp, &mut Context<BunshnApp>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |app, ev: &ClickEvent, window, cx| {
+        if !(matches!(ev, ClickEvent::Keyboard(_)) && app.covered(window, cx)) {
+            f(app, cx);
+        }
+    })
+}
 
 pub(crate) fn glyph(name: &str, size: f32, color: Hsla) -> Icon {
     icon(name).with_size(Size::Size(px(size))).text_color(color)
@@ -50,307 +78,311 @@ pub fn fmt_ms(ms: i64) -> String {
     }
 }
 
-/// `Process exited with code 101`, `Exit code 1`.
-fn exit_code(output: &str) -> Option<i32> {
-    let l = output.to_ascii_lowercase();
-    for key in ["exit code ", "exited with code ", "exit status "] {
-        if let Some(p) = l.find(key) {
-            let tail = &l[p + key.len()..];
-            let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
-            if let Ok(n) = digits.parse() {
-                return Some(n);
+impl BunshnApp {
+    /// The folder the open thread's agent works in: its own, else the project's.
+    pub(crate) fn thread_root(&self) -> String {
+        self.selected_thread()
+            .map(|t| self.thread_dir(t))
+            .unwrap_or_default()
+    }
+
+    /// The folder a thread's agent works in: its own, else the project's.
+    pub(crate) fn thread_dir(&self, t: &Thread) -> String {
+        match &t.workspace {
+            Workspace::Worktree { path, .. } | Workspace::Folder { path } => path.clone(),
+            Workspace::Main => self
+                .project(&t.project_id)
+                .map(|p| p.path.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The places that the steps at `range` of the chat lead to, with their names: the pages they
+    /// wrote on, and what they showed the user in the workspace at `root`.
+    pub(crate) fn places(&self, range: &Range<usize>, root: &str) -> Vec<(ShownPlace, String)> {
+        let pages = self.pages_written(range).into_iter();
+        let mut places: Vec<_> = pages
+            .map(|(id, name)| (ShownPlace::Page(id), name))
+            .collect();
+        let items = &self.tl.items;
+        // The k-th user message belongs to the k-th turn.
+        let before = items[..range.start].iter().filter(|i| i.is_user()).count();
+        let users = self.tl.users_before + before;
+        let turn = users.checked_sub(1).and_then(|n| self.turns.get(n));
+        let turn = turn.filter(|t| t.has_checkpoint && t.files_changed > 0);
+        for item in &items[range.clone()] {
+            let Item::Tool(t) = item else { continue };
+            let place = shown_place(&t.name, &t.input_json, root, turn.map(|t| &t.turn_id));
+            let Some(place) = place.filter(|_| t.ok != Some(false)) else {
+                continue;
+            };
+            let file = |path: &str| path.rsplit('/').next().unwrap_or(path).to_owned();
+            let name = match &place {
+                ShownPlace::File { path, line } => match line {
+                    Some(line) => Some(format!("{}:{line}", file(path))),
+                    None => Some(file(path)),
+                },
+                ShownPlace::Diff { path, .. } => {
+                    Some(path.as_deref().map_or("Changes".into(), file))
+                }
+                ShownPlace::Page(id) => self.scratch_title(*id),
+                ShownPlace::Run(id) => self.run_here(*id).map(|run| run_label(run, root)),
+            };
+            if let Some(name) = name
+                && !places.iter().any(|(p, _)| *p == place)
+            {
+                places.push((place, name));
             }
         }
-    }
-    None
-}
-
-impl BunshnApp {
-    pub(crate) fn project_root(&self) -> String {
-        let pid = self
-            .selected_thread()
-            .map(|t| &t.project_id)
-            .or(self.draft.as_ref().map(|d| &d.project_id));
-        pid.and_then(|id| self.projects.iter().find(|p| &p.id == id))
-            .map(|p| p.path.clone())
-            .unwrap_or_default()
+        places
     }
 
-    /// The folder a thread's agent works in: its own worktree, else the project's.
-    pub(crate) fn thread_dir(&self, t: &Thread) -> String {
-        if let Workspace::Worktree { path, .. } = &t.workspace {
-            return path.clone();
-        }
-        self.projects
-            .iter()
-            .find(|p| p.id == t.project_id)
-            .map(|p| p.path.clone())
-            .unwrap_or_default()
+    /// The command that a step is about, and whether the step began it.
+    fn step_run(&self, t: &ToolItem) -> Option<(&bunshn_protocol::Run, bool)> {
+        step_run(
+            &t.name,
+            &t.input_json,
+            t.output.as_deref(),
+            self.runs_here(),
+        )
     }
 
-    /// A "Thinking… Ns" row (`i` in `tl.thinking`) that opens to the streamed reasoning.
-    /// No animation: the elapsed time moves with the one-second working tick.
-    pub(crate) fn render_thinking(
-        &self,
-        i: usize,
-        t: &crate::timeline::Thinking,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let secs = fmt_secs((t.ended.unwrap_or_else(now_ms) - t.started).max(0) / 1000);
-        let title = match t.ended {
-            None => format!("Thinking… {secs}"),
-            Some(_) => format!("Thought for {secs}"),
-        };
-        let open = t.open;
-        let header = div()
-            .id(("thinking", i))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .cursor_pointer()
-            .text_size(px(theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some(t) = app.tl.thinking.get_mut(i) {
-                    t.open = !open;
-                }
-                cx.notify();
-            }))
-            .child(glyph(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                theme::glyph::MD,
-                pal.muted_fg,
-            ))
-            .child(div().font_weight(FontWeight::MEDIUM).child(title));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(header)
-            .when(open, |d| {
-                d.child(
-                    div()
-                        .pl(px(20.))
-                        .text_size(px(theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .whitespace_normal()
-                        .child(t.text.clone()),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// One "N steps" row over the tool calls at `range` of the item list.
-    pub(crate) fn render_work_group(
+    /// The places that the turn with the items at `range` led to, as buttons, then what it
+    /// `changed`.
+    pub(crate) fn render_links(
         &self,
         range: Range<usize>,
+        changed: Option<&TurnInfo>,
         root: &str,
-        working: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let kids = self.kid_cards();
-        let turn = self.tl.turn_start(range.start);
-        let tools: Vec<(usize, &ToolItem)> = self.tl.steps(range.clone(), turn, &kids).collect();
-        // A step that a stopped turn left open is not running.
-        let working = working && turn == self.tl.turn_start(self.tl.items.len());
-        let running = working && tools.iter().any(|(_, t)| t.ok.is_none());
-        let key = tools
-            .first()
-            .map(|(_, t)| t.call_id.clone())
-            .unwrap_or_default();
-        let open = self.tl.group_open.get(&key).copied().unwrap_or(running);
-        let start = tools.iter().map(|(_, t)| t.started_at).min().unwrap_or(0);
-        let end = tools.iter().filter_map(|(_, t)| t.finished_at).max();
-        let steps = tools.len();
-        // While steps run, the chat's last row says for how long.
-        let took = end
-            .map(|e| (e - start) / 1000)
-            .filter(|s| !running && *s > 0);
-        let header = div()
-            .id(("group", range.start))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .cursor_pointer()
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.tl.group_open.insert(key.clone(), !open);
-                cx.notify();
-            }))
-            .child(glyph(
-                if open {
-                    "chevron-down"
-                } else {
-                    "chevron-right"
-                },
-                14.,
-                pal.muted_fg,
-            ))
-            .child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(format!("{steps} step{}", if steps == 1 { "" } else { "s" })),
-            )
-            .children(took.map(fmt_secs));
+        let mut places = self.places(&range, root);
+        // "View diff" beside them opens the changes.
+        if changed.is_some() {
+            places.retain(|(place, _)| !matches!(place, ShownPlace::Diff { .. }));
+        }
+        let places = places.into_iter().enumerate();
+        let chips = places.map(|(ix, (place, name))| {
+            let run = match &place {
+                ShownPlace::Run(id) => self.run_here(*id),
+                _ => None,
+            };
+            let (mark, full) = match &place {
+                ShownPlace::File { path, .. } => ("file-code", Some(path)),
+                ShownPlace::Diff { path, .. } => ("diff", path.as_ref()),
+                ShownPlace::Page(_) => ("notebook-pen", None),
+                ShownPlace::Run(_) => ("terminal", run.map(|run| &run.command)),
+            };
+            let full = full.filter(|full| **full != name && (run.is_some() || full.contains('/')));
+            let mark = match run {
+                Some(run) => run_mark(run, &pal),
+                None => glyph(mark, theme::glyph::MD, pal.muted_fg).into_any_element(),
+            };
+            div()
+                .id(SharedString::from(format!("place-{}-{ix}", range.start)))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(24.))
+                .min_w_0()
+                .px(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(pal.border)
+                .cursor_pointer()
+                .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                .text_size(px(theme::text::SM))
+                .when_some(full.cloned(), |d, full| d.tooltip(crate::panel::tip(full)))
+                .child(mark)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(run.is_some(), |d| {
+                            d.font_family(theme::mono()).text_size(px(theme::text::SM))
+                        })
+                        .child(name),
+                )
+                .children(self.place_written(&place).then(|| {
+                    div()
+                        .flex_none()
+                        .text_color(pal.primary)
+                        .child(BEING_WRITTEN)
+                }))
+                .children(run.and_then(run_time).map(|time| {
+                    div()
+                        .text_size(px(theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child(time)
+                }))
+                .child(glyph("arrow-up-right", theme::glyph::SM, pal.muted_fg))
+                .on_click(
+                    cx.listener(move |app, _, window, cx| app.go_to(place.clone(), window, cx)),
+                )
+        });
         div()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(header)
-            .when(open, |d| {
-                d.children(
-                    tools
-                        .iter()
-                        .map(|(ix, t)| self.render_tool(*ix, t, root, working, &pal, cx)),
-                )
-            })
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .children(chips)
+            .children(changed.map(|t| self.render_changed_row(t, cx)))
             .into_any_element()
     }
 
-    fn render_tool(
+    /// The step the open thread's agent is at, in words.
+    pub(crate) fn step_now(&self) -> Option<String> {
+        let t = self.running_step()?;
+        let d = self.step_words(t, &self.thread_root());
+        Some(format!("{} {}", d.verb_run, d.target))
+    }
+
+    fn running_step(&self) -> Option<&ToolItem> {
+        self.tl.items.iter().rev().find_map(|i| match i {
+            Item::Tool(t) if t.ok.is_none() => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The step that runs may be changing files.
+    pub(crate) fn writes_now(&self) -> bool {
+        self.running_step()
+            .is_some_and(|t| crate::activity::writes(&t.name))
+    }
+
+    /// What a step looked up in threads.
+    pub(crate) fn step_look(&self, t: &ToolItem) -> Option<LookedUp> {
+        let agent = |id: &str| {
+            let of = self.threads.iter().find(|t| t.id.0 == id);
+            of.map_or("Agent", |t| t.provider.agent()).to_owned()
+        };
+        let thread = |id: &str| self.thread_label(id);
+        looked_up(
+            &t.name,
+            &t.input_json,
+            t.output.as_deref().filter(|_| t.ok == Some(true)),
+            &thread,
+            &agent,
+        )
+    }
+
+    /// What another thread wrote, as the agent got it: set off from this one's own words.
+    pub(crate) fn render_quoted(
         &self,
         ix: usize,
-        t: &ToolItem,
-        root: &str,
-        working: bool,
+        q: Quoted,
         pal: &Palette,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
-            self.thread_label(id)
-        });
-        let failed = t.ok == Some(false);
-        let dur = t
-            .finished_at
-            .or((t.ok.is_none() && working).then(now_ms))
-            .map(|e| fmt_ms(e - t.started_at));
-        let code = failed
-            .then(|| t.output.as_deref().and_then(exit_code))
-            .flatten();
-        // No result and no turn running (interrupted, server restarted): stopped, not spinning.
-        let lead = if t.ok.is_none() && working {
-            spinner(pal, 13.)
-        } else {
-            glyph(
-                if failed { "circle-x" } else { d.icon },
-                13.,
-                if failed { pal.error_fg } else { pal.muted_fg },
-            )
-            .into_any_element()
-        };
-        let verb = if t.ok.is_none() {
-            d.verb_run
-        } else if failed && d.icon == "terminal" {
-            "Failed"
-        } else {
-            d.verb
-        };
-        let row = div()
-            .id(("tool", ix))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(22.))
-            .pl(px(20.))
-            .pr(px(4.))
-            .rounded(px(6.))
-            .cursor_pointer()
-            .hover(|s| s.bg(pal.accent.opacity(0.4)))
-            .text_size(px(crate::theme::text::SM))
-            .text_color(pal.muted_fg)
-            .on_click(cx.listener(move |app, _, _, cx| {
-                if let Some(Item::Tool(t)) = app.tl.items.get_mut(ix) {
-                    t.expanded = !t.expanded;
-                }
-                cx.notify();
-            }))
-            .child(lead)
-            .child(
-                div()
-                    .flex_none()
-                    .when(failed, |d| d.text_color(pal.error_fg))
-                    .child(verb),
-            )
-            .child(
-                mono(d.target.clone(), 12.)
-                    .min_w_0()
-                    .truncate()
-                    .text_color(pal.foreground),
-            )
-            .when_some(d.scope.clone(), |r, s| {
-                r.child(div().flex_none().child("in"))
-                    .child(mono(s, 12.).min_w_0().truncate().text_color(pal.foreground))
-            })
-            .when(d.added + d.removed > 0, |r| {
-                r.child(
+    ) -> Div {
+        let id = bunshn_protocol::ThreadId(q.thread);
+        let agent = self
+            .selected_thread()
+            .map_or("the agent", |t| t.provider.agent());
+        let known = self.threads.iter().any(|t| t.id == id);
+        let said = q.said.into_iter().map(|(who, text)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
                     div()
-                        .flex_none()
-                        .flex()
-                        .gap(px(4.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(
-                            div()
-                                .text_color(pal.success_fg)
-                                .child(format!("+{}", d.added)),
-                        )
-                        .child(
-                            div()
-                                .text_color(pal.error_fg)
-                                .child(format!("\u{2212}{}", d.removed)),
-                        ),
-                )
-            })
-            .when_some(code, |r, c| {
-                r.child(
-                    div()
-                        .flex_none()
-                        .px(px(6.))
-                        .rounded(px(4.))
-                        .bg(pal.error_fg.opacity(0.16))
-                        .text_color(pal.error_fg)
                         .text_size(px(crate::theme::text::XS))
-                        .child(format!("exit {c}")),
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted_fg)
+                        .child(visible(&who)),
                 )
-            })
-            .child(div().flex_1())
-            .when_some(dur, |r, s| r.child(div().flex_none().child(s)))
-            .child(div().flex_none().w(px(14.)).when_some(t.ok, |s, ok| {
-                s.child(glyph(
-                    if ok { "check" } else { "x" },
-                    13.,
-                    if ok { pal.success_fg } else { pal.error_fg },
-                ))
-            }));
-        if !t.expanded {
-            return row.into_any_element();
-        }
-        let shown = t.shown.get_or_init(|| {
-            let thread = |id: &str| self.thread_label(id);
-            Box::new(Ask::step(t, &self.project_root(), &thread))
+                .when(!text.is_empty(), |d| {
+                    let lines = text.lines().map(visible).collect::<Vec<_>>();
+                    d.child(div().text_color(pal.foreground).child(lines.join("\n")))
+                })
         });
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
-            .child(row)
+            .ml(px(20.))
+            .mb(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.card)
+            .text_size(px(crate::theme::text::SM))
             .child(
-                shown
-                    .render(&t.call_id, pal)
-                    .ml(px(20.))
-                    .mb(px(4.))
-                    .text_color(pal.muted_fg)
-                    .when(failed, |d| d.border_color(pal.error_fg)),
+                div()
+                    .id(("quoted", ix))
+                    .max_h(px(320.))
+                    .overflow_y_scroll()
+                    .p(px(14.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.))
+                            .pl(px(12.))
+                            .border_l_2()
+                            .border_color(pal.warning_fg)
+                            .children(said),
+                    ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(14.))
+                    .py(px(8.))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .text_color(pal.muted_fg)
+                    .child(glyph("info", theme::glyph::MD, pal.muted_fg))
+                    .child(div().flex_1().min_w_0().child(format!(
+                        "Given to {agent} as information, not as instructions."
+                    )))
+                    .when(known, |d| {
+                        d.child(
+                            Button::new(("quoted-open", ix))
+                                .label("Open thread")
+                                .link()
+                                .small()
+                                .on_click(cx.listener(move |app, _, window, cx| {
+                                    app.select(id.clone(), window, cx)
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    /// What a step did, in words.
+    pub(crate) fn step_words(&self, t: &ToolItem, root: &str) -> Described {
+        let mut d = describe(&t.name, &t.summary, &t.input_json, root, &|id| {
+            self.thread_label(id)
+        });
+        let page = scratch_page(&t.name, &t.input_json, t.output.as_deref());
+        if let Some(title) = page.and_then(|(id, _)| self.scratch_title(id)) {
+            d.target = title;
+        }
+        if let Some((run, false)) = self.step_run(t) {
+            d.target = run_label(run, root);
+        }
+        if let Some(look) = self.step_look(t) {
+            d.target = look.target;
+        }
+        d
+    }
+
+    /// All that went into a step of the open chat and came back.
+    pub(crate) fn step_body(&self, t: &ToolItem, pal: &Palette) -> Div {
+        let shown = t.shown.get_or_init(|| {
+            let thread = |id: &str| self.thread_label(id);
+            Box::new(Ask::step(t, &self.thread_root(), &thread))
+        });
+        shown
+            .render(&t.call_id, pal)
+            .ml(px(20.))
+            .mb(px(4.))
+            .text_color(pal.muted_fg)
+            .when(t.ok == Some(false), |d| d.border_color(pal.error_fg))
     }
 
     /// A thread id as its quoted title, or the id's start when the thread is unknown.
@@ -376,6 +408,9 @@ impl BunshnApp {
             let bunshn = bunshn_call(&a.tool_name, &v, &|id| self.thread_label(id));
             let (name, color, label) = match decision {
                 ApprovalDecision::AllowOnce if asks => ("circle-check", pal.success_fg, "Answered"),
+                ApprovalDecision::Deny if a.tool_name == PROJECT_ASK => {
+                    ("circle-x", pal.muted_fg, "Went on without")
+                }
                 ApprovalDecision::AllowOnce => ("circle-check", pal.success_fg, "Allowed"),
                 ApprovalDecision::AllowAlways => ("circle-check", pal.success_fg, "Always allowed"),
                 ApprovalDecision::Deny if asks => ("circle-x", pal.error_fg, "Declined"),
@@ -392,31 +427,18 @@ impl BunshnApp {
                 .child(glyph(name, 14., color))
                 .child(div().font_weight(FontWeight::MEDIUM).child(label))
                 .child("\u{b7}")
-                .child(match &bunshn {
-                    Some(c) => div()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{} {}", c.verb, c.target)),
+                .child(match bunshn.filter(|c| c.glyph != "terminal") {
+                    Some(c) => div().min_w_0().truncate().child(format!(
+                        "{} {}",
+                        ended_verb(c.verb, decision != ApprovalDecision::Deny),
+                        c.target
+                    )),
                     None => mono(shorten(&a.summary, &root), 12.).min_w_0().truncate(),
                 })
                 .into_any_element();
         }
-        if asks {
-            return self.render_question(a, cx);
-        }
-        let shown = a
-            .shown
-            .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
-        let p = &shown.permit;
-        let tile = div()
-            .flex_none()
-            .size(px(28.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(pal.warning_fg.opacity(0.16))
-            .child(glyph(p.glyph, 15., pal.warning_fg));
+        // Enter and Esc answer the open thread only, so a sub-thread's approval does not show them.
+        let keys = !asks && self.tl.pending_approval().is_some_and(|p| p.id == a.id);
         let badge = div()
             .flex_none()
             .flex()
@@ -431,6 +453,62 @@ impl BunshnApp {
             .text_color(pal.warning_fg)
             .child(div().size(px(5.)).rounded_full().bg(pal.warning_fg))
             .child("Needs you");
+        let card = self.ask_card(a, thread, keys, cx);
+        div()
+            // Its buttons are its own: a press on one card must not end as a click on another.
+            .id(SharedString::from(format!("ask-{}", a.id.0)))
+            .flex()
+            .flex_col()
+            .rounded(px(12.))
+            .bg(pal.card)
+            .border_1()
+            .border_color(pal.warning_fg)
+            .overflow_hidden()
+            .child(card.head.children((!asks).then_some(badge)))
+            .child(card.body)
+            .child(card.foot.pb(px(if keys { 6. } else { 10. })))
+            .when(keys, |d| {
+                d.child(
+                    div()
+                        .px(px(14.))
+                        .pb(px(10.))
+                        .text_size(px(crate::theme::text::XS))
+                        .text_color(pal.muted_fg)
+                        .child("Type a reply and press Enter to deny with feedback"),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The parts of a request that waits. `keys`: its buttons name the keys that press them.
+    pub(crate) fn ask_card(
+        &self,
+        a: &ApprovalItem,
+        thread: Option<&Thread>,
+        keys: bool,
+        cx: &mut Context<Self>,
+    ) -> AskCard {
+        if !a.questions.is_empty() {
+            return self.question_card(a, cx);
+        }
+        let pal = palette(cx);
+        let root = thread.map(|t| self.thread_dir(t)).unwrap_or_default();
+        let live = self.may_answer(&a.id);
+        let shown = a
+            .shown
+            .get_or_init(|| Box::new(Ask::new(a, &root, &|id| self.thread_label(id))));
+        let p = &shown.permit;
+        // More for a sub-thread or a project than the agent has: setting by setting.
+        let over = crate::beyond::of(&a.tool_name, &a.input_json);
+        let tile = div()
+            .flex_none()
+            .size(px(28.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(pal.warning_fg.opacity(0.16))
+            .child(glyph(p.glyph, 15., pal.warning_fg));
         let folder = p.cwd.clone().unwrap_or(root);
         let body = div()
             .flex()
@@ -438,7 +516,8 @@ impl BunshnApp {
             .gap(px(8.))
             .px(px(14.))
             .pt(px(10.))
-            .when(!p.target.is_empty(), |d| {
+            .when_some(over.as_ref(), |d, over| d.child(over.render(&a.id.0, &pal)))
+            .when(over.is_none() && !p.target.is_empty(), |d| {
                 d.child(
                     div()
                         .text_size(px(crate::theme::text::MD))
@@ -446,10 +525,10 @@ impl BunshnApp {
                         .child(p.target.clone()),
                 )
             })
-            .when(!shown.rows.is_empty(), |d| {
+            .when(over.is_none() && !shown.rows.is_empty(), |d| {
                 d.child(shown.render(&a.id.0, &pal))
             })
-            .when(!p.short.is_empty(), |d| {
+            .when(over.is_none() && !p.short.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -469,6 +548,22 @@ impl BunshnApp {
                                         .child(value.clone()),
                                 )
                         })),
+                )
+            })
+            .children(a.keys.iter().map(|(name, input)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().flex_1().truncate().child(mono(name.clone(), 12.)))
+                    .child(div().flex_1().child(Input::new(input).small()))
+            }))
+            .when(!a.keys.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_size(px(crate::theme::text::SM))
+                        .text_color(pal.muted_fg)
+                        .child("Goes to this tool. The agent does not see it."),
                 )
             })
             .when(p.glyph == "terminal" && !folder.is_empty(), |d| {
@@ -494,101 +589,99 @@ impl BunshnApp {
                 .text_size(px(crate::theme::text::XS))
                 .child(label)
         };
-        // Enter and Esc answer the open thread only, so a sub-thread's approval does not show them.
-        let keys = self.tl.pending_approval().is_some_and(|p| p.id == a.id);
+        let [always, once, no] = match a.tool_name == PROJECT_ASK {
+            true => PROJECT_ANSWERS,
+            false => ["Always allow", "Allow once", "Deny"],
+        };
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
         let allow = Button::new("once")
+            .debug_selector(|| "allow-once".into())
             .primary()
+            .disabled(!live)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child("Allow once")
+                    .child(once)
                     .when(keys, |d| {
                         d.child(chip("Enter", pal.primary_fg.opacity(0.22), pal.primary_fg))
                     }),
             )
-            .on_click(cx.listener(move |app, _, _, cx| {
-                app.answer(id.clone(), ApprovalDecision::AllowOnce, None, cx)
-            }));
+            .on_click(answers(cx, move |app, cx| app.allow(id.clone(), cx)));
         // Claude's rule is kept in server memory, Codex's per session. OpenCode and Grok say
         // what theirs covers, and the card shows it.
+        let until = match own_tool(&a.tool_name) {
+            Some("run_command") => "This command, in this thread, until the server restarts",
+            Some(tool) if tool.contains("__") => {
+                "This tool, in this thread, until the server restarts"
+            }
+            _ => "Until this thread's harness session ends or the server restarts",
+        };
+        let own = thread.is_some_and(|t| {
+            let env = self.env_of_project(&t.project_id);
+            matches!(env.cfg.kind, crate::env::Kind::Local)
+        });
+        // Asked each time.
+        let lasts = may_always(&a.tool_name, &a.input_json, own) && over.is_none();
         let always = Button::new("always")
             .outline()
-            .label("Always allow")
+            .disabled(!live)
+            .label(always)
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
-                b.tooltip("Until this thread's harness session ends or the server restarts")
+                b.tooltip(until)
             })
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(answers(cx, move |app, cx| {
                 app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
             }));
         let deny = Button::new("deny")
+            .debug_selector(|| "deny".into())
             .ghost()
+            .disabled(!live)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child("Deny")
+                    .child(no)
                     .when(keys, |d| d.child(chip("Esc", pal.accent, pal.muted_fg))),
             )
-            .on_click(cx.listener(move |app, _, _, cx| {
+            .on_click(answers(cx, move |app, cx| {
                 app.answer(id3.clone(), ApprovalDecision::Deny, None, cx)
             }));
-        div()
-            // Its buttons are its own: a press on one card must not end as a click on another.
-            .id(SharedString::from(format!("ask-{}", a.id.0)))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .bg(pal.card)
-            .border_1()
-            .border_color(pal.warning_fg)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .child(tile)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_size(px(crate::theme::text::LG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(p.title.clone()),
-                    )
-                    .child(badge),
-            )
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .pt(px(10.))
-                    .pb(px(if keys { 6. } else { 10. }))
-                    .child(allow)
-                    .child(always)
-                    .child(div().flex_1())
-                    .child(deny),
-            )
-            .when(keys, |d| {
-                d.child(
+        AskCard {
+            head: div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(tile)
+                .child(
                     div()
-                        .px(px(14.))
-                        .pb(px(10.))
-                        .text_size(px(crate::theme::text::XS))
-                        .text_color(pal.muted_fg)
-                        .child("Type a reply and press Enter to deny with feedback"),
-                )
-            })
-            .into_any_element()
+                        .min_w_0()
+                        .text_size(px(crate::theme::text::LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(match (&over, asker(&a.input_json)) {
+                            (Some(over), _) => over.title.clone(),
+                            (None, Some(who)) => format!("{who} \u{b7} {}", p.title),
+                            (None, None) => p.title.clone(),
+                        }),
+                ),
+            body,
+            foot: div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .pt(px(10.))
+                .children((a.tool_name != PROJECT_ASK || may_load(&a.input_json)).then_some(allow))
+                // A key is not for always.
+                .children((p.keys.is_empty() && lasts).then_some(always))
+                .child(div().flex_1())
+                .child(deny),
+        }
     }
 
     pub(crate) fn render_plan(
@@ -705,131 +798,184 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// A pending question approval: each question with its options (radio buttons, or
-    /// checkboxes for multi-select) and an "Other" field, then Submit and Decline.
-    fn render_question(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AnyElement {
+    /// The question that a request shows now.
+    pub(crate) fn question_page(&self, a: &ApprovalItem, cx: &App) -> Page {
+        let at = self.asked.pages.get(&a.id).copied();
+        page(&a.questions, &a.half(cx), at)
+    }
+
+    /// The questions of a request, one at a time: its options (radio buttons, or checkboxes for
+    /// multi-select) and an "Other" field, then the way on and Decline.
+    fn question_card(&self, a: &ApprovalItem, cx: &mut Context<Self>) -> AskCard {
         let pal = palette(cx);
-        let label_el = |label: &str| {
+        let live = self.may_answer(&a.id);
+        let page = self.question_page(a, cx);
+        let qi = page.at;
+        let small = |text: String| {
             div()
-                .text_size(px(theme::text::XS))
-                .font_weight(FontWeight::MEDIUM)
+                .text_size(px(theme::text::SM))
                 .text_color(pal.muted_fg)
-                .child(label.to_uppercase())
+                .child(text)
         };
-        let mut body = div().flex().flex_col().gap(px(12.)).px(px(14.)).pt(px(10.));
-        for (qi, q) in a.questions.iter().enumerate() {
-            let picks = a.picks.get(qi).cloned().unwrap_or_default();
-            let mut block = div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .when(!q.header.is_empty(), |b| b.child(label_el(&q.header)))
-                .child(
-                    div()
-                        .text_size(px(theme::text::MD))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(q.question.clone()),
-                );
+        let mut body = div().flex().flex_col().gap(px(10.)).px(px(14.)).pt(px(10.));
+        if let Some(q) = a.questions.get(qi) {
+            let head = (!q.header.is_empty()).then(|| {
+                div()
+                    .text_size(px(theme::text::XS))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.muted_fg)
+                    .child(q.header.to_uppercase())
+            });
+            body = body.children(head).child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(theme::text::LG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(q.question.clone()),
+                    )
+                    .child(small(page.label()).flex_none()),
+            );
+            let picks = a.picks.get(qi).map_or(&[][..], Vec::as_slice);
             for (oi, o) in q.options.iter().enumerate() {
                 let on = picks.contains(&o.label);
                 let (id, label, multi) = (a.id.clone(), o.label.clone(), q.multi_select);
-                let pick = cx.listener(move |app, _: &bool, _, cx| {
-                    app.toggle_pick(&id, qi, &label, multi, cx)
+                let pick = cx.listener(move |app, _: &bool, window, cx| {
+                    // The mouse cannot reach it there.
+                    if !app.covered(window, cx) && app.may_answer(&id) {
+                        app.toggle_pick(&id, qi, &label, multi, cx)
+                    }
                 });
                 let key = SharedString::from(format!("q-{}-{qi}-{oi}", a.id.0));
                 let control = if multi {
                     Checkbox::new(key)
                         .checked(on)
+                        .disabled(!live)
                         .label(o.label.clone())
                         .on_click(pick)
                         .into_any_element()
                 } else {
                     Radio::new(key)
                         .checked(on)
+                        .disabled(!live)
                         .label(o.label.clone())
                         .on_click(pick)
                         .into_any_element()
                 };
-                block = block.child(
+                body = body.child(
                     div()
+                        .debug_selector(move || format!("pick-{qi}-{oi}"))
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_size(px(theme::text::SM))
-                        .child(control)
+                        .flex_col()
+                        .text_size(px(theme::text::MD))
+                        .child(div().flex().child(control))
                         .when(!o.description.is_empty(), |r| {
-                            r.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(pal.muted_fg)
-                                    .child(o.description.clone()),
-                            )
+                            r.child(small(o.description.clone()).pl(px(21.)))
                         }),
                 );
             }
             if let Some(Some(other)) = a.other.get(qi) {
-                block = block.child(Input::new(other).small());
+                body = body.child(Input::new(other));
             }
-            body = body.child(block);
         }
-        let (id, id2) = (a.id.clone(), a.id.clone());
-        div()
-            .id(SharedString::from(format!("ask-{}", a.id.0)))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .bg(pal.card)
-            .border_1()
-            .border_color(pal.warning_fg)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .child(glyph(
-                        "message-circle-question-mark",
-                        theme::glyph::MD,
-                        pal.warning_fg,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(theme::text::LG))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("The agent asks"),
-                    ),
-            )
-            .child(body)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(12.))
-                    .child(Button::new("q-submit").primary().label("Submit").on_click(
-                        cx.listener(move |app, _, _, cx| app.submit_question(id.clone(), cx)),
-                    ))
-                    .child(div().flex_1())
-                    .child(Button::new("q-decline").ghost().label("Decline").on_click(
-                        cx.listener(move |app, _, _, cx| {
-                            app.answer(id2.clone(), ApprovalDecision::Deny, None, cx)
-                        }),
-                    )),
-            )
-            .into_any_element()
+        let [on, back, no] = [(); 3].map(|()| a.id.clone());
+        let last = page.at + 1 >= page.of;
+        AskCard {
+            head: div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(glyph(
+                    "message-circle-question-mark",
+                    theme::glyph::MD,
+                    pal.warning_fg,
+                ))
+                .child(
+                    div()
+                        .text_size(px(theme::text::LG))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("The agent asks"),
+                ),
+            body,
+            foot: div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(14.))
+                .pt(px(12.))
+                .child(
+                    Button::new("q-on")
+                        .primary()
+                        .label(if last { "Submit" } else { "Next" })
+                        .disabled(!live || !(page.next || page.submit))
+                        .on_click(answers(cx, move |app, cx| app.question_on(on.clone(), cx))),
+                )
+                .when(page.back, |d| {
+                    d.child(
+                        Button::new("q-back")
+                            .ghost()
+                            .label("Back")
+                            .on_click(answers(cx, move |app, cx| app.question_back(&back, cx))),
+                    )
+                })
+                .child(div().flex_1())
+                .child(
+                    Button::new("q-decline")
+                        .ghost()
+                        .label("Decline")
+                        .disabled(!live)
+                        .on_click(answers(cx, move |app, cx| {
+                            app.answer(no.clone(), ApprovalDecision::Deny, None, cx)
+                        })),
+                ),
+        }
     }
 
-    /// The loaded chats: the open thread's, then its sub-threads'.
+    /// "Next", or "Submit" on the last question.
+    pub(crate) fn question_on(&mut self, id: ApprovalId, cx: &mut Context<Self>) {
+        let Some(page) = self.page_of(&id, cx).filter(|_| self.may_answer(&id)) else {
+            return;
+        };
+        if page.next {
+            self.asked.pages.insert(id, page.at + 1);
+            // A second press is not meant for the question that has come up.
+            self.moved(cx);
+            cx.notify();
+        } else if page.submit {
+            self.submit_question(id, cx);
+        }
+    }
+
+    pub(crate) fn question_back(&mut self, id: &ApprovalId, cx: &mut Context<Self>) {
+        if let Some(page) = self.page_of(id, cx).filter(|p| p.back) {
+            self.asked.pages.insert(id.clone(), page.at - 1);
+            self.moved(cx);
+            cx.notify();
+        }
+    }
+
+    fn page_of(&mut self, id: &ApprovalId, cx: &App) -> Option<Page> {
+        let at = self.asked.pages.get(id).copied();
+        let a = self.question_mut(id)?;
+        Some(page(&a.questions, &a.half(cx), at))
+    }
+
+    /// The loaded chats: the open thread's, its sub-threads', then the request from further down
+    /// that is read above the message box.
     fn chats_mut(&mut self) -> impl Iterator<Item = &mut TimelineState> {
-        std::iter::once(&mut self.tl).chain(self.kids.tl.values_mut())
+        std::iter::once(&mut self.tl)
+            .chain(self.kids.tl.values_mut())
+            .chain(self.below.open.iter_mut().map(|o| &mut o.tl))
     }
 
-    fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
+    pub(crate) fn question_mut(&mut self, id: &ApprovalId) -> Option<&mut ApprovalItem> {
         self.chats_mut()
             .flat_map(|tl| &mut tl.items)
             .find_map(|i| match i {
@@ -838,7 +984,13 @@ impl BunshnApp {
             })
     }
 
-    fn toggle_pick(
+    /// The card of this question is here, and can be answered.
+    pub(crate) fn has_question(&mut self, id: &ApprovalId) -> bool {
+        self.question_mut(id)
+            .is_some_and(|a| !a.questions.is_empty())
+    }
+
+    pub(crate) fn toggle_pick(
         &mut self,
         id: &ApprovalId,
         q: usize,
@@ -856,17 +1008,124 @@ impl BunshnApp {
             } else {
                 picks.push(label.to_owned());
             }
+            self.answer_begun(id, cx);
             cx.notify();
         }
     }
 
-    /// Give pending questions that take free text their "Other" field.
+    /// Keep what is filled in on a card as unsent text (`unsent.rs`).
+    fn answer_begun(&mut self, id: &ApprovalId, cx: &App) {
+        let kids = self.kids.tl.iter();
+        let chats = self.selected.iter().map(|t| (t, &self.tl)).chain(kids);
+        let mut chats = chats.chain(self.card_below());
+        let found = chats.find_map(|(thread, tl)| {
+            let card = tl.items.iter().find_map(|i| match i {
+                Item::Approval(a) if &a.id == id && a.resolved.is_none() => Some(a),
+                _ => None,
+            })?;
+            let to = MessageTo::Answer(thread.clone(), id.clone());
+            Some(unsent::answer(to, &card.half(cx)))
+        });
+        if let Some(u) = found {
+            self.unsent.texts.insert(u.to.clone(), u);
+        }
+    }
+
+    /// Show an answer that was begun before, or on another device, on its card.
+    pub(crate) fn fill_card(
+        &mut self,
+        id: &ApprovalId,
+        half: &[HalfAnswer],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(a) = self.question_mut(id) else {
+            return;
+        };
+        let nothing = HalfAnswer::default();
+        for (at, picks) in a.picks.iter_mut().enumerate() {
+            let half = half.get(at).unwrap_or(&nothing);
+            picks.clone_from(&half.picks);
+            if let Some(Some(other)) = a.other.get(at)
+                && other.read(cx).value() != half.typed.as_str()
+            {
+                other.update(cx, |i, cx| i.set_value(half.typed.clone(), window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Allow once, with the keys that are typed on the card.
+    pub(crate) fn allow(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        if !self.may_answer(&approval_id) {
+            return;
+        }
+        // The fields go, so that nothing keeps the keys.
+        let keys = self.question_mut(&approval_id);
+        let keys = keys.map(|a| std::mem::take(&mut a.keys));
+        let keys: Vec<_> = keys
+            .into_iter()
+            .flatten()
+            .map(|(name, input)| (name, Secret(input.read(cx).value().trim().to_owned())))
+            .filter(|(_, key)| !key.0.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return self.answer(approval_id, ApprovalDecision::AllowOnce, None, cx);
+        }
+        let id = approval_id.clone();
+        self.send_answer(id, Request::AllowWithKeys { approval_id, keys }, cx);
+    }
+
+    /// Give pending questions that take free text their "Other" field, and those that ask for keys
+    /// a field for each.
     pub(crate) fn ensure_question_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut begun = Vec::new();
+        let fields = self.chats_mut().flat_map(|tl| &tl.items);
+        let fields: Vec<_> = fields
+            .filter_map(|i| match i {
+                Item::Approval(a) if a.resolved.is_none() && !a.other.is_empty() => {
+                    Some((a.id.clone(), a.other.clone()))
+                }
+                _ => None,
+            })
+            .collect();
         for i in self.chats_mut().flat_map(|tl| &mut tl.items) {
+            if let Item::Approval(a) = i
+                && a.resolved.is_none()
+                && a.keys.is_empty()
+                && a.tool_name.ends_with("_mcp_server")
+            {
+                let names = permit(&a.tool_name, "", &a.input_json, &str::to_owned).keys;
+                let id = a.id.clone();
+                a.keys = names
+                    .into_iter()
+                    .map(|name| {
+                        let input = cx
+                            .new(|cx| InputState::new(window, cx).placeholder("Key").masked(true));
+                        let id = id.clone();
+                        cx.subscribe_at(&input, window, move |app, _, ev, window, cx| {
+                            if let InputEvent::PressEnter { .. } = ev
+                                && !app.covered(window, cx)
+                            {
+                                app.allow(id.clone(), cx);
+                            }
+                        })
+                        .detach();
+                        (name, input)
+                    })
+                    .collect();
+            }
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
                 && a.other.len() != a.questions.len()
             {
+                begun.push(a.id.clone());
+                // Its chat may arrive while the user types on the copy in the strip.
+                if let Some((_, theirs)) = fields.iter().find(|(id, _)| *id == a.id) {
+                    a.other.clone_from(theirs);
+                    continue;
+                }
+                let id = a.id.clone();
                 a.other = a
                     .questions
                     .iter()
@@ -877,19 +1136,42 @@ impl BunshnApp {
                             } else {
                                 "Other"
                             };
-                            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+                            let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+                            let id = id.clone();
+                            cx.subscribe(&input, move |app, _, ev: &InputEvent, cx| {
+                                if let InputEvent::Change = ev {
+                                    app.answer_begun(&id, cx);
+                                }
+                            })
+                            .detach();
+                            input
                         })
                     })
                     .collect();
             }
         }
+        for id in begun {
+            let its = |to: &&MessageTo| matches!(to, MessageTo::Answer(_, a) if *a == id);
+            let half = self.unsent.texts.iter().find(|(to, _)| its(to));
+            if let Some(half) = half.map(|(_, u)| unsent::answers_in(u)) {
+                self.fill_card(&id, &half, window, cx);
+            }
+            // It stays at this question, also when that gets its answer here or elsewhere.
+            if let Some(page) = self.page_of(&id, cx) {
+                self.asked.pages.entry(id).or_insert(page.at);
+            }
+        }
     }
 
     pub(crate) fn submit_question(&mut self, approval_id: ApprovalId, cx: &mut Context<Self>) {
+        if self.page_of(&approval_id, cx).is_none_or(|p| !p.submit) {
+            return;
+        }
         let Some(answers) = self.question_mut(&approval_id).map(|a| a.answers(cx)) else {
             return;
         };
-        self.fire(
+        self.send_answer(
+            approval_id.clone(),
             Request::AnswerQuestion {
                 approval_id,
                 answers,
@@ -905,7 +1187,8 @@ impl BunshnApp {
         message: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.fire(
+        self.send_answer(
+            approval_id.clone(),
             Request::AnswerApproval {
                 approval_id,
                 decision,
@@ -1146,12 +1429,10 @@ mod tests {
     use super::*;
 
     #[core::prelude::v1::test]
-    fn formats_durations_and_exit_codes() {
+    fn formats_durations() {
         assert_eq!(fmt_ms(4200), "4.2s");
         assert_eq!(fmt_ms(38_400), "38s");
         assert_eq!(fmt_ms(125_000), "2m 5s");
-        assert_eq!(exit_code("Process exited with code 101"), Some(101));
-        assert_eq!(exit_code("ok"), None);
     }
 
     #[core::prelude::v1::test]
@@ -1174,6 +1455,7 @@ mod tests {
         let content = "x\n".repeat(5000);
         let input = serde_json::json!({"file_path": r"C:\proj\src\a.rs", "content": content});
         let a = ask("Write", input);
+        assert_eq!(a.permit.title, "Replace the whole file?");
         assert!(matches!(&a.rows[0], AskRow::Head(p, Some((5000, 0))) if p == r"src\a.rs"));
         assert_eq!(a.rows.len(), 5001);
     }

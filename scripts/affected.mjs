@@ -1,0 +1,181 @@
+// What CI has to run (ci.yml `changes`). Prints `name=value` lines for $GITHUB_OUTPUT.
+//
+// pull_request: the crates whose files changed against the base, and those that depend on them; on
+// Linux only, as Windows is tested on the developer's computer (scripts/test-all.ps1).
+// push: nothing, if this very tree has passed; else what changed since the last commit that passed.
+// Anything else, the label `full-ci`, a red weekly run, or any doubt: everything.
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const ALL = "all";
+const WINDOWS = "windows-latest";
+const LINUX = "ubuntu-22.04";
+
+/** The crates of this repo that a Cargo.toml depends on, however it says so. */
+export const named = (toml) =>
+  [...toml.matchAll(/^[ \t]*(?:\[[^\]\n]*dependencies\.)?(bunshn-[a-z0-9-]+)[ \t]*[=.\]]|package[ \t]*=[ \t]*["'](bunshn-[a-z0-9-]+)["']/gm)].map((m) => m[1] ?? m[2]);
+
+/** Each crate with the crates it depends on. */
+export function dependencies(root) {
+  const names = (file) => named(readFileSync(file, "utf8"));
+  const crates = {};
+  for (const name of readdirSync(`${root}/crates`)) {
+    if (existsSync(`${root}/crates/${name}/Cargo.toml`)) crates[name] = names(`${root}/crates/${name}/Cargo.toml`);
+  }
+  return { crates, mobile: names(`${root}/mobile/core/Cargo.toml`) };
+}
+
+/** What the changed files ask for. A path that is not known here asks for everything. */
+export function affected(files, { crates, mobile }) {
+  const changed = new Set();
+  let phone = false;
+  let install = false;
+  for (const f of files) {
+    const crate = /^crates\/([^/]+)\/(.*)$/.exec(f);
+    if (crate) {
+      // A manifest can turn features of shared dependencies on or off for the other crates too.
+      if (!(crate[1] in crates) || crate[2] === "Cargo.toml") return ALL;
+      if (/^(CLAUDE|README)\.md$/.test(crate[2])) continue;
+      changed.add(crate[1]);
+      // The installers' test reads the keys, and the packages take the icons.
+      if (f === "crates/bunshn-update/update-keys.txt" || f.startsWith("crates/bunshn-desktop/assets/icon/")) install = true;
+    } else if (f.startsWith("mobile/")) {
+      if (!f.endsWith(".md")) phone = true;
+    } else if (/^(packaging\/|scripts\/(install|update-test)[^/]*$)/.test(f)) {
+      install = true;
+    } else if (
+      // Read by no test of a pull request; the `changes` and `deps` jobs, which always run, check some.
+      !/^(docs\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices)\.(ps1|sh|mjs)$)/.test(f)
+    ) {
+      return ALL;
+    }
+  }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const [name, deps] of Object.entries(crates)) {
+      if (!changed.has(name) && deps.some((d) => changed.has(d))) {
+        changed.add(name);
+        grew = true;
+      }
+    }
+  }
+  if (mobile.some((d) => changed.has(d))) phone = true;
+  return { crates: [...changed].sort(), mobile: phone, install };
+}
+
+/** The job outputs for a result of `affected`. `full`: with Windows, which a pull request leaves out. */
+export function outputs(result, event, full = event !== "pull_request") {
+  const all = result === ALL;
+  const crates = all ? [] : result.crates;
+  const run = all || crates.length > 0;
+  const linux = { os: LINUX, part: "all", args: "" };
+  // Windows is slow: with the server's tests, its run is split in two jobs.
+  const onWindows =
+    all || crates.includes("bunshn-server")
+      ? [
+          { os: WINDOWS, part: "unit", args: "--lib --bins --examples" },
+          { os: WINDOWS, part: "integration", args: '--test "*"' },
+        ]
+      : [{ os: WINDOWS, part: "all", args: "" }];
+  return {
+    // Never empty: GitHub drops an empty output, which would look like a lost one.
+    packages: !run ? "none" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
+    tests: JSON.stringify({ include: full ? [...onWindows, linux] : [linux] }),
+    // For `lint` and `install`.
+    systems: JSON.stringify(full ? [WINDOWS, LINUX] : [LINUX]),
+    install: String(all || result.install),
+    // On a push, release.yml calls mobile.yml itself.
+    mobile: String(event !== "push" && (all || result.mobile)),
+  };
+}
+
+const git = (...args) => execFileSync("git", ["-c", "core.quotePath=false", ...args], { encoding: "utf8", maxBuffer: 1 << 26 }).trim();
+const api = (path) =>
+  JSON.parse(execFileSync("gh", ["api", `repos/${process.env.GITHUB_REPOSITORY}/${path}`], { encoding: "utf8", maxBuffer: 1 << 26 }));
+const diff = (from) => git("diff", "--name-only", "--no-renames", from, "HEAD", "--").split("\n").filter(Boolean);
+const isAncestor = (sha) => {
+  try {
+    execFileSync("git", ["merge-base", "--is-ancestor", sha, "HEAD"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+};
+// The check of a push is `ci / check` of release.yml's run. The run as a whole may be red for the release.
+const passed = (run) =>
+  api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === "ci / check" && j.conclusion === "success");
+
+/** Whether the jobs of a pull request's run tested everything on Windows: only a full run does. */
+export const ranWindows = (jobs) =>
+  ["unit", "integration"].every((part) =>
+    jobs.some((j) => j.conclusion === "success" && j.name.startsWith(`test (${WINDOWS}, ${part},`)));
+
+/** Whether the last weekly run found what the runs of pushes let through. */
+function weeklyRed() {
+  try {
+    const [last] = api("actions/workflows/weekly.yml/runs?status=completed&per_page=1").workflow_runs;
+    return Boolean(last) && last.conclusion !== "success";
+  } catch (error) {
+    // GitHub does not know the workflow until it is on main.
+    if (String(error.stderr).includes("HTTP 404")) return false;
+    throw error;
+  }
+}
+
+/** For a push: what has not passed yet. */
+function sinceLastPass(deps) {
+  if (weeklyRed()) throw new Error("the last weekly run failed; run weekly.yml again once it is mended");
+  const tree = git("rev-parse", "HEAD^{tree}");
+  const pushes = (query) => api(`actions/workflows/release.yml/runs?event=push&per_page=50${query}`).workflow_runs;
+  // This tree has passed already, on dev or main.
+  const same = pushes("").find((r) => r.head_commit?.tree_id === tree && passed(r));
+  if (same) {
+    console.error(`this tree passed in run ${same.id}`);
+    return { crates: [], mobile: false, install: false };
+  }
+  // Not the commit before this push: its run may have failed or been replaced in the queue.
+  const branch = encodeURIComponent(process.env.GITHUB_REF_NAME);
+  const last = pushes(`&branch=${branch}`).find((r) => isAncestor(r.head_sha) && passed(r));
+  if (!last) throw new Error("no earlier commit that passed");
+  // A pull request that passed with this tree, against that commit, and on Windows too: without the
+  // label `full-ci` it did not, and this push then tests. Its run's name has the merge commit
+  // that was tested (ci.yml run-name). A workflow can give its run any name, so: not from a fork, and
+  // only the run of a head that is part of this push and a parent of the commit it names.
+  for (const run of api("actions/workflows/ci.yml/runs?event=pull_request&status=success&per_page=50").workflow_runs) {
+    const merge = /^#\d+ @([0-9a-f]{40}) /.exec(run.display_title)?.[1];
+    if (!merge || run.head_repository?.full_name !== process.env.GITHUB_REPOSITORY || !isAncestor(run.head_sha)) continue;
+    const commit = api(`git/commits/${merge}`);
+    if (commit.tree.sha === tree && commit.parents[0]?.sha === last.head_sha && commit.parents[1]?.sha === run.head_sha &&
+      ranWindows(api(`actions/runs/${run.id}/jobs?per_page=100`).jobs)) {
+      console.error(`this tree passed in pull request run ${run.id}`);
+      return { crates: [], mobile: false, install: false };
+    }
+  }
+  console.error(`changed since ${last.head_sha}, which passed`);
+  return affected(diff(last.head_sha), deps);
+}
+
+function main() {
+  const { GITHUB_EVENT_NAME: event, PR_NUMBER: pr } = process.env;
+  let result = ALL;
+  let full = event !== "pull_request";
+  try {
+    const deps = dependencies(".");
+    if (event === "pull_request") {
+      // Read now, not from the event: "Re-run all jobs" then sees a label added since.
+      full = api(`pulls/${pr}`).labels.some((l) => l.name === "full-ci");
+      // HEAD is the merge of the pull request into its base.
+      if (!full) result = affected(diff("HEAD^1"), deps);
+    } else if (event === "push") {
+      result = sinceLastPass(deps);
+    }
+  } catch (error) {
+    full = true;
+    console.error(`::warning title=Full run::What changed is not known: ${error.message}`);
+  }
+  const out = outputs(result, event, full);
+  console.log(Object.entries(out).map(([k, v]) => `${k}=${v}`).join("\n"));
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1]).href) main();

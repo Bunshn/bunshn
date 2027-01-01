@@ -1,7 +1,7 @@
 //! Dev tool: end-to-end driver. Adds a project, sends a prompt, prints streamed events and
 //! allows any approval. `cargo run -p bunshn-client --example drive --features smol -- \
 //!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]
-//!   [--provider claude|opencode|codex|grok] [--mode default|edits|plan|bypass] [--wait SECS]
+//!   [--provider claude|opencode|codex|grok|antigravity] [--mode default|edits|plan|bypass] [--wait SECS]
 //!   [--new TITLE] [--agent ID]`
 //! (`--hold` leaves the first approval pending; `--wait` pauses before each approval, for
 //! recordings; `--provider` switches the thread's harness, so pass it on the first run only;
@@ -47,6 +47,7 @@ fn main() -> Result<()> {
                     "opencode" => Provider::OpenCode,
                     "codex" => Provider::Codex,
                     "grok" => Provider::Grok,
+                    "antigravity" => Provider::Antigravity,
                     _ => bail!("unknown provider {v}"),
                 })
             }
