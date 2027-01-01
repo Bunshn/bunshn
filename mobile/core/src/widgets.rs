@@ -107,6 +107,8 @@ pub struct WidgetPress {
     pub warning: String,
     /// Why it cannot be pressed now.
     pub disabled: String,
+    /// It runs something: "Run" is the answer to what is asked, else "Open".
+    pub runs: bool,
 }
 
 /// What is left to do for the app after a press.
@@ -156,6 +158,7 @@ impl From<&Press> for WidgetPress {
             label: p.label.clone(),
             warning: p.warning.clone(),
             disabled: p.disabled.clone(),
+            runs: p.runs,
         }
     }
 }

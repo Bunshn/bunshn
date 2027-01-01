@@ -285,6 +285,15 @@ mod tests {
     /// A key typed on the card goes to the server alone, and the card keeps nothing of it.
     #[gpui_kit::test]
     fn a_key_leaves_the_card_once(cx: &mut gpui_kit::TestAppContext) {
+        key_leaves("bunshn__add_mcp_server", cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_key_of_a_script_leaves_the_card_once(cx: &mut gpui_kit::TestAppContext) {
+        key_leaves("bunshn__widget_script", cx);
+    }
+
+    fn key_leaves(tool: &str, cx: &mut gpui_kit::TestAppContext) {
         use crate::{drawn, timeline::Item};
         let (app, cx) = drawn::main_window(cx);
         let (cmds, asked) = async_channel::unbounded();
@@ -296,7 +305,7 @@ mod tests {
             app.tl.items.push(Item::Approval(ApprovalItem::new(
                 id.clone(),
                 None,
-                "bunshn__add_mcp_server".into(),
+                tool.into(),
                 String::new(),
                 r#"{"name":"x","source":"npx x","keys":["API_KEY","OTHER"]}"#.into(),
             )));

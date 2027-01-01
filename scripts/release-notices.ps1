@@ -38,6 +38,8 @@ $files = [ordered]@{
     'fonts-KaTeX-OFL.txt'                 = Join-Path (Get-CrateDir 'ratex-katex-fonts') 'fonts/OFL.txt'
     # The fonts' copyright and reserved names, and KaTeX's own MIT notice: RaTeX is made from KaTeX.
     'math-KaTeX-NOTICE.txt'               = Join-Path $repo 'crates/bunshn-desktop/assets/math/NOTICE.txt'
+    # mlua builds Luau in from this crate, which the list of linked crates does not have: it only helps build.
+    'Luau-LICENSE.txt'                    = Join-Path (Get-CrateDir 'luau0-src') 'LICENSE'
     'rust-std-COPYRIGHT.html'             = Join-Path (& ($cargo -replace 'cargo(\.exe)?$', 'rustc$1') --print sysroot) 'share/doc/rust/COPYRIGHT-library.html'
 }
 foreach ($name in $files.Keys) { Copy-Item $files[$name] (Join-Path $dir $name) }

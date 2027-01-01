@@ -190,7 +190,9 @@ pub fn examples() -> Value {
         {"part": "button", "id": "all", "label": "Look into all", "warning": "Starts 3 threads",
             "do": {"action": "message", "say": "Look into the 3 open bugs"}},
         {"part": "button", "id": "site", "label": "Open the tracker",
-            "do": {"action": "open", "web": "https://example.com/bugs"}}
+            "do": {"action": "open", "web": "https://example.com/bugs"}},
+        {"part": "button", "id": "log", "label": "Log",
+            "do": {"action": "run", "command": "git log --oneline -5"}}
     ])
 }
 
@@ -289,8 +291,9 @@ impl Check {
             Is::Id => {
                 let id = line(v, 64, false, path)?;
                 let name = id.as_str().unwrap_or_default().to_owned();
-                if name == TITLE {
-                    return Err(format!("{path}: \"{TITLE}\" is taken"));
+                // What Bunshn itself puts there begins like the second.
+                if name == TITLE || name.starts_with("bunshn.") {
+                    return Err(format!("{path}: \"{name}\" is taken"));
                 }
                 if !self.ids.insert(name.clone()) {
                     return Err(format!("{path}: \"{name}\" is there twice"));
@@ -390,6 +393,12 @@ impl Check {
         let fields: &[&str] = match given.get("action").and_then(Value::as_str) {
             Some("message") => &["say"],
             Some("open") => &["tool", "thread", "file", "line", "web"],
+            // A title has no place for the label that says so.
+            Some("run" | "script") if path == "title.do" => {
+                return Err(format!("{path}.action: not in a title; use a button"));
+            }
+            Some("run") => &["command"],
+            Some("script") => &["fn"],
             Some("command") if self.own => &["name"],
             Some("command") => {
                 return Err(format!(
@@ -397,7 +406,9 @@ impl Check {
                 ));
             }
             _ => {
-                return Err(format!("{path}.action: has to be one of message, open"));
+                return Err(format!(
+                    "{path}.action: has to be one of message, open, run, script"
+                ));
             }
         };
         if let Some(name) = given
@@ -417,6 +428,13 @@ impl Check {
                 let say = say.ok_or_else(|| format!("{path}.say: is missing"))?;
                 may_say(say.as_str().unwrap_or_default())
                     .map_err(|why| format!("{path}.say: {why}"))?;
+            }
+            ["command"] => {
+                let command = text("command", 1000, false)?;
+                command.ok_or_else(|| format!("{path}.command: is missing"))?;
+            }
+            ["fn"] => {
+                text("fn", 64, false)?.ok_or_else(|| format!("{path}.fn: is missing"))?;
             }
             ["name"] => {
                 text("name", 64, false)?.ok_or_else(|| format!("{path}.name: is missing"))?;
@@ -583,8 +601,18 @@ pub fn acts<E>(
     Ok(out)
 }
 
+/// The label of a button that runs something says so, whatever its maker calls it.
+fn runs(o: &Value) -> Option<String> {
+    let label = match o["do"]["action"].as_str()? {
+        "run" => format!("Run {}", o["do"]["command"].as_str()?),
+        "script" => format!("Run: {}", o["label"].as_str().or(o["title"].as_str())?),
+        _ => return None,
+    };
+    fit(&label, 60)
+}
+
 /// A checked content with what only the server writes: the plain text of each part, the fields an
-/// app must know, and the numbers to press with.
+/// app must know, the numbers to press with, and the labels of what runs something.
 pub fn filled(content: &Value, acts: &Acts) -> Value {
     fn object(o: &mut Value, id: Option<&str>, acts: &Acts) {
         let must: Vec<&str> = MUST
@@ -602,12 +630,15 @@ pub fn filled(content: &Value, acts: &Acts) -> Value {
         if !must.is_empty() {
             o["must"] = json!(must);
         }
+        if let Some(label) = runs(o).filter(|_| o["id"] != "bunshn.again") {
+            o["label"] = label.into();
+        }
     }
     fn parts(list: &mut Value, acts: &Acts) {
         for part in list.as_array_mut().into_iter().flatten() {
+            object(part, None, acts);
             let plain = plain(part).join("\n");
             part["text"] = plain.into();
-            object(part, None, acts);
             if let Some(rows) = part.get_mut("rows").and_then(Value::as_array_mut) {
                 rows.iter_mut().for_each(|row| object(row, None, acts));
             }
@@ -717,6 +748,8 @@ pub struct Press {
     pub disabled: String,
     /// The web address that it opens.
     pub web: String,
+    /// It runs something: what the server asks first is answered with "Run", else with "Open".
+    pub runs: bool,
 }
 
 /// The content of a widget. Anything can stand in `content`: what cannot be read is one line that
@@ -788,7 +821,7 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         return Ok(None);
     }
     let known = match act["action"].as_str() {
-        Some("message" | "command") => true,
+        Some("message" | "command" | "run" | "script") => true,
         Some("open") => match act["tool"].as_str() {
             Some(tool) => TOOLS.contains(&tool),
             None => ["thread", "file", "web"].iter().any(|t| act[t].is_string()),
@@ -803,6 +836,7 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         warning: words(v, "warning"),
         disabled: words(v, "disabled"),
         web: words(act, "web"),
+        runs: matches!(act["action"].as_str(), Some("run" | "script")),
     }))
 }
 
@@ -1457,8 +1491,12 @@ mod tests {
                 "parts[0].do.action: command is only for",
             ),
             (
-                say(json!({"action": "run", "run": "ls"})),
+                say(json!({"action": "deploy", "to": "x"})),
                 "parts[0].do.action: has to be one of",
+            ),
+            (
+                say(json!({"action": "run", "run": "ls"})),
+                "parts[0].do.run: not known here",
             ),
             (say(json!({"action": "open"})), "open takes one of"),
             (

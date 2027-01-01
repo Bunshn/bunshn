@@ -40,6 +40,7 @@ mod limited;
 mod limits;
 mod lookup;
 mod lsp;
+mod luau;
 mod marketplaces;
 pub mod mcp;
 mod merge;
@@ -58,6 +59,7 @@ mod project_trust;
 mod provider;
 mod pull;
 mod questions;
+mod reach;
 mod rebase;
 mod repo_actions;
 mod resume;
@@ -85,6 +87,7 @@ mod transcribe;
 mod turn_clock;
 pub mod update;
 pub mod vault;
+mod widget_script;
 mod widgets;
 mod workspace;
 mod write;
@@ -263,6 +266,25 @@ struct Core {
 }
 
 impl Core {
+    /// `Request::PressWidget`.
+    async fn press(
+        &self,
+        watch: &widgets::Watch,
+        press: widgets::Pressing,
+    ) -> Result<Response, ProtoError> {
+        let (answer, after) = lock(&self.store).press_widget(watch, press)?;
+        if let Some(widgets::After::Run { thread, command }) = after {
+            let shell = match cfg!(windows) {
+                true => bunshn_protocol::ScriptShell::PowerShell,
+                false => bunshn_protocol::ScriptShell::Sh,
+            };
+            let runs = self.terminals.runs.clone();
+            let begin = move |_: &_| runs.begin_script(&thread, shell, &command);
+            self.blocking_ok(begin).await?;
+        }
+        Ok(answer)
+    }
+
     /// Run blocking checkpoint work off the async runtime.
     async fn blocking(
         &self,
@@ -2568,6 +2590,7 @@ impl Server {
         search::tend(Arc::downgrade(&core.store));
         core.reschedule();
         tokio::spawn(automation::run(core.clone()));
+        tokio::spawn(widget_script::tend(core.clone()));
         tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
@@ -2951,7 +2974,7 @@ async fn serve_connection(
                                     confirm,
                                     thread,
                                 };
-                                lock(&core.store).press_widget(&watch, press)
+                                core.press(&watch, press).await
                             }
                             req => core.client_asks(req).await,
                         };

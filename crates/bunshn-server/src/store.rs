@@ -128,6 +128,7 @@ pub struct Store {
     pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
     /// Who is told when a widget changes.
     pub(crate) widget_watches: crate::widgets::Watches,
+    pub(crate) scripts: crate::widget_script::Desk,
     /// What waits for an answer that can last (`allowed.rs`).
     pub(crate) open_calls: Vec<crate::allowed::Open>,
 }
@@ -829,6 +830,8 @@ impl Store {
         db.execute_batch(crate::widgets::SCHEMA)?;
         crate::widgets::tidy(&db)?;
         db.execute_batch(crate::allowed::SCHEMA)?;
+        db.execute_batch(crate::widget_script::SCHEMA)?;
+        crate::widget_script::tidy(&db)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -897,6 +900,7 @@ impl Store {
             suggested_early: Default::default(),
             cut_off: Vec::new(),
             widget_watches: Default::default(),
+            scripts: Default::default(),
             open_calls: Vec::new(),
         };
         store.recover()?;
@@ -5291,10 +5295,12 @@ impl Store {
         mcp.map_or_else(Vec::new, |m| crate::shared::names(&m.defs))
     }
 
-    /// The keys of shared tools, which no agent may see.
+    /// The keys of shared tools and of scripts, which no agent may see.
     pub fn shared_secrets(&self) -> Vec<String> {
         let mcp = self.mcp.as_ref();
-        mcp.map_or_else(Vec::new, |m| crate::shared::secrets(&m.defs))
+        let mut all = mcp.map_or_else(Vec::new, |m| crate::shared::secrets(&m.defs));
+        all.extend(self.script_secrets());
+        all
     }
 
     pub fn mcp_thread(&self, token: &str) -> Option<ThreadId> {

@@ -90,7 +90,7 @@ impl Source {
 }
 
 /// A row of the table.
-struct Kept {
+pub(crate) struct Kept {
     id: String,
     n: u64,
     rev: u64,
@@ -151,7 +151,7 @@ fn of(db: &Connection, scope: &WidgetScope) -> Result<Vec<Kept>, ProtoError> {
     find(db, "scope = ?1 AND scope_id = ?2", by)
 }
 
-fn next(db: &Connection) -> Result<u64, ProtoError> {
+pub(crate) fn next(db: &Connection) -> Result<u64, ProtoError> {
     db.prepare_cached(
         "INSERT INTO config(key, value) VALUES (?1, '1')
          ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
@@ -245,13 +245,15 @@ impl Kept {
         if self.off {
             about["off"] = OFF.into();
         }
+        let (mut content, mut acts) = (self.content(), self.acts.clone());
+        crate::widget_script::say_trouble(db, &self.id, &mut content, &mut acts);
         Ok(Widget {
             id: self.id.clone(),
             rev: self.rev,
             scope: self.scope.clone(),
             place: self.place.clone(),
             about: about.to_string(),
-            content: form::filled(&self.content(), &self.acts).to_string(),
+            content: form::filled(&content, &acts).to_string(),
         })
     }
 }
@@ -390,6 +392,20 @@ impl Watches {
     }
 }
 
+/// What a press starts outside the store.
+#[derive(Debug, PartialEq)]
+pub enum After {
+    /// The user's own act, as `Request::RunScript`.
+    Run { thread: ThreadId, command: String },
+}
+
+/// A widget, for its script.
+pub(crate) struct WidgetAbout {
+    pub scope: WidgetScope,
+    /// For the allow list.
+    pub by: String,
+}
+
 /// A press of a button, as `Request::PressWidget` has it.
 pub struct Pressing {
     pub id: String,
@@ -450,8 +466,67 @@ impl Store {
         Ok(Response::Widgets(Widgets { list, gone, more }))
     }
 
-    /// The one way in, for Bunshn's own as for an agent's. Returns its id.
+    /// The one way in, for Bunshn's own as for an agent's. Returns its id. A script that the widget
+    /// had is gone with what it replaces.
     pub fn put_widget(&mut self, maker: Maker<'_>, put: Put) -> Result<String, ProtoError> {
+        if let (Maker::Agent(_), Body::Content(content)) = (&maker, &put.body)
+            && let Some((id, _)) = calls_script(content)
+        {
+            return Err(bad(format!("{id}: this widget has no script")));
+        }
+        let id = self.put_as(maker, put, false)?;
+        self.drop_script(&id)?;
+        Ok(id)
+    }
+
+    /// An agent's with a script, which the caller puts to it. `web`: see `widget_made`.
+    pub(crate) fn put_by(
+        &mut self,
+        me: &Scope,
+        put: Put,
+        web: Option<bool>,
+    ) -> Result<String, ProtoError> {
+        self.put_as(Maker::Agent(me), put, web.unwrap_or(false))
+    }
+
+    /// What the script of `me`'s widget made of it; `None`: it stays, and is right as it is. `web`:
+    /// it can hold what others wrote.
+    pub(crate) fn widget_made(
+        &mut self,
+        me: &Scope,
+        id: &str,
+        content: Option<Value>,
+        web: bool,
+    ) -> Result<(), ProtoError> {
+        let w = self.mine(Some(me), id)?;
+        let put = Put {
+            id: Some(id.to_owned()),
+            place: w.place.clone(),
+            scope: w.scope.clone(),
+            body: Body::Content(content.unwrap_or_else(|| w.content())),
+        };
+        self.put_by(me, put, Some(web)).map(drop)
+    }
+
+    pub(crate) fn widget_about(&self, id: &str) -> Result<WidgetAbout, ProtoError> {
+        let w = self.widget(id)?;
+        let content = w.content();
+        let title = content["title"]["text"].as_str().unwrap_or_default();
+        Ok(WidgetAbout {
+            by: format!("Widget \u{201c}{title}\u{201d}, {}", w.maker_name),
+            scope: w.scope,
+        })
+    }
+
+    /// What the server itself says in it is another one now.
+    pub(crate) fn widget_changed(&mut self, id: &str) -> Result<(), ProtoError> {
+        let mut w = self.widget(id)?;
+        w.save(&self.db)?;
+        self.widget_watches.tell(&w.scope, &w.id, Some(w.rev));
+        Ok(())
+    }
+
+    fn put_as(&mut self, maker: Maker<'_>, put: Put, web: bool) -> Result<String, ProtoError> {
         if put.place != SIDE {
             return Err(bad(format!("place: has to be {SIDE}")));
         }
@@ -513,7 +588,7 @@ impl Store {
             }
         }
         let web = match me {
-            Some(me) => crate::lookup::used_web(self, &me.threads, &me.me),
+            Some(me) => web || crate::lookup::used_web(self, &me.threads, &me.me),
             None => false,
         };
         let off = put.scope.kind == "thread" && self.is_off(&ThreadId(put.scope.id.clone()))?;
@@ -565,7 +640,7 @@ impl Store {
     }
 
     /// The widget `id`, if `me` may change it: an agent its own, Bunshn its own.
-    fn mine(&self, me: Option<&Scope>, id: &str) -> Result<Kept, ProtoError> {
+    pub(crate) fn mine(&self, me: Option<&Scope>, id: &str) -> Result<Kept, ProtoError> {
         let w = self.widget(id)?;
         let scope_ok = me.is_none_or(|me| sees(me, &w));
         match w.maker.as_ref() == me.map(|s| &s.me.id) {
@@ -658,6 +733,9 @@ impl Store {
             )
             .and_then(|mut s| s.query_map(params![thread.0, off], |r| r.get(0))?.collect())
             .map_err(internal)?;
+        if !turned.is_empty() {
+            self.scripts_look();
+        }
         for id in turned {
             let mut w = self.widget(&id)?;
             w.off = off;
@@ -704,6 +782,7 @@ impl Store {
         for scope in &heard.gone {
             done = done.and(self.drop_widgets(scope));
         }
+        done = done.and(self.scripts_hear(heard.news));
         if let Err(e) = done {
             eprintln!("widgets: {}", e.message);
         }
@@ -725,6 +804,7 @@ impl Store {
         self.db
             .execute("DELETE FROM widgets WHERE id = ?1", [&w.id])
             .map_err(internal)?;
+        self.drop_script(&w.id)?;
         self.widget_watches.tell(&w.scope, &w.id, None);
         Ok(())
     }
@@ -815,7 +895,12 @@ impl Store {
     }
 
     /// `Request::PressWidget`.
-    pub fn press_widget(&mut self, watch: &Watch, p: Pressing) -> Result<Response, ProtoError> {
+    pub fn press_widget(
+        &mut self,
+        watch: &Watch,
+        p: Pressing,
+    ) -> Result<(Response, Option<After>), ProtoError> {
+        let mut after = None;
         let w = self.widget(&p.id)?;
         let thread = match (&p.thread, &*w.scope.kind) {
             (None, "thread") => Some(ThreadId(w.scope.id.clone())),
@@ -837,6 +922,9 @@ impl Store {
         if !matches!(&*p.values, "" | "{}") {
             return Err(bad("this button takes nothing that was entered"));
         }
+        if self.press_again(&w.id, &p.part, p.act)? {
+            return Ok((Response::WidgetPressed(WidgetPressed::Done), None));
+        }
         let content = w.content();
         let does = form::pressed(&content).into_iter().find(|o| o.0 == p.part);
         let now = w.acts.get(&p.part).map(|a| a.0);
@@ -847,6 +935,15 @@ impl Store {
             return Err(bad(why));
         }
         let act = &does["do"];
+        // A yes is to the script as it is now.
+        let script = self.script_number(&w.id)?;
+        let what = json!([p.id, p.part, p.act, p.values, act, script]).to_string();
+        let yes = p.confirm.is_some_and(|word| watch.said_yes(&word, &what));
+        let ask = |text: String| {
+            let confirm = watch.ask(what.clone());
+            let asked = WidgetPressed::Ask { text, confirm };
+            Ok((Response::WidgetPressed(asked), None))
+        };
         let pressed = match act["action"].as_str() {
             Some("message") => {
                 let text = message(&content, act["say"].as_str().unwrap_or_default());
@@ -865,15 +962,8 @@ impl Store {
                     o.remove("action");
                 }
                 if let Some(web) = act["web"].as_str() {
-                    let what = json!([p.id, p.part, p.act, p.values, act]).to_string();
-                    let yes = p.confirm.is_some_and(|word| watch.said_yes(&word, &what));
                     if !yes {
-                        let text = format!("Open this address in your browser?\n{web}");
-                        let confirm = watch.ask(what);
-                        return Ok(Response::WidgetPressed(WidgetPressed::Ask {
-                            text,
-                            confirm,
-                        }));
+                        return ask(format!("Open this address in your browser?\n{web}"));
                     }
                 } else if let Some(to) = act["thread"].as_str() {
                     self.ctx(&ThreadId(to.to_owned()))?;
@@ -885,12 +975,38 @@ impl Store {
                 let target = target.to_string();
                 WidgetPressed::Open { target }
             }
+            Some("run") => {
+                let thread = thread.ok_or_else(|| bad("open a chat of its project first"))?;
+                let command = act["command"].as_str().unwrap_or_default().to_owned();
+                if !yes {
+                    let cwd = self.may_run(&thread)?.cwd;
+                    return ask(format!("Run this command in {cwd}?\n{command}"));
+                }
+                after = Some(After::Run { thread, command });
+                WidgetPressed::Done
+            }
+            Some("script") => {
+                let rights = self.script_rights(&w.id)?;
+                let rights = rights.ok_or_else(|| bad("this widget has no script any more"))?;
+                let can = rights.join("\n");
+                if !rights.is_empty() && !yes {
+                    return ask(format!("Run the script of this widget? It can:\n{can}"));
+                }
+                self.press_script(&w.id, &p.part, act["fn"].as_str().unwrap_or_default())?;
+                WidgetPressed::Done
+            }
             // `command` comes with the first widget that has one (pull request): it asks first, as
             // `web` does, and has to pass `rights::of` for the request that it stands for.
             _ => return Err(bad("this Bunshn cannot do that")),
         };
-        Ok(Response::WidgetPressed(pressed))
+        Ok((Response::WidgetPressed(pressed), after))
     }
+}
+
+/// The first button that starts a function of a script.
+fn calls_script(content: &Value) -> Option<(&str, &Value)> {
+    let all = form::pressed(content).into_iter();
+    all.clone().find(|(_, o)| o["do"]["action"] == "script")
 }
 
 /// What a button puts into the message box: marked as the widget's.
@@ -904,10 +1020,12 @@ fn message(content: &Value, say: &str) -> String {
 pub(crate) struct Heard {
     threads: Vec<ThreadId>,
     gone: Vec<WidgetScope>,
+    news: Vec<crate::widget_script::News>,
 }
 
 impl Heard {
     pub fn add(&mut self, event: &Event) {
+        self.news.extend(crate::widget_script::News::of(event));
         match event {
             Event::PlanUpdated { thread_id, .. }
             | Event::ThreadUpdated(Thread { id: thread_id, .. })
@@ -922,7 +1040,7 @@ impl Heard {
     }
 
     pub fn nothing(&self) -> bool {
-        self.threads.is_empty() && self.gone.is_empty()
+        self.threads.is_empty() && self.gone.is_empty() && self.news.is_empty()
     }
 }
 
@@ -981,7 +1099,19 @@ fn sees(me: &Scope, w: &Kept) -> bool {
     }
 }
 
+const SCRIPT: &str = "With content, which needs only its title: Luau code that keeps the widget up to \
+date when you are not at work and the app is closed. It defines update(event, state), which returns the \
+new content and, if it needs one, a small state for its next run. It runs once now, and you get what \
+went wrong. It can compute, and reaches only what you name here, which the user has to allow: ask for \
+as little as you can. Example: {\"code\": \"function update(event, state) local r = \
+fetch('https://api.example.com/builds', {headers = {Authorization = 'Bearer {key:Builds}'}}) if not \
+r.ok then error('status ' .. r.status) end return {title = {text = 'Builds'}, fact = #r.json .. ' \
+running', parts = {}} end\", \"fetch\": [\"api.example.com\"], \"keys\": {\"Builds\": \
+\"api.example.com\"}, \"on\": [\"turn.ended\"], \"every\": 10}. widget_list has the events and \
+functions.";
+
 pub fn tools() -> Vec<Value> {
+    let events: Vec<&str> = (crate::widget_script::EVENTS.iter().map(|e| e.0)).collect();
     let own = json!({"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false});
     let id = json!({"type": "string", "description": "The widget's id (from widget_put or widget_list)."});
     vec![
@@ -999,6 +1129,14 @@ pub fn tools() -> Vec<Value> {
                 "scope": {"type": "string", "enum": ["thread", "project"], "description": "Where it is seen: in this thread (default), or in every thread of the project, which needs Project access."},
                 "content": {"type": "object", "description": "{\"title\": {\"text\": ...}, \"icon\": ..., \"fact\": the key fact in a few words, shown when folded, \"fact_always\": true to show it when open too, \"now\": what is in hand in one line, \"finished\": true once nothing is left, \"parts\": [...]}. States are none, current, working, done, skipped, warning, failed. Something with a \"do\" needs an \"id\" of its own."},
                 "source": {"type": "string", "enum": SOURCES.map(Source::name), "description": "Instead of content: data of Bunshn's, which then keeps the widget up to date by itself."},
+                "script": {"type": "object", "description": SCRIPT, "properties": {
+                    "code": {"type": "string"},
+                    "fetch": {"type": "array", "items": {"type": "string"}, "description": "Hosts, such as api.example.com."},
+                    "run": {"type": "array", "items": {"type": "string"}, "description": "Exact commands."},
+                    "keys": {"type": "object", "description": "Name to the host that it goes to, such as {\"Linear\": \"api.linear.app\"}. Never a key itself: the user enters it where you do not see it.", "additionalProperties": {"type": "string"}},
+                    "on": {"type": "array", "items": {"type": "string", "enum": events}},
+                    "every": {"type": "integer", "minimum": 1, "description": "Minutes."},
+                }, "required": ["code"]},
                 "place": {"type": "string", "enum": [SIDE]},
             }},
             "annotations": own,
@@ -1036,51 +1174,60 @@ pub fn files_there(cwd: &Path, args: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn only(args: &Value, known: &[&str]) -> Result<(), String> {
+    let given = args.as_object().into_iter().flat_map(|o| o.keys());
+    match given.into_iter().find(|k| !known.contains(&k.as_str())) {
+        Some(k) => Err(format!(
+            "{}: not known here",
+            k.chars().take(40).collect::<String>()
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What `widget_put` is given, without its script.
+pub(crate) fn read_put(me: &Scope, args: &Value) -> Result<Put, String> {
+    // "maker" and the like are refused, not passed over.
+    only(
+        args,
+        &["id", "scope", "content", "source", "place", "script"],
+    )?;
+    let scope = match args["scope"].as_str() {
+        None | Some("thread") => form::of_thread(&me.me.id),
+        Some("project") if me.has_project() => form::of_project(&me.me.project_id),
+        Some("project") => {
+            return Err("scope: a widget for the project needs Project access".into());
+        }
+        Some(_) => return Err("scope: has to be thread or project".into()),
+    };
+    let body = match (&args["content"], args["source"].as_str()) {
+        (Value::Null, Some(source)) => Body::Source(source.to_owned()),
+        // Some models write an object as text.
+        (Value::String(s), None) => {
+            Body::Content(serde_json::from_str(s).map_err(|e| format!("content: not JSON: {e}"))?)
+        }
+        (v @ Value::Object(_), None) => Body::Content(v.clone()),
+        _ => return Err("give either content or source".into()),
+    };
+    Ok(Put {
+        id: args["id"].as_str().map(str::to_owned),
+        place: args["place"].as_str().unwrap_or(SIDE).to_owned(),
+        scope,
+        body,
+    })
+}
+
 pub fn call(st: &mut Store, me: &Scope, name: &str, args: &Value) -> ToolResult {
     let why = |e: ProtoError| e.message;
-    let only = |known: &[&str]| {
-        let given = args.as_object().into_iter().flat_map(|o| o.keys());
-        match given.into_iter().find(|k| !known.contains(&k.as_str())) {
-            Some(k) => Err(format!(
-                "{}: not known here",
-                k.chars().take(40).collect::<String>()
-            )),
-            None => Ok(()),
-        }
-    };
     match name {
         "widget_list" => list(st, me, args["id"].as_str()),
         "widget_put" => {
-            // "maker" and the like are refused, not passed over.
-            only(&["id", "scope", "content", "source", "place"])?;
-            let scope = match args["scope"].as_str() {
-                None | Some("thread") => form::of_thread(&me.me.id),
-                Some("project") if me.has_project() => form::of_project(&me.me.project_id),
-                Some("project") => {
-                    return Err("scope: a widget for the project needs Project access".into());
-                }
-                Some(_) => return Err("scope: has to be thread or project".into()),
-            };
-            let body = match (&args["content"], args["source"].as_str()) {
-                (Value::Null, Some(source)) => Body::Source(source.to_owned()),
-                // Some models write an object as text.
-                (Value::String(s), None) => Body::Content(
-                    serde_json::from_str(s).map_err(|e| format!("content: not JSON: {e}"))?,
-                ),
-                (v @ Value::Object(_), None) => Body::Content(v.clone()),
-                _ => return Err("give either content or source".into()),
-            };
-            let put = Put {
-                id: args["id"].as_str().map(str::to_owned),
-                place: args["place"].as_str().unwrap_or(SIDE).to_owned(),
-                scope,
-                body,
-            };
+            let put = read_put(me, args)?;
             let id = st.put_widget(Maker::Agent(me), put).map_err(why)?;
             Ok(json!({"id": id}))
         }
         "widget_configure" => {
-            only(&["id", "folded"])?;
+            only(args, &["id", "folded"])?;
             let mut w = st.mine(Some(me), arg_str(args, "id")?).map_err(why)?;
             let folded = args["folded"].as_bool();
             let folded = folded.ok_or("folded: has to be true or false")?;
@@ -1132,6 +1279,11 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         }
         if id.is_some() {
             one["content"] = content;
+            if w.maker.as_ref() == Some(&me.me.id)
+                && let Some(script) = st.about_script(&w.id)
+            {
+                one["script"] = script;
+            }
         }
         out.push(one);
     }
@@ -1148,7 +1300,8 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         "sources": sources,
         "icons": form::ICONS,
         "parts": form::examples(),
-        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. open takes one of tool (changes, files, terminal, scratchpad), thread, file (with line) and web.",
+        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. open takes one of tool (changes, files, terminal, scratchpad), thread, file (with line) and web. run is a command that the user runs with the button, in the thread; Bunshn asks first and writes its label.",
+        "script": crate::widget_script::about(),
     }))
 }
 
@@ -1256,7 +1409,7 @@ mod tests {
             };
             let watch = self.watch.clone();
             match self.s.press_widget(&watch, press) {
-                Ok(Response::WidgetPressed(p)) => Ok(p),
+                Ok((Response::WidgetPressed(p), _)) => Ok(p),
                 Ok(other) => panic!("{other:?}"),
                 Err(e) => Err(e.message),
             }

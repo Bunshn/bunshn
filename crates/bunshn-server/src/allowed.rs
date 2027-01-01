@@ -51,7 +51,8 @@ pub struct Call {
     also: &'static str,
 }
 
-const FILES: &str = "Also whatever the project's files make it do by then, which agents can change";
+pub(crate) const FILES: &str =
+    "Also whatever the project's files make it do by then, which agents can change";
 
 impl Call {
     /// `command`, which `who` runs with `tool` in `folder`, in a shell that knows nothing of the
@@ -274,13 +275,7 @@ impl Store {
         if open.answering {
             return Err(bad("another device is answering this"));
         }
-        let count = "SELECT COUNT(*) FROM allowed";
-        let count: i64 = (self.db().query_row(count, [], |r| r.get(0))).map_err(internal)?;
-        if count >= LINES_MAX {
-            return Err(bad(
-                "the list of what is allowed is full; take lines off it in Settings > Allowed",
-            ));
-        }
+        self.room_for(1)?;
         let of = match scope {
             AllowScope::Thread => thread.0.clone(),
             AllowScope::Project => self.ctx(thread)?.thread.project_id.0,
@@ -310,6 +305,18 @@ impl Store {
         Ok(Added(approval.clone(), id))
     }
 
+    /// Whether the list can take so many more.
+    pub fn room_for(&self, lines: usize) -> Result<(), ProtoError> {
+        let count = "SELECT COUNT(*) FROM allowed";
+        let count: i64 = (self.db().query_row(count, [], |r| r.get(0))).map_err(internal)?;
+        match count + lines as i64 > LINES_MAX {
+            true => Err(bad(
+                "the list of what is allowed is full; take lines off it in Settings > Allowed",
+            )),
+            false => Ok(()),
+        }
+    }
+
     /// The answer that added it did not arrive, or another one was first.
     pub fn undo_allowed(&mut self, added: &Added) {
         let mut open = self.open_calls.iter_mut();
@@ -331,6 +338,7 @@ impl Store {
     pub fn take_back(&mut self, id: i64) -> Result<(), ProtoError> {
         let gone = self.db().execute("DELETE FROM allowed WHERE id = ?1", [id]);
         if gone.map_err(internal)? > 0 {
+            self.right_gone();
             self.kept(EphemeralEvent::AllowedChanged);
         }
         Ok(())

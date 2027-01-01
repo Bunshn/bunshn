@@ -46,7 +46,7 @@
      "title": "macOS",
      "label": "Run",
      "do": {
-      "action": "run",
+      "action": "deploy",
       "run": "x"
      },
      "act": 5
@@ -83,7 +83,7 @@
    "id": "r",
    "label": "Roll back",
    "do": {
-    "action": "script",
+    "action": "form",
     "name": "back"
    },
    "act": 8

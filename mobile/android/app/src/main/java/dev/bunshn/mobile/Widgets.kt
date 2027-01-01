@@ -145,16 +145,17 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
         }
     }
     asks?.let { (widget, its, ask) ->
+        val what = if (its.runs) "Run" else "Open"
         AlertDialog(
             onDismissRequest = { asks = null },
             // Not the label, which an agent wrote.
-            title = { Text("Open") },
+            title = { Text(what) },
             text = { Text(ask.text) },
             confirmButton = {
                 TextButton({
                     asks = null
                     press(widget, its, ask.confirm)
-                }, enabled = online) { Text("Open") }
+                }, enabled = online) { Text(what) }
             },
             dismissButton = { TextButton({ asks = null }) { Text("Cancel") } },
         )

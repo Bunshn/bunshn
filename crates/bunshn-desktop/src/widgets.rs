@@ -670,6 +670,7 @@ impl BunshnApp {
                 }
                 WidgetPressed::Ask { text, confirm } => {
                     let view = cx.entity();
+                    let what = if press.runs { "Run" } else { "Open" };
                     app.open_beside(window, cx, move |window, cx| {
                         window.open_alert_dialog(cx, move |alert, _, _| {
                             let (view, here, id) = (view.clone(), here.clone(), id.clone());
@@ -677,10 +678,10 @@ impl BunshnApp {
                             let confirm = confirm.clone();
                             alert
                                 // Not the label, which an agent wrote.
-                                .title("Open")
+                                .title(what)
                                 .description(text.clone())
                                 .confirm()
-                                .ok_text("Open")
+                                .ok_text(what)
                                 .cancel_text("Cancel")
                                 .on_ok(move |_, window, cx| {
                                     view.update(cx, |app, cx| {

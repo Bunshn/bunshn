@@ -79,7 +79,12 @@ impl BunshnApp {
 
     fn allowed_row(&self, pal: &Palette, l: &AllowedLine, cx: &mut Context<Self>) -> AnyElement {
         let id = l.id;
-        let command = l.kind == "command";
+        let (mark, command) = match &*l.kind {
+            "command" | "run" => ("terminal", true),
+            "fetch" => ("globe", false),
+            "key" => ("key", false),
+            _ => ("wrench", false),
+        };
         let what = match command {
             true => mono(l.text.clone(), theme::text::SM),
             false => div().text_size(px(theme::text::MD)).child(l.text.clone()),
@@ -97,10 +102,7 @@ impl BunshnApp {
             .min_h(px(46.))
             .px(px(16.))
             .py(px(8.))
-            .child(
-                icon(if command { "terminal" } else { "wrench" })
-                    .with_size(Size::Size(px(theme::glyph::MD))),
-            )
+            .child(icon(mark).with_size(Size::Size(px(theme::glyph::MD))))
             .child(
                 div()
                     .flex()
