@@ -2,6 +2,11 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Settling a thread while it or a sub-thread still works now asks first and then stops them; forks of a main thread are left alone.
+- In a narrow thread list the buttons of a row no longer cover its title, a plain list chosen again stays after going back to an older version, and each group's number counts its own threads only. (computer)
+- Agents can now put small cards beside the chat, such as open bugs or the state of a release; they fold like Plan, and you can hide or remove them.
+- "Always allow" can now count for this thread, this project or everywhere, and lasts until you take it back in Settings under Allowed.
+- Automations have a page of their own, opened from the top of the list of threads, with every run and what it did; on the computer you can also say what should run and when.
 - Without a connection your messages now wait, with their files, and go by themselves once it is back; until then you can take them back.
 - Agents now know whether you hide their steps or have replies read aloud, and write their last reply to fit; a permission request shows what the agent said just before it.
 - Pointing at a thread in the list no longer puts Settle where the number of its sub-threads was. (computer)

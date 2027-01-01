@@ -5,6 +5,7 @@ use crate::limited::Lines;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    path::Path,
     process::Stdio,
     sync::{Arc, Mutex},
 };
@@ -23,6 +24,7 @@ use tokio::{
 
 use crate::{
     acp_adapter::{approval_json, input_json},
+    allowed::{Call, without},
     checkpoint::fail_turn,
     project_trust,
     provider::{
@@ -97,6 +99,9 @@ struct SessionState {
     compacted: Option<Option<u64>>,
     /// Our control requests that wait for their answer.
     asks: HashMap<String, oneshot::Sender<Value>>,
+    /// The folder each command is about to run in, by its call, as Claude's hook said: `cd` holds
+    /// for the commands after it.
+    folders: HashMap<String, (Value, String)>,
     /// The usage limit that refused the last model call: its name, and when it resets (Unix ms).
     limit: Option<(String, Option<i64>)>,
     /// Claude waits for that reset itself, in the open turn.
@@ -450,6 +455,12 @@ impl ClaudeAdapter {
                 }
             }
         });
+
+        // `can_use_tool` does not say in which folder a command runs; this does, before it.
+        let hook = json!({"matcher": "Bash|PowerShell", "hookCallbackIds": [FOLDER_HOOK]});
+        let begin = json!({"type": "control_request", "request_id": "bunshn-hooks",
+            "request": {"subtype": "initialize", "hooks": {"PreToolUse": [hook]}}});
+        let _ = tx.send(begin.to_string());
 
         let session = Arc::new(Session {
             generation: self
@@ -1343,6 +1354,21 @@ impl ClaudeAdapter {
     fn handle_control_request(&self, s: &Arc<Session>, v: &Value) {
         let request_id = v["request_id"].as_str().unwrap_or_default().to_owned();
         let req = &v["request"];
+        if req["subtype"] == "hook_callback" && req["callback_id"] == FOLDER_HOOK {
+            let told = &req["input"];
+            if let (Some(call), Some(cwd)) = (told["tool_use_id"].as_str(), told["cwd"].as_str()) {
+                let mut st = s.state();
+                // Those of calls that never asked.
+                if st.folders.len() >= FOLDERS_MAX {
+                    st.folders.clear();
+                }
+                let said = (told["tool_input"].clone(), cwd.to_owned());
+                st.folders.insert(call.to_owned(), said);
+            }
+            s.send(json!({"type": "control_response", "response": {
+                "subtype": "success", "request_id": request_id, "response": {}}}));
+            return;
+        }
         if req["subtype"] != "can_use_tool" {
             s.send(json!({"type": "control_response", "response": {
                 "subtype": "error", "request_id": request_id,
@@ -1357,8 +1383,18 @@ impl ClaudeAdapter {
             .is_some_and(|(t, key)| t.always.contains(&key));
         // A question always waits for the user, even if its tool was once allowed for good.
         let shared = lock(&self.0.store).shared_servers();
-        let free = crate::mcp::own_call(&tool_name, &shared).is_some_and(crate::mcp::is_free_tool);
-        if (always || free) && tool_name != ASK_USER {
+        let own = crate::mcp::own_call(&tool_name, &shared);
+        let free = own.is_some_and(crate::mcp::is_free_tool);
+        let folder = req["tool_use_id"]
+            .as_str()
+            .and_then(|call| s.state().folders.remove(call));
+        // Bunshn's own tools start threads and the like: not for good.
+        let call = match own {
+            Some(_) => None,
+            None => as_call(&tool_name, &input, folder),
+        };
+        let listed = lock(&self.0.store).allows(&s.thread_id, call.as_ref());
+        if (always || free || listed) && tool_name != ASK_USER {
             s.send(allow_response(&request_id, &input));
             return;
         }
@@ -1378,11 +1414,15 @@ impl ClaudeAdapter {
         } else {
             Vec::new()
         };
+        let mut card = self.with_skill(s, &tool_name, &input);
+        if call.is_some() {
+            lock(&self.0.store).offer(&s.thread_id, &approval_id, call, &mut card);
+        }
         let mut events = vec![Event::ApprovalRequested {
             thread_id: s.thread_id.clone(),
             approval_id: approval_id.clone(),
             input_summary: summarize(&tool_name, &input),
-            input_json: approval_json(&self.with_skill(s, &tool_name, &input)),
+            input_json: approval_json(&card),
             tool_name,
             call_id: req["tool_use_id"].as_str().map(str::to_owned),
         }];
@@ -1400,6 +1440,7 @@ impl ClaudeAdapter {
     /// itself also what that allows itself.
     fn with_skill(&self, s: &Session, tool_name: &str, input: &Value) -> Value {
         let mut card = input.clone();
+        crate::allowed::clean(&mut card);
         if let ("Skill", Some(name)) = (tool_name, input["skill"].as_str()) {
             let places = self.skill_places(&s.cwd, s.folders.clone());
             let found = skill_check::look(name.trim_start_matches('/'), &places, Listed::No);
@@ -1463,7 +1504,10 @@ impl ClaudeAdapter {
                 .ok_or_else(|| bad("approval is no longer pending"))?;
             (p, st.status())
         };
+        let offered = lock(&self.0.store).lasting(approval_id);
         let decision = match (decision, always_key(&pending.tool_name, &pending.input)) {
+            // It is on the list.
+            (ApprovalDecision::AllowAlways, _) if offered => decision,
             (ApprovalDecision::AllowAlways, Some(key)) => {
                 let mode = lock(&self.0.store).ctx(&thread_id)?.thread.permission_mode;
                 let mut threads = lock(&self.0.threads);
@@ -2133,7 +2177,30 @@ fn read_rule(dir: &str) -> String {
     format!("Read(//{dir}/**)")
 }
 
-/// What "allow always" remembers: the tool, and of one that runs commands (Bash, PowerShell) the
+/// Our hook that says where a command runs.
+const FOLDER_HOOK: &str = "bunshn-folder";
+const FOLDERS_MAX: usize = 256;
+
+/// A call that can be on the list of what is allowed: a command, if Claude said in which `folder`
+/// this very input runs, or a tool of a tool server.
+fn as_call(tool: &str, input: &Value, folder: Option<(Value, String)>) -> Option<Call> {
+    const WHO: &str = "Claude Code";
+    if let "Bash" | "PowerShell" = tool {
+        let (_, cwd) = folder.filter(|(said, _)| said == input)?;
+        let rest = without(input, &["command", "description", "timeout"]);
+        return Call::command(
+            WHO,
+            tool,
+            input["command"].as_str()?,
+            &rest,
+            Path::new(&cwd),
+        );
+    }
+    let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
+    Call::tool(WHO, server, name, None, false)
+}
+
+/// What "allow always" remembers where the list of what is allowed cannot: the tool, and of one that runs commands (Bash, PowerShell) the
 /// whole call, so one approved command does not approve every later one. Another description or
 /// time limit does not make it another command. `None`: a skill or a plan is allowed once only, since
 /// a yes to one says nothing about the next.

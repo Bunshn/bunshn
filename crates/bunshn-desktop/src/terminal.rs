@@ -753,10 +753,15 @@ impl BunshnApp {
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
+            | EphemeralEvent::AllowedChanged
             | EphemeralEvent::HelperChanged { .. }
+            | EphemeralEvent::ShowsWidgets { .. }
+            | EphemeralEvent::WidgetChanged { .. }
+            | EphemeralEvent::WidgetGone { .. }
             | EphemeralEvent::RunDefaults(_) => return,
         }
         cx.notify();

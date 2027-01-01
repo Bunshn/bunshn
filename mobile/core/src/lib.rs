@@ -4,6 +4,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod allowed;
 mod around;
 mod ask;
 mod attach;
@@ -45,6 +46,7 @@ mod update;
 mod usage;
 mod waiting;
 mod watch;
+mod widgets;
 mod work;
 
 use std::{
@@ -67,10 +69,10 @@ use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request,
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
-    FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
-    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Reads, Request, Response, TerminalOf,
-    Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
+    AllowScope, Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode,
+    Event, FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo,
+    PAIR_CODE_PREFIX, Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Reads, Request,
+    Response, TerminalOf, Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -245,6 +247,10 @@ pub enum Answer {
     Once,
     /// Until the thread's harness session ends or the server restarts.
     Always,
+    /// Until the user takes it back: one of `Ask::lasts`.
+    InThread,
+    InProject,
+    Everywhere,
     No,
 }
 
@@ -353,6 +359,9 @@ enum Pending {
     /// What the helpers of a thread did last, and the steps of the open one, by its call.
     Helpers(ThreadId),
     Helper(ThreadId, String),
+    Widgets,
+    /// A change of this widget.
+    SetWidget(String),
     /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
     /// is not worth a word.
     Keep(ThreadId, u64),
@@ -426,6 +435,8 @@ struct Inner {
     lists_skills: Option<u64>,
     /// The connection whose server announced `RunsScripts`.
     runs_scripts: Option<u64>,
+    /// The connection whose server announced `TracksAutomations`.
+    tracks_automations: Option<u64>,
     /// A pairing code is not swapped for a token yet.
     trying: bool,
     /// The computer just paired for the first time, until the user has named it.
@@ -537,6 +548,7 @@ impl Inner {
         self.load(false);
         self.read();
         self.list_helpers();
+        self.see_widgets();
     }
 
     /// The user looks at the open chat: its thread is not unread any more, on their other devices
@@ -1359,7 +1371,10 @@ fn on_net(
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
                 me.runs_scripts = None;
+                (me.state.keeps_allowed, me.state.allowed) = (false, None);
+                me.tracks_automations = None;
                 me.state.helpers.offline();
+                me.state.widgets.offline();
                 me.state.commands.pause();
                 me.pads_away();
                 me.kept_offline(&link);
@@ -1452,7 +1467,14 @@ fn on_net(
                 me.outbox.takes_for(computer, days);
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::AllowedChanged) => {
+                me.state.keeps_allowed = true;
+                me.state.allowed_news += 1;
+            }
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::TracksAutomations) => {
+                me.tracks_automations = Some(conn)
+            }
             NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 me.state.helpers.shows = Some(conn);
                 me.ask_helper();
@@ -1469,6 +1491,7 @@ fn on_net(
             NetMsg::Ephemeral(e) => {
                 let news = me.command_event(&e).or_else(|| me.pad_event(&e));
                 let news = news.or_else(|| me.place_shown(&e));
+                let news = news.or_else(|| me.widget_event(&e));
                 if !news.unwrap_or_else(|| me.state.apply_ephemeral(e)) {
                     return;
                 }
@@ -1493,6 +1516,8 @@ fn on_net(
                     // Asked again on the next connection, or as the chat is opened.
                     (Pending::Helpers(_), _) => {}
                     (Pending::Helper(thread, call), reply) => me.came_helper(thread, call, reply),
+                    (Pending::Widgets, reply) => me.came_widgets(reply),
+                    (Pending::SetWidget(id), reply) => me.widget_set(&id, reply),
                     (Pending::Message(id), reply) => me.message_answered(&id, reply),
                     (Pending::WaitingUpload(id, file), Ok(Response::Uploaded(at))) => {
                         me.outbox.uploaded(&id, &file, at, now_ms());
@@ -1666,6 +1691,7 @@ fn on_net(
         me.seek();
         me.see_places();
         me.list_helpers();
+        me.see_widgets();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1994,6 +2020,7 @@ impl Core {
             me.commands_back();
             me.load(true);
             me.helpers_back();
+            me.widgets_seen(true);
         } else {
             let State { threads, logs, .. } = &mut me.state;
             for t in threads.iter().filter(|t| t.status != ThreadStatus::Idle) {
@@ -2002,6 +2029,7 @@ impl Core {
                 }
             }
             me.state.commands.pause();
+            me.widgets_seen(false);
             me.follow();
         }
     }
@@ -2198,9 +2226,25 @@ impl Core {
         self.change(Request::PinThread { thread_id, pinned });
     }
 
+    /// How many work among a thread and what is settled with it: settling stops them, so the
+    /// app asks first.
+    pub fn still_working(&self, thread_id: String) -> u32 {
+        let me = lock(&self.inner);
+        me.state.working_with(&ThreadId(thread_id)).len() as u32
+    }
+
     pub fn settle(&self, thread_id: String, settled: bool) {
         let thread_id = ThreadId(thread_id);
+        let stops = match settled {
+            true => lock(&self.inner).state.working_with(&thread_id),
+            false => Vec::new(),
+        };
+        self.note_gone(&thread_id, settled);
+        // Settling first: the server then knows that what ends now is put away.
         self.change(Request::SettleThread { thread_id, settled });
+        for thread_id in stops {
+            self.change(Request::Interrupt { thread_id });
+        }
     }
 
     /// Take a thread, and all under it, out of the list or back into it.
@@ -2694,14 +2738,25 @@ impl Core {
 
     /// Answer a permission that an agent asks for (`chat::Ask`).
     pub fn answer(&self, id: String, answer: Answer) {
-        lock(&self.inner).answer(id, Vec::new(), |approval_id, _| Request::AnswerApproval {
-            approval_id,
-            decision: match answer {
-                Answer::Once => ApprovalDecision::AllowOnce,
-                Answer::Always => ApprovalDecision::AllowAlways,
-                Answer::No => ApprovalDecision::Deny,
-            },
-            message: None,
+        lock(&self.inner).answer(id, Vec::new(), |approval_id, _| {
+            let scope = match answer {
+                Answer::InThread => Some(AllowScope::Thread),
+                Answer::InProject => Some(AllowScope::Project),
+                Answer::Everywhere => Some(AllowScope::Everywhere),
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                return Request::AllowFor { approval_id, scope };
+            }
+            Request::AnswerApproval {
+                approval_id,
+                decision: match answer {
+                    Answer::Once => ApprovalDecision::AllowOnce,
+                    Answer::Always => ApprovalDecision::AllowAlways,
+                    _ => ApprovalDecision::Deny,
+                },
+                message: None,
+            }
         });
         self.listener.changed();
     }
@@ -5670,6 +5725,57 @@ pub(crate) mod tests {
         assert_eq!(phone.core.skills_page("q".into(), "".into()), None);
     }
 
+    /// What the card offers goes to the computer, but not to one that keeps no list; and the list
+    /// is asked for again when it is another one.
+    #[test]
+    fn what_is_always_allowed_says_for_what() {
+        let phone = Phone::new(vec![]);
+        let card = r#"{"command":"make","newer_apps_offer":"this thread, this project"}"#;
+        let ask = bunshn_protocol::Approval {
+            approval_id: ApprovalId("a".into()),
+            thread_id: tid("t"),
+            tool_name: "Bash".into(),
+            input_summary: "make".into(),
+            input_json: card.into(),
+            questions: vec![],
+            call_id: None,
+        };
+        let lasts = || lock(&phone.core.inner).state.ask(&ask).lasts;
+        assert!(lasts().is_empty());
+        let list = || smol::block_on(phone.core.ask_allowed());
+        assert!(list().is_err());
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::AllowedChanged));
+        let answers: Vec<_> = lasts().into_iter().map(|l| l.answer).collect();
+        assert_eq!(answers, [Answer::InThread, Answer::InProject]);
+        phone.asked();
+        let line = bunshn_protocol::AllowedLine {
+            id: 7,
+            scope: AllowScope::Everywhere,
+            thread_id: None,
+            project_id: None,
+            kind: "command".into(),
+            text: "ls".into(),
+            folder: Some("/shop".into()),
+            by: "Codex, shell".into(),
+            added_at: 0,
+        };
+        let (got, wanted) = smol::block_on(smol::future::zip(phone.core.ask_allowed(), async {
+            let (id, req) = phone.requests.recv().await.unwrap();
+            phone.hear(NetMsg::Response(id, Ok(Response::Allowed(vec![line]))));
+            req
+        }));
+        got.unwrap();
+        assert_eq!(wanted, Request::ListAllowed);
+        let page = phone.core.allowed_page().unwrap();
+        assert_eq!(
+            (page[0].title.as_str(), page[0].rows[0].id),
+            ("Everywhere", 7)
+        );
+        let why = "gone".into();
+        phone.hear(NetMsg::Offline(Link::Offline { why }));
+        assert!(lasts().is_empty() && phone.core.allowed_page().is_none());
+    }
+
     /// An older server ends the connection on a request it does not know.
     #[test]
     fn skills_are_not_asked_of_a_server_that_did_not_announce_them() {
@@ -8256,6 +8362,28 @@ pub(crate) mod tests {
         };
         assert_eq!(ask("a", ""), ask("far", "x"));
         assert!(ask("far", "x").allow);
+    }
+
+    #[test]
+    fn settling_stops_what_works_in_it() {
+        let phone = Phone::new(vec![]);
+        let mut kid = thread("kid", "p", 1);
+        kid.parent_id = Some(tid("a"));
+        kid.status = ThreadStatus::Working;
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        assert_eq!(phone.core.still_working("a".into()), 1);
+        while phone.requests.try_recv().is_ok() {}
+        phone.core.settle("a".into(), true);
+        let asked = std::iter::from_fn(|| phone.requests.try_recv().ok()).map(|(_, r)| r);
+        let asked: Vec<_> = asked.collect();
+        let settle = Request::SettleThread {
+            thread_id: tid("a"),
+            settled: true,
+        };
+        let stop = Request::Interrupt {
+            thread_id: tid("kid"),
+        };
+        assert_eq!(asked, [settle, stop]);
     }
 
     #[test]

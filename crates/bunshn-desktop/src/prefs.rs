@@ -44,6 +44,7 @@ pub enum Page {
     Memory,
     Skills,
     Tools,
+    Allowed,
     /// The page of one computer, `BunshnApp::computer`.
     Computer,
     About,
@@ -71,6 +72,7 @@ const GROUPS: [(&str, &[Page]); 4] = [
             Page::Memory,
             Page::Skills,
             Page::Tools,
+            Page::Allowed,
         ],
     ),
     // One row for each computer, then "Add computer".
@@ -91,6 +93,7 @@ impl Page {
             Page::Memory => "Memory",
             Page::Skills => "Skills",
             Page::Tools => "Tools",
+            Page::Allowed => "Allowed",
             Page::Computer => "Computer",
             Page::About => "About and updates",
             Page::WhatsNew => "What's new",
@@ -109,6 +112,7 @@ impl Page {
             Page::Memory => "notebook-pen",
             Page::Skills => "sparkles",
             Page::Tools => "wrench",
+            Page::Allowed => "shield-check",
             Page::Computer => "server",
             Page::About => "info",
             Page::WhatsNew => "sparkles",
@@ -167,6 +171,7 @@ pub struct PrefSelects {
     /// The page that was drawn last, and its computer.
     shown: Option<(Page, EnvId)>,
     pub(crate) tools: crate::tools::ToolsPage,
+    pub(crate) allowed: crate::allowed::AllowedPage,
     pub(crate) skills: crate::skills::SkillsPage,
     pub(crate) memory: crate::memory::MemoryPage,
     /// The search of the model pickers on these pages.
@@ -428,6 +433,7 @@ impl PrefSelects {
             git_env: crate::env::LOCAL.to_owned(),
             shown: None,
             tools: Default::default(),
+            allowed: Default::default(),
             skills: crate::skills::SkillsPage::new(window, cx),
             memory: crate::memory::MemoryPage::new(window, cx),
             pick: crate::modelpick::search(window, cx),
@@ -613,13 +619,14 @@ impl BunshnApp {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        // Memory and Skills start at the computer of the open thread, as Tools does by itself.
+        // Memory, Skills and Allowed start at the computer of the open thread, as Tools does by itself.
         if page != self.page {
             match page {
                 Page::Memory if !self.prefs.memory.changed(cx) => {
                     self.memory_for(self.current_env().cfg.id.clone())
                 }
                 Page::Skills => self.skills_for(self.current_env().cfg.id.clone(), None, cx),
+                Page::Allowed => self.allowed_for(self.current_env().cfg.id.clone(), cx),
                 _ => {}
             }
         }
@@ -781,6 +788,7 @@ impl BunshnApp {
             Page::Memory => self.page_memory(&pal, window, cx),
             Page::Skills => self.page_skills(&pal, window, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
+            Page::Allowed => self.page_allowed(&pal, window, cx),
             Page::Computer => self.page_computer(&pal, window, cx),
             Page::About => self.page_about(&pal, cx),
             Page::WhatsNew => self.page_whats_new(&pal, cx),
@@ -860,12 +868,13 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The computer that Memory, Skills or Tools is about; nothing with one computer.
+    /// The computer that Memory, Skills, Tools or Allowed is about; nothing with one computer.
     fn page_picker(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let env = match self.page {
             Page::Memory => &self.prefs.memory.env,
             Page::Skills => &self.prefs.skills.env,
             Page::Tools => &self.prefs.tools.env,
+            Page::Allowed => &self.prefs.allowed.env,
             _ => return None,
         };
         let e = self.env(env).filter(|_| self.envs.len() > 1)?;
@@ -885,6 +894,7 @@ impl BunshnApp {
                         }
                     }
                     Page::Skills => a.skills_for(env, None, cx),
+                    Page::Allowed => a.allowed_for(env, cx),
                     _ => a.tools_page_for(env, window, cx),
                 })
                 .ok();

@@ -61,6 +61,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
@@ -95,6 +96,7 @@ fun ThreadsScreen(
     var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
     // With what goes with it.
     var delete by remember { mutableStateOf<Pair<ListItem.Thread, String>?>(null) }
+    var settle by remember { mutableStateOf<Pair<ListItem.Thread, Int>?>(null) }
     // The project whose folders are shown.
     var folders by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
@@ -136,6 +138,14 @@ fun ThreadsScreen(
                 app.news.Notice()
                 if (link != Link.OldApp) app.update.Notice()
                 ErrorNote(error)
+                val gone = app.core.automationsGone()
+                if (gone.isNotEmpty()) Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(gone, Modifier.weight(1f).padding(start = 8.dp), muted, fontSize = 14.sp, lineHeight = 19.sp)
+                    TextButton({ app.core.undoSettle() }) { Text("Undo") }
+                    IconButton({ app.core.dismissGone() }, Modifier.size(32.dp)) {
+                        Icon(painterResource(R.drawable.x), "Dismiss", Modifier.size(16.dp), tint = muted)
+                    }
+                }
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
@@ -216,6 +226,7 @@ fun ThreadsScreen(
                         Line(row.depth.toInt(), { go { app.core.open(row.id) } }, { held = row }, on) { ThreadLine(row) }
                         if (on) Menu(
                             app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
+                            { settle = row to it },
                         )
                     }
                 }
@@ -262,12 +273,27 @@ fun ThreadsScreen(
             dismissButton = { TextButton({ delete = null }) { Text("Cancel") } },
         )
     }
+    settle?.let { (row, working) ->
+        AlertDialog(
+            { settle = null },
+            title = { Text(if (working == 1) "1 is still working" else "$working are still working") },
+            text = { Text(if (working == 1) "Settling stops it." else "Settling stops them.") },
+            confirmButton = {
+                TextButton({
+                    settle = null
+                    app.core.settle(row.id, true)
+                }) { Text("Stop and settle") }
+            },
+            dismissButton = { TextButton({ settle = null }) { Text("Cancel") } },
+        )
+    }
 }
 
 /** What a held thread can do: the desktop shows it when the mouse is over a thread. */
 @Composable
 private fun BoxScope.Menu(
     app: App, row: ListItem.Thread, online: Boolean, onClose: () -> Unit, onRename: () -> Unit, onDelete: (String) -> Unit,
+    onStop: (Int) -> Unit,
 ) {
     val menu = app.core.menu(row.id) ?: return
     Box(Modifier.matchParentSize().wrapContentWidth(Alignment.End)) {
@@ -277,7 +303,10 @@ private fun BoxScope.Menu(
             }
             menu.settled?.let { on ->
                 val icon = if (on) R.drawable.circle else R.drawable.circle_check
-                item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
+                item(icon, if (on) "Reopen" else "Settle") {
+                    val working = if (on) 0 else app.core.stillWorking(row.id).toInt()
+                    if (working == 0) app.core.settle(row.id, !on) else onStop(working)
+                }
             }
             item(R.drawable.pencil, "Rename", onRename)
             if (menu.branch) {

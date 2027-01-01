@@ -188,8 +188,8 @@ pub(crate) fn thread_menu(
         } else {
             ("Settle", "check")
         };
-        menu = menu.item(entry(app, label, glyph, move |app, _, cx| {
-            app.settle(tid.clone(), !on, cx)
+        menu = menu.item(entry(app, label, glyph, move |app, window, cx| {
+            app.settle(tid.clone(), !on, window, cx)
         }));
     }
     if let Some(on) = acts.archive {

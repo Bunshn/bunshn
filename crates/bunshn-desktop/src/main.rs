@@ -6,6 +6,7 @@ mod actions;
 mod active;
 mod activity;
 mod add_tool;
+mod allowed;
 mod aloud;
 mod ask;
 mod attach;
@@ -118,6 +119,7 @@ mod update;
 mod updater;
 mod viewer;
 mod whatsnew;
+mod widgets;
 mod window_place;
 mod windows;
 mod workers;
@@ -169,6 +171,7 @@ type Choice = SelectState<SearchableVec<composer::Opt>>;
 pub(crate) enum View {
     Chat,
     Overview,
+    Automations,
 }
 
 /// A new thread that exists only in the composer until its first message is sent.
@@ -226,7 +229,7 @@ struct BunshnApp {
     /// The threads that a usage limit stops.
     stops: limitstop::Stops,
     goals: goal::Goals,
-    auto_forms: HashMap<ThreadId, automations::AutoForm>,
+    autos: automations::Page,
     selected: Option<ThreadId>,
     tl: TimelineState,
     kids: subthread::Kids,
@@ -238,6 +241,8 @@ struct BunshnApp {
     helper_servers: std::collections::HashSet<env::EnvId>,
     /// Servers that run a script of the chat (`EphemeralEvent::RunsScripts`).
     script_servers: std::collections::HashSet<env::EnvId>,
+    /// Those that keep a list of what is allowed.
+    allow_servers: std::collections::HashSet<env::EnvId>,
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
@@ -440,6 +445,7 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     aloud: aloud::Aloud,
+    widgets: widgets::Widgets,
     updates: updater::Updates,
     news: whatsnew::News,
     /// Whether Bunshn may quit is being asked.
@@ -733,6 +739,7 @@ impl BunshnApp {
             server_updates: Default::default(),
             agent_limits: Default::default(),
             skill_servers: Default::default(),
+            widgets: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -772,7 +779,7 @@ impl BunshnApp {
             stops: Default::default(),
             goals: Default::default(),
             attached: Default::default(),
-            auto_forms: HashMap::new(),
+            autos: Default::default(),
             threads: Vec::new(),
             selected: None,
             tl: TimelineState::default(),
@@ -781,6 +788,7 @@ impl BunshnApp {
             helpers_asked: Default::default(),
             helper_servers: Default::default(),
             script_servers: Default::default(),
+            allow_servers: Default::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
             work_open: Default::default(),
@@ -971,7 +979,10 @@ impl BunshnApp {
             | Request::RemoveProjectStashed { project_id, .. } => Some(project_id.clone()),
             // An automation can be for another computer than the open thread's.
             Request::SaveAutomation(a) => Some(a.project_id.clone()),
-            Request::DeleteAutomation { id } | Request::RunAutomation { id } => {
+            Request::DraftAutomation { project_id, .. } => Some(project_id.clone()),
+            Request::DeleteAutomation { id }
+            | Request::RunAutomation { id }
+            | Request::SetAutomationOptions { id, .. } => {
                 let found = self.automations.iter().find(|a| &a.id == id);
                 found.map(|a| a.project_id.clone())
             }
@@ -1071,16 +1082,6 @@ impl BunshnApp {
             Request::PinThread {
                 thread_id: id,
                 pinned,
-            },
-            cx,
-        );
-    }
-
-    pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
-        self.fire(
-            Request::SettleThread {
-                thread_id: id,
-                settled,
             },
             cx,
         );
@@ -1271,6 +1272,7 @@ impl BunshnApp {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.widgets_sync(cx);
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -1659,6 +1661,9 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.widgets_lost(&env_id);
+                self.allow_servers.remove(&env_id);
+                self.forget_automations_server(&env_id);
                 self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
@@ -1699,6 +1704,9 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.widgets_lost(&env_id);
+                    self.allow_servers.remove(&env_id);
+                    self.forget_automations_server(&env_id);
                     self.forget_asked(&env_id);
                 }
                 self.ask_remotes(cx);
@@ -1818,10 +1826,21 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::TellsProjects) => {
                 self.tells_projects(env_id, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::AllowedChanged) => {
+                self.allowed_changed(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::TracksAutomations) => {
+                self.tracks_automations(env_id, cx);
+            }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);
                 cx.notify();
             }
+            NetEvent::Ephemeral(
+                ev @ (EphemeralEvent::ShowsWidgets { .. }
+                | EphemeralEvent::WidgetChanged { .. }
+                | EphemeralEvent::WidgetGone { .. }),
+            ) => return self.widgets_heard(env_id, &ev, cx),
             NetEvent::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
                 return self.helper_changed(thread_id, helper, cx);
             }
@@ -1879,6 +1898,7 @@ impl BunshnApp {
                 self.sync_selects(window, cx);
             }
             NetEvent::Event(Event::ThreadCreated(t) | Event::ThreadUpdated(t)) => {
+                self.automation_thread_changed(&t, cx);
                 let is_selected = self.selected.as_ref() == Some(&t.id);
                 let on_show = is_selected || t.parent_id == self.selected;
                 // Delegated by the open chat just now: its panel opens by itself.
@@ -1910,9 +1930,12 @@ impl BunshnApp {
                     self.pull_sync(cx);
                 }
             }
-            NetEvent::Event(Event::AutomationSaved(a)) => self.apply_automation(a),
+            NetEvent::Event(Event::AutomationSaved(a)) => {
+                self.apply_automation(a);
+                self.await_logs(cx);
+            }
             NetEvent::Event(Event::AutomationDeleted { id }) => {
-                self.automations.retain(|a| a.id != id);
+                self.automation_deleted(&id);
             }
             NetEvent::Event(Event::ThreadDeleted { thread_id }) => {
                 self.edits_of_gone(&thread_id);
@@ -2307,9 +2330,11 @@ impl Render for BunshnApp {
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
         let sidebar_w = self.sidebar_width(cx);
+        // A page of its own: neither chat nor tool panel.
+        let on_page = self.view == View::Automations;
         let in_overview = self.view == View::Overview;
         // The Overview has its own inspector instead of the tool panel.
-        let open = self.settings.places.dock_open() && !in_overview;
+        let open = self.settings.places.dock_open() && !in_overview && !on_page;
         let max = open && self.settings.panel_max;
         let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
@@ -2362,7 +2387,7 @@ impl Render for BunshnApp {
             self.ask_helpers(cx);
             self.asks_came(cx);
         }
-        if max || in_overview {
+        if max || in_overview || on_page {
             self.asked.cards.borrow_mut().hidden();
             self.leave_lines();
         }
@@ -2371,6 +2396,10 @@ impl Render for BunshnApp {
         let main: AnyElement = match (title, view) {
             _ if max => Empty.into_any_element(),
             _ if in_overview => self.render_overview(window, cx),
+            _ if on_page => {
+                let beside = if plan.sidebar { sidebar_w } else { 0. };
+                self.render_automations(win_w - beside, window, cx)
+            }
             (Some(title), Some(view)) => div()
                 .flex()
                 .flex_col()
@@ -2529,6 +2558,8 @@ impl Render for BunshnApp {
                     cx.notify();
                 } else if app.palette.is_some() {
                     // The palette handles its own Esc.
+                } else if app.view == View::Automations {
+                    app.automations_back(cx);
                 } else if app.view == View::Overview {
                     app.view = View::Chat;
                     cx.notify();
@@ -2545,6 +2576,7 @@ impl Render for BunshnApp {
                 }
             }))
             .child(div().flex_1().min_h_0().child(content))
+            .children(self.render_gone_line(cx))
             .children(status_bar)
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
@@ -2559,12 +2591,10 @@ impl BunshnApp {
     /// takes the chat's place instead, and the Overview has none.
     fn dock_kind(&self) -> Option<layout::Dock> {
         let s = &self.settings;
-        (s.places.dock_open() && !s.panel_max && self.view != View::Overview).then_some(
-            layout::Dock {
-                min: PANEL_MIN,
-                max: PANEL_MAX,
-            },
-        )
+        (s.places.dock_open() && !s.panel_max && self.view == View::Chat).then_some(layout::Dock {
+            min: PANEL_MIN,
+            max: PANEL_MAX,
+        })
     }
 
     /// With the dock beside the chat, the sidebar stays if it is there.
@@ -2709,6 +2739,7 @@ impl BunshnApp {
             Key::ZoomIn => self.zoom_step(1, cx),
             Key::ZoomOut => self.zoom_step(-1, cx),
             Key::ZoomReset => self.set_zoom(1., cx),
+            Key::Automations => self.open_automations(window, cx),
             Key::Overview => {
                 if self.view == View::Overview {
                     self.view = View::Chat;

@@ -18,7 +18,7 @@ use crate::theme::{glyph, layout, palette, text};
 use crate::{BunshnApp, PANEL_LABELS, View, chrome, windows};
 
 /// Those of the tools that can have one, and the one with tabs.
-const WINDOWS: [Strip; 8] = [
+const WINDOWS: [Strip; 7] = [
     Strip::Tabs,
     Strip::Own(PanelTab::Context),
     Strip::Own(PanelTab::Scratch),
@@ -26,7 +26,6 @@ const WINDOWS: [Strip; 8] = [
     Strip::Own(PanelTab::Diff),
     Strip::Own(PanelTab::Files),
     Strip::Own(PanelTab::Code),
-    Strip::Own(PanelTab::Automations),
 ];
 
 /// Its place is saved under this: never rename one.
@@ -39,7 +38,6 @@ fn name(strip: Strip) -> Option<windows::Name> {
         Strip::Own(PanelTab::Diff) => "diff",
         Strip::Own(PanelTab::Files) => "files",
         Strip::Own(PanelTab::Code) => "code",
-        Strip::Own(PanelTab::Automations) => "automations",
         Strip::Dock | Strip::Own(_) => return None,
     })
 }
@@ -203,7 +201,6 @@ impl BunshnApp {
             PanelTab::Scratch => self.pad_house(window, cx),
             PanelTab::Diff => self.diff_house(window, cx),
             PanelTab::Code => self.code.house(window, cx),
-            PanelTab::Automations => self.auto_house(window, cx),
             _ => {}
         }
     }
@@ -442,7 +439,7 @@ pub(crate) mod tests {
     use crate::drawn;
     use crate::settings::ScratchView;
 
-    use PanelTab::{Activity, Automations, Code, Context as Session, Diff, Files, Scratch};
+    use PanelTab::{Activity, Code, Context as Session, Diff, Files, Scratch};
 
     fn id(n: usize) -> ThreadId {
         ThreadId(format!("t{n}"))
@@ -877,11 +874,10 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn the_boxes_of_the_other_tools_go_along(cx: &mut TestAppContext) {
-        let mut b = Bunshn::with(Places::docked(&[Code, Automations, Diff]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Code, Diff]), cx);
         b.act(|app, window, cx| {
             let query = app.code.query.clone();
             query.update(cx, |q, cx| q.set_value("needle", window, cx));
-            app.auto_form_named("Nightly", window, cx);
             let c = bunshn_client::review::Comment::new("a.rs", 1..=1, false, vec!["one".into()]);
             app.start_comment(Diff, c, window, cx);
             app.review.type_in_draft("why?", window, cx);
@@ -892,7 +888,7 @@ pub(crate) mod tests {
             (Opens::Dock, Some(Strip::Dock)),
         ] {
             b.opens(opens);
-            for tool in [Code, Automations, Diff] {
+            for tool in [Code, Diff] {
                 b.act(|app, window, cx| app.pick_tab(tool, window, cx));
                 let at = match home.unwrap_or(Strip::Own(tool)) {
                     Strip::Dock => b.main,
@@ -901,7 +897,6 @@ pub(crate) mod tests {
                 b.act(|app, _, cx| {
                     assert_eq!(app.homes.get(&tool).copied().unwrap_or(app.main), at);
                     assert_eq!(app.code.query.read(cx).value(), "needle");
-                    assert_eq!(app.auto_name(cx).unwrap(), "Nightly");
                     let to = app.unsent.to.clone().unwrap();
                     let said = app.review.with_draft(&to, cx);
                     assert_eq!(said[0].text, "why?", "{opens:?}");
@@ -1176,7 +1171,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn only_tools_with_a_clock_are_drawn_each_second(cx: &mut TestAppContext) {
-        let others = [Files, Diff, Scratch, Code, Automations];
+        let others = [Files, Diff, Scratch, Code];
         let mut b = Bunshn::with(Places::docked(&others), cx);
         b.opens(Opens::Windows);
         b.act(|app, _, _| app.threads[0].status = ThreadStatus::Working);

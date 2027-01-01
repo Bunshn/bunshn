@@ -28,6 +28,8 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         steers: false,
         command_key: "command",
         command_tool: None,
+        fresh_shell: true,
+        wraps_tools: false,
         after_open: |_| Vec::new(),
     }
 }

@@ -56,6 +56,10 @@ pub struct State {
     /// The messages that wait for the end of their thread's turn, oldest first.
     pub queued: Vec<QueuedPrompt>,
     pub automations: Vec<Automation>,
+    /// Their runs and options, by automation, as the computer last said.
+    pub auto_logs: HashMap<String, bunshn_protocol::AutomationLog>,
+    /// What the last settle deleted, until Undo or dismissed.
+    pub auto_gone: Option<(ThreadId, Vec<Automation>)>,
     /// Those of all threads, as far as the working line needs them (`goal_is`).
     pub goals: HashMap<ThreadId, Goal>,
     /// The usage limits that stop threads.
@@ -63,6 +67,7 @@ pub struct State {
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     pub helpers: crate::helpers::Helpers,
+    pub widgets: crate::widgets::Widgets,
     /// Where what is dictated on the home screen goes, while its sheet is up.
     pub quick: Option<Aim>,
     /// The chats that Back returns to, the last one first to come.
@@ -91,6 +96,11 @@ pub struct State {
     pub notes: u32,
     /// The last list of skills that came, and its project.
     pub skills: Option<(ProjectId, bunshn_protocol::SkillList)>,
+    /// The server of this connection keeps a list of what is allowed.
+    pub keeps_allowed: bool,
+    pub allowed: Option<Vec<bunshn_protocol::AllowedLine>>,
+    /// Goes up when that list is another one.
+    pub allowed_news: u32,
     pub git: Git,
     pub commands: Commands,
     pub pads: Pads,

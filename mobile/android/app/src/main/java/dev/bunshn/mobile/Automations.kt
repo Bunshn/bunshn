@@ -50,6 +50,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -71,10 +72,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import androidx.compose.ui.unit.sp
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.AutoForm
+import uniffi.bunshn_mobile_core.AutoResult
 import uniffi.bunshn_mobile_core.AutoRow
 import uniffi.bunshn_mobile_core.AutoWhen
 import uniffi.bunshn_mobile_core.AutoWhere
@@ -98,6 +101,16 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
     var words by rememberSaveable { mutableStateOf("") }
     var delete by remember { mutableStateOf<AutoRow?>(null) }
     BackHandler { onClose() }
+    // Those that work inside a thread come apart, after the others.
+    val (inside, own) = rows.partition { it.thread.isNotEmpty() }
+    val sorted = own + inside
+    // A run's end changes no row, so ask now and then while the screen is open.
+    LaunchedEffect(online, rows, shown) {
+        while (true) {
+            core.loadAutomations()
+            delay(5_000)
+        }
+    }
     LocalView.current.keepScreenOn = dictation.listening
     val add = { said: String ->
         if (said.isNotBlank()) words = listOf(words.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")
@@ -153,9 +166,10 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
         },
     ) { inner ->
         LazyColumn(Modifier.padding(inner).fillMaxSize()) {
-            itemsIndexed(rows, { _, it -> it.id }) { i, row ->
-                if (i == 0 || rows[i - 1].project != row.project) Text(
-                    row.project, Modifier.padding(start = 20.dp, end = 20.dp, top = if (i == 0) 8.dp else 26.dp, bottom = 6.dp),
+            itemsIndexed(sorted, { _, it -> it.id }) { i, row ->
+                val group = { r: AutoRow -> if (r.thread.isEmpty()) r.project else "Threads · deleted when the thread is settled" }
+                if (i == 0 || group(sorted[i - 1]) != group(row)) Text(
+                    group(row), Modifier.padding(start = 20.dp, end = 20.dp, top = if (i == 0) 8.dp else 26.dp, bottom = 6.dp),
                     color = muted, fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.bodySmall,
                     maxLines = 1, overflow = TextOverflow.Ellipsis,
                 )
@@ -167,7 +181,7 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
         }
     }
     shown?.let { id ->
-        ShownAutomation(app, id, online, version, { form = id }, { delete = it }) { shown = null }
+        ShownAutomation(app, id, online, version, { form = id }, { delete = it }, { shown = null }, onClose)
     }
     form?.let { id ->
         // The form of one that is gone closes.
@@ -202,8 +216,14 @@ private fun AutomationRow(row: AutoRow, online: Boolean, onOpen: () -> Unit, onS
                 row.name, color = if (row.on) colours.onSurface else colours.onSurfaceVariant,
                 fontWeight = if (row.on) FontWeight.Medium else FontWeight.Normal, maxLines = 2, overflow = TextOverflow.Ellipsis,
             )
+            if (row.thread.isNotEmpty()) Text(
+                "In “${row.thread}”", color = colours.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
             Text(row.`when`, color = colours.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp)
-            Failure(row.error, 2)
+            row.result?.let { Outcome(it, row.last, 2) }
+            // With no run listed, why it could not start.
+            if (row.result == null) Failure(row.error, 2)
         }
         // Not while nobody would hear it.
         if (online) Switch(row.on, onSwitch, Modifier.semantics { contentDescription = row.name })
@@ -221,10 +241,27 @@ private fun Failure(error: String, lines: Int) {
     }
 }
 
+/** How a run went, and what it said. */
+@Composable
+private fun Outcome(result: AutoResult, said: String, lines: Int, modifier: Modifier = Modifier) {
+    val colours = MaterialTheme.colorScheme
+    val (icon, colour) = when (result) {
+        AutoResult.WORKING -> R.drawable.circle to colours.onSurfaceVariant
+        AutoResult.WELL -> R.drawable.circle_check to colours.primary
+        AutoResult.ASKS -> R.drawable.circle_alert to colours.tertiary
+        AutoResult.FAILED -> R.drawable.circle_alert to colours.error
+    }
+    Row(modifier.padding(top = 2.dp), Arrangement.spacedBy(7.dp)) {
+        Icon(painterResource(icon), result.name.lowercase(), Modifier.padding(top = 3.dp).size(13.dp), tint = colour)
+        Text(said, color = colours.onSurfaceVariant, fontSize = 14.sp, lineHeight = 19.sp, maxLines = lines, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 /** One of them, and what can be done with it. */
 @Composable
 private fun ShownAutomation(
     app: App, id: String, online: Boolean, version: Int, onEdit: () -> Unit, onDelete: (AutoRow) -> Unit, onClose: () -> Unit,
+    onLeave: () -> Unit,
 ) {
     // It may be deleted elsewhere.
     val its = remember(version, id) { app.core.automation(id) } ?: return onClose()
@@ -233,8 +270,30 @@ private fun ShownAutomation(
         Text(its.row.name, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, maxLines = 3, overflow = TextOverflow.Ellipsis)
         Text(its.row.`when`, Modifier.padding(top = 2.dp), muted, fontSize = 14.sp, lineHeight = 19.sp)
         Text(its.place, color = muted, fontSize = 14.sp, lineHeight = 19.sp)
-        Failure(its.row.error, 6)
-        Column(Modifier.weight(1f, fill = false).padding(vertical = 14.dp).verticalScroll(rememberScrollState())) { Text(its.text) }
+        if (its.runs.isEmpty()) Failure(its.row.error, 6)
+        Column(Modifier.weight(1f, fill = false).padding(vertical = 14.dp).verticalScroll(rememberScrollState())) {
+            Text(its.text)
+            if (its.runs.isNotEmpty()) Heading("Runs")
+            for (run in its.runs) Outcome(
+                run.result, "${run.`when`} · ${run.said}", 2,
+                Modifier.fillMaxWidth().clickable(enabled = run.thread.isNotEmpty()) {
+                    close()
+                    app.core.open(run.thread)
+                    onLeave()
+                }.padding(vertical = 8.dp),
+            )
+        }
+        its.settles?.let { on ->
+            Row(
+                Modifier.fillMaxWidth().padding(bottom = 10.dp).toggleable(on, online, Role.Switch) {
+                    app.core.setAutomationSettles(id, it)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Settle a run that ended well and asks nothing", Modifier.weight(1f).padding(end = 12.dp), fontSize = 14.sp)
+                Switch(on, null, enabled = online)
+            }
+        }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         SheetLine(R.drawable.play, "Run now", online) {
             app.core.runAutomation(id)

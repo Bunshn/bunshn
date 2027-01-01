@@ -1084,7 +1084,7 @@ fn create_pr(
     })
 }
 /// The thread's own harness if it is installed, else the first installed one.
-fn pick_harness(own: Provider, installed: &[HarnessInfo]) -> Option<Provider> {
+pub(crate) fn pick_harness(own: Provider, installed: &[HarnessInfo]) -> Option<Provider> {
     let mut ok = installed.iter().filter(|h| h.version.is_some());
     let first = ok.clone().next()?.provider;
     Some(if ok.any(|h| h.provider == own) {

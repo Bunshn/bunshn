@@ -260,7 +260,7 @@ impl Inner {
             items,
             error: String::new(),
             hold: None,
-            tasks: Vec::new(),
+            plan: None,
             queued: Vec::new(),
             used: None,
             changes: 0,

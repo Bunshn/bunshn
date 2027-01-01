@@ -141,14 +141,13 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 9] = [
+    pub(crate) const ALL: [PanelTab; 8] = [
         PanelTab::Context,
         PanelTab::Scratch,
         PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
         PanelTab::Code,
-        PanelTab::Automations,
         PanelTab::Preview,
         PanelTab::Thread,
     ];
@@ -667,7 +666,8 @@ impl BunshnApp {
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(width, cx),
                 PanelTab::Code => self.render_code(cx),
-                PanelTab::Automations => self.render_automations(t, cx),
+                // No tab any more (`place.rs`); the page has it.
+                PanelTab::Automations => Empty.into_any_element(),
                 PanelTab::Scratch => self.render_scratch(width, cx),
                 PanelTab::Context
                 | PanelTab::Activity

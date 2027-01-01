@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -109,6 +111,7 @@ import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Voice
+import uniffi.bunshn_mobile_core.WidgetDid
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
 import uniffi.bunshn_mobile_core.WorkerState
@@ -311,7 +314,16 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
         }
     }
     pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
-    if (work) WorkSheet(app, version, open) { work = false }
+    if (work) WorkSheet(app, chat.threadId, version, online, open, {
+        when (it) {
+            is WidgetDid.Place -> go(it.spot)
+            is WidgetDid.Thread -> if (!app.held()) core.open(it.id)
+            is WidgetDid.Changes -> diff = ALL
+            is WidgetDid.Commands -> commands = ANY
+            is WidgetDid.Scratchpad -> pad = ANY
+            else -> {}
+        }
+    }) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
     AskSheet(app, version)
 }
@@ -739,7 +751,18 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
                 }
             } else Instead(app, ask, live, over) {
                 Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
-                if (ask.always) Secondary("Always allow", live) { app.core.answer(ask.id, Answer.ALWAYS) }
+                if (ask.always) Box {
+                    var choose by remember(ask.id) { mutableStateOf(false) }
+                    Secondary("Always allow", live, after = if (ask.lasts.isEmpty()) null else R.drawable.chevron_down) {
+                        if (ask.lasts.isEmpty()) app.core.answer(ask.id, Answer.ALWAYS) else choose = true
+                    }
+                    DropdownMenu(choose && live, { choose = false }) {
+                        for (its in ask.lasts) DropdownMenuItem({ Text(its.label) }, {
+                            choose = false
+                            app.core.answer(ask.id, its.answer)
+                        })
+                    }
+                }
                 Quiet("Deny", live) { app.core.answer(ask.id, Answer.NO) }
             }
         }

@@ -11,6 +11,7 @@ mod frame;
 mod limit;
 mod passed;
 mod report;
+mod settling;
 mod version;
 
 pub use frame::{
@@ -20,6 +21,7 @@ pub use frame::{
 pub use limit::Refusal;
 pub use passed::{PASSED_ON, PassedOn};
 pub use report::{ChildReport, Document, answers as report_answers, answers_in, not_ours};
+pub use settling::settled_with;
 pub use version::Version;
 
 use serde::{Deserialize, Serialize};
@@ -502,6 +504,47 @@ pub struct Automation {
     pub next_run: Option<i64>,
     /// Why the last run failed, if it did.
     pub last_error: Option<String>,
+}
+
+/// What the user set for an automation beside what `Automation` holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AutomationOptions {
+    /// A thread it started settles by itself when its first turn ends well and asks nothing.
+    pub settles: bool,
+    /// The harness of the threads it starts; `None`: as the project's main thread, or for a
+    /// sub-thread as its parent.
+    pub provider: Option<Provider>,
+    /// The model there; `None`: the harness's default. Only with `provider`.
+    pub model: Option<String>,
+}
+
+/// How one run of an automation went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    Working,
+    Well,
+    /// It ended with a question, or waits for one to be answered.
+    Asks,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRun {
+    /// Unix milliseconds.
+    pub at: i64,
+    /// The thread it wrote in; `None`: it failed before there was one.
+    pub thread_id: Option<ThreadId>,
+    pub state: RunState,
+    /// The first line of the reply, or why it failed; empty while it works.
+    pub said: String,
+}
+
+/// An automation's options and its latest runs, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationLog {
+    pub automation_id: String,
+    pub options: AutomationOptions,
+    pub runs: Vec<AutomationRun>,
 }
 
 /// One entry of `Response::Dir`.
@@ -1488,7 +1531,8 @@ pub struct NoteCard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalDecision {
     AllowOnce,
-    /// Also auto-allow this tool for the rest of the server's lifetime on this thread.
+    /// What the card's `always_allow` says: for a call that can be on the list of what is allowed,
+    /// `AllowFor` with `AllowScope::Thread`; else the harness's or the server's own memory.
     AllowAlways,
     Deny,
 }
@@ -2706,6 +2750,70 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
     },
+    // Widgets (appended together, v40). Send these only to a server that announced
+    // `EphemeralEvent::ShowsWidgets`.
+    /// The widgets of these scopes whose revision differs from the one in `have`, and the ids in
+    /// `have` that are not among them any more. From here on the connection hears of changes in
+    /// these scopes, and in no others: each ask replaces the last one's, and an empty list ends
+    /// it. At most `WIDGET_SCOPES` scopes and `WIDGET_HAVE` ids. Responds `Widgets`. A client has
+    /// one under way at a time and gathers the changes meanwhile.
+    GetWidgets {
+        scopes: Vec<WidgetScope>,
+        have: Vec<WidgetHave>,
+    },
+    /// The user changes a widget. `change` is a JSON object with one of: `{"fold": bool, "on":
+    /// "computer" | "phone"}`, `{"hide": bool}`, `{"remove": true}`. One that the server does not
+    /// know is refused with the reason. The last one wins. Responds `Ok`.
+    SetWidget {
+        id: String,
+        change: String,
+    },
+    /// The user presses a button, or a row that does something. Responds `WidgetPressed`.
+    PressWidget {
+        id: String,
+        /// The `id` of the part or row, or `title`.
+        part: String,
+        /// Its `act`: another one than it has now is refused, as what it does has changed.
+        act: u64,
+        /// What was entered, as a JSON object; empty for none.
+        values: String,
+        /// From `WidgetPressed::Ask`, once the user said yes to its text.
+        confirm: Option<String>,
+        /// The chat it was pressed in, which has to belong to the widget's scope.
+        thread: Option<ThreadId>,
+    },
+    // The list of what runs without asking (appended together, v40). For a person's press only:
+    // agents have no tool for any of them. Send these only to a server that announced
+    // `EphemeralEvent::AllowedChanged`.
+    /// Answer an approval with yes, and put what it asks for on the list. Only for one whose card
+    /// offers it (`bunshn_client::words::offers`), and that scope. Responds `Ok`.
+    AllowFor {
+        approval_id: ApprovalId,
+        scope: AllowScope,
+    },
+    /// Responds `Allowed`.
+    ListAllowed,
+    /// Take a line off the list: from then on it is asked about again. Responds `Ok`, also when it
+    /// is gone already.
+    TakeBackAllowed {
+        id: i64,
+    },
+    // Automations page (appended together, v40). Send only to a server that announced
+    // `EphemeralEvent::TracksAutomations`.
+    /// The options and latest runs of every automation. Responds `AutomationLogs`.
+    GetAutomationLogs,
+    /// Replace the options of the automation `id`; every client gets it as `AutomationSaved`
+    /// again. Responds `Ok`.
+    SetAutomationOptions {
+        id: String,
+        options: AutomationOptions,
+    },
+    /// Have an agent turn `text`, a sentence of the user's, into an automation, for the form:
+    /// nothing is stored. Responds `Automation` with an empty `id`.
+    DraftAutomation {
+        project_id: ProjectId,
+        text: String,
+    },
     /// Send a message that its device keeps until this is answered, and sends again if the answer
     /// was lost: it arrives once. For every message: to a thread, working or not, with or without
     /// files, or the first one of a new thread. The server sends it to an idle agent and queues it
@@ -2714,6 +2822,109 @@ pub enum Request {
     /// left, and the device may send it again. Appended, v40. Send only to a server that announced
     /// `EphemeralEvent::TakesMessages`.
     SendMessage(Outgoing),
+}
+
+/// The version of a widget's content (`Widget::content`) that this build knows. It rises only when
+/// a part that was there changes its meaning.
+pub const WIDGET_SCHEMA: u32 = 1;
+/// The most scopes that a connection asks about, and the most widgets it says it has.
+pub const WIDGET_SCOPES: usize = 64;
+pub const WIDGET_HAVE: usize = 10_000;
+/// The most bytes of widgets in one answer.
+pub const WIDGETS_MAX: usize = 4 * 1024 * 1024;
+
+/// Whose widgets: `kind` is `thread` or `project`, `id` that one's. A client skips a kind that it
+/// does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WidgetScope {
+    pub kind: String,
+    pub id: String,
+}
+
+/// A widget that a client has (`Request::GetWidgets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetHave {
+    pub id: String,
+    pub rev: u64,
+}
+
+/// A small card that an agent or Bunshn itself puts in the app. Nothing can be added to this
+/// struct, as it stands in lists: what may grow is JSON, in `about` and `content`.
+/// `bunshn_client::widgets` reads both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Widget {
+    /// Made by the server, unique on it and never used again.
+    pub id: String,
+    /// Of all widgets of the server no two states have the same, also after a restart.
+    pub rev: u64,
+    pub scope: WidgetScope,
+    /// `chat.side`. A client skips a place that it does not know.
+    pub place: String,
+    /// JSON: who made it, and what the user set.
+    pub about: String,
+    /// JSON: what it shows.
+    pub content: String,
+}
+
+/// The answer to `Request::GetWidgets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Widgets {
+    pub list: Vec<Widget>,
+    pub gone: Vec<String>,
+    /// There are more than one answer takes: ask again with what you have now.
+    pub more: bool,
+}
+
+/// The answer to `Request::PressWidget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WidgetPressed {
+    Done,
+    /// Nothing is done yet. Ask the user this, and after a yes press again with `confirm`. It
+    /// holds once, for a minute, on this connection, and for the same press.
+    Ask {
+        text: String,
+        confirm: String,
+    },
+    /// Put this into the message box; the user sends it.
+    Put {
+        text: String,
+        files: Vec<UnsentFile>,
+    },
+    /// Open this: JSON, an object with one of `tool`, `thread`, `file` (with `line`) and `web`.
+    Open {
+        target: String,
+    },
+}
+
+/// How far a yes that lasts goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AllowScope {
+    /// The thread that asks, without its sub-threads.
+    Thread,
+    /// Every thread of its project.
+    Project,
+    /// Every thread of this server.
+    Everywhere,
+}
+
+/// One line of the list of what runs without asking (`Request::ListAllowed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedLine {
+    pub id: i64,
+    pub scope: AllowScope,
+    /// Of a line for a thread or a project.
+    pub thread_id: Option<ThreadId>,
+    pub project_id: Option<ProjectId>,
+    /// `command` or `tool`. A later server may have others: show `text` with this word beside it.
+    pub kind: String,
+    /// The whole command, or the tool.
+    pub text: String,
+    /// Where the command runs; in another folder it is asked about.
+    pub folder: Option<String>,
+    /// Who runs it, such as `Claude Code, Bash`: the same words elsewhere are another command.
+    pub by: String,
+    /// Unix milliseconds.
+    pub added_at: i64,
 }
 
 /// A message on its way from a device (`Request::SendMessage`).
@@ -3486,6 +3697,7 @@ impl Request {
             | Request::GetHelper { thread_id, .. }
             | Request::RunScript { thread_id, .. }
             | Request::GetTurnTimes { thread_id, .. } => Some(thread_id),
+            Request::PressWidget { thread, .. } => thread.as_ref(),
             Request::SendMessage(m) => m.message.to.thread(),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
@@ -3503,6 +3715,9 @@ impl Request {
             | Request::SaveAutomation(_)
             | Request::DeleteAutomation { .. }
             | Request::RunAutomation { .. }
+            | Request::GetAutomationLogs
+            | Request::SetAutomationOptions { .. }
+            | Request::DraftAutomation { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
@@ -3571,7 +3786,12 @@ impl Request {
             | Request::ListClients
             | Request::HarnessModels { .. }
             | Request::SetProjectRuns { .. }
-            | Request::SetChildEffort(_) => None,
+            | Request::SetChildEffort(_)
+            | Request::GetWidgets { .. }
+            | Request::SetWidget { .. }
+            | Request::AllowFor { .. }
+            | Request::ListAllowed
+            | Request::TakeBackAllowed { .. } => None,
         }
     }
 }
@@ -3738,6 +3958,14 @@ pub enum Response {
     /// still runs, or was not recorded: it is from before servers measured this, or the server
     /// stopped while it ran.
     TurnTimes(Vec<TurnTimes>),
+    /// Appended, v40. Only answers `Request::GetWidgets`.
+    Widgets(Widgets),
+    /// Appended, v40. Only answers `Request::PressWidget`.
+    WidgetPressed(WidgetPressed),
+    /// Appended, v40. Only answers `Request::ListAllowed`. Oldest first.
+    Allowed(Vec<AllowedLine>),
+    /// Appended, v40. Only answers `Request::GetAutomationLogs`.
+    AutomationLogs(Vec<AutomationLog>),
 }
 
 /// What one file of a project offers as actions.
@@ -4267,6 +4495,32 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
     /// skip it (appended, v40).
     TimesTurns,
+    /// Sent once on each connection: this server answers `Request::GetWidgets`, `SetWidget` and
+    /// `PressWidget`, and puts in no content of a higher `schema`. Older clients skip it, and show
+    /// the cards they have of their own (appended, v40).
+    ShowsWidgets {
+        schema: u32,
+    },
+    /// A widget of a scope that this connection asked about (`Request::GetWidgets`) is new or
+    /// changed: ask again. At most two a second for a widget; changes meanwhile are one. Never
+    /// dropped. Not for other clients, so `Follow` has no part in it (appended, v40).
+    WidgetChanged {
+        scope: WidgetScope,
+        id: String,
+        rev: u64,
+    },
+    /// As `WidgetChanged`: it is no more.
+    WidgetGone {
+        scope: WidgetScope,
+        id: String,
+    },
+    /// Sent on each connection and after every change of the list of what runs without asking: this
+    /// server answers `Request::ListAllowed`, `AllowFor` and `TakeBackAllowed`. Older clients skip
+    /// it (appended, v40).
+    AllowedChanged,
+    /// Sent once on each connection: this server answers `Request::GetAutomationLogs`,
+    /// `SetAutomationOptions` and `DraftAutomation`. Older clients skip it (appended, v40).
+    TracksAutomations,
     /// Sent once on each connection, before any response: this server answers
     /// `Request::SendMessage`, and knows the number of a message for `days` after it came. A device
     /// must not send one again later than that. Older clients skip it (appended, v40).

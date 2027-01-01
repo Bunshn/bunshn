@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildEffort, ChildOf, ChildReport,
-    ClientInfo, ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
-    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
-    HarnessModel, Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome,
-    MessageTo, MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus,
-    PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
-    ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
-    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace,
-    Written,
+    AccountLimits, AllowScope, AllowedLine, ApprovalDecision, ApprovalId, BranchHolder, BranchList,
+    ChildEffort, ChildOf, ChildReport, ClientInfo, ClientMsg, ConflictFile, ConflictPart,
+    DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event, FileDiff,
+    FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep, LimitState, LimitStop,
+    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
+    Request, Response, Role, RunDefaults, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash,
+    StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
+    TurnTimes, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -11939,6 +11939,82 @@ fn automation(
     }))
 }
 
+/// The Automations page: each run with its thread and how it went, a run that ended well settles
+/// itself where asked, and settling a thread takes the automations that work in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_are_listed_and_settling_takes_a_threads_automations() {
+    use bunshn_protocol::{AutomationOptions, AutomationTarget, RunState, Trigger};
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let watcher = rig.new_thread("Watcher").await;
+    let never = Trigger::Daily { minute: 0, days: 1 };
+    // One that starts a thread each run, and one that works in a thread.
+    let Request::SaveAutomation(mut own) =
+        automation(&rig, "[text] look", never.clone(), watcher.clone())
+    else {
+        unreachable!()
+    };
+    own.target = AutomationTarget::NewThread;
+    let Response::Automation(own) = rig.call(Request::SaveAutomation(own)).await else {
+        panic!("expected automation")
+    };
+    let inside = automation(&rig, "[text] again", never, watcher.clone());
+    let Response::Automation(inside) = rig.call(inside).await else {
+        panic!("expected automation")
+    };
+    let options = AutomationOptions {
+        settles: true,
+        ..Default::default()
+    };
+    rig.call(Request::SetAutomationOptions {
+        id: own.id.clone(),
+        options: options.clone(),
+    })
+    .await;
+
+    rig.call(Request::RunAutomation { id: own.id.clone() })
+        .await;
+    let settled = rig
+        .wait_event(
+            |e| matches!(e, Event::ThreadUpdated(t) if t.id != watcher && t.settled_at.is_some()),
+        )
+        .await;
+    let Event::ThreadUpdated(made) = settled else {
+        unreachable!()
+    };
+    let Response::AutomationLogs(logs) = rig.call(Request::GetAutomationLogs).await else {
+        panic!("expected logs")
+    };
+    let log = logs.iter().find(|l| l.automation_id == own.id).unwrap();
+    assert_eq!(log.options, options);
+    assert_eq!(log.runs.len(), 1, "{log:?}");
+    let run = &log.runs[0];
+    assert_eq!(run.thread_id.as_ref(), Some(&made.id));
+    assert_eq!(run.state, RunState::Well);
+    assert!(!run.said.is_empty());
+
+    rig.call(Request::SettleThread {
+        thread_id: watcher.clone(),
+        settled: true,
+    })
+    .await;
+    rig.wait_event(|e| matches!(e, Event::AutomationDeleted { id } if *id == inside.id))
+        .await;
+    rig.call(Request::SettleThread {
+        thread_id: watcher,
+        settled: false,
+    })
+    .await;
+    let Response::AutomationLogs(logs) = rig.call(Request::GetAutomationLogs).await else {
+        panic!("expected logs")
+    };
+    let left: Vec<_> = logs.iter().map(|l| &l.automation_id).collect();
+    assert_eq!(left, [&own.id], "gone for good, and the other goes on");
+    server.shutdown().await;
+}
+
 /// A time trigger that was left enabled without a next run gets one when the server starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_weekly_automation_without_a_next_run_is_scheduled_at_start() {
@@ -13230,7 +13306,10 @@ async fn a_command_runs_only_as_the_user_allows_it() {
         };
         input_json
     });
-    assert_eq!(input, r#"{"command":"echo one > ran.txt"}"#);
+    let card: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(card["command"], "echo one > ran.txt");
+    assert_eq!(card["newer_apps_offer"], "this thread, this project");
+    assert_eq!(card.as_object().unwrap().len(), 3);
     // Nobody can answer it after the turn.
     assert!(said.contains("did not run: your turn ended"), "{said}");
     let mut after = rig
@@ -14340,7 +14419,19 @@ async fn threads_share_a_tool() {
         per_thread,
     };
     rig.call(set(true, true)).await;
-    let (a, b) = (echo(&mut mcp).await, echo(&mut mcp2).await);
+    // The yes was for the copy that all share: this one is what the thread's folder makes it.
+    rig.events.clear();
+    let yes = async {
+        let asked = rig.wait_event(asks).await;
+        let Event::ApprovalRequested { input_json, .. } = &asked else {
+            unreachable!()
+        };
+        assert!(input_json.contains("project's files"), "{input_json}");
+        rig.answer(&approval_id(&asked), ApprovalDecision::AllowAlways, None)
+            .await;
+    };
+    let (a, ()) = tokio::join!(echo(&mut mcp), yes);
+    let b = echo(&mut mcp2).await;
     assert_ne!(a["pid"], b["pid"]);
     let same = |p: &Value| std::fs::canonicalize(p.as_str().unwrap()).unwrap();
     assert_eq!(same(&a["cwd"]), std::fs::canonicalize(&dir).unwrap());
@@ -27938,6 +28029,68 @@ async fn a_parent_hears_when_a_waiting_sub_thread_is_put_away() {
     server.shutdown().await;
 }
 
+/// The apps settle a thread and then stop what still works in it: nothing of that takes it up
+/// again, and a fork of it, a main thread itself, is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_what_works_in_a_settled_thread_does_not_reopen_it() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Top").await;
+    rig.thread = parent.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: parent.clone(),
+            before_user_message: None,
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    mcp.tool(
+        "send_message",
+        serde_json::json!({"thread_id": child.0, "text": "[allow]"}),
+    )
+    .await
+    .unwrap();
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::QueuePrompt {
+        thread_id: child.clone(),
+        text: "more [text]".into(),
+    })
+    .await;
+    let before = prompts_of(&mut rig, &parent).await;
+    rig.call(Request::SettleThread {
+        thread_id: parent.clone(),
+        settled: true,
+    })
+    .await;
+    assert!(rig.snapshot_thread(&fork.id).await.settled_at.is_none());
+    rig.events.clear();
+    rig.call(Request::Interrupt {
+        thread_id: child.clone(),
+    })
+    .await;
+    // Automations run after the queue and the report.
+    turn_of(&mut rig, &watcher).await;
+    assert_eq!(prompts_of(&mut rig, &parent).await, before);
+    assert_eq!(prompts_of(&mut rig, &child).await, ["[allow]"]);
+    // Held, so that no restart sends it: the user's next words let it go.
+    let queued = rig.snapshot().await.queued;
+    assert!(queued.iter().any(|q| q.thread_id == child), "{queued:?}");
+    for id in [&parent, &child] {
+        assert!(rig.snapshot_thread(id).await.settled_at.is_some());
+    }
+    server.shutdown().await;
+}
+
 async fn helper_steps(rig: &mut Rig, call: &str) -> bunshn_protocol::HelperSteps {
     let req = Request::GetHelper {
         thread_id: rig.thread.clone(),
@@ -28484,6 +28637,465 @@ async fn a_reply_to_something_else_does_not_begin_the_answer() {
     }
     server.shutdown().await;
     http.shutdown().await;
+}
+
+/// Reads until `rig` has heard of a change to the widget `id`, and gives what it is then.
+async fn widget_heard(rig: &mut Rig, id: &str) -> bunshn_protocol::Widget {
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::WidgetChanged { id: of, .. }) if of == id => break,
+            other => rig.absorb(other),
+        }
+    }
+    let all = widgets(rig, Vec::new()).await.list;
+    all.into_iter().find(|w| w.id == id).unwrap()
+}
+
+async fn widgets(
+    rig: &mut Rig,
+    have: Vec<bunshn_protocol::WidgetHave>,
+) -> bunshn_protocol::Widgets {
+    let scopes = vec![bunshn_client::widgets::of_thread(&rig.thread)];
+    match rig.call(Request::GetWidgets { scopes, have }).await {
+        Response::Widgets(w) => w,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The question that `prompt` leads to, with what its card says, or `None` if its turn ended
+/// without one.
+async fn asked(rig: &mut Rig, prompt: &str) -> Option<(ApprovalId, serde_json::Value)> {
+    rig.prompt(prompt).await;
+    let me = rig.thread.clone();
+    let next = |e: &Event| match e {
+        Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. } => {
+            *thread_id == me
+        }
+        _ => false,
+    };
+    match rig.wait_event(next).await {
+        Event::ApprovalRequested {
+            approval_id,
+            input_json,
+            ..
+        } => Some((approval_id, serde_json::from_str(&input_json).unwrap())),
+        _ => {
+            rig.wait_idle_after_turn().await;
+            None
+        }
+    }
+}
+
+/// Answer what `prompt` asks, and wait for its end.
+async fn allow_for(rig: &mut Rig, prompt: &str, scope: AllowScope) {
+    let (approval_id, _) = asked(rig, prompt).await.expect("asks");
+    let yes = Request::AllowFor { approval_id, scope };
+    assert_eq!(rig.call(yes).await, Response::Ok);
+    rig.wait_idle_after_turn().await;
+}
+
+/// It asks; the user says no.
+async fn still_asks(rig: &mut Rig, prompt: &str) {
+    let (id, _) = asked(rig, prompt).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+}
+
+async fn allowed(rig: &mut Rig) -> Vec<AllowedLine> {
+    match rig.call(Request::ListAllowed).await {
+        Response::Allowed(lines) => lines,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Plan comes from Bunshn and another from the agent, by the same road to each app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
+    use bunshn_client::widgets::{State, about, read};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let first = widgets(&mut rig, Vec::new()).await;
+    let [plan] = &first.list[..] else {
+        panic!("{first:?}")
+    };
+    let view = read(&plan.content);
+    assert_eq!(
+        (view.title.as_str(), view.fact.as_str()),
+        ("Plan", "1 of 3")
+    );
+    // Nobody works at it now.
+    let states: Vec<_> = view.lines.iter().map(|l| l.state).collect();
+    assert_eq!(states, [State::Done, State::Current, State::None]);
+    assert_eq!(about(&plan.about).maker, "");
+    let have = bunshn_protocol::WidgetHave {
+        id: plan.id.clone(),
+        rev: plan.rev,
+    };
+    let again = widgets(&mut rig, vec![have]).await;
+    assert!(again.list.is_empty() && again.gone.is_empty(), "{again:?}");
+
+    // The phone folds it and the computer hears of it.
+    let plan = plan.id.clone();
+    let mut phone = Rig::new_existing(server.pairing(), &dir, rig.thread.clone()).await;
+    widgets(&mut phone, Vec::new()).await;
+    let fold = |fold: bool| Request::SetWidget {
+        id: plan.clone(),
+        change: json!({"fold": fold, "on": "computer"}).to_string(),
+    };
+    assert_eq!(phone.call(fold(true)).await, Response::Ok);
+    let now = widget_heard(&mut rig, &plan).await;
+    assert_eq!(about(&now.about).folded, (true, true));
+
+    // An agent makes one, and both have it.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let content = |n: u32| {
+        json!({"title": {"text": "Bugs"}, "icon": "bug", "fact": n.to_string(),
+            "parts": [{"part": "text", "text": "One"}]})
+    };
+    let made = mcp.tool("widget_put", json!({"content": content(1)})).await;
+    let id = made.unwrap()["id"].as_str().unwrap().to_owned();
+    for app in [&mut rig, &mut phone] {
+        let w = widget_heard(app, &id).await;
+        assert_eq!(read(&w.content).fact, "1");
+        assert!(!about(&w.about).maker.is_empty());
+    }
+    let put = mcp.tool("widget_put", json!({"id": id, "content": content(2)}));
+    put.await.unwrap();
+    assert_eq!(read(&widget_heard(&mut phone, &id).await.content).fact, "2");
+    let not_its = mcp.tool("widget_remove", json!({"id": plan})).await;
+    assert!(not_its.is_err());
+    mcp.tool("widget_remove", json!({"id": id})).await.unwrap();
+    loop {
+        match phone.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::WidgetGone { id: of, .. }) if of == id => break,
+            other => phone.absorb(other),
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_told_once_that_there_are_widgets() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (mut tx, mut rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    let (id, req) = (7, Request::ListProjects);
+    tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    let mut told = Vec::new();
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { .. } => break,
+            ServerMsg::Ephemeral(EphemeralEvent::ShowsWidgets { schema }) => told.push(schema),
+            _ => {}
+        }
+    }
+    assert_eq!(told, [bunshn_protocol::WIDGET_SCHEMA]);
+    // What none has, and more than an app may ask for.
+    let all = Request::GetWidgets {
+        scopes: vec![bunshn_client::widgets::of_thread(&rig.thread); 65],
+        have: Vec::new(),
+    };
+    assert!(rig.try_call(all).await.is_err());
+    let none = Request::SetWidget {
+        id: "none".into(),
+        change: r#"{"hide":true}"#.into(),
+    };
+    assert!(rig.try_call(none).await.is_err());
+    server.shutdown().await;
+}
+
+/// Fifty widgets, of which ten change each second, beside an app that reads and one that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_app_stays_connected_and_has_the_last_of_many_widgets() {
+    use bunshn_client::widgets::{of_project, read};
+    use serde_json::json;
+    use std::{collections::BTreeMap, time::Instant};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let access = Request::SetAgentAccess {
+        thread_id: rig.thread.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    };
+    rig.call(access).await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("projects")
+    };
+    let project = &projects.iter().find(|p| p.default_thread_id == rig.thread);
+    let scopes = vec![of_project(&project.unwrap_or(&projects[0]).id)];
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let put = |id: Option<&String>, n: usize| {
+        let parts: Vec<_> = (0..3)
+            .map(|_| json!({"part": "text", "text": "x".repeat(3000)}))
+            .collect();
+        let content = json!({"title": {"text": "Many"}, "fact": n.to_string(), "parts": parts});
+        json!({"id": id, "scope": "project", "content": content})
+    };
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        let made = mcp.tool("widget_put", put(None, 0)).await.unwrap();
+        ids.push(made["id"].as_str().unwrap().to_owned());
+    }
+    let ask = |id: u64| ClientMsg::Request {
+        id,
+        req: Request::GetWidgets {
+            scopes: scopes.clone(),
+            have: Vec::new(),
+        },
+    };
+    let (mut slow_tx, mut slow_rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    for id in 0..4 {
+        slow_tx.send(&ask(id)).await.unwrap();
+    }
+    let (mut tx, mut rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    tx.send(&ask(1)).await.unwrap();
+    let begun = Instant::now();
+    let mut worst = Duration::ZERO;
+    for n in 1..=50 {
+        let id = &ids[n % 10];
+        let at = Instant::now();
+        mcp.tool("widget_put", put(Some(id), n)).await.unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Ephemeral(EphemeralEvent::WidgetChanged { id: of, .. }) if of == *id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        worst = worst.max(at.elapsed());
+        tokio::time::sleep_until((begun + Duration::from_millis(100) * n as u32).into()).await;
+    }
+    println!("from the agent to an app, at most {worst:?}");
+    // Now it reads: its answers, and each change once more or less, but the last of each.
+    slow_tx.send(&ask(9)).await.unwrap();
+    let mut facts = BTreeMap::new();
+    loop {
+        if let ServerMsg::Response { id: 9, result } = slow_rx.recv().await.unwrap() {
+            let Ok(Response::Widgets(all)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(!all.more);
+            facts.extend(all.list.into_iter().map(|w| (w.id, read(&w.content).fact)));
+            break;
+        }
+    }
+    let last = |i: usize| if i == 0 { 50 } else { 40 + i };
+    for (i, id) in ids.iter().enumerate() {
+        let want = if i < 10 { last(i) } else { 0 };
+        assert_eq!(facts[id], want.to_string(), "{id}");
+    }
+    server.shutdown().await;
+}
+
+/// Exactly this command in this folder, in every thread of the project and after a restart, until
+/// the user takes it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_command_runs_until_it_is_taken_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let run = "[run .|cargo test]";
+    let (id, card) = asked(&mut rig, run).await.expect("asks");
+    assert_eq!(card["newer_apps_offer"], "this thread, this project");
+    let covers = card["always_allow"].as_str().unwrap();
+    assert!(covers.contains("Exactly this command in") && covers.contains("files"));
+    let yes = |scope| Request::AllowFor {
+        approval_id: id.clone(),
+        scope,
+    };
+    // It starts what the project's files name: never for everywhere. The question stays.
+    assert!(rig.try_call(yes(AllowScope::Everywhere)).await.is_err());
+    assert_eq!(allowed(&mut rig).await, []);
+    rig.call(yes(AllowScope::Project)).await;
+    rig.wait_idle_after_turn().await;
+    let line = allowed(&mut rig).await.remove(0);
+    let (text, project) = (line.text.as_str(), line.project_id.as_ref());
+    assert_eq!((text, project), ("cargo test", Some(&rig.project.id)));
+    assert_eq!(line.by, "Claude Code, Bash");
+
+    assert!(asked(&mut rig, run).await.is_none());
+    assert!(asked(&mut rig, "[run sub/..|cargo test]").await.is_none());
+    for other in [
+        "[run sub|cargo test]",
+        "[run .|cargo  test]",
+        "[run .|cargo test; rm x]",
+    ] {
+        still_asks(&mut rig, other).await;
+    }
+    let first = rig.thread.clone();
+    rig.thread = new_thread(&mut rig, "Other").await;
+    assert!(asked(&mut rig, run).await.is_none());
+    // In plan mode nothing runs by itself.
+    mode(&mut rig, PermissionMode::Plan).await;
+    still_asks(&mut rig, run).await;
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, first).await;
+    assert!(asked(&mut rig, run).await.is_none());
+    rig.call(Request::TakeBackAllowed { id: line.id }).await;
+    still_asks(&mut rig, run).await;
+    assert_eq!(allowed(&mut rig).await, []);
+    server.shutdown().await;
+}
+
+/// A thread's line is its own, a project's goes with the project.
+#[tokio::test(flavor = "multi_thread")]
+async fn allowed_lines_end_with_what_they_are_for() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let run = "[run .|make]";
+    let first = rig.thread.clone();
+    let second = new_thread(&mut rig, "Other").await;
+    rig.thread = second.clone();
+    allow_for(&mut rig, run, AllowScope::Thread).await;
+    assert!(asked(&mut rig, run).await.is_none());
+    rig.thread = first.clone();
+    still_asks(&mut rig, run).await;
+    rig.call(Request::DeleteThread { thread_id: second }).await;
+    assert_eq!(allowed(&mut rig).await, []);
+
+    allow_for(&mut rig, run, AllowScope::Project).await;
+    allow_for(&mut rig, "[run .|ls]", AllowScope::Everywhere).await;
+    let project_id = rig.project.id.clone();
+    rig.call(Request::RemoveProject { project_id }).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let left = allowed(&mut rig).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].scope, AllowScope::Everywhere);
+    still_asks(&mut rig, run).await;
+    // Everywhere is every project, and still that one folder.
+    assert!(asked(&mut rig, "[run .|ls]").await.is_none());
+    server.shutdown().await;
+}
+
+/// The first answer counts, and one that came too late leaves no line.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_answer_that_counts_is_kept() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (mut tx, mut rx, _w) = connect(server.pairing(), None).await.unwrap();
+    for (id, first_allows) in (1..).zip([false, true]) {
+        let (approval_id, _) = asked(&mut rig, "[run .|make]").await.expect("asks");
+        let yes = Request::AllowFor {
+            approval_id: approval_id.clone(),
+            scope: AllowScope::Thread,
+        };
+        let no = Request::AnswerApproval {
+            approval_id,
+            decision: ApprovalDecision::Deny,
+            message: None,
+        };
+        let (first, second) = if first_allows { (yes, no) } else { (no, yes) };
+        assert_eq!(rig.call(first).await, Response::Ok);
+        tx.send(&ClientMsg::Request { id, req: second })
+            .await
+            .unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Response { result, .. } => break assert!(result.is_err()),
+                _ => continue,
+            }
+        }
+        rig.wait_idle_after_turn().await;
+        assert_eq!(allowed(&mut rig).await.len(), usize::from(first_allows));
+    }
+    server.shutdown().await;
+}
+
+/// A question of OpenCode's is matched with its own session's call, and a script's is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_command_does_not_pass_as_an_allowed_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    allow_for(&mut rig, "[run .|make it]", AllowScope::Project).await;
+    let (id, card) = asked(&mut rig, "[run .|make it] [twin]")
+        .await
+        .expect("asks");
+    assert_eq!(card["command"], "rm twin");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    let (_, card) = asked(&mut rig, "[run .|make it] [script]")
+        .await
+        .expect("asks");
+    assert!(card["newer_apps_offer"].is_null());
+    server.shutdown().await;
+}
+
+/// Each harness hears "once", also when an older app says "always", and is answered for the user
+/// the next time. One that does not say all that matters is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_harness_hears_once() {
+    let once = |log: &str, word: &str| log.matches(word).count();
+    for (provider, http, word) in [
+        (Provider::ClaudeCode, false, r#""behavior":"allow""#),
+        (Provider::Codex, false, r#": "accept""#),
+        (Provider::OpenCode, false, r#""optionId":"once""#),
+        (Provider::OpenCode, true, r#""once""#),
+    ] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = match (http, provider) {
+            (true, _) => start_http(&data).await,
+            (_, Provider::ClaudeCode) => start_fake(&data).await,
+            _ => start(&data).await,
+        };
+        let mut rig = provider_rig(server.pairing(), &dir, provider, "m").await;
+        let log = |rig: &Rig| match provider {
+            Provider::ClaudeCode => rig.fake_log(),
+            Provider::Codex => rig.codex_log(),
+            _ if http => http_log(rig),
+            _ => rig.acp_log(),
+        };
+        let run = "[run .|make it]";
+        let (id, card) = asked(&mut rig, run).await.expect("asks");
+        let offers = &card["newer_apps_offer"];
+        assert_eq!(offers, "this thread, this project", "{provider:?} {http}");
+        let covers = card["always_allow"].as_str().unwrap();
+        let sandbox = covers.contains("outside Codex's sandbox");
+        assert_eq!(sandbox, provider == Provider::Codex, "{covers}");
+        rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+        rig.wait_idle_after_turn().await;
+        assert!(asked(&mut rig, run).await.is_none(), "{provider:?} {http}");
+        assert_eq!(once(&log(&rig), word), 2, "{}", log(&rig));
+        for stays in ["acceptForSession", "\"always\""] {
+            assert!(!log(&rig).contains(stays), "{}", log(&rig));
+        }
+        let lines = allowed(&mut rig).await;
+        assert_eq!(lines.len(), 1);
+        rig.call(Request::TakeBackAllowed { id: lines[0].id }).await;
+        still_asks(&mut rig, run).await;
+        server.shutdown().await;
+    }
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "m").await;
+    let (_, card) = asked(&mut rig, "[run .|make it]").await.expect("asks");
+    assert!(card["newer_apps_offer"].is_null());
+    server.shutdown().await;
+
+    // Claude told of another command there, or of none.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for prompt in ["[run .|blind]", "[asks Bash]"] {
+        let (id, card) = asked(&mut rig, prompt).await.expect("asks");
+        assert!(card["newer_apps_offer"].is_null());
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        rig.wait_idle_after_turn().await;
+    }
+    server.shutdown().await;
 }
 
 // ---- messages that their device keeps (`Request::SendMessage`) ----

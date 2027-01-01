@@ -240,12 +240,13 @@ fun Primary(text: String, enabled: Boolean, onClick: () -> Unit) =
 
 /** What else can be done. */
 @Composable
-fun Secondary(text: String, enabled: Boolean, icon: Int? = null, onClick: () -> Unit) = FilledTonalButton(
+fun Secondary(text: String, enabled: Boolean, icon: Int? = null, after: Int? = null, onClick: () -> Unit) = FilledTonalButton(
     onClick, Modifier.height(BUTTON), enabled, BOX, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     contentPadding = PADDING,
 ) {
     if (icon != null) Icon(painterResource(icon), null, Modifier.padding(end = 8.dp).size(16.dp))
     Text(text)
+    if (after != null) Icon(painterResource(after), null, Modifier.padding(start = 6.dp).size(14.dp))
 }
 
 /** A sheet from the bottom of the screen; its content can close it. */

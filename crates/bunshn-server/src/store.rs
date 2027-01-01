@@ -87,7 +87,7 @@ pub struct MainChange {
 }
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
     pub(crate) clocks: crate::turn_clock::Clocks,
@@ -126,6 +126,10 @@ pub struct Store {
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
     /// The turns the last server left open, for `checkpoint::recover`.
     pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
+    /// Who is told when a widget changes.
+    pub(crate) widget_watches: crate::widgets::Watches,
+    /// What waits for an answer that can last (`allowed.rs`).
+    pub(crate) open_calls: Vec<crate::allowed::Open>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -325,6 +329,12 @@ CREATE TABLE IF NOT EXISTS plans(thread_id TEXT PRIMARY KEY, entries BLOB NOT NU
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS automations(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS automation_runs(
+    automation_id TEXT NOT NULL, at INTEGER NOT NULL, thread_id TEXT, state INTEGER,
+    said TEXT NOT NULL DEFAULT '', PRIMARY KEY(automation_id, at));
+CREATE INDEX IF NOT EXISTS automation_runs_thread ON automation_runs(thread_id);
+CREATE TABLE IF NOT EXISTS automation_options(
+    automation_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
     turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
     started_at INTEGER NOT NULL, finished_at INTEGER, before_commit TEXT, after_commit TEXT,
@@ -647,7 +657,7 @@ fn status_to_i(s: ThreadStatus) -> i64 {
     }
 }
 
-fn status_from_i(i: i64) -> ThreadStatus {
+pub(crate) fn status_from_i(i: i64) -> ThreadStatus {
     match i {
         1 => ThreadStatus::Working,
         2 => ThreadStatus::NeedsYou,
@@ -819,6 +829,9 @@ impl Store {
         db.execute_batch(crate::goal::SCHEMA)?;
         db.execute_batch(crate::helpers::SCHEMA)?;
         db.execute_batch(crate::questions::SCHEMA)?;
+        db.execute_batch(crate::widgets::SCHEMA)?;
+        crate::widgets::tidy(&db)?;
+        db.execute_batch(crate::allowed::SCHEMA)?;
         db.execute_batch(crate::message::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
@@ -887,6 +900,8 @@ impl Store {
             kept_models: Default::default(),
             suggested_early: Default::default(),
             cut_off: Vec::new(),
+            widget_watches: Default::default(),
+            open_calls: Vec::new(),
         };
         store.recover()?;
         store.load_models();
@@ -967,6 +982,13 @@ impl Store {
             tx.execute(
                 "UPDATE turns SET finished_at = ?1, ok = 0 WHERE finished_at IS NULL",
                 [now_ms()],
+            )
+            .map_err(internal)?;
+            // Nor may a later turn of the user's end the run that it was.
+            tx.execute(
+                "UPDATE automation_runs SET state = 3, said = 'Bunshn restarted'
+                 WHERE state IS NULL",
+                [],
             )
             .map_err(internal)?;
             // The counter of the queue starts above what an older version put there.
@@ -1765,6 +1787,7 @@ impl Store {
             | Request::SendQueuedNow { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
+            | Request::AllowFor { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::GetDiff { .. }
@@ -1792,6 +1815,9 @@ impl Store {
             | Request::CloseTerminal { .. }
             | Request::WatchTerminal { .. }
             | Request::Follow { .. }
+            | Request::GetWidgets { .. }
+            | Request::SetWidget { .. }
+            | Request::PressWidget { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
@@ -1834,6 +1860,9 @@ impl Store {
             | Request::FindFiles { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
+            | Request::GetAutomationLogs
+            | Request::SetAutomationOptions { .. }
+            | Request::DraftAutomation { .. }
             | Request::DeleteThread { .. }
             | Request::DeleteThreadStashed { .. }
             | Request::RemoveProjectStashed { .. }
@@ -1903,6 +1932,8 @@ impl Store {
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
             Request::NotTyped { texts } => self.pasted(&texts),
             Request::GetHelpers { thread_id } => self.helpers(&thread_id),
+            Request::ListAllowed => self.allowed_lines().map(Response::Allowed),
+            Request::TakeBackAllowed { id } => self.take_back(id).map(|()| Response::Ok),
             Request::GetTurnTimes { thread_id, turn_id } => {
                 self.turn_times(&thread_id, turn_id.as_ref())
             }
@@ -1923,7 +1954,9 @@ impl Store {
         let mut events = Vec::new();
         let out = f(&tx, &mut events)?;
         tx.commit().map_err(internal)?;
+        let mut heard = crate::widgets::Heard::default();
         for ev in events {
+            heard.add(&ev.1);
             // No receivers is fine.
             if matches!(
                 ev.1,
@@ -1932,6 +1965,9 @@ impl Store {
                 let _ = self.ends.send(ev.1.clone());
             }
             let _ = self.bus.send(ev);
+        }
+        if !heard.nothing() {
+            self.widgets_hear(heard);
         }
         Ok(out)
     }
@@ -5585,6 +5621,7 @@ impl Store {
             }
         }
         let runs = self.run_defaults()?;
+        let allowed = self.allowed_lines()?.len();
         let res = self.mutate(|tx, events| {
             crate::notes::deleted(tx, &doomed.ids, doomed.project.as_ref().map(|p| &p.id))
                 .map_err(internal)?;
@@ -5629,6 +5666,8 @@ impl Store {
                     [&id.0],
                 )
                 .map_err(internal)?;
+                tx.execute("DELETE FROM allowed WHERE of = ?1", [&id.0])
+                    .map_err(internal)?;
                 tx.execute("DELETE FROM threads WHERE id = ?1", [&id.0])
                     .map_err(internal)?;
                 append(
@@ -5660,6 +5699,8 @@ impl Store {
                     .map_err(internal)?;
                 tx.execute("DELETE FROM project_links WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
+                tx.execute("DELETE FROM allowed WHERE of = ?1", [&p.id.0])
+                    .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
@@ -5687,6 +5728,9 @@ impl Store {
             Ok(())
         });
         self.tell_runs(&runs);
+        if self.allowed_lines()?.len() < allowed {
+            self.kept(EphemeralEvent::AllowedChanged);
+        }
         self.release_doomed(doomed);
         res
     }
@@ -6108,7 +6152,11 @@ impl Store {
         if settled && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be settled"));
         }
-        let ids = self.subtree(&thread.id)?;
+        // Reopening takes the forks too: one that the user settled by itself is not minded.
+        let ids = match settled {
+            true => self.settles_with(&thread.id)?,
+            false => self.subtree(&thread.id)?,
+        };
         let now = settled.then(now_ms);
         self.mutate(|tx, events| {
             for id in ids {
@@ -6131,6 +6179,14 @@ impl Store {
             }
             Ok(Response::Ok)
         })
+    }
+
+    /// The threads that settling `id` settles (`bunshn_protocol::settled_with`).
+    pub(crate) fn settles_with(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+        let threads = self.threads()?;
+        let default = |id: &ThreadId| self.is_default(id).unwrap_or(false);
+        let all = bunshn_protocol::settled_with(&threads, default, id);
+        Ok(all.into_iter().map(|t| t.id.0.clone()).collect())
     }
 
     /// Days after which settled threads are archived; 0 turns it off.
@@ -6585,12 +6641,30 @@ impl Store {
     }
 
     /// A new top-level thread in `project_id` (for automations).
+    #[cfg(test)]
     pub fn new_top_thread(
         &mut self,
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
-        let (runs, mode) = self.top_setup(project_id)?;
+        self.new_top_thread_on(project_id, title, None)
+    }
+
+    /// The same, on the agent `chosen` where that is not what the project would start.
+    pub fn new_top_thread_on(
+        &mut self,
+        project_id: &ProjectId,
+        title: String,
+        chosen: Option<(Provider, Option<String>)>,
+    ) -> Result<Thread, ProtoError> {
+        let (mut runs, mode) = self.top_setup(project_id)?;
+        if let Some((provider, model)) = chosen
+            && (provider, &model) != (runs.provider, &runs.model)
+        {
+            check_model(model.as_deref())?;
+            (runs.provider, runs.model) = (provider, model);
+            (runs.effort, runs.extra) = (None, false);
+        }
         let made =
             self.create_thread(project_id.clone(), title, runs.provider, runs.model, mode)?;
         let Response::Thread(t) = made else {
@@ -6924,6 +6998,19 @@ impl Store {
                 .map_err(internal)?;
             if n == 0 {
                 return Err(not_found("queued prompt"));
+            }
+            queue_changed(tx, events, thread)
+        })
+    }
+
+    /// The thread was stopped and put away: the user's queued prompts wait until they write
+    /// again, and what agents queued is dropped.
+    pub fn park_queue(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.hold_queue(thread, true)?;
+        self.mutate(|tx, events| {
+            let sql = "DELETE FROM prompt_queue WHERE thread_id = ?1 AND NOT user";
+            if tx.execute(sql, [&thread.0]).map_err(internal)? == 0 {
+                return Ok(());
             }
             queue_changed(tx, events, thread)
         })
@@ -7652,7 +7739,7 @@ fn queue_changed(
     )
 }
 
-fn check_model(model: Option<&str>) -> Result<(), ProtoError> {
+pub(crate) fn check_model(model: Option<&str>) -> Result<(), ProtoError> {
     if model.is_some_and(|m| m.is_empty() || m.len() > MAX_MODEL) {
         return Err(bad(format!("a model name has 1 to {MAX_MODEL} bytes")));
     }

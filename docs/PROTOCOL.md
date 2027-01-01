@@ -160,6 +160,27 @@ The server measures with its own clock, whichever harness runs (`turn_clock.rs`)
 
 A steered message, a retry and a goal's next round change nothing about `begin_ms`: the first message of the turn counts. What a harness waits before it asks the model again is in `begin_ms` if no answer had begun. It is not in `thinking_ms`, unless the harness does not tell of it (Grok, Antigravity, OpenCode over ACP). Where Claude Code is still at a reply that it began by itself, `begin_ms` runs to the first sign after that reply, and `thinking_ms` has the thinking of both, as the tokens do.
 
+## What is always allowed
+
+The server keeps one list (`allowed.rs`, table `allowed`) and answers each harness "once" each time. Only requests of a client change it: no MCP tool does.
+
+- **A line** is one exact command in one folder, or one named tool. Its key holds the harness, its tool or shell, the whole command, the folder with its links followed, and all else the call says and that changes what it does. Any other key asks again.
+- **No line** for what the harness does not tell in full, a command of over 4000 bytes or with characters that are not seen, a whole kind of tool (edits, web pages), skills, questions, and Bunshn's own tools such as `spawn_thread`. An "Always allow" there is as it was: in this thread, until the mode changes or the server restarts.
+- **Everywhere** only for a command that surely only reads (`limits::only_reads`), still in that folder, or a tool of a server in Settings > Tools that all threads share (not one started per thread). `git` and build tools start what a project's files name, so they never are.
+- **A harness's own tool server** is known by its name only, and the card says so.
+- **Plan mode** does not look at the list. A project's line holds for its sub-threads, a thread's does not. A worktree is another folder.
+- **It ends** when the user takes it back, or with its thread, its project or its tool server. At most 1000 lines.
+- **Not stopped:** a program that runs as the user can change what a listed command does (the card says so), or Bunshn's own files.
+
+| Harness | Commands | Tools of tool servers |
+|---|---|---|
+| Claude Code | yes; the folder comes from a hook (`docs/providers/claude-code.md`) | yes |
+| Codex | yes, those that start here by themselves; a yes also covers running outside its sandbox, which Codex does not surely say (the card tells) | as before |
+| OpenCode | yes | yes over HTTP |
+| Grok Build | no: variables, aliases and the folder last from one command to the next, and it does not say so | yes |
+| Antigravity | no: it does not name the folder | no |
+| Bunshn's `run_command` and shared tools | yes | yes |
+
 ## Evolution rules
 
 postcard has no field names or tags, so a change in position changes meaning.
@@ -207,7 +228,7 @@ Each request lists its `Response` and the events it causes. "`ThreadUpdated`" me
 | `SetThreadExtra{thread_id, on}` | `Ok` | `RunDefaults`, if it changed. The harness's own extra mode (`ExtraMode`) for the thread. A new harness turns it off; a fork or sub-thread that the user starts takes the parent's, one that an agent starts never does. Stored; it applies from the next turn. A model that lacks the mode runs with the thread's effort. Send it only after `RunDefaults` (v40) |
 | `NotTyped{texts}` | `Ok` | Texts that the user did not type, such as what they pasted into the message box: what stands in them does not count as their own words in the messages that follow, whatever the thread (who may start a sub-thread without a card is decided by those words). At most 64 texts and 1 MiB, else `BadRequest`, and then the next message of any client grants nothing. Handled before what the connection sends after it, so send it before the prompt. Stored. Send it only after `RunDefaults` (v40) |
 | `ArchiveThread{thread_id, archived}` | `Ok` | `ThreadUpdated` per thread in the subtree |
-| `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree. A goal that works there pauses after its round. Refused for a project's default thread |
+| `SettleThread{thread_id, settled}` | `Ok` | `ThreadUpdated` per thread in the subtree, but for forks of a main thread, which settling leaves alone (`settled_with`). The apps stop what works there with `Interrupt`, which then reports to no settled parent and sends nothing queued. A goal that works there pauses after its round. Refused for a project's default thread |
 | `PinThread{thread_id, pinned}` | `Ok` | `ThreadUpdated`. Sets or clears `Thread.pinned_at`; pinning again keeps the first time |
 | `MarkRead{thread_id}` | `Ok` | `ThreadUpdated`, if the thread was unread. Since protocol 18. The user has the thread on screen: clears `Thread.unread_at`, which the end of a turn sets (not for side chats) and a new turn clears |
 | `SetProjectSingleThread{project_id, on}` | `Ok` | `ProjectUpdated`; turning it on also pins the default thread (`ThreadUpdated`). Sets `Project.single_thread` |
@@ -434,6 +455,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `SaveAutomation(Automation)` (empty `id`: new; one the server does not have: new with that id, so that a client can save again after a lost answer) | `Automation` | `AutomationSaved` |
 | `DeleteAutomation{id}` | `Ok` | `AutomationDeleted` |
 | `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
+| `GetAutomationLogs` | `AutomationLogs`: for each automation its options and its last 50 runs | none. This and the next two: send only after `TracksAutomations` |
+| `SetAutomationOptions{id, options}` (settle a run that ended well; harness and model) | `Ok` | `AutomationSaved` |
+| `DraftAutomation{project_id, text}` | `Automation` with an empty `id`, filled in from the sentence by a one-off agent call; nothing is stored | none |
 | `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |
 | `SetAutoContinue{thread_id, on}` | `Ok` | `ThreadUpdated` |
 | `ListSharedTools` | `SharedTools{tools, keychain}`: the MCP servers that Bunshn runs for every agent, without their keys. `keychain`: the keys are encrypted with a key from that computer's keychain | none |
@@ -445,6 +469,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `SetSharedTool{name, on, per_thread}` | `SharedTools`, likewise. `on: true` also tries again one that did not start | none |
 | `RemoveSharedTool{name}` | `SharedTools` | none |
 | `AllowWithKeys{approval_id, keys}` | `Ok`. Allows once a question of `add_mcp_server` or `set_mcp_server` whose input has `keys` (a list of names), and gives their values. No event has them. A plain `AnswerApproval` also works: the server then waits in Settings > Tools for its keys | `ApprovalResolved` |
+| `AllowFor{approval_id, scope}` | `Ok`. Allows what is asked from now on, for `scope`: `Thread`, `Project` or `Everywhere` (every project of this server). Only for an approval whose `input_json` offers that scope in `newer_apps_offer` ("this thread, this project, everywhere"), and only after `AllowedChanged`; else an error, and the approval waits on. `AnswerApproval` with `AllowAlways` on such an approval is the same as `Thread`. See "What is always allowed" | `ApprovalResolved`, `AllowedChanged` |
+| `ListAllowed` | `Allowed(Vec<AllowedLine{id, scope, thread_id?, project_id?, kind, text, folder?, by, added_at}>)`, oldest first. `kind` is "command" or "tool"; a client shows one it does not know like a tool | none |
+| `TakeBackAllowed{id}` | `Ok`, also for a line that is gone. From then on it asks again | `AllowedChanged` |
 | `FindSharedTools` | `FoundTools`: those in the user's Claude Code and Codex settings that are not shared | none |
 | `Mcp{token, message}` | `Mcp` (JSON-RPC reply; empty for a notification) | whatever the tool does. Sent by the `bunshn-server mcp` shim; `token` names the calling thread |
 
@@ -462,6 +489,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `GetHelpers{thread_id}` | `Helpers(Vec<HelperNow{call_id, line, said, rev}>)` | then `HelperChanged`. What each helper (a harness's own sub-agent) of the thread did last, in one line; `call_id` is the step that stands for it. None for a harness that does not tell. Send it only after `ShowsHelpers` (v40) |
 | `GetHelper{thread_id, call_id, after}` | `Helper(HelperSteps{messages, tool_calls, rev, cut})` | none. The helper's steps and messages that are new or changed after `after` (`rev` of the last answer, 0 for all); an entry that the client has already is replaced, by its id. Nothing else sends them: a client asks while it has the helper open, at each `HelperChanged`. Stored apart from the thread: the newest 200 of a helper and what it was asked, at most 256 KiB, of the 100 helpers of a thread that did something last; `cut`: older ones are gone. Deleted with the thread. Send it only after `ShowsHelpers` (v40) |
 | `GetTurnTimes{thread_id, turn_id?}` | `TurnTimes(Vec<TurnTimes{turn_id, begin_ms?, thinking_ms?}>)` | none. What the server measured of each turn of the thread that has ended, oldest first, or of `turn_id` alone; ask again after a `TurnCheckpointed`. See "Times of a turn". Send it only after `TimesTurns` (v40) |
+| `GetWidgets{scopes, have}` | `Widgets{list, gone, more}` | then `WidgetChanged` and `WidgetGone` of these scopes only. At most 64 `WidgetScope{kind, id}` (`kind` is "thread" or "project"); each `GetWidgets` replaces the ones before, and an empty list ends the news. `have` names what the client holds (`WidgetHave{id, rev}`): `list` has the others, `gone` those that are no more. With `more` (the answer stops at 4 MB) the client asks again with what it has then. One ask at a time; gather changes meanwhile. See "Widgets". Send it, as the next two, only after `ShowsWidgets` |
+| `SetWidget{id, change}` | `Ok` | `WidgetChanged` or `WidgetGone` to all who watch it. `change` is JSON, one of `{"fold": bool, "on": "computer" or "phone"}`, `{"hide": bool}` and `{"remove": true}` (not for one of Bunshn's own). A fold of Bunshn's own counts in all threads |
+| `PressWidget{id, part, act, values, confirm?, thread?}` | `WidgetPressed` | `act` is the number that the content gives the button; another one is refused, as the button has changed. `thread` is the chat it is pressed in. `Done`; `Ask{text, confirm}`: show the text, and press again with `confirm`, which works once, for 60 seconds, on this connection and for this press alone; `Put{text, files}`: goes into the message box for the user to send, and does not count as typed; `Open{target}`: JSON with one of `tool` ("changes", "files", "terminal", "scratchpad"), `thread`, `file` (with `line`) and `web` |
 | `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
 | `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `Downloading` |
 | `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. It never downloads anything (before v33 it did): without the voice it refuses, with `Downloading` while that is on its way |
@@ -559,10 +589,25 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PromptSuggested{thread_id, text}` | What the harness thinks the user asks next. Comes after the `TurnCompleted` of the reply and is over with the thread's next turn. A model wrote it: one line, at most 200 characters, none that do not show; a client never sends it by itself (v32). |
 | `VoiceProgress(VoiceState)` | A voice is being downloaded, or that or a removal ended: a client then asks `GetVoice` for its own voice (v33). |
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
+| `TracksAutomations` | Sent once on each connection: the server answers `GetAutomationLogs`, `SetAutomationOptions` and `DraftAutomation`, and a client's `SettleThread` deletes the automations that work in the thread. An older client skips it. |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
+| `AllowedChanged` | Sent once on each connection, and after each change of the list: the server answers `AllowFor`, `ListAllowed` and `TakeBackAllowed`. An older client skips it. |
 | `TakesMessages{days}` | Sent once on each connection, before any response: the server takes `SendMessage`, and knows a message's number for so many days (30). A client that gets a response without it has an older server, and sends as before. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
 | `TimesTurns` | Sent once on each connection: the server answers `GetTurnTimes`. An older client skips it. |
 | `ShowsHelpers` | Sent once on each connection: the server answers `GetHelpers` and `GetHelper`. An older client skips it. |
 | `HelperChanged{thread_id, helper}` | A helper of the thread began a step, ended one or said something: its `HelperNow`. Only for the threads of a `Follow`. One may be lost, so a client also asks for the steps when the helper's call ends. |
+| `ShowsWidgets{schema}` | Sent once on each connection: the server answers `GetWidgets`, `SetWidget` and `PressWidget`, and writes contents of this schema. An older client skips it. |
+| `WidgetChanged{scope, id, rev}` | A widget of a watched scope is new or changed: ask with `GetWidgets`. At most one each half second for a widget, and never dropped: the last one always comes. |
+| `WidgetGone{scope, id}` | It was removed. |
+
+### Widgets
+
+A `Widget{id, rev, scope, place, about, content}` is a card beside the chat, made by an agent (`widget_put`) or by Bunshn from its own data (Plan). The fields never change; what may grow is in the two JSON texts. `bunshn_client::widgets` is the one reader, for the server and both apps. Ids, revisions and act numbers come from one stored counter and are never used twice.
+
+- **`about`**, by the server: `maker{kind, name}` (`kind` "bunshn" for its own), `source` ("plan": what of Bunshn's data it shows; Plan is known by this, not by its title), `folded{computer, phone}`, `hidden`, `order`, `put` (when, for one that nothing keeps up to date), `off` (why its buttons do nothing now), `web`.
+- **`content`**: `schema`, `title{text, state, do}`, `icon`, `fact`, `fact_always`, `now`, `finished`, `parts`. The parts of schema 1 are `text`, `facts`, `list`, `steps`, `notice`, `group` and `button`. A `state` is `none`, `current`, `working`, `done`, `skipped`, `warning` or `failed`.
+- **What a client does not know:** an unknown field is dropped, an unknown `state` is `none`, an unknown part shows its `text` (the server writes one for each part), an unknown action shows "Update the app to use this", and so does an object with a name in `must` that the client does not know. Of a higher `schema` only the texts show, and nothing can be pressed.
+- **Place:** only `chat.side`. A client holds a widget of another place and does not show it.
+- The samples in `crates/bunshn-client/tests/widgets/` must always be read; `schema-1.json` never changes.

@@ -28,6 +28,9 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         command_key: "command",
         // Its `run_terminal_command`: over ACP a call has no name, only its kind.
         command_tool: Some("execute"),
+        // Variables, aliases and the folder hold for the commands after (its source, `shell_state`).
+        fresh_shell: false,
+        wraps_tools: true,
         after_open,
     }
 }

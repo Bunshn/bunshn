@@ -40,6 +40,10 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_read` | The pages of the scratchpad that the caller's tree shares; with `page`, its text and version |
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
+| `widget_list` | The widgets of the caller's thread, and of its project with Project access; also what one is made of: places, sources, icons and an example of each part. With `id`, that widget's content |
+| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state` |
+| `widget_configure` | Folds a widget of the caller's, or unfolds it |
+| `widget_remove` | Removes a widget of the caller's |
 | `memory_read` | The notes from earlier work ([Memory](#memory)): one, a search, or all titles. Listed only while memory is on, as are the next two |
 | `memory_write` | Saves a note, or replaces one: that needs the `version` the agent read |
 | `memory_delete` | Deletes a note; the user can undo it |
@@ -135,7 +139,7 @@ A shell can reach the web and change files, whatever the list says about `web` a
 `run_command` (`runs.rs`) is for what goes on for longer or needs the user: a development server, a watcher, a long build, a sign-in.
 
 - **The user's own actions** (`Project.actions`) run here too, by their press and without a question. The description of `run_command` lists them, so that "run the tests" finds the right command, and `read_command` and `stop_command` work on their runs. Those marked for it run in each new worktree, also one from `spawn_thread`, before the thread gets its first prompt (`setup.rs`); if that fails the prompt waits for the user, and `wait_thread` says so. No tool starts, adds or changes one: `run_command` with the same command asks like any other. The actions of a repository's `.bunshn/actions.json` are listed only while the user trusts that file as it is; an agent that writes it locks them. No tool shows, trusts or forgets it.
-- **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. Auto does not ask about plain commands that only read (`limits.rs` `only_reads`). "Always allow" covers this exact command in this thread until the server stops. A question goes away when the agent's turn ends.
+- **The server asks, not the harness,** with a normal approval (`bunshn__run_command`, `{"command": …}`). A harness's own question may leave out the command, and its "always" may cover every other command too. Bypass runs it at once, Plan refuses, the other modes ask. Auto does not ask about plain commands that only read (`limits.rs` `only_reads`). "Always allow" puts this exact command and its folder on the list of what is allowed (`docs/PROTOCOL.md` "What is always allowed"). A question goes away when the agent's turn ends.
 - **Shell:** the one of the user's terminal, without their profile, in the thread's workspace. For `cmd.exe` it is Windows PowerShell, because cmd's rules for quotes could change what the user allowed.
 - **It outlives the turn,** but not the thread (archived, deleted, its worktree removed) or the server. Stop sends Ctrl+C, and three seconds later kills what is left, with everything it started (`job.rs` `Tree::kill`).
 - **Limits:** 8 at once per thread. The last 5 that have ended stay on the list. The same command is not started twice.
@@ -146,7 +150,7 @@ A shell can reach the web and change files, whatever the list says about `web` a
 MCP servers that the user sets up once, in Settings > Tools, for the agents of every harness (`shared.rs`).
 
 - Their tools are in the list of Bunshn's own MCP server, as `server__tool`. A thread whose access is `Off` has none.
-- **The server asks, not the harness,** with a normal approval (`bunshn__server__tool`), also about a tool that says it only reads. Bypass runs it at once; Plan asks about tools that say they only read and refuses the rest. "Always allow" covers this tool in this thread until the server stops. A question goes away when the turn ends or the harness gives up on the call, and the tool then does not run.
+- **The server asks, not the harness,** with a normal approval (`bunshn__server__tool`), also about a tool that says it only reads. Bypass runs it at once; Plan asks about tools that say they only read and refuses the rest. "Always allow" puts it on the list of what is allowed (`docs/PROTOCOL.md` "What is always allowed"). A question goes away when the turn ends or the harness gives up on the call, and the tool then does not run.
 - **A server starts at the first call.** Until then agents get the list of tools from the last time it ran. It ends after half an hour unused. One copy serves all threads and runs in the user's home folder; with "One per thread" each thread has its own, in its folder.
 - **Keys** are in `<data>/tools.json`, an owner-only file, encrypted (`vault.rs`). The key to them is in the system's keychain: Credential Manager, macOS Keychain or Secret Service. The same goes for the Git sign-ins in `forges.json`. Where the server cannot reach a keychain (often on a Linux server, or when it was started over SSH), new keys stay plain in that file, and Settings > Tools says so. Keys that it cannot decrypt stay in the file, and the tool asks for them again. `BUNSHN_KEYCHAIN=off` leaves the keychain alone. A key that you wrote into a command or an address yourself is not encrypted. Agents and clients do not get them. A web server gets them through `curl`'s stdin, and over plain `http` only on this machine.
 - **Signing in through the browser** (`oauth.rs`): the server finds out who signs users in, registers Bunshn there, and gives the client a page to open. The client waits on `127.0.0.1` for the browser and passes the code on; the server turns it into tokens, which stay in `tools.json` and are renewed before they run out or when they are refused. It checks that the tokens are for the tool's own address. A site that takes only apps it knows already, such as GitHub, needs a key.
@@ -202,12 +206,14 @@ Further limits:
 - **Made by an agent** (`Store::automation_exceeds`): refused when the target (a thread, a new child or a new top-level thread) does more than the agent's own thread may: a wider permission mode, access or list of tools (Antigravity in Default counts as Accept edits), a higher effort, the extra mode, or a harness or model the user has not said they want. It is checked when made and again each time it fires, with what is set then; a refused run leaves its reason in `last_error`. Nobody is asked. A new top-level thread takes the project's default, else the main thread's settings. Automations that the user makes are not checked. Agents have no tool to edit one.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
+- **Runs** (`automation_log.rs`): each one keeps its thread, how it ended (well, asks, failed) and the first line of the reply; the last 50. With the automation's settle option, a thread that a run made settles itself when it ended well, asks nothing and nothing below it works.
+- **Settled by the user** (`Core::client_asks`): automations that work in the thread or below it are deleted. Settling by an agent or by a run deletes none.
 - **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes that work, its reply becomes the parent's next prompt, once: later turns there are the user's. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.
 
 ## Desktop
 
 - The Context tab has an **Agent tools** section with an access menu and the auto-continue switch.
-- The **Automations** tab lists the project's automations, with enable, run now and delete, and has a form for new ones.
+- The **Automations** page (navigation, Ctrl+Shift+A) lists every project's automations with their runs, and has the form for new ones, which an agent can fill in from a sentence.
 
 ## Tests
 
@@ -239,7 +245,7 @@ Who may do what (`notes::Scopes`, `Store::must_wait`):
 
 ## Approvals and stalls
 
-- No harness asks about read-only tools, scratchpad tools, `show` and the command tools (`mcp.rs` `FREE_TOOLS`; Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt, project and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
+- No harness asks about read-only tools, scratchpad tools, widget tools, `show` and the command tools (`mcp.rs` `FREE_TOOLS`; Claude `--allowedTools`; the ACP adapter answers Grok's and OpenCode's requests itself). Spawn, message, interrupt, project and automation changes ask unless the thread bypasses permissions (OpenCode: `permission."bunshn_*"` in its inline config).
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).

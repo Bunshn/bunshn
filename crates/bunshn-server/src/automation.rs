@@ -306,7 +306,8 @@ impl Core {
 
     /// Run `a` once; `from` is the thread that fired an event trigger.
     pub(crate) async fn run_automation(&self, a: Automation, from: Option<&Thread>) {
-        let res = self.fire(&a, from).await;
+        let at = now_ms();
+        let res = self.fire(&a, from, at).await;
         let now = now_ms();
         // Record the run on the row as it is now: it may have been edited, disabled or deleted
         // while this one fired, and the copy taken before must not bring that back.
@@ -314,6 +315,11 @@ impl Core {
         let Ok(mut a) = st.automation(&a.id) else {
             return;
         };
+        if let Err(e) = &res
+            && let Err(e) = st.fail_run(&a.id, at, &e.message)
+        {
+            eprintln!("automation: recording a run: {}", e.message);
+        }
         a.last_run = Some(now);
         a.last_error = res.err().map(|e| e.message);
         a.next_run = a.enabled.then(|| next_run(&a.trigger, now)).flatten();
@@ -322,7 +328,7 @@ impl Core {
         }
     }
 
-    async fn fire(&self, a: &Automation, from: Option<&Thread>) -> Result<(), ProtoError> {
+    async fn fire(&self, a: &Automation, from: Option<&Thread>, at: i64) -> Result<(), ProtoError> {
         let mut prompt = a.prompt.clone();
         if let Some(t) = from {
             let reply = lock(&self.store).last_reply_message(&t.id);
@@ -344,15 +350,29 @@ impl Core {
         let target = {
             // Under one lock: what was checked is what is made.
             let mut st = lock(&self.store);
+            // Settling may have deleted it since it was read.
+            st.automation(&a.id)?;
             st.automation_exceeds(a).map_err(bad)?;
+            // The user's choice of agent; agents have no way to set it.
+            let options = st.automation_options(&a.id)?;
+            let chosen = options.provider.map(|p| (p, options.model));
             match &a.target {
                 AutomationTarget::Thread(id) => id.clone(),
                 AutomationTarget::NewChild(parent) => {
                     // The user's own automation is not held to what the parent may do.
-                    let plan = st.child_plan(parent, &Default::default(), None)?;
+                    let mut plan = st.child_plan(parent, &Default::default(), None)?;
+                    if let Some((provider, model)) = chosen {
+                        if provider != plan.provider || model != plan.model {
+                            plan.effort = None;
+                        }
+                        (plan.provider, plan.model) = (provider, model);
+                    }
                     st.make_child(parent, a.name.clone(), None, false, plan)?.id
                 }
-                AutomationTarget::NewThread => st.new_top_thread(&a.project_id, a.name.clone())?.id,
+                AutomationTarget::NewThread => {
+                    st.new_top_thread_on(&a.project_id, a.name.clone(), chosen)?
+                        .id
+                }
             }
         };
         if let (Some(t), AutomationTarget::NewChild(_) | AutomationTarget::NewThread) =
@@ -364,6 +384,8 @@ impl Core {
         for by in a.created_by.iter().chain(from.map(|t| &t.id)) {
             lock(&self.store).pass_web(by, &target)?;
         }
+        // Before it is sent: its turn can end at once.
+        lock(&self.store).add_run(&a.id, at, &target)?;
         self.deliver(&target, prompt).await.map(|_| ())
     }
 
@@ -619,6 +641,13 @@ impl Core {
         if self.goal_turn_ended(thread_id).await {
             return;
         }
+        // Stopped as it was settled: what waits in its queue would take it up again, also after
+        // a restart.
+        let put_away = error.as_deref() == Some("interrupted")
+            && (lock(&self.store).ctx(thread_id)).is_ok_and(|c| c.thread.settled_at.is_some());
+        if put_away && let Err(e) = lock(&self.store).park_queue(thread_id) {
+            eprintln!("automation: holding the queue: {}", e.message);
+        }
         self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);
@@ -633,6 +662,20 @@ impl Core {
         // Its questions are for the user: the parent hears of them with the answers.
         if !lock(&self.store).asks(thread_id) {
             self.report_turn(&threads, t, turn_id, ok, more).await;
+        }
+        // As in `report_turn`: with work in the background, Claude's next reply is the outcome.
+        let waits = ok
+            && self.claude.has_background(thread_id)
+            && lock(&self.store).open_turn(thread_id).is_none();
+        if waits {
+            let (core, thread, turn) = (self.clone(), thread_id.clone(), turn_id.clone());
+            tokio::spawn(async move {
+                if core.background_over(&thread, &turn).await {
+                    Box::pin(core.run_ended(&thread, &turn, ok, None)).await;
+                }
+            });
+        } else {
+            Box::pin(self.run_ended(thread_id, turn_id, ok, error.as_deref())).await;
         }
         for a in autos.into_iter().filter(|a| a.enabled) {
             let Trigger::TurnEnded {
@@ -762,6 +805,11 @@ impl Core {
         more: bool,
     ) {
         let thread_id = &t.id;
+        // Stopped, and settled with its parent: a report would take that one up again.
+        if !ok && settled_with_parent(threads, t) {
+            lock(&self.store).claim_report(turn_id);
+            return;
+        }
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
         // blocked in `wait_thread` on it (it gets the reply there).
         if let Some((pid, owed)) = self.hears(threads, t) {
@@ -773,7 +821,13 @@ impl Core {
             {
                 let (core, t, turn) = (self.clone(), t.clone(), turn_id.clone());
                 tokio::spawn(async move {
-                    if core.background_over(&t.id, &turn).await {
+                    let over = core.background_over(&t.id, &turn).await;
+                    // Settled meanwhile, with no dialog for what was only in the background.
+                    let now = lock(&core.store).threads().unwrap_or_default();
+                    let put_away = now
+                        .iter()
+                        .any(|n| n.id == t.id && settled_with_parent(&now, n));
+                    if over && !put_away {
                         core.report(&pid, &t, &turn, ok, owed, more).await;
                     } else {
                         // A later turn reports instead.
@@ -960,6 +1014,12 @@ fn named(shown: &ShownPlace) -> Option<Document<'_>> {
     }
 }
 
+/// Whether `t` and the thread above it are both settled.
+fn settled_with_parent(threads: &[Thread], t: &Thread) -> bool {
+    let parent = |p: &Thread| Some(&p.id) == t.parent_id.as_ref() && p.settled_at.is_some();
+    t.settled_at.is_some() && threads.iter().any(parent)
+}
+
 fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: bool) -> bool {
     for x in crate::limits::upward(threads, t) {
         if &x.id == source {
@@ -1100,6 +1160,9 @@ pub async fn run(core: Arc<Core>) {
     tokio::spawn({
         let core = core.clone();
         async move {
+            if let Err(e) = lock(&core.store).prune_automation_rows() {
+                eprintln!("automation: dropping old rows: {}", e.message);
+            }
             core.resync().await;
             core.report_due().await;
         }

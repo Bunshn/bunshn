@@ -80,7 +80,7 @@ is not signed with an Apple certificate:
 │  search, +    ├──────────────────────────────────┼─────────────────────────┤
 │  filter chips │                                  │ Session | Activity |    │
 │  projects     │  Chat timeline                   │ Diff | Files | Code |   │
-│   threads     │                                  │ Automations | Preview   │
+│   threads     │                                  │ Preview                 │
 │    sub-threads├──────────────────────────────────┤                         │
 │               │  Composer                        │                         │
 │               ├──────────────────────────────────┤                         │
@@ -265,7 +265,7 @@ flowchart TD
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done and hides them from the sidebar; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, Bunshn asks first and stops it; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
@@ -384,9 +384,15 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 | You do | Result |
 |---|---|
 | Enter (composer empty) or "Allow once" | allow this call |
-| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
+| "Always allow" with an arrow | choose for how long: in this thread, in this project or everywhere. It counts until you take it back in Settings > Allowed |
+| "Always allow" without one | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
 | Esc (in the chat or composer) or "Deny" | deny |
 | Type a reply, then Enter | deny, and send your reply to the agent as feedback |
+
+**What is always allowed.** Settings > Allowed (on the phone too) lists every command and tool that
+runs without asking you, and for what. Press the x and it asks again. A command counts only word for
+word and in the same folder, so a worktree asks again. "Everywhere" is offered only where a project's
+files cannot change what runs: never for `git` or a build. Plan mode asks all the same.
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
@@ -489,10 +495,16 @@ window closes its tools; "+" opens them again. Threads and Preview stay in the p
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
-| Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### Automations
+
+**Automations** at the top of the sidebar lists the scheduled and triggered prompts of every
+project, with how each last run went; pick one for its runs and their threads. For a new one,
+say or type what should run and when, change what you like in the form, and press Create.
+Settling a thread deletes the automations that work in it; **Undo** brings both back.
 
 ### Thread panels
 
@@ -714,7 +726,7 @@ on a terminal that you both see.
 
 - **Ask for it:** "start the dev server and keep it running".
 - **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
-  this thread, until the server restarts. In the Bypass mode it runs at once, in Plan not at all.
+  its folder, until you take it back. In the Bypass mode it runs at once, in Plan not at all.
 - **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
   has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
   answer a question.
@@ -864,6 +876,7 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+- | Zoom out |
 | Ctrl+0 | Reset zoom |
 | Ctrl+Shift+O | Overview |
+| Ctrl+Shift+A | Automations |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
 | Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |

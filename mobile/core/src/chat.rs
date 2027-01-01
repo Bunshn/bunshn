@@ -7,10 +7,11 @@ use bunshn_client::words::{
 };
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
-    Approval, ChildReport, HalfAnswer, MessageTo, PlanStatus, QueuedPrompt, Role, Secret, Thread,
-    ThreadOrigin, TurnInfo, Workspace,
+    Approval, ChildReport, HalfAnswer, MessageTo, QueuedPrompt, Role, Secret, Thread, ThreadOrigin,
+    TurnInfo, Workspace,
 };
 
+use crate::allowed::{Lasting, lasting};
 use crate::attach::{self, Attached};
 use crate::beyond::{self, Over};
 use crate::log::{Log, Place, Row};
@@ -22,6 +23,7 @@ use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
 use crate::turns;
 use crate::usage::Used;
+use crate::widgets::Widget;
 use crate::work::{Worker, WorkerState};
 use crate::{Hold, Inner, Link, Status, key};
 
@@ -229,6 +231,8 @@ pub struct Ask {
     pub lines: Vec<AskLine>,
     /// Whether the yes can be for good (`Answer::Always`).
     pub always: bool,
+    /// For what, and until the user takes it back. If empty, `always` is as long as it says.
+    pub lasts: Vec<Lasting>,
     /// An agent wants more than it has itself: drawn in place of `lines`.
     pub beyond: Option<Over>,
     /// It is whether a project's own settings are loaded: the answers have other names, and a no
@@ -342,7 +346,7 @@ pub struct Chat {
     /// What was said, in any chat, waits for this.
     pub hold: Option<Hold>,
     /// The agent's plan while some of it is left.
-    pub tasks: Vec<Task>,
+    pub plan: Option<Widget>,
     /// Messages that wait for the end of the turn, oldest first.
     pub queued: Vec<Queued>,
     /// What it has used so far.
@@ -368,20 +372,6 @@ pub struct Chat {
 pub struct Queued {
     pub id: i64,
     pub text: String,
-}
-
-/// One task of the agent's plan.
-#[derive(uniffi::Record, Debug, Clone, PartialEq)]
-pub struct Task {
-    pub text: String,
-    pub state: TaskState,
-}
-
-#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq)]
-pub enum TaskState {
-    Pending,
-    Active,
-    Done,
 }
 
 /// It has a card of its own, with an amber edge.
@@ -493,14 +483,6 @@ impl Inner {
             id: p.id,
             text: shown(&p.text),
         };
-        let task = |e: &bunshn_protocol::PlanEntry| Task {
-            text: e.content.clone(),
-            state: match e.status {
-                PlanStatus::Pending => TaskState::Pending,
-                PlanStatus::InProgress => TaskState::Active,
-                PlanStatus::Completed => TaskState::Done,
-            },
-        };
         Some(Chat {
             key: key(to),
             thread_id: t.map_or(String::new(), |t| t.id.0.clone()),
@@ -518,7 +500,7 @@ impl Inner {
             items,
             error: self.error.clone(),
             hold: self.hold.clone(),
-            tasks: live.open_plan().iter().map(task).collect(),
+            plan: self.plan(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),
             used: live.used(),
             changes: live
@@ -701,6 +683,10 @@ impl State {
     /// What an agent asks, with the answers begun to it.
     pub fn ask(&self, a: &Approval) -> Ask {
         let mut ask = Ask::new(a, &self.place(&a.thread_id));
+        // An older server shows what the agent wrote, and does not know the answer.
+        if !self.keeps_allowed {
+            ask.lasts.clear();
+        }
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
         let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
         ask.fill(begun);
@@ -790,6 +776,7 @@ impl Ask {
             loads: may_load(&a.input_json),
             always: may_always(&a.tool_name, &a.input_json, false)
                 && !beyond::asks_beyond(&a.tool_name, &a.input_json),
+            lasts: lasting(&a.input_json, at.project()),
             beyond,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),
