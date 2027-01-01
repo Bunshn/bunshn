@@ -857,12 +857,12 @@ impl BunshnApp {
             .flex_col()
             .size_full()
             .min_w_0()
-            .child(self.render_page_header(&pal, cx))
+            .child(self.render_page_header(&pal, two, cx))
             .child(body)
             .into_any_element()
     }
 
-    fn render_page_header(&self, pal: &Palette, cx: &mut Context<Self>) -> Div {
+    fn render_page_header(&self, pal: &Palette, wide: bool, cx: &mut Context<Self>) -> Div {
         let only = self.autos.only.clone();
         let label = only
             .as_ref()
@@ -924,7 +924,8 @@ impl BunshnApp {
                         .small()
                         .primary()
                         .icon(icon("plus"))
-                        .label("New automation")
+                        // The long label would run under the window buttons.
+                        .label(if wide { "New automation" } else { "New" })
                         .disabled(self.autos.form.is_some())
                         .on_click(
                             cx.listener(|app, _, window, cx| app.open_form(None, window, cx)),
