@@ -86,7 +86,7 @@ fn line(e: &ThreadEvent) -> EventLine {
 
 impl Inner {
     fn ask_events(&mut self, thread: ThreadId, after: Option<EventCursor>) {
-        let earlier = after.is_some();
+        let from = after.clone();
         let ask = EventAsk {
             subs: true,
             after,
@@ -97,7 +97,7 @@ impl Inner {
             thread_id: thread.clone(),
             ask,
         };
-        self.request(req, Pending::Events(thread, earlier));
+        self.request(req, Pending::Events(thread, from));
     }
 
     pub(crate) fn came_figures(&mut self, thread: ThreadId, reply: Reply) {
@@ -108,16 +108,34 @@ impl Inner {
         }
     }
 
-    pub(crate) fn came_events(&mut self, thread: ThreadId, earlier: bool, reply: Reply) {
+    pub(crate) fn came_events(
+        &mut self,
+        thread: ThreadId,
+        after: Option<EventCursor>,
+        reply: Reply,
+    ) {
         if self.observed.of.as_ref() != Some(&thread) {
             return;
         }
         let Ok(Response::Events(Events { events, next, .. })) = reply else {
+            // "Earlier events" can be tried again.
+            self.observed.next = after.or(self.observed.next.take());
             return;
         };
-        match earlier {
-            true => self.observed.events.extend(events),
-            false => self.observed.events = events,
+        match after {
+            // The list must not have one twice.
+            Some(_) => {
+                for e in events {
+                    let had = &self.observed.events;
+                    if !had
+                        .iter()
+                        .any(|x| x.id == e.id && x.thread_id == e.thread_id)
+                    {
+                        self.observed.events.push(e);
+                    }
+                }
+            }
+            None => self.observed.events = events,
         }
         self.observed.next = next;
     }

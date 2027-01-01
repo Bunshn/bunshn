@@ -535,6 +535,7 @@ impl BunshnApp {
         self.view = crate::View::Overview;
         self.overview_fetch(cx);
         self.limits_look(cx);
+        self.observe_load(cx);
         cx.notify();
     }
 
@@ -1930,6 +1931,9 @@ impl BunshnApp {
         let Some(turn) = turn else {
             return self.open_thread(thread, window, cx);
         };
+        if !self.observe_able(&thread) {
+            return self.open_thread(thread, window, cx);
+        }
         let ask = Request::GetFigures {
             thread_id: thread.clone(),
             subs: false,
@@ -1937,7 +1941,7 @@ impl BunshnApp {
         };
         self.request_in(ask, window, cx, move |app, reply, window, cx| {
             let Some(Ok(Response::Figures(f))) = reply else {
-                return;
+                return app.open_thread(thread, window, cx);
             };
             let found = f.turns.iter().find(|t| t.turn_id == turn);
             app.show_in_chat(thread, found.and_then(|t| t.message), None, window, cx);

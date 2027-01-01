@@ -1947,11 +1947,11 @@ impl Store {
                 subs,
                 turn,
             } => self
-                .figures(&thread_id, subs, turn.as_ref())
+                .figures(&thread_id, subs, turn.as_ref(), &|_| true)
                 .map(|f| Response::Figures(Box::new(f))),
-            Request::GetEvents { thread_id, ask } => {
-                self.events(&thread_id, &ask).map(Response::Events)
-            }
+            Request::GetEvents { thread_id, ask } => self
+                .events(&thread_id, &ask, &|_| true)
+                .map(Response::Events),
             Request::GetEventDetail { thread_id, id } => self
                 .event_detail(&thread_id, &id)
                 .map(Response::EventDetail),

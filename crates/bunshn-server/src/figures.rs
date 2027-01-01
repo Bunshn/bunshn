@@ -132,8 +132,14 @@ impl Part {
 }
 
 impl Store {
-    /// `id` and, with `subs`, every thread under it. A side chat is no part of the work.
-    fn family(&self, id: &ThreadId, subs: bool) -> Result<Vec<Thread>, ProtoError> {
+    /// `id` and, with `subs`, every thread under it that `may` be read. A side chat is no part of
+    /// the work.
+    fn family(
+        &self,
+        id: &ThreadId,
+        subs: bool,
+        may: &dyn Fn(&Thread) -> bool,
+    ) -> Result<Vec<Thread>, ProtoError> {
         let mut out = vec![self.ctx(id)?.thread];
         if !subs {
             return Ok(out);
@@ -143,7 +149,7 @@ impl Store {
         while let Some(parent) = out.get(at).map(|t| t.id.clone()) {
             let work = all.iter().filter(|t| t.origin != Some(ThreadOrigin::Side));
             out.extend(
-                work.filter(|t| t.parent_id.as_ref() == Some(&parent))
+                work.filter(|t| t.parent_id.as_ref() == Some(&parent) && may(t))
                     .cloned(),
             );
             at += 1;
@@ -335,8 +341,9 @@ impl Store {
         id: &ThreadId,
         subs: bool,
         turn: Option<&TurnId>,
+        may: &dyn Fn(&Thread) -> bool,
     ) -> Result<Figures, ProtoError> {
-        let family = self.family(id, true)?;
+        let family = self.family(id, true, may)?;
         let parts: Vec<Part> = family
             .into_iter()
             .map(|t| self.part(t))
@@ -428,29 +435,30 @@ impl Store {
             totals.context_window = u.context_window;
         }
 
-        let mut by: Vec<(&str, u32, Vec<u64>)> = Vec::new();
+        let mut by: Vec<(&str, u32, u32, Vec<u64>)> = Vec::new();
         for e in events().filter(|e| e.kind == EventKind::Tool) {
             let i = match by.iter().position(|b| b.0 == e.name) {
                 Some(i) => i,
                 None => {
-                    by.push((&e.name, 0, Vec::new()));
+                    by.push((&e.name, 0, 0, Vec::new()));
                     by.len() - 1
                 }
             };
-            by[i].1 += u32::from(e.result == EventResult::Failed);
+            by[i].1 += 1;
+            by[i].2 += u32::from(e.result == EventResult::Failed);
             // A call that never closed has no length, but is one.
-            by[i].2.push(e.ms.unwrap_or(0));
+            by[i].3.extend(e.ms);
         }
         let mut tools: Vec<ToolFigures> = by
             .into_iter()
-            .map(|(name, failed, mut ms)| {
+            .map(|(name, calls, failed, mut ms)| {
                 ms.sort_unstable();
                 ToolFigures {
                     name: name.to_owned(),
-                    calls: ms.len() as u32,
+                    calls,
                     failed,
-                    usual_ms: median(&ms),
-                    slowest_ms: ms.last().copied().unwrap_or(0),
+                    usual_ms: (!ms.is_empty()).then(|| median(&ms)),
+                    slowest_ms: ms.last().copied(),
                     total_ms: ms.iter().sum(),
                 }
             })
@@ -558,9 +566,14 @@ impl Store {
     }
 
     /// `Request::GetEvents`.
-    pub(crate) fn events(&self, id: &ThreadId, ask: &EventAsk) -> Result<Events, ProtoError> {
+    pub(crate) fn events(
+        &self,
+        id: &ThreadId,
+        ask: &EventAsk,
+        may: &dyn Fn(&Thread) -> bool,
+    ) -> Result<Events, ProtoError> {
         let mut parts = Vec::new();
-        for thread in self.family(id, ask.subs)? {
+        for thread in self.family(id, ask.subs, may)? {
             parts.push(self.part(thread)?);
         }
         let mut events: Vec<ThreadEvent> = Vec::new();
@@ -772,8 +785,8 @@ mod tests {
         s.finish_turn(&t, &turn, true, None, (1, 3, 2), Some(&usage), idle, vec![])
             .unwrap();
 
-        let f = s.figures(&t, false, None).unwrap();
-        let one = s.figures(&t, true, Some(&turn)).unwrap();
+        let f = s.figures(&t, false, None, &|_| true).unwrap();
+        let one = s.figures(&t, true, Some(&turn), &|_| true).unwrap();
         assert_eq!((one.totals.calls, one.turns.len()), (2, 1));
         let n = &f.totals;
         assert_eq!((n.calls, n.failed, n.commands, n.denied), (2, 1, 2, 1));
@@ -796,7 +809,7 @@ mod tests {
             limit: 3,
             ..Default::default()
         };
-        let first = s.events(&t, &ask).unwrap();
+        let first = s.events(&t, &ask, &|_| true).unwrap();
         assert_eq!((first.total, first.events.len()), (5, 3));
         let rest = s
             .events(
@@ -805,6 +818,7 @@ mod tests {
                     after: first.next.clone(),
                     ..ask.clone()
                 },
+                &|_| true,
             )
             .unwrap();
         assert_eq!((rest.events.len(), &rest.next), (2, &None));
@@ -834,7 +848,7 @@ mod tests {
                 turn: Some(turn.clone()),
                 ..Default::default()
             };
-            s.events(&t, &ask).unwrap().total
+            s.events(&t, &ask, &|_| true).unwrap().total
         };
         assert_eq!(
             (only(EventFilter::Errors), only(EventFilter::Tools)),
@@ -842,7 +856,46 @@ mod tests {
         );
         assert_eq!(only(EventFilter::SubThreads), 0);
         assert!(s.event_detail(&t, "t:nope").is_err());
-        assert!(s.figures(&ThreadId("gone".into()), false, None).is_err());
+        assert!(
+            s.figures(&ThreadId("gone".into()), false, None, &|_| true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_sub_thread_that_may_not_be_read_is_left_out() {
+        let (mut s, t) = store();
+        let project = s.ctx(&t).unwrap().thread.project_id;
+        let new = Request::CreateThread {
+            project_id: project,
+            title: "sub".into(),
+            provider: bunshn_protocol::Provider::ClaudeCode,
+            model: None,
+            permission_mode: bunshn_protocol::PermissionMode::Default,
+        };
+        let Response::Thread(sub) = s.handle(new).unwrap() else {
+            panic!("thread")
+        };
+        let below = "UPDATE threads SET parent_id = ?1 WHERE id = ?2";
+        s.db.execute(below, params![t.0, sub.id.0]).unwrap();
+        s.begin_turn(&sub.id, "go").unwrap();
+        let call = Event::ToolCallStarted {
+            thread_id: sub.id.clone(),
+            call_id: "c".into(),
+            name: "Bash".into(),
+            input_summary: "run".into(),
+            input_json: "{}".into(),
+        };
+        s.emit(&sub.id, None, vec![call]).unwrap();
+        let ask = EventAsk {
+            subs: true,
+            limit: 10,
+            ..Default::default()
+        };
+        assert_eq!(s.events(&t, &ask, &|_| true).unwrap().total, 1);
+        assert_eq!(s.events(&t, &ask, &|_| false).unwrap().total, 0);
+        let f = s.figures(&t, true, None, &|_| false).unwrap();
+        assert_eq!((f.totals.calls, f.sub_threads.len()), (0, 0));
     }
 
     /// Not run with the others: `cargo test -p bunshn-server --lib figures:: -- --ignored --nocapture`.
@@ -877,7 +930,7 @@ mod tests {
         let size = |r: &Response| postcard::to_stdvec(r).unwrap().len();
         for round in 0..2 {
             let now = std::time::Instant::now();
-            let f = s.figures(&t, true, None).unwrap();
+            let f = s.figures(&t, true, None, &|_| true).unwrap();
             let figures = now.elapsed();
             assert_eq!(f.totals.calls, 5000);
             let now = std::time::Instant::now();
@@ -889,6 +942,7 @@ mod tests {
                         limit: 100,
                         ..Default::default()
                     },
+                    &|_| true,
                 )
                 .unwrap();
             let events = now.elapsed();

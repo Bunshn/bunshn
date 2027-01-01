@@ -283,17 +283,25 @@ fn figures(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<Str
     let subs = args["sub_threads"].as_bool() == Some(true);
     let turn = turn_of(store, t, args)?;
     let mut f = store
-        .figures(&t.id, subs, turn.as_ref())
+        .figures(&t.id, subs, turn.as_ref(), &|x| scope.reads(x))
         .map_err(|e| e.message)?;
     // The latest turns are enough for an agent, and keep the answer short.
     let earlier = f.turns.len().saturating_sub(30);
     f.turns.drain(..earlier);
     f.tools.truncate(30);
     f.sub_threads.truncate(30);
-    let mut body = serde_json::to_value(&f).map_err(|e| e.to_string())?;
-    body["earlier_turns"] = earlier.into();
+    let mut earlier = earlier;
+    let mut body = loop {
+        let mut body = serde_json::to_value(&f).map_err(|e| e.to_string())?;
+        body["earlier_turns"] = earlier.into();
+        let body = body.to_string();
+        if body.len() <= ROOM || f.turns.len() <= 1 {
+            break body;
+        }
+        f.turns.remove(0);
+        earlier += 1;
+    };
     let secrets = store.shared_secrets();
-    let mut body = body.to_string();
     clean_text(&mut body, &secrets);
     Ok(answer(scope, store, t, "its figures", &no_entry(&body), ""))
 }
@@ -340,15 +348,45 @@ fn events(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<Stri
         after,
         limit: number(args, "limit").unwrap_or(50).clamp(1, 100) as u32,
     };
-    let found = store.events(&t.id, &ask).map_err(|e| e.message)?;
+    let found = store
+        .events(&t.id, &ask, &|x| scope.reads(x))
+        .map_err(|e| e.message)?;
+    // As many as an answer holds; the next page goes on from the last of them.
+    let (mut shown, mut len) = (Vec::new(), 0);
+    for e in &found.events {
+        let one = serde_json::to_string(e).map_err(|e| e.to_string())?;
+        len += one.len() + 1;
+        if len > ROOM && !shown.is_empty() {
+            break;
+        }
+        shown.push(one);
+    }
+    let cursor = match shown.len() < found.events.len() {
+        true => found.events[..shown.len()].last().map(|e| EventCursor {
+            key: match ask.slowest {
+                true => e.ms.unwrap_or(0) as i64,
+                false => e.at,
+            },
+            id: e.id.clone(),
+        }),
+        false => found.next,
+    };
     let secrets = store.shared_secrets();
-    let mut body = serde_json::to_string(&found.events).map_err(|e| e.to_string())?;
+    let mut body = format!("[{}]", shown.join(","));
     clean_text(&mut body, &secrets);
-    let next = found.next.map_or_else(String::new, |c| {
+    let next = cursor.map_or_else(String::new, |c| {
         format!("next: after \"{} {}\"", c.key, c.id)
     });
     let what = count(found.total as usize, "event");
-    Ok(answer(scope, store, t, &what, &no_entry(&body), &next))
+    let body = no_entry(&body);
+    // A sub-thread's words are another agent's, also under the caller's own thread.
+    let others = found.events.iter().any(|e| e.thread_id != scope.me.id);
+    if t.id == scope.me.id && others {
+        let web = used_web(store, &scope.threads, t);
+        let text = from_other(t, web, &format!("{what}, sub-threads' too"), &body);
+        return Ok(format!("{text}\n{next}"));
+    }
+    Ok(answer(scope, store, t, &what, &body, &next))
 }
 
 /// What `wait_thread` gives of the last reply of `thread`.

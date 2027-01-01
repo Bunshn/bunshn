@@ -3030,8 +3030,9 @@ pub struct ToolFigures {
     pub calls: u32,
     pub failed: u32,
     /// The median.
-    pub usual_ms: u64,
-    pub slowest_ms: u64,
+    /// `None`, both: no call's length was recorded.
+    pub usual_ms: Option<u64>,
+    pub slowest_ms: Option<u64>,
     pub total_ms: u64,
 }
 

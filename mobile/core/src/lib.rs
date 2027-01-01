@@ -361,7 +361,7 @@ enum Pending {
     Widgets,
     /// The totals of a thread, a page of its events (`true`: older ones), and one event.
     Figures(ThreadId),
-    Events(ThreadId, bool),
+    Events(ThreadId, Option<bunshn_protocol::EventCursor>),
     Event,
     /// A change of this widget.
     SetWidget(String),
@@ -1577,9 +1577,7 @@ fn on_net(
                     }
                     (Pending::Page(top, id), reply) => me.page_saved(top, id, reply),
                     (Pending::Figures(thread), reply) => me.came_figures(thread, reply),
-                    (Pending::Events(thread, earlier), reply) => {
-                        me.came_events(thread, earlier, reply)
-                    }
+                    (Pending::Events(thread, after), reply) => me.came_events(thread, after, reply),
                     (Pending::Event, reply) => me.came_event(reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.part_turns(&thread, &turns);

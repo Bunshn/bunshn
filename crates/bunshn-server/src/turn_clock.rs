@@ -267,9 +267,19 @@ impl Clocks {
     /// What the turn that runs has thought and said so far, what still goes on not included.
     pub fn spans(&self, thread: &ThreadId) -> Vec<Span> {
         let clocks = self.0.borrow();
-        clocks
-            .get(thread)
-            .map_or_else(Vec::new, |c| c.spans.clone())
+        let Some(c) = clocks.get(thread) else {
+            return Vec::new();
+        };
+        let mut spans = c.spans.clone();
+        // The reply being written too, so that it begins at the same time before and after.
+        spans.extend(c.said.as_ref().map(|s| Span {
+            reply: true,
+            at: s.at,
+            ms: (s.last - s.from).as_millis() as i64,
+            key: s.key.clone(),
+            text: String::new(),
+        }));
+        spans
     }
 }
 

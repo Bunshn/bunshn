@@ -282,7 +282,6 @@ impl BunshnApp {
                 app.observe_reset();
             }
             app.open_overview(cx);
-            app.observe_load(cx);
         });
     }
 
@@ -316,7 +315,7 @@ impl BunshnApp {
     }
 
     /// Whether the thread's server answers these requests.
-    fn observe_able(&self, id: &ThreadId) -> bool {
+    pub(crate) fn observe_able(&self, id: &ThreadId) -> bool {
         let req = Request::GetFigures {
             thread_id: id.clone(),
             subs: false,
@@ -382,16 +381,34 @@ impl BunshnApp {
                 let more = page.next.is_some();
                 let old = std::mem::take(&mut o.events);
                 // Loaded further back than one page: that stays, and so does where it goes on.
-                if !o.slowest && more && old.len() > page.events.len() {
+                // Not if one of the older ones can have changed since.
+                let settled = old.iter().skip(page.events.len()).all(|e| {
+                    !matches!(e.result, EventResult::Running | EventResult::Waiting)
+                        && !e.id.starts_with("l:")
+                });
+                if !o.slowest && more && settled && old.len() > page.events.len() {
                     o.events = merged(page.events, old);
                 } else {
                     o.events = page.events;
                     o.next = page.next;
                 }
                 app.observe_rows();
+                app.observe_show_again(cx);
                 cx.notify();
             },
         );
+    }
+
+    /// The open event changed: what it holds is asked for again.
+    fn observe_show_again(&mut self, cx: &mut Context<Self>) {
+        let Some((open, _)) = &self.observe.picked else {
+            return;
+        };
+        let mut events = self.observe.events.iter();
+        let now = events.find(|e| e.id == open.id && e.thread_id == open.thread_id);
+        if let Some(e) = now.filter(|e| *e != open).cloned() {
+            self.observe_show(e, cx);
+        }
     }
 
     fn observe_earlier(&mut self, cx: &mut Context<Self>) {
@@ -498,12 +515,22 @@ impl BunshnApp {
     fn observe_show(&mut self, e: ThreadEvent, cx: &mut Context<Self>) {
         let (thread_id, id) = (e.thread_id.clone(), e.id.clone());
         self.observe.picked = Some((e, None));
+        let asked = id.clone();
         self.request(
             Request::GetEventDetail { thread_id, id },
             cx,
-            |app, reply, cx| {
-                if let Some(Ok(Response::EventDetail(d))) = reply
-                    && let Some((e, detail)) = &mut app.observe.picked
+            move |app, reply, cx| {
+                let d = match reply {
+                    Some(Ok(Response::EventDetail(d))) => d,
+                    // Why there is nothing to show.
+                    Some(Err(why)) => EventDetail {
+                        id: asked,
+                        input: String::new(),
+                        output: why,
+                    },
+                    _ => return,
+                };
+                if let Some((e, detail)) = &mut app.observe.picked
                     && e.id == d.id
                 {
                     *detail = Some(d);
@@ -1078,11 +1105,9 @@ impl BunshnApp {
                 .when(is_tool || e.kind == EventKind::Ask, |d| {
                     d.child(row("Result", result_word(e.result).to_owned()))
                 })
-                .children(usual.map(|t| {
-                    row(
-                        &format!("{} usually takes", tool_name(&t.name)),
-                        took(t.usual_ms),
-                    )
+                .children(usual.and_then(|t| {
+                    let label = format!("{} usually takes", tool_name(&t.name));
+                    Some(row(&label, took(t.usual_ms?)))
                 }))
                 .children(detail.as_ref().filter(|d| !d.output.is_empty()).map(|d| {
                     div()

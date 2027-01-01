@@ -319,6 +319,7 @@ impl BunshnApp {
     pub(crate) fn seek(&mut self, cx: &mut Context<Self>) {
         let Some(goal) = &self.find.goal else { return };
         let (id, nth) = (goal.id, goal.nth);
+        let goal_call = goal.call.is_some();
         if let Some(call) = goal.call.clone() {
             let found = (self.tl.items.iter())
                 .position(|i| matches!(i, Item::Tool(t) if t.call_id == call));
@@ -338,7 +339,10 @@ impl BunshnApp {
                 self.find.only = Some(key);
             }
             self.show_match(key, nth);
-        } else if self.tl.more && self.tl.first_id.is_some_and(|first| first > id) {
+        } else if self.tl.more
+            // A call with no message to load back to: as far back as it takes.
+            && ((goal_call && id == i64::MAX) || self.tl.first_id.is_some_and(|first| first > id))
+        {
             self.load_earlier(cx);
         } else {
             // It is gone.
