@@ -14330,7 +14330,19 @@ async fn threads_share_a_tool() {
         per_thread,
     };
     rig.call(set(true, true)).await;
-    let (a, b) = (echo(&mut mcp).await, echo(&mut mcp2).await);
+    // The yes was for the copy that all share: this one is what the thread's folder makes it.
+    rig.events.clear();
+    let yes = async {
+        let asked = rig.wait_event(asks).await;
+        let Event::ApprovalRequested { input_json, .. } = &asked else {
+            unreachable!()
+        };
+        assert!(input_json.contains("project's files"), "{input_json}");
+        rig.answer(&approval_id(&asked), ApprovalDecision::AllowAlways, None)
+            .await;
+    };
+    let (a, ()) = tokio::join!(echo(&mut mcp), yes);
+    let b = echo(&mut mcp2).await;
     assert_ne!(a["pid"], b["pid"]);
     let same = |p: &Value| std::fs::canonicalize(p.as_str().unwrap()).unwrap();
     assert_eq!(same(&a["cwd"]), std::fs::canonicalize(&dir).unwrap());
@@ -28613,8 +28625,7 @@ async fn only_the_answer_that_counts_is_kept() {
     let server = start_fake(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     let (mut tx, mut rx, _w) = connect(server.pairing(), None).await.unwrap();
-    let mut id = 0;
-    for first_allows in [false, true] {
+    for (id, first_allows) in (1..).zip([false, true]) {
         let (approval_id, _) = asked(&mut rig, "[run .|make]").await.expect("asks");
         let yes = Request::AllowFor {
             approval_id: approval_id.clone(),
@@ -28627,7 +28638,6 @@ async fn only_the_answer_that_counts_is_kept() {
         };
         let (first, second) = if first_allows { (yes, no) } else { (no, yes) };
         assert_eq!(rig.call(first).await, Response::Ok);
-        id += 1;
         tx.send(&ClientMsg::Request { id, req: second })
             .await
             .unwrap();
@@ -28640,6 +28650,26 @@ async fn only_the_answer_that_counts_is_kept() {
         rig.wait_idle_after_turn().await;
         assert_eq!(allowed(&mut rig).await.len(), usize::from(first_allows));
     }
+    server.shutdown().await;
+}
+
+/// A question of OpenCode's is matched with its own session's call, and a script's is none.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_command_does_not_pass_as_an_allowed_one() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_http(&data).await;
+    let mut rig = opencode_rig(server.pairing(), &dir).await;
+    allow_for(&mut rig, "[run .|make it]", AllowScope::Project).await;
+    let (id, card) = asked(&mut rig, "[run .|make it] [twin]")
+        .await
+        .expect("asks");
+    assert_eq!(card["command"], "rm twin");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+    let (_, card) = asked(&mut rig, "[run .|make it] [script]")
+        .await
+        .expect("asks");
+    assert!(card["newer_apps_offer"].is_null());
     server.shutdown().await;
 }
 
@@ -28671,6 +28701,9 @@ async fn every_harness_hears_once() {
         let (id, card) = asked(&mut rig, run).await.expect("asks");
         let offers = &card["newer_apps_offer"];
         assert_eq!(offers, "this thread, this project", "{provider:?} {http}");
+        let covers = card["always_allow"].as_str().unwrap();
+        let sandbox = covers.contains("outside Codex's sandbox");
+        assert_eq!(sandbox, provider == Provider::Codex, "{covers}");
         rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
         rig.wait_idle_after_turn().await;
         assert!(asked(&mut rig, run).await.is_none(), "{provider:?} {http}");

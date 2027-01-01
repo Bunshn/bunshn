@@ -2353,7 +2353,7 @@ fn flush_msg(r: &mut Run, thread_id: &ThreadId) -> Option<Event> {
 
 /// The command a user would recognise: the parsed action, else the full (shell-wrapped) line.
 /// What a request to run a command says beside what it does.
-const ABOUT: [&str; 13] = [
+const ABOUT: [&str; 14] = [
     "approvalId",
     "availableDecisions",
     "command",
@@ -2364,6 +2364,7 @@ const ABOUT: [&str; 13] = [
     "kind",
     "proposedExecpolicyAmendment",
     "proposedNetworkPolicyAmendments",
+    "reason",
     "startedAtMs",
     "threadId",
     "turnId",
@@ -2377,22 +2378,18 @@ fn as_call(p: &Value) -> Option<Call> {
     if !here || !starts || !p["approvalId"].is_null() {
         return None;
     }
-    let mut rest = without(p, &ABOUT);
-    // It asks for more than its sandbox lets it do; why is in other words each time.
-    if let Some(more) = rest.as_object_mut()?.remove("reason")
-        && !more.is_null()
-    {
-        rest["asks for more"] = json!(true);
-    }
-    let known = rest.as_object()?.iter();
-    if known
-        .clone()
-        .any(|(k, v)| k != "asks for more" && !v.is_null())
-    {
+    let rest = without(p, &ABOUT);
+    if rest.as_object()?.values().any(|v| !v.is_null()) {
         return None;
     }
     let (command, cwd) = (p["command"].as_str()?, p["cwd"].as_str()?);
-    Call::command("Codex", "shell", command, &rest, Path::new(cwd))
+    let call = Call::command("Codex", "shell", command, &rest, Path::new(cwd))?;
+    // Only a `reason`, which the model can leave out, tells that it is to leave the sandbox.
+    Some(
+        call.also(
+            "Also outside Codex's sandbox, and whatever the project's files make it do by then",
+        ),
+    )
 }
 
 fn command_text(v: &Value) -> String {

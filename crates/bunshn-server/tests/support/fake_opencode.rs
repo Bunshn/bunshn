@@ -577,7 +577,11 @@ impl Fake {
                 "session.tool.input.started",
                 json!({"sessionID": s, "id": call, "name": "shell"}),
             );
-            let input = json!({"command": command, "workdir": at});
+            let mut input = json!({"command": command, "workdir": at});
+            // A script of the agent's, which runs another command.
+            if text.contains("[script]") {
+                input["code"] = json!("run next.txt");
+            }
             self.emit(
                 "session.tool.called",
                 json!({"sessionID": s, "id": call, "input": input}),
@@ -588,6 +592,17 @@ impl Fake {
                        "source": {"type": "tool", "id": call}}),
             );
             let _ = rx.await;
+            // A subagent counts its calls as the session does.
+            if text.contains("[twin]") {
+                self.emit(
+                    "session.created",
+                    json!({"sessionID": "ses_twin", "parentID": s}),
+                );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *self.reply.lock().unwrap() = Some(tx);
+                self.asks_shell("ses_twin", "per_twin", &call, "rm twin");
+                let _ = rx.await;
+            }
         }
         // OpenCode's agent changes to the plan one by itself.
         if text.contains("[to plan]") {

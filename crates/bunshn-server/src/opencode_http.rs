@@ -112,8 +112,8 @@ struct St {
     changed: bool,
     tools: HashMap<String, Tool>,
     /// The inputs of subagents' running calls, with or without a turn: a question can come when
-    /// `tools` no longer has its call.
-    below: HashMap<String, Value>,
+    /// `tools` no longer has its call. By session and call: two sessions can count alike.
+    below: HashMap<(String, String), Value>,
     /// The assistant text being streamed: `(message id, text so far)`.
     msg: Option<(String, String)>,
     input_tokens: u64,
@@ -1667,10 +1667,11 @@ impl OpenCodeHttp {
         if child && let Some(call) = d["id"].as_str() {
             match ty {
                 "session.tool.called" if st.below.len() < BELOW_MAX => {
-                    st.below.insert(call.to_owned(), d["input"].clone());
+                    st.below
+                        .insert((sid.to_owned(), call.to_owned()), d["input"].clone());
                 }
                 "session.tool.success" | "session.tool.failed" => {
-                    st.below.remove(call);
+                    st.below.remove(&(sid.to_owned(), call.to_owned()));
                 }
                 _ => {}
             }
@@ -2040,7 +2041,7 @@ impl OpenCodeHttp {
         // The tool call it belongs to, if known.
         let source = d["source"]["id"].as_str();
         let call_id = source
-            .filter(|c| st.tools.contains_key(*c))
+            .filter(|c| !st.children.contains(sid) && st.tools.contains_key(*c))
             .map(str::to_owned);
         if action == ASK {
             return self.tool_asks(st, s, d, (sid, req), call_id);
@@ -2048,11 +2049,17 @@ impl OpenCodeHttp {
         let mut input = call_id
             .as_ref()
             .map(|c| st.tools[c].input.clone())
-            .or_else(|| source.and_then(|c| st.below.get(c).cloned()))
+            .or_else(|| {
+                let its = (sid.to_owned(), source?.to_owned());
+                st.below.get(&its).cloned()
+            })
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
         let call = matches!(action.as_str(), "bash" | "shell").then(|| as_call(&s.dir, &input));
-        let call = call.flatten();
+        // It asks about the command or its parts; else the call is another one, such as a script's.
+        let whole = input["command"].as_str().unwrap_or_default();
+        let its = !resources.is_empty() && resources.iter().all(|r| whole.contains(r.as_str()));
+        let call = call.flatten().filter(|_| its && input["code"].is_null());
         crate::allowed::clean(&mut input);
         // What it asks for can be more than its call says, such as a folder outside the project.
         let said = |r: &String| {
@@ -2143,7 +2150,7 @@ impl OpenCodeHttp {
         });
         // Only the tool servers have names of their own.
         let call = asked["server"].as_str();
-        let call = call.and_then(|server| Call::tool(NAME, server, action, None));
+        let call = call.and_then(|server| Call::tool(NAME, server, action, None, false));
         if said || lock(&self.0.store).allows(&s.thread_id, call.as_ref()) {
             allow_once(s, sid, req);
             return (events, false);

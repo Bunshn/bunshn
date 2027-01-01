@@ -160,6 +160,27 @@ The server measures with its own clock, whichever harness runs (`turn_clock.rs`)
 
 A steered message, a retry and a goal's next round change nothing about `begin_ms`: the first message of the turn counts. What a harness waits before it asks the model again is in `begin_ms` if no answer had begun. It is not in `thinking_ms`, unless the harness does not tell of it (Grok, Antigravity, OpenCode over ACP). Where Claude Code is still at a reply that it began by itself, `begin_ms` runs to the first sign after that reply, and `thinking_ms` has the thinking of both, as the tokens do.
 
+## What is always allowed
+
+The server keeps one list (`allowed.rs`, table `allowed`) and answers each harness "once" each time. Only requests of a client change it: no MCP tool does.
+
+- **A line** is one exact command in one folder, or one named tool. Its key holds the harness, its tool or shell, the whole command, the folder with its links followed, and all else the call says and that changes what it does. Any other key asks again.
+- **No line** for what the harness does not tell in full, a command of over 4000 bytes or with characters that are not seen, a whole kind of tool (edits, web pages), skills, questions, and Bunshn's own tools such as `spawn_thread`. An "Always allow" there is as it was: in this thread, until the mode changes or the server restarts.
+- **Everywhere** only for a command that surely only reads (`limits::only_reads`), still in that folder, or a tool of a server in Settings > Tools that all threads share (not one started per thread). `git` and build tools start what a project's files name, so they never are.
+- **A harness's own tool server** is known by its name only, and the card says so.
+- **Plan mode** does not look at the list. A project's line holds for its sub-threads, a thread's does not. A worktree is another folder.
+- **It ends** when the user takes it back, or with its thread, its project or its tool server. At most 1000 lines.
+- **Not stopped:** a program that runs as the user can change what a listed command does (the card says so), or Bunshn's own files.
+
+| Harness | Commands | Tools of tool servers |
+|---|---|---|
+| Claude Code | yes; the folder comes from a hook (`docs/providers/claude-code.md`) | yes |
+| Codex | yes, those that start here by themselves; a yes also covers running outside its sandbox, which Codex does not surely say (the card tells) | as before |
+| OpenCode | yes | yes over HTTP |
+| Grok Build | no: variables, aliases and the folder last from one command to the next, and it does not say so | yes |
+| Antigravity | no: it does not name the folder | no |
+| Bunshn's `run_command` and shared tools | yes | yes |
+
 ## Evolution rules
 
 postcard has no field names or tags, so a change in position changes meaning.
@@ -434,6 +455,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `SetSharedTool{name, on, per_thread}` | `SharedTools`, likewise. `on: true` also tries again one that did not start | none |
 | `RemoveSharedTool{name}` | `SharedTools` | none |
 | `AllowWithKeys{approval_id, keys}` | `Ok`. Allows once a question of `add_mcp_server` or `set_mcp_server` whose input has `keys` (a list of names), and gives their values. No event has them. A plain `AnswerApproval` also works: the server then waits in Settings > Tools for its keys | `ApprovalResolved` |
+| `AllowFor{approval_id, scope}` | `Ok`. Allows what is asked from now on, for `scope`: `Thread`, `Project` or `Everywhere` (every project of this server). Only for an approval whose `input_json` offers that scope in `newer_apps_offer` ("this thread, this project, everywhere"), and only after `AllowedChanged`; else an error, and the approval waits on. `AnswerApproval` with `AllowAlways` on such an approval is the same as `Thread`. See "What is always allowed" | `ApprovalResolved`, `AllowedChanged` |
+| `ListAllowed` | `Allowed(Vec<AllowedLine{id, scope, thread_id?, project_id?, kind, text, folder?, by, added_at}>)`, oldest first. `kind` is "command" or "tool"; a client shows one it does not know like a tool | none |
+| `TakeBackAllowed{id}` | `Ok`, also for a line that is gone. From then on it asks again | `AllowedChanged` |
 | `FindSharedTools` | `FoundTools`: those in the user's Claude Code and Codex settings that are not shared | none |
 | `Mcp{token, message}` | `Mcp` (JSON-RPC reply; empty for a notification) | whatever the tool does. Sent by the `bunshn-server mcp` shim; `token` names the calling thread |
 
@@ -549,6 +573,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `VoiceProgress(VoiceState)` | A voice is being downloaded, or that or a removal ended: a client then asks `GetVoice` for its own voice (v33). |
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
+| `AllowedChanged` | Sent once on each connection, and after each change of the list: the server answers `AllowFor`, `ListAllowed` and `TakeBackAllowed`. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
 | `TimesTurns` | Sent once on each connection: the server answers `GetTurnTimes`. An older client skips it. |

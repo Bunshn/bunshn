@@ -92,7 +92,17 @@ After a deny the tool result is `{"is_error":true,"content":"<message>"}` and th
 
 `AskUserQuestion` also arrives as `can_use_tool`, input `{"questions":[{"question","header","options":[{"label","description"}],"multiSelect"}]}` (1-4 questions, 2-4 options; the CLI adds its own "Other"). The answers go back in the allow: `updatedInput` is the input plus `"answers":{"<question text>":"<label or typed text>"}`, several picks joined by `", "` (the Agent SDK's documented path; the CLI's schema describes `answers` the same way). Bunshn sends `ApprovalRequested` then `QuestionAsked` and answers on `AnswerQuestion`; a deny declines. Not checked against a real `claude` run yet.
 
-`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. `AllowAlways` is kept in server memory per thread, keyed by tool name (of a tool that runs commands, by the whole call except `description` and `timeout`), and answered without asking until the server restarts. A question is never auto-answered.
+`permission_suggestions` (e.g. `addRules`, `setMode`) could back richer "always allow" choices later. A command and a tool of a tool server go on Bunshn's list of what is allowed (`docs/PROTOCOL.md` "What is always allowed").
+
+**The folder of a command:** `can_use_tool` does not say it, and `cd` holds for the commands after it (variables do not). So Bunshn sends this first, in the same session:
+
+```json
+{"type":"control_request","request_id":"bunshn-hooks","request":{"subtype":"initialize","hooks":{"PreToolUse":[{"matcher":"Bash|PowerShell","hookCallbackIds":["bunshn-folder"]}]}}}
+```
+
+Before each command Claude then sends a `control_request` with subtype `hook_callback` and waits for a `success` with `{}`. Its `input` has `cwd`, `tool_input` and `tool_use_id`. Seen on 2.1.358: right after a `cd`, for several commands in one message and for a sub-agent. Without it, or if its command is another one, the command does not go on the list.
+
+Everything else: `AllowAlways` is kept in server memory per thread, keyed by tool name (of a tool that runs commands, by the whole call except `description` and `timeout`), and answered without asking until the server restarts. A question is never auto-answered.
 
 **Deny:** the user's typed reply goes in `message` (default `"User denied"`), so the model sees it as the tool's error result. The turn carries on.
 

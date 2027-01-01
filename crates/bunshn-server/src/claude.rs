@@ -2197,7 +2197,7 @@ fn as_call(tool: &str, input: &Value, folder: Option<(Value, String)>) -> Option
         );
     }
     let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
-    Call::tool(WHO, server, name, None)
+    Call::tool(WHO, server, name, None, false)
 }
 
 /// What "allow always" remembers where the list of what is allowed cannot: the tool, and of one that runs commands (Bash, PowerShell) the

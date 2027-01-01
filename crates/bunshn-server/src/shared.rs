@@ -1611,8 +1611,10 @@ impl Shared {
         let (server, tool, _) = self.find(name)?;
         let is = lock(&self.0.defs)
             .get(&server)
-            .map(|d| json!([d.command, d.url]))?;
-        Call::tool("Bunshn", &server, tool["name"].as_str()?, Some(&is))
+            .map(|d| (json!([d.command, d.url]), d.per_thread))?;
+        let (is, starts_in) = is;
+        let tool = tool["name"].as_str()?;
+        Call::tool("Bunshn", &server, tool, Some(&is), starts_in)
     }
 
     /// Ask the user. "Always" is for `call` if there is one, as long as the user says; else for

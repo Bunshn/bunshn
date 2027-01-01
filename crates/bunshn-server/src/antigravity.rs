@@ -30,6 +30,7 @@ pub fn spec(bin: Option<OsString>) -> AcpSpec {
         command_tool: Some("run_command"),
         // Not known.
         fresh_shell: false,
+        wraps_tools: false,
         after_open: |_| Vec::new(),
     }
 }

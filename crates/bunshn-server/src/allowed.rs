@@ -47,7 +47,11 @@ pub struct Call {
     by: String,
     /// It is the same thing in every project.
     everywhere: bool,
+    /// What else a yes covers, as a sentence for the card.
+    also: &'static str,
 }
+
+const FILES: &str = "Also whatever the project's files make it do by then, which agents can change";
 
 impl Call {
     /// `command`, which `who` runs with `tool` in `folder`, in a shell that knows nothing of the
@@ -67,6 +71,9 @@ impl Call {
         // Where the links lead now: one that is pointed elsewhere later is another folder.
         let folder = crate::files::dunce_canon(folder).ok()?;
         let folder = folder.to_str()?.to_owned();
+        if visible(&folder) != folder {
+            return None;
+        }
         let rest = settings(rest);
         // `git`, a build tool or a script starts what the files of a project name.
         let everywhere = rest.is_empty() && crate::limits::only_reads(command);
@@ -75,40 +82,65 @@ impl Call {
             kind: "command",
             text: command.to_owned(),
             folder: Some(folder),
-            by: format!("{who}, {tool}"),
+            by: format!("{}, {tool}", called(who)),
             everywhere,
+            also: if everywhere { "" } else { FILES },
         })
     }
 
     /// The tool `tool` of the tool server `server`, as `who` names them. `is` tells a server apart
-    /// from another one of this name, if that is known: only then is it the same in every project.
-    pub fn tool(who: &str, server: &str, tool: &str, is: Option<&Value>) -> Option<Self> {
+    /// from another one of this name, if that is known: only then can it be the same in every
+    /// project, unless it `starts_in` the folder of the thread, where files can make it another.
+    pub fn tool(
+        who: &str,
+        server: &str,
+        tool: &str,
+        is: Option<&Value>,
+        starts_in: bool,
+    ) -> Option<Self> {
         let text = format!("{server}: {tool}");
         if server.is_empty() || tool.is_empty() || text.len() > 300 || visible(&text) != text {
             return None;
         }
         Some(Self {
-            key: json!(["tool", who, server, tool, is]).to_string(),
+            key: json!(["tool", who, server, tool, is, starts_in]).to_string(),
             kind: "tool",
             text,
             folder: None,
-            by: who.to_owned(),
-            everywhere: is.is_some(),
+            by: called(who).to_owned(),
+            everywhere: is.is_some() && !starts_in,
+            also: match is {
+                None => "Also if the agent's settings have another tool server by that name then",
+                Some(_) if starts_in => FILES,
+                Some(_) => "",
+            },
         })
+    }
+
+    /// A yes covers this too, as the agent does not say when it is so.
+    pub fn also(self, also: &'static str) -> Self {
+        Self { also, ..self }
     }
 
     /// What a yes covers, for the card.
     fn covers(&self) -> String {
-        match &self.folder {
-            Some(folder) if self.everywhere => {
-                format!("Exactly this command in {folder}, {UNTIL}")
-            }
-            Some(folder) => format!(
-                "Exactly this command in {folder}, {UNTIL}. Also whatever the project's files make \
-                 it do by then, which agents can change"
-            ),
+        let what = match &self.folder {
+            Some(folder) => format!("Exactly this command in {folder}, {UNTIL}"),
             None => format!("This tool, whatever it is asked to do, {UNTIL}"),
+        };
+        match self.also {
+            "" => what,
+            also => format!("{what}. {also}"),
         }
+    }
+}
+
+/// A harness as the user knows it.
+fn called(who: &str) -> &str {
+    match who {
+        "opencode" => "OpenCode",
+        "grok" => "Grok Build",
+        _ => who,
     }
 }
 
@@ -142,10 +174,12 @@ pub struct Open {
     call: Call,
     scopes: Vec<AllowScope>,
     since: Instant,
+    /// A yes for it is on its way to the harness.
+    answering: bool,
 }
 
 /// A line that an answer put on the list.
-pub struct Added(Option<i64>);
+pub struct Added(ApprovalId, Option<i64>);
 
 impl Store {
     /// Whether the user has allowed `call` for this thread. In plan mode nothing runs by itself.
@@ -193,6 +227,10 @@ impl Store {
         let words: Vec<_> = scopes.iter().map(|s| scope_word(*s)).collect();
         fields.insert("always_allow".to_owned(), json!(call.covers()));
         fields.insert(OFFERS.to_owned(), json!(words.join(", ")));
+        // It would be cut, and the user not see all of it.
+        if card.to_string().len() > crate::acp_adapter::APPROVAL_JSON_MAX {
+            return clean(card);
+        }
         // Those that ended without an answer.
         let mut open = std::mem::take(&mut self.open_calls);
         open.retain(|o| o.since.elapsed().as_secs() < 60 || self.waits(&o.approval));
@@ -202,6 +240,7 @@ impl Store {
             call,
             scopes,
             since: Instant::now(),
+            answering: false,
         });
         self.open_calls = open;
     }
@@ -228,10 +267,13 @@ impl Store {
         let Some(open) = open.filter(|_| self.waits(approval)) else {
             return Err(bad("no such pending approval"));
         };
-        let Some(Open { thread, call, .. }) = Some(open).filter(|o| o.scopes.contains(&scope))
-        else {
+        let Open { thread, call, .. } = open;
+        if !open.scopes.contains(&scope) {
             return Err(bad("this cannot be allowed for that long; allow it once"));
-        };
+        }
+        if open.answering {
+            return Err(bad("another device is answering this"));
+        }
         let count = "SELECT COUNT(*) FROM allowed";
         let count: i64 = (self.db().query_row(count, [], |r| r.get(0))).map_err(internal)?;
         if count >= LINES_MAX {
@@ -261,12 +303,20 @@ impl Store {
         if new {
             self.kept(EphemeralEvent::AllowedChanged);
         }
-        Ok(Added(id))
+        let mut open = self.open_calls.iter_mut();
+        if let Some(open) = open.find(|o| o.approval == *approval) {
+            open.answering = true;
+        }
+        Ok(Added(approval.clone(), id))
     }
 
     /// The answer that added it did not arrive, or another one was first.
     pub fn undo_allowed(&mut self, added: &Added) {
-        if let Some(id) = added.0
+        let mut open = self.open_calls.iter_mut();
+        if let Some(open) = open.find(|o| o.approval == added.0) {
+            open.answering = false;
+        }
+        if let Some(id) = added.1
             && let Err(e) = self.take_back(id)
         {
             eprintln!("the allow list: {}", e.message);
@@ -421,10 +471,13 @@ mod tests {
         }
         assert!(!wide("ls", json!({"env": "PATH=."})));
         // Two projects can each have a server by this name.
-        let tool = |is| Call::tool("Claude Code", "linear", "get", is).unwrap();
+        let tool = |is| Call::tool("Claude Code", "linear", "get", is, false).unwrap();
         assert!(!tool(None).everywhere);
         let (one, two) = (json!("npx a"), json!("npx b"));
         assert!(tool(Some(&one)).everywhere);
         assert_ne!(tool(Some(&one)).key, tool(Some(&two)).key);
+        // One that starts in the folder of the thread is what is there.
+        let there = Call::tool("Bunshn", "x", "get", Some(&one), true).unwrap();
+        assert!(!there.everywhere && there.covers().contains("files"));
     }
 }

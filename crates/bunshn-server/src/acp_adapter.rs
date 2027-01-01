@@ -71,6 +71,8 @@ pub struct AcpSpec {
     /// Each command starts in a shell that knows nothing of those before it, and its `rawInput` has
     /// its folder as `cwd`. Else the same words can mean something else the next time.
     pub fresh_shell: bool,
+    /// It calls the tools of tool servers through one of its own, `use_tool` (Grok).
+    pub wraps_tools: bool,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
@@ -1552,9 +1554,10 @@ fn reads_only(spec: &AcpSpec, tool: &str, input: &Value) -> bool {
 
 /// A call that can be on the list of what is allowed.
 fn as_call(spec: &AcpSpec, tool: &Tool) -> Option<Call> {
-    if tool.served {
+    // Another agent's call can look like this by chance, or by what the model writes.
+    if tool.served && spec.wraps_tools {
         let (server, name) = tool.name.split_once("__")?;
-        return Call::tool(spec.name, server, name, None);
+        return Call::tool(spec.name, server, name, None, false);
     }
     let shell = matches!(tool.name.as_str(), "shell" | "bash");
     if !spec.fresh_shell || !shell {
