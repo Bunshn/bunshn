@@ -1,7 +1,11 @@
 //! Messages that wait for their server (`bunshn_client::outbox`): written down before their box
 //! lets go of them, shown under the chat while there is no connection, and sent by themselves.
 
-use std::{collections::HashSet, io, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    sync::Arc,
+};
 
 use bunshn_client::here::{self, Store};
 use bunshn_client::outbox::{HereFile, Next, Outbox, Waiting};
@@ -43,11 +47,20 @@ pub(crate) struct OutboxState {
     told: HashSet<EnvId>,
     /// The environments whose connection was lost, until it is back.
     pub lost: HashSet<EnvId>,
-    /// Counts the connections and their ends: what was begun on an earlier one is not sent.
-    epoch: u64,
+    /// Counts each server's connections and their ends: what was begun on an earlier one is not
+    /// sent.
+    epochs: HashMap<EnvId, u64>,
 }
 
 impl OutboxState {
+    fn epoch(&self, env: &str) -> u64 {
+        self.epochs.get(env).copied().unwrap_or_default()
+    }
+
+    fn turned(&mut self, env: &str) {
+        *self.epochs.entry(env.to_owned()).or_default() += 1;
+    }
+
     /// All that the disk has to hold.
     fn all(&self) -> Vec<Waiting> {
         self.list
@@ -247,14 +260,14 @@ impl BunshnApp {
     }
 
     pub(crate) fn outbox_connected(&mut self, env: &str) {
-        self.outbox.epoch += 1;
+        self.outbox.turned(env);
         self.outbox.lost.remove(env);
         self.outbox.told.insert(env.to_owned());
         self.outbox.list.connected(env);
     }
 
     pub(crate) fn outbox_disconnected(&mut self, env: &str, lost: bool) {
-        self.outbox.epoch += 1;
+        self.outbox.turned(env);
         if lost {
             self.outbox.lost.insert(env.to_owned());
         }
@@ -294,10 +307,10 @@ impl BunshnApp {
             }
         }
         if !sends.is_empty() {
-            let (env, epoch) = (env.to_owned(), self.outbox.epoch);
+            let (env, epoch) = (env.to_owned(), self.outbox.epoch(env));
             // Written down as tried before it leaves; connected, it goes even if that fails.
             self.outbox_store(Vec::new(), window, cx, move |app, _, window, cx| {
-                if app.outbox.epoch == epoch {
+                if app.outbox.epoch(&env) == epoch {
                     for (out, pasted) in sends {
                         app.outbox_send(&env, out, pasted, window, cx);
                     }
@@ -411,12 +424,12 @@ impl BunshnApp {
             let store = store.ok_or_else(no_disk)?;
             store.read_waiting_file(&disk)
         });
-        let (env, epoch) = (env.to_owned(), self.outbox.epoch);
+        let (env, epoch) = (env.to_owned(), self.outbox.epoch(env));
         cx.spawn_in(window, async move |this, cx| {
             let bytes = read.await;
             let rx = this.update(cx, |app, _| {
                 // The connection that this was for is gone.
-                let e = app.env(&env).filter(|_| app.outbox.epoch == epoch)?;
+                let e = app.env(&env).filter(|_| app.outbox.epoch(&env) == epoch)?;
                 Some(match bytes {
                     Ok(bytes) => {
                         let name = file.name.clone();
@@ -920,6 +933,24 @@ mod tests {
         answer(&first[0].1, Ok(Response::Ok), cx);
         assert_eq!(texts(&messages(&cmds)), ["two"]);
         assert_eq!(kept(&app, cx), ["two"]);
+    }
+
+    #[gpui_kit::test]
+    fn another_server_that_connects_holds_none_up(cx: &mut TestAppContext) {
+        let dir = folder("outbox-other");
+        let (app, cx) = app(cx);
+        let cmds = away(&app, &dir, cx);
+        send(&app, "one", cx);
+        connect(&app, Vec::new(), cx);
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let takes = EphemeralEvent::TakesMessages { days: 30 };
+            app.apply(env, NetEvent::Ephemeral(takes), window, cx);
+            // While the list is written.
+            app.outbox_connected("other");
+        });
+        cx.run_until_parked();
+        assert_eq!(texts(&messages(&cmds)), ["one"]);
     }
 
     #[gpui_kit::test]
