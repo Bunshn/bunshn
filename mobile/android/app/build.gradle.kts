@@ -1,12 +1,11 @@
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
 android {
     namespace = "dev.bunshn.mobile"
-    compileSdk = 36
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
     buildToolsVersion = "36.1.0"
 
     defaultConfig {
@@ -30,7 +29,6 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
     // The Rust library is most of the APK and compresses to less than half: a smaller download,
     // and a few MB more once installed, as Android unpacks it.
@@ -47,13 +45,13 @@ android {
 }
 
 dependencies {
-    implementation(platform("androidx.compose:compose-bom:2025.05.00"))
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.activity:activity-compose:1.10.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     // The Rust core's bindings (UniFFI) call it through JNA.
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
-    implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.35.0")
+    implementation("net.java.dev.jna:jna:5.19.1@aar")
+    implementation("com.mikepenz:multiplatform-markdown-renderer-m3:0.46.0")
     // Camera for the pairing QR code; the Rust core reads the code.
     implementation("androidx.camera:camera-camera2:1.4.2")
     implementation("androidx.camera:camera-lifecycle:1.4.2")

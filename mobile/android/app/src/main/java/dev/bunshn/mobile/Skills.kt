@@ -99,7 +99,7 @@ fun SkillsScreen(app: App, version: Int, onBack: () -> Unit) {
                 }
                 items(group.rows) { Skill(it) }
             }
-            items(page.notes) { Text(it, Modifier.padding(top = 20.dp), colours.onSurfaceVariant, 13.sp) }
+            items(page.notes) { Text(it, Modifier.padding(top = 20.dp), color = colours.onSurfaceVariant, fontSize = 13.sp) }
             if (page.asking.isNotEmpty() && online && error.isEmpty()) item {
                 Row(Modifier.padding(top = 20.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
                     Spinner()

@@ -328,7 +328,7 @@ private class Look(
 
 @Composable
 private fun Title(chat: Chat, onOpen: () -> Unit) = Column(
-    Modifier.clickable(chat.threadId.isNotEmpty(), "About this thread", Role.Button, onOpen),
+    Modifier.clickable(chat.threadId.isNotEmpty(), "About this thread", Role.Button, onClick = onOpen),
 ) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp)

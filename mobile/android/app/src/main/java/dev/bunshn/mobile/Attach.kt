@@ -66,7 +66,7 @@ fun AttachSheet(picker: Picker, onClose: () -> Unit) = Sheet(onClose) { close ->
     line(R.drawable.file_text, "Files", picker::files)
     Text(
         "Up to 10. Photos are made smaller. Tap one to change that.", Modifier.padding(vertical = 14.dp),
-        MaterialTheme.colorScheme.onSurfaceVariant, 13.sp, lineHeight = 17.sp,
+        color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp,
     )
 }
 
@@ -162,7 +162,7 @@ private fun SizeSheet(app: App, file: Attached, onClose: () -> Unit) = Sheet(onC
     }
     Text(
         if (size.originalIs.isEmpty()) "The original is too big to send." else "Only for this photo.",
-        Modifier.padding(vertical = 14.dp), colours.onSurfaceVariant, 13.sp, lineHeight = 17.sp,
+        Modifier.padding(vertical = 14.dp), color = colours.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp,
     )
     Primary("Done", true) {
         app.core.pickSize(file.id, original)
