@@ -1635,6 +1635,15 @@ impl BunshnApp {
             (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 10.,
             _ => 38.,
         };
+        // The count of the folded threads and the arrow stay in reach too.
+        let digits = t.hidden_count.to_string().len() as f32;
+        let count_w = if t.collapsed { 16. + 7.5 * digits } else { 0. };
+        let fold_w = if t.has_kids {
+            crate::theme::glyph::SM + 6.
+        } else {
+            0.
+        };
+        let trailing_w = trailing_w + count_w + fold_w;
         let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
             Button::new(("pin", ix))
@@ -1652,7 +1661,8 @@ impl BunshnApp {
             .then(|| {
                 div()
                     .absolute()
-                    // Left of the status, age or pull request, which stays visible.
+                    // Left of what stands at the end of the line, which stays visible.
+                    .debug_selector(|| format!("row-acts-{}", t.id.0))
                     .right(px(trailing_w))
                     .top(px(pad - 1.))
                     .flex()
@@ -1757,6 +1767,7 @@ impl BunshnApp {
             .when(t.collapsed, |d| {
                 d.child(
                     div()
+                        .debug_selector(|| format!("row-count-{}", t.id.0))
                         .flex_none()
                         .h(px(16.))
                         .px(px(5.))
@@ -1774,6 +1785,7 @@ impl BunshnApp {
                 d.child(
                     div()
                         .id(("chev", ix))
+                        .debug_selector(|| format!("row-fold-{}", t.id.0))
                         .flex_none()
                         .child(
                             icon(if t.collapsed {

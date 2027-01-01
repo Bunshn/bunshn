@@ -256,4 +256,44 @@ mod tests {
         cx.simulate_click(at, Default::default());
         assert_eq!(settled(&sent), ["t1"]);
     }
+
+    /// The buttons of a row show as you point at it: one under the pointer that came for the
+    /// number would settle a thread that works.
+    #[gpui_kit::test]
+    fn the_buttons_of_a_row_leave_its_count_and_fold_free(cx: &mut TestAppContext) {
+        use crate::settings::SubThreads;
+        let (app, sent, cx) = app(cx);
+        for (shown, kids) in [
+            (SubThreads::Folded, 2),
+            (SubThreads::Nested, 2),
+            (SubThreads::Nested, 120),
+        ] {
+            app.update(cx, |app, cx| {
+                app.settings.sub_threads = shown;
+                app.selected = None;
+                app.threads = vec![drawn::working(1)];
+                app.threads.extend((2..kids + 2).map(|n| {
+                    let mut kid = drawn::working(n);
+                    kid.parent_id = Some(ThreadId("t1".into()));
+                    kid
+                }));
+                app.collapsed.insert(ThreadId("t1".into()));
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let count = cx.debug_bounds("row-count-t1").expect("the count is drawn");
+            cx.simulate_mouse_move(count.center(), None, Default::default());
+            cx.run_until_parked();
+            let acts = cx
+                .debug_bounds("row-acts-t1")
+                .expect("the buttons are drawn");
+            assert!(
+                acts.right() <= count.left(),
+                "{shown:?} {kids}: {acts:?} {count:?}"
+            );
+            cx.simulate_click(count.center(), Default::default());
+            assert!(settled(&sent).is_empty(), "{shown:?} {kids}");
+        }
+        assert!(cx.debug_bounds("row-fold-t1").is_some());
+    }
 }
