@@ -756,6 +756,9 @@ impl BunshnApp {
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::HelperChanged { .. }
+            | EphemeralEvent::ShowsWidgets { .. }
+            | EphemeralEvent::WidgetChanged { .. }
+            | EphemeralEvent::WidgetGone { .. }
             | EphemeralEvent::RunDefaults(_) => return,
         }
         cx.notify();

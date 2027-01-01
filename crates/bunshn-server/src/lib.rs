@@ -83,6 +83,7 @@ mod transcribe;
 mod turn_clock;
 pub mod update;
 pub mod vault;
+mod widgets;
 mod workspace;
 mod write;
 
@@ -1421,6 +1422,10 @@ impl Core {
             }
             // About one connection, which sees to it.
             Request::Follow { .. } => Err(bad("only a connection can follow")),
+            Request::GetWidgets { .. } | Request::PressWidget { .. } => {
+                Err(bad("only a connection can do this"))
+            }
+            Request::SetWidget { id, change } => lock(&self.store).set_widget(&id, &change),
             Request::TerminalInput { thread_id, data } => {
                 self.terminals
                     .input(&thread_id, data)
@@ -2805,6 +2810,10 @@ async fn serve_connection(
     write_frame(&mut send, &projects).await?;
     let times = ServerMsg::Ephemeral(EphemeralEvent::TimesTurns);
     write_frame(&mut send, &times).await?;
+    let widgets = ServerMsg::Ephemeral(EphemeralEvent::ShowsWidgets {
+        schema: bunshn_protocol::WIDGET_SCHEMA,
+    });
+    write_frame(&mut send, &widgets).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -2828,6 +2837,7 @@ async fn serve_connection(
     let mut kept = attach.kept_changes;
     let mut last_sent = attach.head;
     let mut follows: Option<Follows> = None;
+    let watch = lock(&core.store).watch_widgets();
     let wants = |f: &Option<Follows>, e: &EphemeralEvent| f.as_ref().is_none_or(|f| f.wants(e));
     loop {
         let (id, result) = tokio::select! {
@@ -2858,11 +2868,32 @@ async fn serve_connection(
                     let key = (lane, req.thread_id().cloned());
                     let last = lanes.remove(&key);
                     let (core, done) = (core.clone(), done_tx.clone());
+                    let watch = watch.clone();
                     let task = tokio::spawn(async move {
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let mut result = core.handle(req).await;
+                        let mut result = match req {
+                            Request::PressWidget {
+                                id,
+                                part,
+                                act,
+                                values,
+                                confirm,
+                                thread,
+                            } => {
+                                let press = widgets::Pressing {
+                                    id,
+                                    part,
+                                    act,
+                                    values,
+                                    confirm,
+                                    thread,
+                                };
+                                lock(&core.store).press_widget(&watch, press)
+                            }
+                            req => core.handle(req).await,
+                        };
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
                         }
@@ -2881,6 +2912,9 @@ async fn serve_connection(
                             terminals: terminals.into_iter().collect(),
                         });
                         Ok(Response::Ok)
+                    }
+                    Request::GetWidgets { scopes, have } => {
+                        lock(&core.store).get_widgets(&watch, scopes, have)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
                     req => core.handle(req).await,
@@ -2902,6 +2936,12 @@ async fn serve_connection(
                     // Deltas are best-effort; the final message covers anything dropped.
                     Err(RecvError::Lagged(_)) => {}
                     Err(RecvError::Closed) => return Ok(()),
+                }
+                continue;
+            }
+            _ = watch.due() => {
+                if let Some(event) = watch.take() {
+                    write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
                 }
                 continue;
             }
@@ -3022,6 +3062,10 @@ impl Follows {
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            // Sent by the connection itself, for what it asked about (`widgets.rs`).
+            | EphemeralEvent::ShowsWidgets { .. }
+            | EphemeralEvent::WidgetChanged { .. }
+            | EphemeralEvent::WidgetGone { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
@@ -3102,6 +3146,7 @@ fn lane(req: &Request) -> Lane {
         | Request::SuggestActions { .. }
         | Request::RunAction { .. }
         | Request::RunScript { .. }
+        | Request::PressWidget { .. }
         | Request::PrepareRunFix { .. }
         | Request::SkipSetup { .. }
         | Request::RetrySetup { .. }

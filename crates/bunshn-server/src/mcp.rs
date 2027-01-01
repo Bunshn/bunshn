@@ -39,7 +39,7 @@ pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
 /// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 33] = [
+pub const FREE_TOOLS: [&str; 37] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -73,6 +73,10 @@ pub const FREE_TOOLS: [&str; 33] = [
     "memory_read",
     "memory_write",
     "memory_delete",
+    "widget_list",
+    "widget_put",
+    "widget_configure",
+    "widget_remove",
 ];
 
 /// How a sub-thread asks the user something (`questions.rs`).
@@ -80,7 +84,7 @@ const ASK_USER: &str = "ask_user";
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
-const SIDE_TOOLS: [&str; 23] = [
+const SIDE_TOOLS: [&str; 24] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -105,6 +109,7 @@ const SIDE_TOOLS: [&str; 23] = [
     "memory_read",
     "memory_write",
     "memory_delete",
+    "widget_list",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -831,6 +836,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(panel_tools());
     out.extend(server_tools());
     out.extend(crate::notes::tools());
+    out.extend(crate::widgets::tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -1452,7 +1458,7 @@ fn call_scratch(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> Too
     Ok(json!({"page": now.id, "title": page_title(&now.text), "version": now.version}))
 }
 
-type ToolResult = Result<Value, String>;
+pub(crate) type ToolResult = Result<Value, String>;
 
 pub(crate) fn arg_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args[key]
@@ -1486,6 +1492,14 @@ impl Scope {
             loose,
             threads,
         })
+    }
+
+    /// Its access goes to all of its project, which is not the place for threads without one. A
+    /// side chat is apart from it.
+    pub(crate) fn has_project(&self) -> bool {
+        matches!(self.access, AgentAccess::Project | AgentAccess::All)
+            && !self.loose
+            && upward(&self.threads, &self.me).all(|t| t.origin != Some(ThreadOrigin::Side))
     }
 
     fn get(&self, id: &str) -> Result<&Thread, String> {
@@ -1880,6 +1894,16 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
         let done = move || crate::notes::call(&store, &me, &name, &args);
         let done = tokio::task::spawn_blocking(done).await;
         return done.map_err(|e| e.to_string())?;
+    }
+    if name.starts_with("widget_") {
+        if name == "widget_put" {
+            let cwd = lock(&core.store).ctx(caller).map_err(|e| e.message)?.cwd;
+            let args = args.clone();
+            let look = move || crate::widgets::files_there(Path::new(&cwd), &args);
+            let done = tokio::task::spawn_blocking(look).await;
+            done.map_err(|e| e.to_string())??;
+        }
+        return crate::widgets::call(&mut lock(&core.store), &scope, name, args);
     }
     if name == "show" {
         return call_show(core, caller, args);
@@ -2750,7 +2774,10 @@ mod side_tests {
 
     /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
     /// change anything, or reach beyond the side chat?
-    const NOT_ASIDE: [&str; 10] = [
+    const NOT_ASIDE: [&str; 13] = [
+        "widget_put",
+        "widget_configure",
+        "widget_remove",
         "ask_user",
         "scratchpad_write",
         "scratchpad_edit",

@@ -87,7 +87,7 @@ pub struct MainChange {
 }
 
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
     pub(crate) clocks: crate::turn_clock::Clocks,
@@ -126,6 +126,8 @@ pub struct Store {
     pub(crate) suggested_early: std::collections::HashMap<ThreadId, String>,
     /// The turns the last server left open, for `checkpoint::recover`.
     pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
+    /// Who is told when a widget changes.
+    pub(crate) widget_watches: crate::widgets::Watches,
 }
 
 /// What the prompt after a compaction begins with.
@@ -644,7 +646,7 @@ fn status_to_i(s: ThreadStatus) -> i64 {
     }
 }
 
-fn status_from_i(i: i64) -> ThreadStatus {
+pub(crate) fn status_from_i(i: i64) -> ThreadStatus {
     match i {
         1 => ThreadStatus::Working,
         2 => ThreadStatus::NeedsYou,
@@ -816,6 +818,8 @@ impl Store {
         db.execute_batch(crate::goal::SCHEMA)?;
         db.execute_batch(crate::helpers::SCHEMA)?;
         db.execute_batch(crate::questions::SCHEMA)?;
+        db.execute_batch(crate::widgets::SCHEMA)?;
+        crate::widgets::tidy(&db)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -883,6 +887,7 @@ impl Store {
             kept_models: Default::default(),
             suggested_early: Default::default(),
             cut_off: Vec::new(),
+            widget_watches: Default::default(),
         };
         store.recover()?;
         store.load_models();
@@ -1787,6 +1792,9 @@ impl Store {
             | Request::CloseTerminal { .. }
             | Request::WatchTerminal { .. }
             | Request::Follow { .. }
+            | Request::GetWidgets { .. }
+            | Request::SetWidget { .. }
+            | Request::PressWidget { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }
@@ -1918,7 +1926,9 @@ impl Store {
         let mut events = Vec::new();
         let out = f(&tx, &mut events)?;
         tx.commit().map_err(internal)?;
+        let mut heard = crate::widgets::Heard::default();
         for ev in events {
+            heard.add(&ev.1);
             // No receivers is fine.
             if matches!(
                 ev.1,
@@ -1927,6 +1937,9 @@ impl Store {
                 let _ = self.ends.send(ev.1.clone());
             }
             let _ = self.bus.send(ev);
+        }
+        if !heard.nothing() {
+            self.widgets_hear(heard);
         }
         Ok(out)
     }

@@ -28534,3 +28534,213 @@ async fn a_reply_to_something_else_does_not_begin_the_answer() {
     server.shutdown().await;
     http.shutdown().await;
 }
+
+/// Reads until `rig` has heard of a change to the widget `id`, and gives what it is then.
+async fn widget_heard(rig: &mut Rig, id: &str) -> bunshn_protocol::Widget {
+    loop {
+        match rig.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::WidgetChanged { id: of, .. }) if of == id => break,
+            other => rig.absorb(other),
+        }
+    }
+    let all = widgets(rig, Vec::new()).await.list;
+    all.into_iter().find(|w| w.id == id).unwrap()
+}
+
+async fn widgets(
+    rig: &mut Rig,
+    have: Vec<bunshn_protocol::WidgetHave>,
+) -> bunshn_protocol::Widgets {
+    let scopes = vec![bunshn_client::widgets::of_thread(&rig.thread)];
+    match rig.call(Request::GetWidgets { scopes, have }).await {
+        Response::Widgets(w) => w,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Plan comes from Bunshn and another from the agent, by the same road to each app.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
+    use bunshn_client::widgets::{State, about, read};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let first = widgets(&mut rig, Vec::new()).await;
+    let [plan] = &first.list[..] else {
+        panic!("{first:?}")
+    };
+    let view = read(&plan.content);
+    assert_eq!(
+        (view.title.as_str(), view.fact.as_str()),
+        ("Plan", "1 of 3")
+    );
+    // Nobody works at it now.
+    let states: Vec<_> = view.lines.iter().map(|l| l.state).collect();
+    assert_eq!(states, [State::Done, State::Current, State::None]);
+    assert_eq!(about(&plan.about).maker, "");
+    let have = bunshn_protocol::WidgetHave {
+        id: plan.id.clone(),
+        rev: plan.rev,
+    };
+    let again = widgets(&mut rig, vec![have]).await;
+    assert!(again.list.is_empty() && again.gone.is_empty(), "{again:?}");
+
+    // The phone folds it and the computer hears of it.
+    let plan = plan.id.clone();
+    let mut phone = Rig::new_existing(server.pairing(), &dir, rig.thread.clone()).await;
+    widgets(&mut phone, Vec::new()).await;
+    let fold = |fold: bool| Request::SetWidget {
+        id: plan.clone(),
+        change: json!({"fold": fold, "on": "computer"}).to_string(),
+    };
+    assert_eq!(phone.call(fold(true)).await, Response::Ok);
+    let now = widget_heard(&mut rig, &plan).await;
+    assert_eq!(about(&now.about).folded, (true, true));
+
+    // An agent makes one, and both have it.
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let content = |n: u32| {
+        json!({"title": {"text": "Bugs"}, "icon": "bug", "fact": n.to_string(),
+            "parts": [{"part": "text", "text": "One"}]})
+    };
+    let made = mcp.tool("widget_put", json!({"content": content(1)})).await;
+    let id = made.unwrap()["id"].as_str().unwrap().to_owned();
+    for app in [&mut rig, &mut phone] {
+        let w = widget_heard(app, &id).await;
+        assert_eq!(read(&w.content).fact, "1");
+        assert!(!about(&w.about).maker.is_empty());
+    }
+    let put = mcp.tool("widget_put", json!({"id": id, "content": content(2)}));
+    put.await.unwrap();
+    assert_eq!(read(&widget_heard(&mut phone, &id).await.content).fact, "2");
+    let not_its = mcp.tool("widget_remove", json!({"id": plan})).await;
+    assert!(not_its.is_err());
+    mcp.tool("widget_remove", json!({"id": id})).await.unwrap();
+    loop {
+        match phone.next_msg().await {
+            ServerMsg::Ephemeral(EphemeralEvent::WidgetGone { id: of, .. }) if of == id => break,
+            other => phone.absorb(other),
+        }
+    }
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_told_once_that_there_are_widgets() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (mut tx, mut rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    let (id, req) = (7, Request::ListProjects);
+    tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    let mut told = Vec::new();
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { .. } => break,
+            ServerMsg::Ephemeral(EphemeralEvent::ShowsWidgets { schema }) => told.push(schema),
+            _ => {}
+        }
+    }
+    assert_eq!(told, [bunshn_protocol::WIDGET_SCHEMA]);
+    // What none has, and more than an app may ask for.
+    let all = Request::GetWidgets {
+        scopes: vec![bunshn_client::widgets::of_thread(&rig.thread); 65],
+        have: Vec::new(),
+    };
+    assert!(rig.try_call(all).await.is_err());
+    let none = Request::SetWidget {
+        id: "none".into(),
+        change: r#"{"hide":true}"#.into(),
+    };
+    assert!(rig.try_call(none).await.is_err());
+    server.shutdown().await;
+}
+
+/// Fifty widgets, of which ten change each second, beside an app that reads and one that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_app_stays_connected_and_has_the_last_of_many_widgets() {
+    use bunshn_client::widgets::{of_project, read};
+    use serde_json::json;
+    use std::{collections::BTreeMap, time::Instant};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let access = Request::SetAgentAccess {
+        thread_id: rig.thread.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    };
+    rig.call(access).await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("projects")
+    };
+    let project = &projects.iter().find(|p| p.default_thread_id == rig.thread);
+    let scopes = vec![of_project(&project.unwrap_or(&projects[0]).id)];
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let put = |id: Option<&String>, n: usize| {
+        let parts: Vec<_> = (0..3)
+            .map(|_| json!({"part": "text", "text": "x".repeat(3000)}))
+            .collect();
+        let content = json!({"title": {"text": "Many"}, "fact": n.to_string(), "parts": parts});
+        json!({"id": id, "scope": "project", "content": content})
+    };
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        let made = mcp.tool("widget_put", put(None, 0)).await.unwrap();
+        ids.push(made["id"].as_str().unwrap().to_owned());
+    }
+    let ask = |id: u64| ClientMsg::Request {
+        id,
+        req: Request::GetWidgets {
+            scopes: scopes.clone(),
+            have: Vec::new(),
+        },
+    };
+    let (mut slow_tx, mut slow_rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    for id in 0..4 {
+        slow_tx.send(&ask(id)).await.unwrap();
+    }
+    let (mut tx, mut rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    tx.send(&ask(1)).await.unwrap();
+    let begun = Instant::now();
+    let mut worst = Duration::ZERO;
+    for n in 1..=50 {
+        let id = &ids[n % 10];
+        let at = Instant::now();
+        mcp.tool("widget_put", put(Some(id), n)).await.unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Ephemeral(EphemeralEvent::WidgetChanged { id: of, .. }) if of == *id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        worst = worst.max(at.elapsed());
+        tokio::time::sleep_until((begun + Duration::from_millis(100) * n as u32).into()).await;
+    }
+    println!("from the agent to an app, at most {worst:?}");
+    // Now it reads: its answers, and each change once more or less, but the last of each.
+    slow_tx.send(&ask(9)).await.unwrap();
+    let mut facts = BTreeMap::new();
+    loop {
+        if let ServerMsg::Response { id: 9, result } = slow_rx.recv().await.unwrap() {
+            let Ok(Response::Widgets(all)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(!all.more);
+            facts.extend(all.list.into_iter().map(|w| (w.id, read(&w.content).fact)));
+            break;
+        }
+    }
+    let last = |i: usize| if i == 0 { 50 } else { 40 + i };
+    for (i, id) in ids.iter().enumerate() {
+        let want = if i < 10 { last(i) } else { 0 };
+        assert_eq!(facts[id], want.to_string(), "{id}");
+    }
+    server.shutdown().await;
+}

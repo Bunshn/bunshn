@@ -2708,6 +2708,110 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
     },
+    // Widgets (appended together, v40). Send these only to a server that announced
+    // `EphemeralEvent::ShowsWidgets`.
+    /// The widgets of these scopes whose revision differs from the one in `have`, and the ids in
+    /// `have` that are not among them any more. From here on the connection hears of changes in
+    /// these scopes, and in no others: each ask replaces the last one's, and an empty list ends
+    /// it. At most `WIDGET_SCOPES` scopes and `WIDGET_HAVE` ids. Responds `Widgets`. A client has
+    /// one under way at a time and gathers the changes meanwhile.
+    GetWidgets {
+        scopes: Vec<WidgetScope>,
+        have: Vec<WidgetHave>,
+    },
+    /// The user changes a widget. `change` is a JSON object with one of: `{"fold": bool, "on":
+    /// "computer" | "phone"}`, `{"hide": bool}`, `{"remove": true}`. One that the server does not
+    /// know is refused with the reason. The last one wins. Responds `Ok`.
+    SetWidget {
+        id: String,
+        change: String,
+    },
+    /// The user presses a button, or a row that does something. Responds `WidgetPressed`.
+    PressWidget {
+        id: String,
+        /// The `id` of the part or row, or `title`.
+        part: String,
+        /// Its `act`: another one than it has now is refused, as what it does has changed.
+        act: u64,
+        /// What was entered, as a JSON object; empty for none.
+        values: String,
+        /// From `WidgetPressed::Ask`, once the user said yes to its text.
+        confirm: Option<String>,
+        /// The chat it was pressed in, which has to belong to the widget's scope.
+        thread: Option<ThreadId>,
+    },
+}
+
+/// The version of a widget's content (`Widget::content`) that this build knows. It rises only when
+/// a part that was there changes its meaning.
+pub const WIDGET_SCHEMA: u32 = 1;
+/// The most scopes that a connection asks about, and the most widgets it says it has.
+pub const WIDGET_SCOPES: usize = 64;
+pub const WIDGET_HAVE: usize = 10_000;
+/// The most bytes of widgets in one answer.
+pub const WIDGETS_MAX: usize = 4 * 1024 * 1024;
+
+/// Whose widgets: `kind` is `thread` or `project`, `id` that one's. A client skips a kind that it
+/// does not know.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WidgetScope {
+    pub kind: String,
+    pub id: String,
+}
+
+/// A widget that a client has (`Request::GetWidgets`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetHave {
+    pub id: String,
+    pub rev: u64,
+}
+
+/// A small card that an agent or Bunshn itself puts in the app. Nothing can be added to this
+/// struct, as it stands in lists: what may grow is JSON, in `about` and `content`.
+/// `bunshn_client::widgets` reads both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Widget {
+    /// Made by the server, unique on it and never used again.
+    pub id: String,
+    /// Of all widgets of the server no two states have the same, also after a restart.
+    pub rev: u64,
+    pub scope: WidgetScope,
+    /// `chat.side`. A client skips a place that it does not know.
+    pub place: String,
+    /// JSON: who made it, and what the user set.
+    pub about: String,
+    /// JSON: what it shows.
+    pub content: String,
+}
+
+/// The answer to `Request::GetWidgets`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Widgets {
+    pub list: Vec<Widget>,
+    pub gone: Vec<String>,
+    /// There are more than one answer takes: ask again with what you have now.
+    pub more: bool,
+}
+
+/// The answer to `Request::PressWidget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WidgetPressed {
+    Done,
+    /// Nothing is done yet. Ask the user this, and after a yes press again with `confirm`. It
+    /// holds once, for a minute, on this connection, and for the same press.
+    Ask {
+        text: String,
+        confirm: String,
+    },
+    /// Put this into the message box; the user sends it.
+    Put {
+        text: String,
+        files: Vec<UnsentFile>,
+    },
+    /// Open this: JSON, an object with one of `tool`, `thread`, `file` (with `line`) and `web`.
+    Open {
+        target: String,
+    },
 }
 
 /// What the server measured of a turn, whichever harness ran it. Not fields of `TurnInfo`, which
@@ -3437,6 +3541,7 @@ impl Request {
             | Request::GetHelper { thread_id, .. }
             | Request::RunScript { thread_id, .. }
             | Request::GetTurnTimes { thread_id, .. } => Some(thread_id),
+            Request::PressWidget { thread, .. } => thread.as_ref(),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -3521,6 +3626,8 @@ impl Request {
             | Request::ListClients
             | Request::HarnessModels { .. }
             | Request::SetProjectRuns { .. }
+            | Request::GetWidgets { .. }
+            | Request::SetWidget { .. }
             | Request::SetChildEffort(_) => None,
         }
     }
@@ -3688,6 +3795,10 @@ pub enum Response {
     /// still runs, or was not recorded: it is from before servers measured this, or the server
     /// stopped while it ran.
     TurnTimes(Vec<TurnTimes>),
+    /// Appended, v40. Only answers `Request::GetWidgets`.
+    Widgets(Widgets),
+    /// Appended, v40. Only answers `Request::PressWidget`.
+    WidgetPressed(WidgetPressed),
 }
 
 /// What one file of a project offers as actions.
@@ -4217,6 +4328,25 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
     /// skip it (appended, v40).
     TimesTurns,
+    /// Sent once on each connection: this server answers `Request::GetWidgets`, `SetWidget` and
+    /// `PressWidget`, and puts in no content of a higher `schema`. Older clients skip it, and show
+    /// the cards they have of their own (appended, v40).
+    ShowsWidgets {
+        schema: u32,
+    },
+    /// A widget of a scope that this connection asked about (`Request::GetWidgets`) is new or
+    /// changed: ask again. At most two a second for a widget; changes meanwhile are one. Never
+    /// dropped. Not for other clients, so `Follow` has no part in it (appended, v40).
+    WidgetChanged {
+        scope: WidgetScope,
+        id: String,
+        rev: u64,
+    },
+    /// As `WidgetChanged`: it is no more.
+    WidgetGone {
+        scope: WidgetScope,
+        id: String,
+    },
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

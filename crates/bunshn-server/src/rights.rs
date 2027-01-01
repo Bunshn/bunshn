@@ -222,6 +222,10 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::RunScript { .. }
         | Request::ProjectFacts { .. }
         | Request::GetTurnTimes { .. }
+        | Request::GetWidgets { .. }
+        | Request::SetWidget { .. }
+        // What the press does is asked about by itself, with its own right (`Core::press`).
+        | Request::PressWidget { .. }
         // What is shown as one entry: it gives no computer a right over another.
         | Request::SetProjectLink { .. } => Right::Any,
     }

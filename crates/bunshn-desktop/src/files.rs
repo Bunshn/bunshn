@@ -1235,9 +1235,19 @@ impl BunshnApp {
 
     /// The same for an answer, which takes no keyboard.
     pub(crate) fn bring_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.bring_file_at(path, 0, window, cx);
+    }
+
+    pub(crate) fn bring_file_at(
+        &mut self,
+        path: String,
+        line: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.show_tab(PanelTab::Files, window, cx);
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
-            app.show_file_at(path, 0, 0, window, cx)
+            app.show_file_at(path, line, 0, window, cx)
         });
     }
 

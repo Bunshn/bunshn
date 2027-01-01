@@ -56,10 +56,12 @@ import uniffi.bunshn_mobile_core.Branch
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.LineIs
 import uniffi.bunshn_mobile_core.LineMark
+import uniffi.bunshn_mobile_core.WidgetMark
 import uniffi.bunshn_mobile_core.Status
-import uniffi.bunshn_mobile_core.Task
-import uniffi.bunshn_mobile_core.TaskState
+import uniffi.bunshn_mobile_core.Widget
+import uniffi.bunshn_mobile_core.WidgetDid
 import uniffi.bunshn_mobile_core.WorkRow
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
@@ -290,10 +292,10 @@ fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: ()
         }
     }
     val now = line
-    val plan = chat.tasks.isNotEmpty() && !asked
+    val plan = chat.plan.takeIf { !asked }
     val colours = MaterialTheme.colorScheme
     val waits = now?.mark == LineMark.NEEDS_YOU
-    if (now != null || plan) Surface(
+    if (now != null || plan != null) Surface(
         Modifier.fillMaxWidth(), RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, if (waits) colours.tertiary else colours.outlineVariant),
     ) {
@@ -315,8 +317,8 @@ fun WorkingBar(app: App, chat: Chat, version: Int, asked: Boolean, onRequest: ()
                 }
                 Now(it, opens, fold, onWork)
             }
-            if (now != null && plan) HorizontalDivider(Modifier.padding(start = 42.dp), color = colours.outlineVariant)
-            if (plan) Plan(chat.tasks)
+            if (now != null && plan != null) HorizontalDivider(Modifier.padding(start = 42.dp), color = colours.outlineVariant)
+            if (plan != null) Plan(app, plan)
         }
     }
 }
@@ -417,14 +419,13 @@ private fun Now(line: WorkingLine, onOpen: (() -> Unit)?, onFold: () -> Unit, on
 
 /** The step in hand of the agent's plan. A tap shows all of them. */
 @Composable
-private fun Plan(tasks: List<Task>) {
-    var open by rememberSaveable { mutableStateOf(false) }
+private fun Plan(app: App, plan: Widget) {
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
     val body = MaterialTheme.typography.bodyMedium
     Column(
-        Modifier.fillMaxWidth().clickable(onClickLabel = if (open) "Show less" else "Show all") { open = !open }.padding(12.dp, 8.dp)
-            .then(if (open) Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()) else Modifier),
+        Modifier.fillMaxWidth().clickable(onClickLabel = if (plan.open) "Show less" else "Show all") { app.core.foldWidget(plan.id, plan.open) }
+            .padding(12.dp, 8.dp).then(if (plan.open) Modifier.heightIn(max = 260.dp).verticalScroll(rememberScrollState()) else Modifier),
         Arrangement.spacedBy(6.dp),
     ) {
         val line = @Composable { icon: Int, name: String, text: String, on: Boolean, count: String ->
@@ -440,23 +441,39 @@ private fun Plan(tasks: List<Task>) {
                 if (count.isNotEmpty()) Text(count, color = muted, style = MaterialTheme.typography.bodySmall)
             }
         }
-        val done = tasks.count { it.state == TaskState.DONE }
-        val now = tasks.firstOrNull { it.state == TaskState.ACTIVE } ?: tasks.firstOrNull { it.state != TaskState.DONE }
-        line(R.drawable.list_checks, "Plan", if (open) "" else now?.text ?: "", false, "${minOf(done + 1, tasks.size)} of ${tasks.size}")
-        if (open) for (task in tasks) {
-            val icon = when (task.state) {
-                TaskState.DONE -> R.drawable.circle_check
-                TaskState.ACTIVE -> R.drawable.circle_dot
-                TaskState.PENDING -> R.drawable.circle
+        line(widgetIcon(plan.icon), plan.title, plan.now, false, plan.fact)
+        for (step in plan.lines) {
+            // What a later computer may add to it.
+            if (step.kind != LineIs.STEP) {
+                Text(step.title, color = muted, style = body)
+                continue
             }
-            line(icon, "", task.text, task.state == TaskState.ACTIVE, "")
+            val icon = when (step.state) {
+                WidgetMark.DONE -> R.drawable.circle_check
+                WidgetMark.CURRENT -> R.drawable.circle_dot
+                else -> R.drawable.circle
+            }
+            line(icon, "", step.title, step.state == WidgetMark.CURRENT, "")
+        }
+        if (plan.more > 0u) TextButton({ app.core.turnWidget(plan.id, "*") }, contentPadding = PaddingValues(0.dp)) {
+            Text("${plan.more} more", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
 
-/** Everything that works below the open chat, each under the thread it works for, and what did. */
+/** The widgets of the open chat, then everything that works below it, each under the thread it works for, and what did. */
 @Composable
-fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> Unit) {
+fun WorkSheet(
+    app: App, thread: String, version: Int, online: Boolean, onOpen: (Worker) -> Unit, onDid: (WidgetDid) -> Unit, onClose: () -> Unit,
+) {
+    val widgets by produceState(app.core.widgets(), version) {
+        value = app.core.widgets()
+        // Their times are in minutes.
+        while (value.isNotEmpty()) {
+            delay(30_000)
+            value = app.core.widgets()
+        }
+    }
     var more by rememberSaveable { mutableIntStateOf(0) }
     val list by produceState(app.core.work(more.toUInt()), version, more) {
         value = app.core.work(more.toUInt())
@@ -474,7 +491,11 @@ fun WorkSheet(app: App, version: Int, onOpen: (Worker) -> Unit, onClose: () -> U
             Text(list.headline, color = muted, style = small)
         }
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-            if (list.rows.isEmpty()) Text("Nothing works below this chat.", color = muted, style = small)
+            WidgetCards(app, thread, widgets, online) {
+                onDid(it)
+                close()
+            }
+            if (list.rows.isEmpty() && widgets.isEmpty()) Text("Nothing works below this chat.", color = muted, style = small)
             list.rows.forEachIndexed { i, row ->
                 key(row.worker.key) {
                     if (i == list.going.toInt()) {

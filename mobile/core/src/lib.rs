@@ -44,6 +44,7 @@ mod unsent;
 mod update;
 mod usage;
 mod watch;
+mod widgets;
 mod work;
 
 use std::{
@@ -351,6 +352,9 @@ enum Pending {
     /// What the helpers of a thread did last, and the steps of the open one, by its call.
     Helpers(ThreadId),
     Helper(ThreadId, String),
+    Widgets,
+    /// A change of this widget.
+    SetWidget(String),
     /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
     /// is not worth a word.
     Keep(ThreadId, u64),
@@ -519,6 +523,7 @@ impl Inner {
         self.load(false);
         self.read();
         self.list_helpers();
+        self.see_widgets();
     }
 
     /// The user looks at the open chat: its thread is not unread any more, on their other devices
@@ -1329,6 +1334,7 @@ fn on_net(
                 me.lists_skills = None;
                 me.runs_scripts = None;
                 me.state.helpers.offline();
+                me.state.widgets.offline();
                 me.state.commands.pause();
                 me.pads_away();
                 me.kept_offline(&link);
@@ -1433,6 +1439,7 @@ fn on_net(
             NetMsg::Ephemeral(e) => {
                 let news = me.command_event(&e).or_else(|| me.pad_event(&e));
                 let news = news.or_else(|| me.place_shown(&e));
+                let news = news.or_else(|| me.widget_event(&e));
                 if !news.unwrap_or_else(|| me.state.apply_ephemeral(e)) {
                     return;
                 }
@@ -1455,6 +1462,8 @@ fn on_net(
                     // Asked again on the next connection, or as the chat is opened.
                     (Pending::Helpers(_), _) => {}
                     (Pending::Helper(thread, call), reply) => me.came_helper(thread, call, reply),
+                    (Pending::Widgets, reply) => me.came_widgets(reply),
+                    (Pending::SetWidget(id), reply) => me.widget_set(&id, reply),
                     (Pending::Reply(tx), result) => {
                         let _ = tx.try_send(result);
                     }
@@ -1613,6 +1622,7 @@ fn on_net(
         me.seek();
         me.see_places();
         me.list_helpers();
+        me.see_widgets();
         draw_new_diagrams(me, inner, listener);
         let tell = Tell::new(me, &me.state, computer, news, &before, listed);
         me.telling(computer, &tell);
@@ -1940,6 +1950,7 @@ impl Core {
             me.commands_back();
             me.load(true);
             me.helpers_back();
+            me.widgets_seen(true);
         } else {
             let State { threads, logs, .. } = &mut me.state;
             for t in threads.iter().filter(|t| t.status != ThreadStatus::Idle) {
@@ -1948,6 +1959,7 @@ impl Core {
                 }
             }
             me.state.commands.pause();
+            me.widgets_seen(false);
             me.follow();
         }
     }

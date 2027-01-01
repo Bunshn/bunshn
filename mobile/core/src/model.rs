@@ -63,6 +63,7 @@ pub struct State {
     /// Whose chat is on screen: a thread's, or that of one its first message will make.
     pub open: Option<MessageTo>,
     pub helpers: crate::helpers::Helpers,
+    pub widgets: crate::widgets::Widgets,
     /// Where what is dictated on the home screen goes, while its sheet is up.
     pub quick: Option<Aim>,
     /// The chats that Back returns to, the last one first to come.

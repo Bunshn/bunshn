@@ -1,0 +1,128 @@
+{
+ "schema": 1,
+ "colour": "red",
+ "title": {
+  "text": "Release",
+  "state": "paused",
+  "size": 4
+ },
+ "icon": "submarine",
+ "parts": [
+  {
+   "part": "progress",
+   "text": "62% of the upload",
+   "at": 62
+  },
+  {
+   "part": "map",
+   "at": [
+    1,
+    2
+   ]
+  },
+  {
+   "part": "list",
+   "text": "x",
+   "dense": true,
+   "rows": [
+    {
+     "title": "Linux",
+     "state": "paused",
+     "owner": "me"
+    },
+    {
+     "id": "w",
+     "title": "Windows",
+     "note": "6m",
+     "label": "Log",
+     "do": {
+      "action": "open",
+      "web": "https://example.com/log"
+     },
+     "act": 3
+    },
+    {
+     "id": "m",
+     "title": "macOS",
+     "label": "Run",
+     "do": {
+      "action": "run",
+      "run": "x"
+     },
+     "act": 5
+    },
+    {
+     "title": "Arm",
+     "must": [
+      "expires"
+     ],
+     "expires": 1
+    }
+   ]
+  },
+  {
+   "part": "button",
+   "text": "Publish",
+   "id": "p",
+   "label": "Publish",
+   "must": [
+    "warning",
+    "signs_with"
+   ],
+   "warning": "All see it",
+   "signs_with": "key",
+   "do": {
+    "action": "message",
+    "say": "Publish"
+   },
+   "act": 6
+  },
+  {
+   "part": "button",
+   "text": "Roll back",
+   "id": "r",
+   "label": "Roll back",
+   "do": {
+    "action": "script",
+    "name": "back"
+   },
+   "act": 8
+  },
+  {
+   "part": "notice",
+   "text": "Only for some",
+   "must": [
+    "only_for"
+   ],
+   "only_for": "x"
+  },
+  {
+   "part": "button",
+   "text": "Notes",
+   "id": "notes",
+   "label": "Notes",
+   "do": {
+    "action": "open",
+    "file": "notes.md",
+    "line": 3,
+    "side": "left"
+   },
+   "act": 9
+  },
+  {
+   "part": "button",
+   "text": "Tell them",
+   "id": "tell",
+   "label": "Tell them",
+   "do": {
+    "action": "message",
+    "say": "Tell them",
+    "sends": true,
+    "must": [
+     "sends"
+    ]
+   },
+   "act": 10
+  }
+ ]
+}

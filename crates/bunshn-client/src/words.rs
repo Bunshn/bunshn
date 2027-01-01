@@ -669,6 +669,44 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
                 },
             )
         }
+        "widget_list" => (
+            "layers",
+            "Look at the widgets?",
+            "Looked at widgets",
+            "Looking at widgets",
+            String::new(),
+        ),
+        "widget_put" => {
+            // Some models write the object as text.
+            let content = match &v["content"] {
+                Value::String(s) => serde_json::from_str(s).unwrap_or_default(),
+                other => other.clone(),
+            };
+            (
+                "layers",
+                "Put a widget beside the chat?",
+                "Put widget",
+                "Putting widget",
+                match field(&content["title"], &["text"]) {
+                    Some(title) => title.to_owned(),
+                    None => s("source"),
+                },
+            )
+        }
+        "widget_configure" => (
+            "layers",
+            "Change a widget?",
+            "Changed widget",
+            "Changing widget",
+            s("id"),
+        ),
+        "widget_remove" => (
+            "trash",
+            "Remove a widget?",
+            "Removed widget",
+            "Removing widget",
+            s("id"),
+        ),
         "memory_delete" => (
             "trash",
             "Delete a note?",
