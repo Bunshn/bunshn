@@ -1,6 +1,8 @@
 //! Settling the open thread: `/settle` in the message box, and the button under its last answer.
 
-use bunshn_protocol::{CommandInfo, CommandKind, MessageTo, Role, Thread, ThreadStatus, Unsent};
+use bunshn_protocol::{
+    CommandInfo, CommandKind, MessageTo, Request, Role, Thread, ThreadId, ThreadStatus, Unsent,
+};
 use gpui_kit::component::{
     Sizable as _, WindowExt as _, button::Button, notification::Notification,
 };
@@ -37,6 +39,79 @@ fn refusal(t: &Thread, main: bool) -> Option<&'static str> {
 }
 
 impl BunshnApp {
+    /// Settle or reopen a thread, whatever asked for it. With something still at work in what is
+    /// settled, it asks first, and stops that.
+    pub(crate) fn settle(
+        &mut self,
+        id: ThreadId,
+        settled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let working = match settled {
+            true => self.working_in(&id),
+            false => Vec::new(),
+        };
+        if working.is_empty() {
+            let req = Request::SettleThread {
+                thread_id: id,
+                settled,
+            };
+            return self.fire(req, cx);
+        }
+        let title = match working.len() {
+            1 => "1 is still working".to_owned(),
+            n => format!("{n} are still working"),
+        };
+        let stops = match working.len() {
+            1 => "Settling stops it.",
+            _ => "Settling stops them.",
+        };
+        let app = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (app, id) = (app.clone(), id.clone());
+            alert
+                .title(title.clone())
+                .description(stops)
+                .confirm()
+                .ok_text("Stop and settle")
+                .cancel_text("Cancel")
+                .on_ok(move |_, _, cx| {
+                    app.update(cx, |app, cx| app.stop_and_settle(id.clone(), cx));
+                    true
+                })
+        });
+    }
+
+    /// Settling first: the server then knows that what ends now is put away.
+    fn stop_and_settle(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        let working = self.working_in(&id);
+        let req = Request::SettleThread {
+            thread_id: id,
+            settled: true,
+        };
+        self.fire(req, cx);
+        for thread_id in working {
+            self.fire(Request::Interrupt { thread_id }, cx);
+        }
+    }
+
+    /// The thread `id` and what is settled with it.
+    fn settled_with(&self, id: &ThreadId) -> Vec<&Thread> {
+        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
+        let mut all = bunshn_protocol::settled_with(&self.threads, default, id);
+        all.retain(|t| !t.archived);
+        all
+    }
+
+    /// Those of them that work.
+    fn working_in(&self, id: &ThreadId) -> Vec<ThreadId> {
+        let all = self.settled_with(id).into_iter();
+        all.filter(|t| t.status == ThreadStatus::Working)
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     fn settle_refusal(&self, t: &Thread) -> Option<&'static str> {
         let main = self.projects.iter().any(|p| p.default_thread_id == t.id);
         refusal(t, main)
@@ -70,7 +145,7 @@ impl BunshnApp {
         match (why, thread.map(|t| t.id.clone())) {
             (None, Some(id)) => {
                 self.put_typed(Unsent::nothing(u.to.clone()), window, cx);
-                self.settle(id, true, cx);
+                self.settle(id, true, window, cx);
             }
             (why, _) => {
                 let why = why.unwrap_or_default();
@@ -92,24 +167,11 @@ impl BunshnApp {
             && self.tl.items.iter().any(answered)
     }
 
-    /// A thread below `t` works or asks. From those up: few go on at once.
+    /// A thread that is settled with `t` works or asks.
     fn works_below(&self, t: &Thread) -> bool {
-        let goes_on = |k: &&Thread| !k.archived && k.status != ThreadStatus::Idle;
-        self.threads.iter().filter(goes_on).any(|k| {
-            let mut up = k.parent_id.as_ref();
-            // A server may say anything, also a circle.
-            for _ in 0..16 {
-                match up {
-                    Some(id) if id == &t.id => return true,
-                    Some(id) => {
-                        let above = self.threads.iter().find(|p| &p.id == id);
-                        up = above.and_then(|p| p.parent_id.as_ref());
-                    }
-                    None => break,
-                }
-            }
-            false
-        })
+        let all = self.settled_with(&t.id).into_iter();
+        all.filter(|k| k.id != t.id)
+            .any(|k| k.status != ThreadStatus::Idle)
     }
 
     pub(crate) fn render_settle(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -118,9 +180,9 @@ impl BunshnApp {
             .small()
             .icon(icon("check"))
             .label("Settle")
-            .on_click(cx.listener(|app, _, _, cx| {
+            .on_click(cx.listener(|app, _, window, cx| {
                 if let Some(id) = app.selected.clone() {
-                    app.settle(id, true, cx);
+                    app.settle(id, true, window, cx);
                 }
             }));
         // A block around it, so it is only as wide as it says.
@@ -141,6 +203,7 @@ mod tests {
     use crate::drawn;
     use crate::timeline::Item;
     use crate::timeline::{Row, TimelineState};
+    use gpui_kit::component::WindowExt as _;
 
     type Sent = async_channel::Receiver<crate::net::Cmd>;
 
@@ -148,6 +211,11 @@ mod tests {
     /// thread is another one.
     fn app(cx: &mut TestAppContext) -> (Entity<BunshnApp>, Sent, &mut VisualTestContext) {
         let (app, cx) = drawn::app(cx);
+        let sent = set_up(&app, cx);
+        (app, sent, cx)
+    }
+
+    fn set_up(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) -> Sent {
         let (net, sent) = async_channel::unbounded();
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
@@ -163,7 +231,7 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
-        (app, sent, cx)
+        sent
     }
 
     /// The threads that the app asked the server to settle.
@@ -297,6 +365,44 @@ mod tests {
         assert!(cx.debug_bounds("row-fold-t1").is_some());
     }
 
+    /// Nothing is settled over work that goes on without a word about it.
+    #[gpui_kit::test]
+    fn settling_what_still_works_asks_and_then_stops_it(cx: &mut TestAppContext) {
+        // With the part of a window that dialogs need.
+        let (app, cx) = drawn::main_window(cx);
+        let sent = set_up(&app, cx);
+        let asked = |sent: &Sent| -> Vec<String> {
+            std::iter::from_fn(|| sent.try_recv().ok())
+                .filter_map(|c| {
+                    std::mem::forget(c.reply);
+                    match c.req {
+                        Request::SettleThread { thread_id, .. } => {
+                            Some(format!("settle {}", thread_id.0))
+                        }
+                        Request::Interrupt { thread_id } => Some(format!("stop {}", thread_id.0)),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        app.update(cx, |app, _| {
+            let mut kid = drawn::working(2);
+            kid.parent_id = Some(ThreadId("t1".into()));
+            app.threads.push(kid);
+        });
+        for (key, done) in [("escape", vec![]), ("enter", vec!["settle t1", "stop t2"])] {
+            app.update_in(cx, |app, window, cx| {
+                app.settle(ThreadId("t1".into()), true, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "{key}");
+            assert!(asked(&sent).is_empty(), "{key}");
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(asked(&sent), done, "{key}");
+        }
+    }
+
     /// At the narrowest the list can be, a row with much at its end shows fewer buttons.
     #[gpui_kit::test]
     fn the_buttons_of_a_row_stay_inside_a_narrow_list(cx: &mut TestAppContext) {
@@ -323,7 +429,9 @@ mod tests {
         cx.run_until_parked();
         let row = cx.debug_bounds("row-t1").expect("the row is drawn");
         assert!(row.size.width <= gpui_kit::px(200.), "{row:?}");
-        let acts = cx.debug_bounds("row-acts-t1").expect("the buttons are drawn");
+        let acts = cx
+            .debug_bounds("row-acts-t1")
+            .expect("the buttons are drawn");
         assert!(
             acts.left() >= row.left() + gpui_kit::px(40.),
             "{acts:?} {row:?}"

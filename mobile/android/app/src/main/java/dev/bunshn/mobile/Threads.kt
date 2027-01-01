@@ -95,6 +95,7 @@ fun ThreadsScreen(
     var rename by remember { mutableStateOf<ListItem.Thread?>(null) }
     // With what goes with it.
     var delete by remember { mutableStateOf<Pair<ListItem.Thread, String>?>(null) }
+    var settle by remember { mutableStateOf<Pair<ListItem.Thread, Int>?>(null) }
     // The project whose folders are shown.
     var folders by rememberSaveable { mutableStateOf<String?>(null) }
     var adding by rememberSaveable { mutableStateOf(false) }
@@ -216,6 +217,7 @@ fun ThreadsScreen(
                         Line(row.depth.toInt(), { go { app.core.open(row.id) } }, { held = row }, on) { ThreadLine(row) }
                         if (on) Menu(
                             app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
+                            { settle = row to it },
                         )
                     }
                 }
@@ -262,12 +264,27 @@ fun ThreadsScreen(
             dismissButton = { TextButton({ delete = null }) { Text("Cancel") } },
         )
     }
+    settle?.let { (row, working) ->
+        AlertDialog(
+            { settle = null },
+            title = { Text(if (working == 1) "1 is still working" else "$working are still working") },
+            text = { Text(if (working == 1) "Settling stops it." else "Settling stops them.") },
+            confirmButton = {
+                TextButton({
+                    settle = null
+                    app.core.settle(row.id, true)
+                }) { Text("Stop and settle") }
+            },
+            dismissButton = { TextButton({ settle = null }) { Text("Cancel") } },
+        )
+    }
 }
 
 /** What a held thread can do: the desktop shows it when the mouse is over a thread. */
 @Composable
 private fun BoxScope.Menu(
     app: App, row: ListItem.Thread, online: Boolean, onClose: () -> Unit, onRename: () -> Unit, onDelete: (String) -> Unit,
+    onStop: (Int) -> Unit,
 ) {
     val menu = app.core.menu(row.id) ?: return
     Box(Modifier.matchParentSize().wrapContentWidth(Alignment.End)) {
@@ -277,7 +294,10 @@ private fun BoxScope.Menu(
             }
             menu.settled?.let { on ->
                 val icon = if (on) R.drawable.circle else R.drawable.circle_check
-                item(icon, if (on) "Reopen" else "Settle") { app.core.settle(row.id, !on) }
+                item(icon, if (on) "Reopen" else "Settle") {
+                    val working = if (on) 0 else app.core.stillWorking(row.id).toInt()
+                    if (working == 0) app.core.settle(row.id, !on) else onStop(working)
+                }
             }
             item(R.drawable.pencil, "Rename", onRename)
             if (menu.branch) {

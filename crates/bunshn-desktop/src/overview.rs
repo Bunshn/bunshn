@@ -2109,9 +2109,9 @@ impl BunshnApp {
                     Button::new("ov-settle")
                         .label(if settled { "Reopen" } else { "Settle" })
                         .small()
-                        .on_click(
-                            cx.listener(move |app, _, _, cx| app.settle(id.clone(), !settled, cx)),
-                        ),
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.settle(id.clone(), !settled, window, cx)
+                        })),
                 )
             });
         shell

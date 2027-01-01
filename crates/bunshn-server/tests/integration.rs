@@ -27925,6 +27925,65 @@ async fn a_parent_hears_when_a_waiting_sub_thread_is_put_away() {
     server.shutdown().await;
 }
 
+/// The apps settle a thread and then stop what still works in it: nothing of that takes it up
+/// again, and a fork of it, a main thread itself, is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_what_works_in_a_settled_thread_does_not_reopen_it() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let parent = rig.new_thread("Top").await;
+    rig.thread = parent.clone();
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &parent));
+    let child = child_of(&mut rig, &parent).await;
+    let Response::Thread(fork) = rig
+        .call(Request::ForkThread {
+            thread_id: parent.clone(),
+            before_user_message: None,
+            title: String::new(),
+        })
+        .await
+    else {
+        panic!("expected thread")
+    };
+    let watcher = after_report(&mut rig, &child).await;
+    rig.events.clear();
+    mcp.tool(
+        "send_message",
+        serde_json::json!({"thread_id": child.0, "text": "[allow]"}),
+    )
+    .await
+    .unwrap();
+    rig.wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+        .await;
+    rig.call(Request::QueuePrompt {
+        thread_id: child.clone(),
+        text: "more [text]".into(),
+    })
+    .await;
+    let before = prompts_of(&mut rig, &parent).await;
+    rig.call(Request::SettleThread {
+        thread_id: parent.clone(),
+        settled: true,
+    })
+    .await;
+    assert!(rig.snapshot_thread(&fork.id).await.settled_at.is_none());
+    rig.events.clear();
+    rig.call(Request::Interrupt {
+        thread_id: child.clone(),
+    })
+    .await;
+    // Automations run after the queue and the report.
+    turn_of(&mut rig, &watcher).await;
+    assert_eq!(prompts_of(&mut rig, &parent).await, before);
+    assert_eq!(prompts_of(&mut rig, &child).await, ["[allow]"]);
+    for id in [&parent, &child] {
+        assert!(rig.snapshot_thread(id).await.settled_at.is_some());
+    }
+    server.shutdown().await;
+}
+
 async fn helper_steps(rig: &mut Rig, call: &str) -> bunshn_protocol::HelperSteps {
     let req = Request::GetHelper {
         thread_id: rig.thread.clone(),

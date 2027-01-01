@@ -232,6 +232,15 @@ impl State {
         Forest(self.threads.iter().filter(|t| !t.archived).collect())
     }
 
+    /// The threads that work among `id` and what is settled with it.
+    pub fn working_with(&self, id: &ThreadId) -> Vec<ThreadId> {
+        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
+        let all = bunshn_protocol::settled_with(&self.threads, default, id).into_iter();
+        all.filter(|t| !t.archived && t.status == ThreadStatus::Working)
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     /// What the desktop offers for a thread when the mouse is over it.
     pub fn menu(&self, id: &ThreadId) -> Option<Menu> {
         let t = self.thread(id)?;

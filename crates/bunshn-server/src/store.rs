@@ -6098,7 +6098,11 @@ impl Store {
         if settled && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be settled"));
         }
-        let ids = self.subtree(&thread.id)?;
+        // Reopening takes the forks too: one that the user settled by itself is not minded.
+        let ids = match settled {
+            true => self.settles_with(&thread.id)?,
+            false => self.subtree(&thread.id)?,
+        };
         let now = settled.then(now_ms);
         self.mutate(|tx, events| {
             for id in ids {
@@ -6121,6 +6125,14 @@ impl Store {
             }
             Ok(Response::Ok)
         })
+    }
+
+    /// The threads that settling `id` settles (`bunshn_protocol::settled_with`).
+    pub(crate) fn settles_with(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+        let threads = self.threads()?;
+        let default = |id: &ThreadId| self.is_default(id).unwrap_or(false);
+        let all = bunshn_protocol::settled_with(&threads, default, id);
+        Ok(all.into_iter().map(|t| t.id.0.clone()).collect())
     }
 
     /// Days after which settled threads are archived; 0 turns it off.

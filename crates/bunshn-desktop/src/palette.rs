@@ -1012,7 +1012,7 @@ impl BunshnApp {
             Act::SetGroup(g) => self.set_group(g, window, cx),
             Act::Git(c) => self.run_git(c, window, cx),
             Act::Archive(id, on) => self.archive(id, on, cx),
-            Act::Settle(id, on) => self.settle(id, on, cx),
+            Act::Settle(id, on) => self.settle(id, on, window, cx),
             Act::Compact(id) => self.compact(id, cx),
             Act::Goal => self.begin_goal(window, cx),
             Act::Clear(id) => self.clear_context(id, cx),

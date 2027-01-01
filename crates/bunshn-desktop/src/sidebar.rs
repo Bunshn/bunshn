@@ -1595,9 +1595,9 @@ impl BunshnApp {
                 .xsmall()
                 .selected(settled)
                 .tooltip(if settled { "Reopen" } else { "Settle" })
-                .on_click(cx.listener(move |app, _, _, cx| {
+                .on_click(cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
-                    app.settle(sid.clone(), !settled, cx);
+                    app.settle(sid.clone(), !settled, window, cx);
                 }))
         });
         let archive = acts.archive.map(|restore| {

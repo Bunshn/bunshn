@@ -611,7 +611,12 @@ impl Core {
         if self.goal_turn_ended(thread_id).await {
             return;
         }
-        self.send_queued(thread_id).await;
+        // Stopped as it was settled: what waits in its queue would take it up again.
+        let put_away = error.as_deref() == Some("interrupted")
+            && (lock(&self.store).ctx(thread_id)).is_ok_and(|c| c.thread.settled_at.is_some());
+        if !put_away {
+            self.send_queued(thread_id).await;
+        }
         let (threads, autos) = {
             let st = lock(&self.store);
             (
@@ -754,6 +759,12 @@ impl Core {
         more: bool,
     ) {
         let thread_id = &t.id;
+        // Settled with its parent: a report would take that one up again.
+        let settled = |p: &Thread| Some(&p.id) == t.parent_id.as_ref() && p.settled_at.is_some();
+        if t.settled_at.is_some() && threads.iter().any(settled) {
+            lock(&self.store).claim_report(turn_id);
+            return;
+        }
         // Auto-continue: the parent gets the child's report as a prompt, unless it is already
         // blocked in `wait_thread` on it (it gets the reply there).
         if let Some((pid, owed)) = self.hears(threads, t) {

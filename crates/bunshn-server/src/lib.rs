@@ -1677,7 +1677,7 @@ impl Core {
                     Request::SettleThread {
                         thread_id,
                         settled: true,
-                    } => (lock(&self.store).subtree(thread_id)?, false),
+                    } => (lock(&self.store).settles_with(thread_id)?, false),
                     _ => (Vec::new(), false),
                 };
                 let leaving: Vec<_> = leaving.into_iter().map(ThreadId).collect();
