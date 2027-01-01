@@ -1,6 +1,6 @@
 //! The suggested next prompt: grey text in the empty message box after a reply, which Tab puts in.
 //! It is the harness's guess (`EphemeralEvent::PromptSuggested`), so it is never sent by itself.
-//! Its switch is in Settings > Agents, one for each machine, as it uses that machine's plan.
+//! Its switch is on each computer's page in Settings, as it uses that machine's plan.
 
 use bunshn_protocol::{
     MessageTo, PermissionMode, Provider, Request, Response, ThreadId, ThreadStatus,

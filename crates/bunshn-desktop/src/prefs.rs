@@ -1807,24 +1807,26 @@ impl BunshnApp {
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
             let p = h.provider;
-            let many = self.envs.len() > 1;
-            let missing: Vec<_> = self
+            let missing: Vec<&str> = self
                 .envs
                 .iter()
                 .filter(|e| {
                     let found = e.harnesses.as_ref();
                     found.is_some_and(|l| l.iter().any(|x| x.provider == p && x.version.is_none()))
                 })
-                .map(|e| match many {
-                    true => format!("Not found on {}", crate::picker::machine_name(&e.cfg)),
-                    false => "Not found".to_owned(),
+                .map(|e| match e.cfg.id.as_str() {
+                    crate::env::LOCAL => "this computer",
+                    _ => &e.cfg.name,
                 })
                 .collect();
             let status = (!missing.is_empty()).then(|| {
                 div()
                     .text_size(px(crate::theme::text::SM))
                     .text_color(pal.warning_fg)
-                    .child(missing.join(", "))
+                    .child(match self.envs.len() {
+                        1 => "Not found".to_owned(),
+                        _ => format!("Not found on {}", missing.join(", ")),
+                    })
             });
             let key = h.key;
             let switch = Switch::new(("harness", i))

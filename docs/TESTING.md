@@ -47,13 +47,13 @@ are in the data folder, `%APPDATA%\bunshn` on Windows):
 
 - [ ] Build release: `cargo build --release -p bunshn-server -p bunshn-desktop`.
 - [ ] Run `bunshn-desktop`. With no server running it starts `bunshn-server --owned` from beside its exe and connects in well under a second. (Starting `bunshn-server` first by hand also works; the desktop then uses that one.)
-- [ ] First run with no projects shows **Connect to an environment**; once the server is up it moves to **Add a project**, which opens the folder browser.
+- [ ] First run with no projects shows **Connect to a computer**; once the server is up it moves to **Add a project**, which opens the folder browser.
 
 ### 1. Each harness (one short task per harness, in a scratch git repo)
 
 For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
-- [ ] Settings › Providers shows the harness as installed, with a version, under **Local**.
+- [ ] Settings › **This computer** shows the harness with its version under **Agents**.
 - [ ] New thread (Ctrl+N), open the picker (the "Harness · model · effort · agent" button, or Ctrl+Shift+M), pick the harness and a cheap model, ask: "Create hello.txt containing hi, then run `git status`".
 - [ ] Picker by keyboard: Ctrl+Shift+M focuses its search; typing filters, Up/Down move across harness and model rows, Enter opens a harness or picks a model, Esc closes.
 - [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies (Esc only while the chat or composer has focus).
@@ -76,7 +76,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] While a turn runs, type a prompt and press Enter (or **Queue** beside Stop): it becomes a chip above the composer and runs after the turn. Queue two: they run in order.
 - [ ] Click a chip: edit it in place (Enter saves, Esc leaves it). The arrows move it earlier and send it now; x cancels it.
-- [ ] Ctrl+Enter while a turn runs: the agent takes the message within the turn (Grok: the turn stops and the message goes). Settings > Appearance > Steer the running turn swaps Enter and Ctrl+Enter.
+- [ ] Ctrl+Enter while a turn runs: the agent takes the message within the turn (Grok: the turn stops and the message goes). Settings > Chats > While an agent works, Enter swaps Enter and Ctrl+Enter.
 - [ ] `/btw` and a question while a turn runs: a side chat opens beside the chat and answers; the turn goes on and the parent gets no report.
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
 - [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
@@ -98,8 +98,8 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 - [ ] New thread with **New worktree** (pick a base branch) → the first prompt runs in `<data>/worktrees/...` on branch `bunshn/<slug>`.
 - [ ] Header git menu: **Commit…** with Generate, choose files, Commit & push. Open a file with several changes and commit one hunk: the others stay uncommitted.
-- [ ] **Create pull request…**: signed in to the host (Settings > Git & worktrees) a PR is opened; on github.com without sign-in, the GitHub API with your git credentials, else a compare link opens; on any other host the error says to sign in.
-- [ ] Settings > Git & worktrees lists the hosts of your projects' remotes, each with one **Sign in**. With a sign-in app for the host: the dialog says what Bunshn will do, **Continue in browser** opens the host with the code on the clipboard, and the dialog closes by itself once you approve. Without one, or through **Use an access token instead**: step 1 opens the host's token page filled in; a wrong token is refused with the host's reason; a good one shows your name and **Sign out**.
+- [ ] **Create pull request…**: signed in to the host (Settings, the computer's page, Git) a PR is opened; on github.com without sign-in, the GitHub API with your git credentials, else a compare link opens; on any other host the error says to sign in.
+- [ ] The computer's page in Settings lists, under **Git**, the hosts of your projects' remotes, each with one **Sign in**. With a sign-in app for the host: the dialog says what Bunshn will do, **Continue in browser** opens the host with the code on the clipboard, and the dialog closes by itself once you approve. Without one, or through **Use an access token instead**: step 1 opens the host's token page filled in; a wrong token is refused with the host's reason; a good one shows your name and **Sign out**.
 - [ ] **Create pull request…** while signed out of the host shows **Sign in** inside the dialog; after signing in, **Create** works.
 - [ ] The thread's sidebar row and header show a green **PR badge** (open).
 - [ ] Merge the PR on GitHub: within 5 minutes (or at once when you select another thread and come back) the badge turns to merged; close another PR unmerged: it turns grey (closed).
@@ -126,40 +126,40 @@ On machine B:
 
 On this machine:
 
-- [ ] Settings › Environments › **Add environment** › Server: address `B-name:7878`, token → **Pair** shows a certificate; compare with B's `pair` output → **Trust and add**.
+- [ ] Settings › **Add computer** › Server: address `B-name:7878`, token → **Pair** shows a certificate; compare with B's `pair` output → **Trust and add**.
 - [ ] A wrong token says "the server rejected the pairing token"; a wrong address says no server answered.
-- [ ] B's projects appear under its name (sidebar **Group: Environment**); add a project on B from the composer's host select.
+- [ ] B's projects appear under its name (sidebar **Group: Computer**); add a project on B from the composer's host select.
 - [ ] Run a turn and open a terminal on B; both run on B (check `hostname` in the terminal).
 - [ ] Type in a thread of B's without sending: a desktop on B shows the text within about a second. Clear it or send it there, and it goes here too.
 - [ ] The same with New thread in a project of B's, with another model and New worktree: a row with a pencil shows on B, and opens with the text and those choices. Send it there: the row goes on both.
-- [ ] Settings › Providers shows B's harnesses separately.
-- [ ] Pull B's network cable / stop its server: its dot turns red within ~10 s and the status bar says "1 other environment offline"; reconnects by itself.
-- [ ] Settings › Environments › remove B (confirm); its projects leave the sidebar.
+- [ ] B's page in Settings shows B's harnesses and their versions.
+- [ ] Pull B's network cable / stop its server: its dot turns red within ~10 s and the status bar says "1 other computer offline"; reconnects by itself.
+- [ ] B's page in Settings › **Remove computer** (confirm); its projects leave the sidebar.
 
 ### 6. An SSH host
 
 Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` once by hand). `bunshn-server` must be on the host's PATH, or give its full path as the remote command.
 
-- [ ] Add environment › **SSH host**: `user@host` (or a Host from `~/.ssh/config`, offered as chips) → **Test connection** shows "Connected over SSH · bunshn-server x.y · N projects" → **Add**.
+- [ ] Add computer › **SSH host**: `user@host` (or a Host from `~/.ssh/config`, offered as chips) → **Test connection** shows "Connected over SSH · bunshn-server x.y · N projects" → **Add**.
 - [ ] A host that rejects the key shows ssh's own message (e.g. "Permission denied (publickey)").
 - [ ] Projects, turns, terminal and git all work on the host.
 - [ ] Kill the ssh connection (e.g. drop Wi-Fi briefly): it reconnects; if no bunshn-server was running on the host, the one started for the session went away with it, so threads resume their sessions on the next prompt.
 
 ### 7. Settings
 
-- [ ] Appearance: Latte / Mocha / System, font size, reduce motion, density.
+- [ ] Appearance: Latte / Mocha / System, font size, reduce motion. Chats: density.
 - [ ] Appearance › Palette: Ai, Sumi or Catppuccin; all follow Light / Dark / System.
 - [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is None (a flat list).
-- [ ] Appearance › Sidebar › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat. Chat only takes them out of the sidebar and leaves the cards in the chat.
+- [ ] Chats › Sub-threads: Folded lists them only under the open thread, Always nested shows chevrons, Tabs in the chat moves them above the chat. Chat only takes them out of the sidebar and leaves the cards in the chat.
 - [ ] A thread with sub-threads shows one card per sub-thread in its chat, where the sub-thread was started: a spinner and its current step while it works, its approval or question when it needs you (without the Enter and Esc hints), the start of its last reply when done, a red cross and the reason when its turn failed. The arrows button opens the sub-thread.
 - [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. No step says "Waiting on…", "Starting sub-thread…" or "Updated the plan" beside the card that shows the same. The cards stay above the reply while it streams in.
 - [ ] Click a card: the sub-thread opens in a side panel tab. A message typed there goes to it (a chip while it is busy) and the reply streams in. What it asks moves to the panel; its card keeps one line. A draft stays with its sub-thread, also after a look at another thread.
 - [ ] Claude, Codex: ask for two sub-agents at once. Each row says its own current step. Click one: its steps and messages come in live in the side panel, without a message box, and are still there when it has ended and after a restart of the server.
 - [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
-- [ ] Appearance › Sidebar › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens an empty new thread beside it, and its agent starts a sub-thread for a piece of work.
-- [ ] Advanced: versions per environment, the protocol version, Data directory › Open, **Reset desktop settings** keeps paired environments.
-- [ ] General: Close button (Hide to tray or Quit Bunshn) and Archive settled threads (1, 7, 30 days, Never).
-- [ ] Appearance: UI, code, diagram and chat fonts; chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
+- [ ] Projects › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens an empty new thread beside it, and its agent starts a sub-thread for a piece of work.
+- [ ] About and updates: the desktop and protocol versions, Data directory › Open, **What's new**; **Reset desktop settings** keeps computers, projects and their links, shortcuts and **Allow other devices**. Each computer's page shows its server version.
+- [ ] Appearance: **Keep running in the tray when the window closes** (off: closing quits). Chats: **Archive settled threads** (1, 7, 30 days, Never).
+- [ ] Appearance: UI, code, diagram and chat fonts; Chats: chat width; Ctrl+`+` / `-` / `0` zoom the whole window and the zoom is kept.
 - [ ] Syntax theme: each theme recolours chat code blocks and the Files viewer; "Match palette" follows the palette (Ai for Ai and Sumi, Catppuccin for Catppuccin) and light/dark.
 
 ### 8. Threads: settle, archive, sub-threads
@@ -205,7 +205,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ### 11. Global orchestrator
 
-- [ ] Settings › Appearance › **Global orchestrator thread** on: one thread with no project is pinned above every sidebar group.
+- [ ] Settings › Chats › **Global orchestrator thread** on: one thread with no project is pinned above every sidebar group.
 - [ ] Ask it to "list my projects, then start a thread in <project> that prints the git log": it uses `list_projects` and `spawn_thread`; the child runs in that project's main checkout.
 - [ ] It cannot be archived or deleted. Turning the setting off unpins it; its children stand on their own.
 
@@ -234,7 +234,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - [ ] The composer mic button, or Ctrl+Shift+Space, starts recording. The first time it downloads the model (~680 MiB) to `<data>/models`; interrupting and pressing again resumes the download. A corrupt download is deleted with a message.
 - [ ] Press again: the text is inserted at the cursor (7 s of speech in about 1–2 s).
-- [ ] Settings › Dictation: Verbatim inserts the raw text; Clean up, Agent prompt, Concise and Custom rewrite it with the chosen harness. If the rewrite fails the raw text is inserted. Pressing the button during the rewrite inserts it at once.
+- [ ] Settings › Voice › **Tidy dictation**: Off inserts the raw text; Clean up, Agent prompt, Concise and Custom rewrite it with the chosen harness. If the rewrite fails the raw text is inserted. Pressing the button during the rewrite inserts it at once.
 - [ ] From the first press until the text is in, the sidebar's other threads and New thread are dimmed, and a click on one says "Finish dictating to change thread".
 
 ---
