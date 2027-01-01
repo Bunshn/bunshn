@@ -39,6 +39,15 @@ pub struct EnvConfig {
     pub kind: Kind,
 }
 
+/// A computer paired before the own one was called "This computer" may have that name, and the
+/// composer picks by name: it is shown under another one.
+pub(crate) fn not_the_own_name(mut cfg: EnvConfig) -> EnvConfig {
+    if cfg.name == EnvConfig::local().name {
+        cfg.name.push_str(" 2");
+    }
+    cfg
+}
+
 impl EnvConfig {
     pub fn local() -> Self {
         Self {

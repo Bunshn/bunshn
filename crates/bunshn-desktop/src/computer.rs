@@ -120,7 +120,7 @@ impl BunshnApp {
         let agents = if live {
             self.computer_agents(&id, pal, cx)
         } else {
-            greyed(pal, &AGENTS)
+            self.computer_agents_off(&id, pal, cx)
         };
         let git = if live {
             self.computer_git(&id, pal, window, cx)
@@ -252,22 +252,54 @@ impl BunshnApp {
             let what = "Whichever comes first. Tokens count where the harness gives no price";
             rows.push(row(pal, AGENTS[1], Some(what), fields));
         }
-        for h in HARNESSES.iter() {
-            let found = self.env(id).and_then(|e| e.harnesses.as_ref());
-            let found = found.and_then(|l| l.iter().find(|x| x.provider == h.provider));
-            let (colour, text) = match found.map(|x| &x.version) {
-                Some(Some(v)) => (pal.muted_fg, format!("v{v}")),
-                Some(None) => (pal.warning_fg, "Not found".to_owned()),
-                None => (pal.muted_fg, "checking\u{2026}".to_owned()),
-            };
-            rows.push(row(pal, h.name, None, mono(pal, text).text_color(colour)));
-        }
+        rows.extend(self.harness_rows(id, pal));
         if let Some(switch) = self.suggest_switch(id, cx) {
             let what = "Claude Code: one more request after each reply, from your plan";
             rows.push(row(pal, AGENTS[2], Some(what), switch));
         }
         rows.extend(self.child_effort_row(id, pal, cx));
         rows
+    }
+
+    /// Which harnesses are there, as last heard.
+    fn harness_rows(&self, id: &EnvId, pal: &Palette) -> Vec<AnyElement> {
+        let e = self.env(id);
+        let live = e.is_some_and(Env::connected);
+        let known = e.and_then(|e| e.harnesses.as_ref());
+        (HARNESSES.iter())
+            .map(|h| {
+                let found = known.and_then(|l| l.iter().find(|x| x.provider == h.provider));
+                let (colour, text) = match found.map(|x| &x.version) {
+                    Some(Some(v)) => (pal.muted_fg, format!("v{v}")),
+                    Some(None) => (pal.warning_fg, "Not found".to_owned()),
+                    None if live => (pal.muted_fg, "checking\u{2026}".to_owned()),
+                    None => (pal.muted_fg, "offline".to_owned()),
+                };
+                row(pal, h.name, None, mono(pal, text).text_color(colour))
+            })
+            .collect()
+    }
+
+    /// The same rows for a computer that is off: greyed, with what is still known.
+    fn computer_agents_off(
+        &self,
+        id: &EnvId,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        // Both switches are disabled while their computer is off.
+        let on = self.always_switch("always-go-on", id.clone(), cx);
+        let mut rows = vec![
+            row(pal, AGENTS[0], None, on),
+            row(pal, AGENTS[1], None, div()),
+        ];
+        rows.extend(self.harness_rows(id, pal));
+        let suggest = div().children(self.suggest_switch(id, cx));
+        rows.push(row(pal, AGENTS[2], None, suggest));
+        rows.push(row(pal, AGENTS[3], None, div()));
+        rows.into_iter()
+            .map(|r| div().opacity(0.5).child(r).into_any_element())
+            .collect()
     }
 
     /// The effort of sub-threads that agents start: each server keeps its own, one that says so.
@@ -771,7 +803,13 @@ mod tests {
             app.show_page(Page::Computer, cx);
             cx.notify();
         });
-        for title in [&super::AGENTS[..], &super::GIT, &super::IDLE].concat() {
+        let all = [
+            &super::AGENTS[..],
+            &super::GIT,
+            &super::IDLE,
+            &["Claude Code"],
+        ];
+        for title in all.concat() {
             assert!(off.iter().any(|t| t == title), "offline: {title}");
         }
     }

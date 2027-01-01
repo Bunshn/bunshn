@@ -619,7 +619,7 @@ impl BunshnApp {
                 Page::Memory if !self.prefs.memory.changed(cx) => {
                     self.memory_for(self.current_env().cfg.id.clone())
                 }
-                Page::Skills => self.prefs.skills.project = None,
+                Page::Skills => self.skills_for(self.current_env().cfg.id.clone(), None, cx),
                 _ => {}
             }
         }

@@ -629,7 +629,13 @@ impl BunshnApp {
             .detach();
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
-            .chain(settings.environments.iter().cloned())
+            .chain(
+                settings
+                    .environments
+                    .iter()
+                    .cloned()
+                    .map(env::not_the_own_name),
+            )
             .map(|cfg| start_env(cfg, &data_dir, &net_tx, cx))
             .collect();
         let focus = cx.focus_handle();
