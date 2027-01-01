@@ -62,8 +62,16 @@ pub const ICONS: &[&str] = &[
 /// For a widget that names no icon, or one that the app does not know.
 pub const ICON: &str = "layers";
 
-/// The tools that `open` can name.
-pub const TOOLS: &[&str] = &["changes", "files", "terminal", "scratchpad"];
+/// The tools that `open` can name. `commit` is where the user commits, `git-settings` where the
+/// computer signs in to a git host.
+pub const TOOLS: &[&str] = &[
+    "changes",
+    "files",
+    "terminal",
+    "scratchpad",
+    "commit",
+    "git-settings",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum State {
@@ -106,6 +114,10 @@ enum Is {
     Of(&'static [Field]),
     Rows(&'static [Field]),
     Parts,
+    /// What a choice offers.
+    Options,
+    /// The ids of the choices and switches that a button takes.
+    Takes,
 }
 
 /// Name, what it is, and whether it has to be there.
@@ -146,8 +158,29 @@ const BUTTON: &[Field] = &[
     ("id", Is::Id, true),
     ("label", Is::Line(40), true),
     ("do", Is::Action, true),
+    ("takes", Is::Takes, false),
     ("disabled", Is::Line(200), false),
     ("warning", Is::Line(200), false),
+];
+const OPTION: &[Field] = &[
+    ("value", Is::Line(64), true),
+    ("label", Is::Line(120), true),
+    ("note", Is::Line(120), false),
+];
+/// One of several. `value` is what is picked at first.
+const CHOICE: &[Field] = &[
+    ("id", Is::Id, true),
+    ("label", Is::Line(120), true),
+    ("options", Is::Options, true),
+    ("value", Is::Line(64), true),
+    ("disabled", Is::Line(200), false),
+];
+const SWITCH: &[Field] = &[
+    ("id", Is::Id, true),
+    ("label", Is::Line(120), true),
+    ("note", Is::Line(300), false),
+    ("value", Is::Flag, true),
+    ("disabled", Is::Line(200), false),
 ];
 /// The parts of schema 1. Names of Bunshn's own, never changed.
 const PARTS: &[(&str, &[Field])] = &[
@@ -169,10 +202,15 @@ const PARTS: &[(&str, &[Field])] = &[
         ],
     ),
     ("button", BUTTON),
+    ("choice", CHOICE),
+    ("switch", SWITCH),
 ];
+const MAX_OPTIONS: usize = 20;
 
 /// Fields that an app has to know before it lets the user press.
-const MUST: &[&str] = &["disabled", "warning"];
+const MUST: &[&str] = &["disabled", "warning", "takes"];
+/// The same in a `do`: an app from before `command` asked with the words for a web address.
+const MUST_DO: &[&str] = &["name"];
 
 /// One example of each part, for `widget_list`.
 pub fn examples() -> Value {
@@ -190,7 +228,13 @@ pub fn examples() -> Value {
         {"part": "button", "id": "all", "label": "Look into all", "warning": "Starts 3 threads",
             "do": {"action": "message", "say": "Look into the 3 open bugs"}},
         {"part": "button", "id": "site", "label": "Open the tracker",
-            "do": {"action": "open", "web": "https://example.com/bugs"}}
+            "do": {"action": "open", "web": "https://example.com/bugs"}},
+        {"part": "choice", "id": "which", "label": "Which", "value": "new",
+            "options": [{"value": "new", "label": "Only new ones", "note": "3"},
+                {"value": "all", "label": "All"}]},
+        {"part": "switch", "id": "tests", "label": "With tests", "value": true},
+        {"part": "button", "id": "go", "label": "Start", "takes": ["which", "tests"],
+            "do": {"action": "message", "say": "Fix the bugs"}}
     ])
 }
 
@@ -201,6 +245,10 @@ struct Check {
     own: bool,
     rows: usize,
     ids: HashSet<String>,
+    /// The choices and switches.
+    inputs: HashSet<String>,
+    /// What buttons take, and where that is written.
+    taken: Vec<(String, String)>,
 }
 
 /// The content as it is kept, or why it is refused and where: "parts[0].rows[2].state: ...".
@@ -215,6 +263,8 @@ pub fn check(content: &Value, own: bool) -> Result<Value, String> {
         own,
         rows: 0,
         ids: HashSet::new(),
+        inputs: HashSet::new(),
+        taken: Vec::new(),
     };
     let Value::Object(given) = content else {
         return Err("the content has to be an object with title and parts".into());
@@ -226,6 +276,9 @@ pub fn check(content: &Value, own: bool) -> Result<Value, String> {
         Some(v) => return Err(format!("schema: {v} is not known; use {WIDGET_SCHEMA}")),
     }
     let mut out = c.object(&given, CONTENT, "", 0)?;
+    if let Some((id, path)) = c.taken.iter().find(|(id, _)| !c.inputs.contains(id)) {
+        return Err(format!("{path}: there is no choice or switch \"{id}\""));
+    }
     out.insert("schema".into(), WIDGET_SCHEMA.into());
     Ok(Value::Object(out))
 }
@@ -273,8 +326,9 @@ impl Check {
                 at(path, "id")
             ));
         }
+        let does = fields.iter().any(|f| f.0 == "do");
         for name in ["label", "disabled", "warning"] {
-            if out.contains_key(name) && !out.contains_key("do") {
+            if does && out.contains_key(name) && !out.contains_key("do") {
                 return Err(format!("{}: only together with a do", at(path, name)));
             }
         }
@@ -312,7 +366,7 @@ impl Check {
             Is::Flag => wrong("true or false"),
             // Up to the year 2100: seconds or nanoseconds by mistake do not pass.
             Is::Time => match v.as_i64() {
-                Some(ms) if (1_000_000_000_000..4_102_444_800_000).contains(&ms) => Ok(ms.into()),
+                Some(ms) if is_time(ms) => Ok(ms.into()),
                 _ => wrong("a time in milliseconds since 1970"),
             },
             Is::Action => self.action(v, path),
@@ -347,6 +401,41 @@ impl Check {
                 }
                 Ok(Value::Array(out))
             }
+            Is::Options => {
+                let options = v
+                    .as_array()
+                    .filter(|o| (1..=MAX_OPTIONS).contains(&o.len()));
+                let Some(options) = options else {
+                    return wrong(&format!("a list of 1 to {MAX_OPTIONS}"));
+                };
+                let (mut out, mut seen) = (Vec::new(), HashSet::new());
+                for (i, option) in options.iter().enumerate() {
+                    let path = format!("{path}[{i}]");
+                    let Value::Object(option) = option else {
+                        return Err(format!("{path}: has to be an object"));
+                    };
+                    let option = self.object(option, OPTION, &path, depth)?;
+                    if !seen.insert(option["value"].to_string()) {
+                        return Err(format!("{path}.value: is there twice"));
+                    }
+                    out.push(Value::Object(option));
+                }
+                Ok(Value::Array(out))
+            }
+            Is::Takes => {
+                let ids = v
+                    .as_array()
+                    .filter(|o| (1..=MAX_OPTIONS).contains(&o.len()));
+                let Some(ids) = ids else {
+                    return wrong(&format!("a list of 1 to {MAX_OPTIONS} ids"));
+                };
+                for id in ids {
+                    let id = line(id, 64, false, path)?;
+                    let id = id.as_str().unwrap_or_default().to_owned();
+                    self.taken.push((id, path.to_owned()));
+                }
+                Ok(v.clone())
+            }
         }
     }
 
@@ -369,6 +458,12 @@ impl Check {
             return Err(format!("{path}: groups go at most {MAX_DEPTH} deep"));
         }
         let mut out = self.object(&given, fields, path, depth)?;
+        if matches!(*name, "choice" | "switch") {
+            self.inputs.extend(out["id"].as_str().map(str::to_owned));
+        }
+        if *name == "choice" && option(&out["options"], &out["value"]).is_none() {
+            return Err(format!("{path}.value: is not among the options"));
+        }
         out.insert("part".into(), (*name).into());
         Ok(Value::Object(out))
     }
@@ -389,8 +484,9 @@ impl Check {
         };
         let fields: &[&str] = match given.get("action").and_then(Value::as_str) {
             Some("message") => &["say"],
-            Some("open") => &["tool", "thread", "file", "line", "web"],
-            Some("command") if self.own => &["name"],
+            Some("open") => &["tool", "thread", "file", "line", "web", "log", "page"],
+            // `with`: what the command is about, so that the button is another one when that changes.
+            Some("command") if self.own => &["name", "with"],
             Some("command") => {
                 return Err(format!(
                     "{path}.action: command is only for Bunshn's own widgets; use message or open"
@@ -418,15 +514,15 @@ impl Check {
                 may_say(say.as_str().unwrap_or_default())
                     .map_err(|why| format!("{path}.say: {why}"))?;
             }
-            ["name"] => {
+            ["name", "with"] => {
                 text("name", 64, false)?.ok_or_else(|| format!("{path}.name: is missing"))?;
             }
             _ => {
-                let to = ["tool", "thread", "file", "web"];
+                let to = ["tool", "thread", "file", "web", "log"];
                 let to: Vec<&str> = to.into_iter().filter(|t| given.contains_key(*t)).collect();
                 let [to] = to[..] else {
                     return Err(format!(
-                        "{path}: open takes one of tool, thread, file and web"
+                        "{path}: open takes one of tool, thread, file, web and log"
                     ));
                 };
                 let it = text(to, 2000, false)?;
@@ -443,6 +539,11 @@ impl Check {
                     }
                     _ => {}
                 }
+                if let Some(page) = text("page", 2000, false)?
+                    && (to != "log" || !is_web(page.as_str().unwrap_or_default()))
+                {
+                    return Err(format!("{path}.page: a web address, only with a log"));
+                }
                 if let Some(n) = given.get("line") {
                     let fits = n
                         .as_u64()
@@ -457,9 +558,20 @@ impl Check {
     }
 }
 
+/// The option of a choice that has this value.
+fn option<'a>(options: &'a Value, value: &Value) -> Option<&'a Value> {
+    let mut all = options.as_array().into_iter().flatten();
+    all.find(|o| o["value"] == *value)
+}
+
+/// Milliseconds since 1970, from this century: not seconds.
+pub fn is_time(ms: i64) -> bool {
+    (1_000_000_000_000..4_102_444_800_000).contains(&ms)
+}
+
 /// An address with a host and without a name or password in front of it, which would look like the
 /// host.
-fn is_web(url: &str) -> bool {
+pub fn is_web(url: &str) -> bool {
     let Some(rest) = ["https://", "http://"]
         .iter()
         .find_map(|s| url.strip_prefix(s))
@@ -563,8 +675,70 @@ pub fn pressed(content: &Value) -> Vec<(&str, &Value)> {
     out
 }
 
-/// The numbers for a checked content: one stays as long as its label, its action and its warning
-/// do, else `next` gives a new one.
+/// The choice or switch `id` of a content.
+fn input<'a>(parts: &'a Value, id: &str) -> Option<&'a Value> {
+    parts.as_array().into_iter().flatten().find_map(|p| {
+        let its = matches!(p["part"].as_str(), Some("choice" | "switch")) && p["id"] == *id;
+        its.then_some(p).or_else(|| input(&p["parts"], id))
+    })
+}
+
+fn taken(button: &Value) -> impl Iterator<Item = &str> {
+    let ids = button["takes"].as_array().into_iter().flatten();
+    ids.filter_map(Value::as_str)
+}
+
+/// What the user entered for `button` of a checked content: a value for each choice and switch that
+/// it takes, and no other. `values` is from a client.
+pub fn entered(
+    content: &Value,
+    button: &Value,
+    values: &str,
+) -> Result<BTreeMap<String, Value>, String> {
+    let given: Value = match values {
+        "" => json!({}),
+        _ if values.len() > MAX_BYTES => return Err("that is too much".into()),
+        _ => serde_json::from_str(values).map_err(|_| "not what can be entered here")?,
+    };
+    let given = given.as_object().ok_or("not what can be entered here")?;
+    let mut out = BTreeMap::new();
+    for id in taken(button) {
+        let part = input(&content["parts"], id).ok_or("not what can be entered here")?;
+        let label = part["label"].as_str().unwrap_or_default();
+        let value = given.get(id);
+        let value = value.ok_or_else(|| format!("{label}: nothing was picked"))?;
+        let fits = match part["part"].as_str() {
+            Some("choice") => option(&part["options"], value).is_some(),
+            _ => value.is_boolean(),
+        };
+        if !fits || (part.get("disabled").is_some() && *value != part["value"]) {
+            return Err(format!("{label}: this cannot be picked any more"));
+        }
+        out.insert(id.to_owned(), value.clone());
+    }
+    match given.keys().all(|k| out.contains_key(k)) {
+        true => Ok(out),
+        false => Err("this button takes nothing else that was entered".into()),
+    }
+}
+
+/// What was [`entered`] in words, a line for each.
+pub fn entered_words(content: &Value, entered: &BTreeMap<String, Value>) -> Vec<String> {
+    let says = |(id, value): (&String, &Value)| {
+        let part = input(&content["parts"], id)?;
+        let label = part["label"].as_str()?;
+        let picked = match value.as_bool() {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => option(&part["options"], value)?["label"].as_str()?,
+        };
+        Some(format!("{label}: {picked}"))
+    };
+    entered.iter().filter_map(says).collect()
+}
+
+/// The numbers for a checked content: one stays as long as its label, its action, its warning and
+/// what can be entered for it do, else `next` gives a new one.
 pub fn acts<E>(
     content: &Value,
     before: &Acts,
@@ -573,7 +747,16 @@ pub fn acts<E>(
     let mut out = Acts::new();
     for (id, o) in pressed(content) {
         let label = [&o["label"], &o["title"], &o["text"], &o["warning"]];
-        let is = json!([label, o["do"]]).to_string();
+        let mut is = json!([label, o["do"]]);
+        for id in taken(o) {
+            let mut part = input(&content["parts"], id).cloned().unwrap_or_default();
+            // What is picked at first may change: a press says what the user saw.
+            if let Some(part) = part.as_object_mut() {
+                part.remove("value");
+            }
+            is.as_array_mut().expect("made above").push(part);
+        }
+        let is = is.to_string();
         let n = match before.get(id) {
             Some((n, was)) if *was == is => *n,
             _ => next()?,
@@ -598,6 +781,9 @@ pub fn filled(content: &Value, acts: &Acts) -> Value {
             .and_then(|id| acts.get(id));
         if let Some((act, _)) = act {
             o["act"] = (*act).into();
+        }
+        if o["do"]["action"] == "command" {
+            o["do"]["must"] = json!(MUST_DO);
         }
         if !must.is_empty() {
             o["must"] = json!(must);
@@ -628,6 +814,15 @@ fn plain(part: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     match part["part"].as_str().unwrap_or_default() {
         "button" => out.extend(text(part, "label")),
+        "choice" | "switch" => {
+            let picked = match part["value"].as_bool() {
+                Some(true) => Some("yes".to_owned()),
+                Some(false) => Some("no".to_owned()),
+                None => option(&part["options"], &part["value"]).and_then(|o| text(o, "label")),
+            };
+            let label = text(part, "label").unwrap_or_default();
+            out.push(format!("{label}: {}", picked.unwrap_or_default()));
+        }
         "group" => {
             out.extend(text(part, "title"));
             for inner in part["parts"].as_array().into_iter().flatten() {
@@ -684,6 +879,10 @@ pub enum Kind {
     /// Folds the lines after it that are deeper. `note` is its fact.
     Group,
     Button,
+    /// One of `options`; `value` is picked at first.
+    Choice,
+    /// On or off; `value` is "true" or "false" at first.
+    Switch,
     /// Something that this app cannot do; `title` says so.
     Update,
 }
@@ -702,6 +901,53 @@ pub struct Line {
     pub press: Option<Press>,
     /// A group's first state.
     pub folded: bool,
+    /// The rest is of a choice or a switch: its id, for what the user picks.
+    pub id: String,
+    pub value: String,
+    pub options: Vec<Opt>,
+    /// Why it cannot be changed.
+    pub locked: String,
+}
+
+/// What a choice offers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Opt {
+    pub value: String,
+    pub label: String,
+    pub note: String,
+}
+
+/// What the user picked in a widget and did not press with yet, by the id of the part.
+pub type Picks = std::collections::HashMap<String, String>;
+
+impl Line {
+    /// What a choice or switch stands at: as picked, while that can be picked.
+    pub fn picked<'a>(&'a self, picks: &'a Picks) -> &'a str {
+        let pick = picks.get(&self.id).filter(|_| self.locked.is_empty());
+        let fits = |p: &&String| match self.kind {
+            Kind::Choice => self.options.iter().any(|o| o.value == **p),
+            _ => matches!(p.as_str(), "true" | "false"),
+        };
+        pick.filter(fits).unwrap_or(&self.value)
+    }
+}
+
+impl View {
+    /// For `Request::PressWidget`: what stands in the parts that `press` takes.
+    pub fn values(&self, press: &Press, picks: &Picks) -> String {
+        let mut out = Map::new();
+        for line in &self.lines {
+            if press.takes.contains(&line.id) {
+                let picked = line.picked(picks);
+                let value = match line.kind {
+                    Kind::Switch => (picked == "true").into(),
+                    _ => picked.into(),
+                };
+                out.insert(line.id.clone(), value);
+            }
+        }
+        Value::Object(out).to_string()
+    }
 }
 
 /// What `Request::PressWidget` takes, and how it looks.
@@ -717,6 +963,11 @@ pub struct Press {
     pub disabled: String,
     /// The web address that it opens.
     pub web: String,
+    /// The choices and switches whose values go with it.
+    pub takes: Vec<String>,
+    /// It does something of Bunshn's own, so its label is Bunshn's too: what is asked before it may
+    /// be titled with it.
+    pub command: bool,
 }
 
 /// The content of a widget. Anything can stand in `content`: what cannot be read is one line that
@@ -780,7 +1031,7 @@ fn must(v: &Value, known: &[&str]) -> bool {
 /// What a press on it does: `Ok(None)` nothing, `Err` something that this app does not know.
 /// `known`: what the apps show of it, which a `must` can name.
 fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
-    if must(v, known) || must(&v["do"], &[]) {
+    if must(v, known) || must(&v["do"], MUST_DO) {
         return Err(());
     }
     let act = &v["do"];
@@ -791,7 +1042,9 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         Some("message" | "command") => true,
         Some("open") => match act["tool"].as_str() {
             Some(tool) => TOOLS.contains(&tool),
-            None => ["thread", "file", "web"].iter().any(|t| act[t].is_string()),
+            None => ["thread", "file", "web", "log"]
+                .iter()
+                .any(|t| act[t].is_string()),
         },
         _ => false,
     };
@@ -803,6 +1056,8 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         warning: words(v, "warning"),
         disabled: words(v, "disabled"),
         web: words(act, "web"),
+        takes: taken(v).map(str::to_owned).collect(),
+        command: act["action"] == "command",
     }))
 }
 
@@ -818,6 +1073,10 @@ fn blank(kind: Kind, depth: u8, key: String, title: String) -> Line {
         until: None,
         press: None,
         folded: false,
+        id: String::new(),
+        value: String::new(),
+        options: Vec::new(),
+        locked: String::new(),
     }
 }
 
@@ -835,7 +1094,11 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
         let name = part["part"].as_str().unwrap_or_default();
         let text = words(part, "text");
         // A button's words are in its line already.
-        if !newer && name != "button" && must(part, &[]) {
+        let known: &[&str] = match name {
+            "choice" | "switch" => MUST,
+            _ => &[],
+        };
+        if !newer && name != "button" && must(part, known) {
             out.push(update(depth, key));
             continue;
         }
@@ -904,6 +1167,30 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
                         note: text,
                         ..update(depth, key)
                     },
+                });
+            }
+            "choice" | "switch" => {
+                let id = words(part, "id");
+                let option = |o: &Value| Opt {
+                    value: words(o, "value"),
+                    label: words(o, "label"),
+                    note: words(o, "note"),
+                };
+                let options = part["options"].as_array().into_iter().flatten();
+                let kind = match name {
+                    "choice" => Kind::Choice,
+                    _ => Kind::Switch,
+                };
+                out.push(Line {
+                    note: words(part, "note"),
+                    value: match part["value"].as_bool() {
+                        Some(on) => on.to_string(),
+                        None => words(part, "value"),
+                    },
+                    options: options.map(option).collect(),
+                    locked: words(part, "disabled"),
+                    id,
+                    ..blank(kind, depth, key, words(part, "label"))
                 });
             }
             _ => {
@@ -1033,6 +1320,11 @@ impl Held {
     /// The agent's plan, made by Bunshn.
     pub fn is_plan(&self) -> bool {
         self.about.maker.is_empty() && self.about.source == "plan"
+    }
+
+    /// The thread's pull request, made by Bunshn.
+    pub fn is_pull(&self) -> bool {
+        self.about.maker.is_empty() && self.about.source == "pull-request"
     }
 }
 
@@ -1496,8 +1788,123 @@ mod tests {
         }
         let own = say(json!({"action": "command", "name": "merge"}));
         assert!(check(&own, true).is_ok());
-        for part in examples().as_array().unwrap() {
-            check(&with(part.clone()), false).unwrap();
+        check(&json!({"title": {"text": "T"}, "parts": examples()}), false).unwrap();
+    }
+
+    #[test]
+    fn what_is_entered_goes_with_the_press_that_takes_it() {
+        let content = |first: &str, more: Value| {
+            let mut parts = json!([
+                {"part": "switch", "id": "tests", "label": "With tests", "value": true},
+                {"part": "switch", "id": "branch", "label": "Delete it", "value": false,
+                    "disabled": "a main branch"},
+                {"part": "group", "title": "G", "parts": [
+                    {"part": "choice", "id": "which", "label": "Which", "value": first, "options": [
+                        {"value": "new", "label": "New", "note": "3"},
+                        {"value": "all", "label": "All"}]}]},
+                {"part": "button", "id": "go", "label": "Go", "takes": ["which", "tests", "branch"],
+                    "do": {"action": "message", "say": "x"}},
+                {"part": "button", "id": "plain", "label": "Go", "do": {"action": "message", "say": "x"}}]);
+            parts
+                .as_array_mut()
+                .unwrap()
+                .extend(more.as_array().unwrap().clone());
+            check(&json!({"title": {"text": "T"}, "parts": parts}), false)
+        };
+        let kept = content("new", json!([])).unwrap();
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            Ok::<_, ()>(n)
+        };
+        let first = acts(&kept, &Acts::new(), &mut next).unwrap();
+        // What is picked at first is no other button; another option is.
+        let later = acts(&content("all", json!([])).unwrap(), &first, &mut next).unwrap();
+        assert_eq!(later, first);
+        let mut other = kept.clone();
+        other["parts"][2]["parts"][0]["options"][1]["label"] = "Each".into();
+        let other = acts(&other, &first, &mut next).unwrap();
+        assert_ne!(other["go"].0, first["go"].0);
+        assert_eq!(other["plain"].0, first["plain"].0);
+
+        let v = read(&filled(&kept, &first).to_string());
+        let press = |id: &str| {
+            let all = v.lines.iter().filter_map(|l| l.press.clone());
+            all.into_iter().find(|p| p.part == id).unwrap()
+        };
+        let mut picks = Picks::new();
+        let values = |picks: &Picks, id: &str| v.values(&press(id), picks);
+        assert_eq!(
+            values(&picks, "go"),
+            r#"{"branch":false,"tests":true,"which":"new"}"#
+        );
+        assert_eq!(values(&picks, "plain"), "{}");
+        // One that is no option any more does not count, nor a change of what is locked.
+        picks.extend([
+            ("which".into(), "old".into()),
+            ("tests".into(), "false".into()),
+            ("branch".into(), "true".into()),
+        ]);
+        let picked = values(&picks, "go");
+        assert_eq!(picked, r#"{"branch":false,"tests":false,"which":"new"}"#);
+
+        let button = |id| pressed(&kept).into_iter().find(|p| p.0 == id).unwrap().1;
+        let took = entered(&kept, button("go"), &picked).unwrap();
+        assert_eq!(
+            entered_words(&kept, &took),
+            ["Delete it: no", "With tests: no", "Which: New"]
+        );
+        for (id, values) in [
+            ("go", "{}"),
+            ("go", r#"{"branch":false,"tests":true}"#),
+            ("go", r#"{"branch":true,"tests":true,"which":"new"}"#),
+            ("go", r#"{"branch":false,"tests":1,"which":"new"}"#),
+            ("go", r#"{"branch":false,"tests":true,"which":"x"}"#),
+            ("go", r#"{"branch":false,"tests":true,"which":"new","y":1}"#),
+            ("plain", r#"{"tests":true}"#),
+            ("plain", "[]"),
+        ] {
+            assert!(entered(&kept, button(id), values).is_err(), "{values}");
+        }
+        assert!(entered(&kept, button("plain"), "").unwrap().is_empty());
+
+        // An app from before these parts shows their words, and no button that takes them.
+        let sent = filled(&kept, &first);
+        assert_eq!(sent["parts"][0]["text"], "With tests: yes");
+        assert_eq!(sent["parts"][3]["must"], json!(["takes"]));
+        let own = with(json!({"part": "button", "id": "b", "label": "B",
+            "do": {"action": "command", "name": "merge", "with": {"head": "a"}}}));
+        let own = filled(&check(&own, true).unwrap(), &Acts::new());
+        assert_eq!(own["parts"][0]["do"]["must"], json!(["name"]));
+
+        for (more, why) in [
+            (
+                json!([{"part": "button", "id": "b", "label": "B", "takes": ["no"],
+                "do": {"action": "message", "say": "x"}}]),
+                "parts[5].takes: there is no choice or switch \"no\"",
+            ),
+            (
+                json!([{"part": "choice", "id": "c", "label": "C", "value": "x",
+                "options": [{"value": "y", "label": "Y"}]}]),
+                "parts[5].value: is not among the options",
+            ),
+            (
+                json!([{"part": "choice", "id": "c", "label": "C", "value": "y",
+                "options": [{"value": "y", "label": "Y"}, {"value": "y", "label": "Z"}]}]),
+                "parts[5].options[1].value: is there twice",
+            ),
+            (
+                json!([{"part": "switch", "id": "tests", "label": "C", "value": true}]),
+                "parts[5].id: \"tests\" is there twice",
+            ),
+            (
+                json!([{"part": "button", "id": "b", "label": "B",
+                "do": {"action": "open", "log": "1", "page": "javascript:x"}}]),
+                "parts[5].do.page: a web address",
+            ),
+        ] {
+            let said = content("new", more).unwrap_err();
+            assert!(said.contains(why), "{said:?} does not say {why:?}");
         }
     }
 

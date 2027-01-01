@@ -1,26 +1,31 @@
 //! Widgets in the Session tab (`bunshn_client::widgets` reads them). The server says what they
-//! hold; Plan is one of them. A server without them leaves the card of `context.rs`.
+//! hold; Plan and the pull request are among them. A server without them leaves the cards of
+//! `context.rs` and `pull.rs`.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::widgets::{
-    self as form, Board, Held, Kind, Line, Press, State, made_by, shown, took,
+    self as form, Board, Held, Kind, Line, Picks, Press, State, made_by, shown, took,
 };
 use bunshn_protocol::{
     EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, ThreadStatus, WidgetPressed,
+    WidgetWay,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    dialog::Dialog,
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::{Value, json};
 
 use crate::BunshnApp;
+use crate::branchmenu::Act;
 use crate::cards::glyph;
 use crate::context::CardHead;
 use crate::env::EnvId;
@@ -49,10 +54,21 @@ pub(crate) struct Widgets {
     turned: HashMap<At, HashSet<String>>,
     /// A fold that the server has not sent back yet, and the revision it was made on.
     folds: HashMap<At, (u64, bool)>,
+    /// By widget, what the user picked in it.
+    picks: HashMap<At, Picks>,
     /// The press under way: widget and part.
     pressed: Option<(At, String)>,
     /// A time on show will be counted again.
     counts: Cell<bool>,
+}
+
+/// The setting with the fold of the card that was there before its widget.
+fn card_before(w: &Held) -> Option<&'static str> {
+    match () {
+        _ if w.is_plan() => Some("progress"),
+        _ if w.is_pull() => Some("pull"),
+        _ => None,
+    }
 }
 
 /// What an agent said is at work does not turn for ever: only while the open thread works.
@@ -142,7 +158,9 @@ impl BunshnApp {
                 if let Some(req) = ask {
                     app.ask_widgets(env.clone(), req, cx);
                 }
-                app.move_plan_fold(&env, cx);
+                app.move_folds(&env, cx);
+                // Without a widget of it, the pull request is looked at from here.
+                app.pull_sync(cx);
                 app.widgets_news(news, cx);
             });
         })
@@ -158,18 +176,24 @@ impl BunshnApp {
 
     /// Whether the card was folded was kept here, before its server kept it. Each server is told
     /// once; the setting stays for those that have no widgets.
-    fn move_plan_fold(&mut self, env: &str, cx: &mut Context<Self>) {
-        let told = format!("progress:{env}");
+    fn move_folds(&mut self, env: &str, cx: &mut Context<Self>) {
+        let all = self.widgets.boards.get(env).map(Board::all);
+        let all = all.unwrap_or_default().into_iter();
+        let own: Vec<_> = all
+            .filter_map(|w| Some((card_before(w)?, w.id.clone(), w.rev)))
+            .collect();
+        for (card, id, rev) in own {
+            self.move_fold(env, card, id, rev, cx);
+        }
+    }
+
+    fn move_fold(&mut self, env: &str, card: &str, id: String, rev: u64, cx: &mut Context<Self>) {
+        let told = format!("{card}:{env}");
         let flipped = &self.settings.cards_flipped;
         if flipped.contains(&told) {
             return;
         }
-        let folded = flipped.iter().any(|k| k == "progress");
-        let all = self.widgets.boards.get(env).map(Board::all);
-        let Some(w) = all.and_then(|all| all.into_iter().find(|w| w.is_plan())) else {
-            return;
-        };
-        let (id, rev) = (w.id.clone(), w.rev);
+        let folded = flipped.iter().any(|k| k == card);
         if !folded {
             self.settings.cards_flipped.push(told);
             return self.save_settings();
@@ -199,9 +223,9 @@ impl BunshnApp {
             let _ = this.update(cx, |app, cx| {
                 if !matches!(reply, Some(Ok(_))) {
                     app.widgets.folds.remove(&at);
-                } else if folds && app.is_plan(&at) {
+                } else if let Some(card) = app.card_of(&at).filter(|_| folds) {
                     // From now on its server knows better than the setting.
-                    let told = format!("progress:{}", at.0);
+                    let told = format!("{card}:{}", at.0);
                     if !app.settings.cards_flipped.contains(&told) {
                         app.settings.cards_flipped.push(told);
                         app.save_settings();
@@ -213,9 +237,23 @@ impl BunshnApp {
         .detach();
     }
 
-    fn is_plan(&self, (env, id): &At) -> bool {
-        let board = self.widgets.boards.get(env);
-        board.and_then(|b| b.get(id)).is_some_and(Held::is_plan)
+    fn held(&self, env: &str, id: &str) -> Option<&Held> {
+        self.widgets.boards.get(env)?.get(id)
+    }
+
+    fn card_of(&self, (env, id): &At) -> Option<&'static str> {
+        self.held(env, id).and_then(card_before)
+    }
+
+    /// Whether the server of `t` shows its pull request, and asks the host about it: also while that
+    /// is not known yet.
+    pub(crate) fn pull_is_widget(&self, t: &Thread) -> bool {
+        let env = self.env_of_project(&t.project_id);
+        let Some(board) = self.widgets.boards.get(&env.cfg.id) else {
+            return false;
+        };
+        let known = board.knows(&form::of_thread(&t.id)) && !board.waits();
+        board.shows() && (!known || board.all().iter().any(|w| w.is_pull()))
     }
 
     /// The widgets of `t`, in their order, or `None` while its server has not said, or has none to
@@ -280,12 +318,14 @@ impl BunshnApp {
                 w.view.press.clone().filter(|_| w.about.off.is_empty()),
                 |d, press| {
                     let (env, id, thread) = (env.clone(), w.id.clone(), t.id.clone());
+                    let web = press.web.clone();
                     d.cursor_pointer()
                         .hover(|s| s.underline())
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.stop_propagation();
                             app.press_widget(&env, &id, &press, None, &thread, window, cx)
                         }))
+                        .when(!web.is_empty(), |d| d.tooltip(tip(web)))
                 },
             );
         let maker = made_by(&w.about, now_ms()).map(|by| {
@@ -315,8 +355,8 @@ impl BunshnApp {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    // Bunshn's own look as its other cards do.
-                    .when(!own, |d| {
+                    // The plan looks as Bunshn's other cards do.
+                    .when(!w.is_plan(), |d| {
                         d.child(glyph(&w.view.icon, theme::glyph::MD, pal.muted_fg))
                     })
                     .child(title)
@@ -327,7 +367,7 @@ impl BunshnApp {
         let head = CardHead {
             id: key("head"),
             title: name.into_any_element(),
-            cut: !own,
+            cut: !w.is_plan(),
             summary: (!open || w.view.fact_always).then(|| w.view.fact.clone()),
             menu: Some(self.widget_menu(env, w, cx)),
             reveal: None,
@@ -470,13 +510,20 @@ impl BunshnApp {
             let (env, widget, thread) = (env.clone(), w.id.clone(), t.id.clone());
             let busy = self.widgets.pressed.as_ref();
             let busy = busy.is_some_and(|(w, p)| *w == at(&env, &widget) && *p == press.part);
+            // One press of Bunshn's own can take long, such as a push.
+            let label = match busy && press.command {
+                true => format!("{}\u{2026}", press.label),
+                false => press.label.clone(),
+            };
+            let main = press.command && line.kind == Kind::Button;
             let off = busy || !w.about.off.is_empty() || !press.disabled.is_empty();
             let does = press.clone();
             let name = format!("{id}-press");
             Button::new(SharedString::from(name.clone()))
                 .debug_selector(move || name)
-                .label(press.label.clone())
-                .outline()
+                .label(label)
+                .when(!main, |b| b.outline())
+                .when(main, |b| b.primary())
                 .xsmall()
                 .disabled(off)
                 .when(!press.web.is_empty(), |b| b.tooltip(press.web.clone()))
@@ -568,6 +615,7 @@ impl BunshnApp {
                 )
                 .into_any_element()
             }
+            Kind::Choice | Kind::Switch => self.widget_input(at(env, &w.id), line, base, &pal, cx),
             Kind::Row | Kind::Step => {
                 let step = line.kind == Kind::Step;
                 let runs = line.until.is_none_or(|until| until > now_ms());
@@ -622,14 +670,115 @@ impl BunshnApp {
         }
     }
 
-    /// The server knows what the press does, and says what is left to do here.
+    /// A choice or a switch. What is picked stays here until a press takes it.
+    fn widget_input(
+        &self,
+        widget: At,
+        line: &Line,
+        base: Stateful<Div>,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let none = Picks::new();
+        let picked = line.picked(self.widgets.picks.get(&widget).unwrap_or(&none));
+        let note = match &*line.locked {
+            "" => line.note.clone(),
+            why => why.to_owned(),
+        };
+        let name = format!("widget-{}-{}-pick", widget.1, line.key);
+        let app = cx.entity();
+        let id = line.id.clone();
+        let input = match line.kind {
+            Kind::Choice => {
+                let now = line.options.iter().find(|o| o.value == picked);
+                let (options, picked) = (line.options.clone(), picked.to_owned());
+                Button::new(SharedString::from(name.clone()))
+                    .label(now.map(|o| o.label.clone()).unwrap_or_default())
+                    .outline()
+                    .xsmall()
+                    .dropdown_caret(true)
+                    .accessibility_label(line.title.clone())
+                    .disabled(!line.locked.is_empty())
+                    .dropdown_menu(move |menu, _, _| {
+                        options.iter().fold(menu, |menu, o| {
+                            let (app, widget, id) = (app.clone(), widget.clone(), id.clone());
+                            let (value, label) = (o.value.clone(), o.label.clone());
+                            let (says, note) = (label.clone(), o.note.clone());
+                            let item = PopupMenuItem::element(move |_, cx| {
+                                let pal = palette(cx);
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .gap(px(24.))
+                                    .child(div().flex_1().child(says.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme::text::SM))
+                                            .text_color(pal.muted_fg)
+                                            .child(note.clone()),
+                                    )
+                            });
+                            menu.item(
+                                item.accessibility_label(label)
+                                    .checked(o.value == picked)
+                                    .on_click(move |_, _, cx| {
+                                        let value = value.clone();
+                                        app.update(cx, |app, cx| {
+                                            app.pick_in_widget(&widget, &id, value, cx)
+                                        })
+                                    }),
+                            )
+                        })
+                    })
+                    .into_any_element()
+            }
+            _ => Switch::new(SharedString::from(name.clone()))
+                .small()
+                .checked(picked == "true")
+                .disabled(!line.locked.is_empty())
+                .accessibility_label(line.title.clone())
+                .on_click(move |on, _, cx| {
+                    let value = on.to_string();
+                    app.update(cx, |app, cx| app.pick_in_widget(&widget, &id, value, cx))
+                })
+                .into_any_element(),
+        };
+        base.flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(line.title.clone()))
+                    .when(!note.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(theme::text::SM))
+                                .text_color(pal.muted_fg)
+                                .child(note),
+                        )
+                    }),
+            )
+            .child(div().flex_none().debug_selector(move || name).child(input))
+            .into_any_element()
+    }
+
+    fn pick_in_widget(&mut self, widget: &At, id: &str, value: String, cx: &mut Context<Self>) {
+        let picks = self.widgets.picks.entry(widget.clone()).or_default();
+        picks.insert(id.to_owned(), value);
+        cx.notify();
+    }
+
+    /// The server knows what the press does, and says what is left to do here. `again`: the user's
+    /// answer to its question, with what stood in the widget then.
     #[allow(clippy::too_many_arguments)]
     fn press_widget(
         &mut self,
         env: &str,
         id: &str,
         press: &Press,
-        confirm: Option<String>,
+        again: Option<(String, String)>,
         thread: &ThreadId,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -637,11 +786,23 @@ impl BunshnApp {
         if self.widgets.pressed.is_some() || !self.env(env).is_some_and(|e| e.connected()) {
             return;
         }
+        let none = Picks::new();
+        let (confirm, values) = match again {
+            Some((confirm, values)) => (Some(confirm), values),
+            None => {
+                let picks = self.widgets.picks.get(&at(env, id)).unwrap_or(&none);
+                let held = self.held(env, id);
+                (
+                    None,
+                    held.map_or("{}".into(), |w| w.view.values(press, picks)),
+                )
+            }
+        };
         let req = Request::PressWidget {
             id: id.to_owned(),
             part: press.part.clone(),
             act: press.act,
-            values: "{}".into(),
+            values: values.clone(),
             confirm,
             thread: Some(thread.clone()),
         };
@@ -652,6 +813,11 @@ impl BunshnApp {
         self.request_to(env, req, window, cx, move |app, reply, window, cx| {
             app.widgets.pressed = None;
             cx.notify();
+            if press.command {
+                // It can have changed the branch and the files, also where it failed.
+                app.fetch_branch_list(false, cx);
+                app.checkout_moved(&thread, window, cx);
+            }
             let did = match reply {
                 Some(Ok(Response::WidgetPressed(did))) => did,
                 Some(Err(e)) => return window.push_notification(Notification::error(e), cx),
@@ -674,17 +840,21 @@ impl BunshnApp {
                         window.open_alert_dialog(cx, move |alert, _, _| {
                             let (view, here, id) = (view.clone(), here.clone(), id.clone());
                             let (press, thread) = (press.clone(), thread.clone());
-                            let confirm = confirm.clone();
+                            let yes = (confirm.clone(), values.clone());
+                            // Not a label that an agent wrote.
+                            let does = match press.command {
+                                true => press.label.clone(),
+                                false => "Open".to_owned(),
+                            };
                             alert
-                                // Not the label, which an agent wrote.
-                                .title("Open")
+                                .title(does.clone())
                                 .description(text.clone())
                                 .confirm()
-                                .ok_text("Open")
+                                .ok_text(does)
                                 .cancel_text("Cancel")
                                 .on_ok(move |_, window, cx| {
                                     view.update(cx, |app, cx| {
-                                        let yes = Some(confirm.clone());
+                                        let yes = Some(yes.clone());
                                         app.press_widget(
                                             &here, &id, &press, yes, &thread, window, cx,
                                         )
@@ -694,8 +864,77 @@ impl BunshnApp {
                         })
                     })
                 }
+                WidgetPressed::Choose { text, ways } if ways.is_empty() => {
+                    window.push_notification(Notification::info(text), cx);
+                    // What goes on from here is at the end of the chat.
+                    if app.selected.as_ref() == Some(&thread) {
+                        app.tl_list.set_follow_mode(FollowMode::Tail);
+                    }
+                }
+                WidgetPressed::Choose { text, ways } => {
+                    let view = cx.entity();
+                    let go = move |way: &WidgetWay, window: &mut Window, cx: &mut App| {
+                        let yes = Some((way.confirm.clone(), values.clone()));
+                        view.update(cx, |app, cx| {
+                            app.press_widget(&here, &id, &press, yes, &thread, window, cx)
+                        });
+                    };
+                    app.ask_ways(text, ways, go, window, cx);
+                }
             }
         });
+    }
+
+    /// A question with more than one way to go on; the last one is the nearest to hand.
+    fn ask_ways(
+        &self,
+        text: String,
+        ways: Vec<WidgetWay>,
+        go: impl Fn(&WidgetWay, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let go = std::rc::Rc::new(go);
+        let (title, rest) = match text.split_once('\n') {
+            Some((first, rest)) => (first.trim_end_matches(':').to_owned(), rest.to_owned()),
+            None => (text, String::new()),
+        };
+        let ask = move |d: Dialog, _: &mut Window, _: &mut App| {
+            let buttons = ways.iter().enumerate().rev().map(|(n, way)| {
+                let (go, does) = (go.clone(), way.clone());
+                let b = Button::new(("way", n)).label(way.label.clone());
+                let b = if n == 0 { b.primary() } else { b.outline() };
+                b.debug_selector(move || format!("way-{n}"))
+                    .on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        go(&does, window, cx)
+                    })
+            });
+            let lines = rest.lines().map(|l| div().child(l.to_owned()));
+            d.title(title.clone()).w(px(560.)).child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .text_size(px(theme::text::MD))
+                    .child(div().flex().flex_col().gap(px(4.)).children(lines))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("way-none")
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(div().flex_1())
+                            .children(buttons),
+                    ),
+            )
+        };
+        self.open_beside(window, cx, |window, cx| window.open_dialog(cx, ask));
     }
 
     /// An answer: nothing here takes the keyboard.
@@ -712,7 +951,21 @@ impl BunshnApp {
             let line = to["line"].as_u64().unwrap_or(1).saturating_sub(1);
             return self.bring_file_at(path, u32::try_from(line).unwrap_or(0), window, cx);
         }
+        if let Some(log) = text("log") {
+            let name = text("name").unwrap_or_default();
+            return self.open_log(Some(log), name, text("page"), window, cx);
+        }
         match text("tool").as_deref() {
+            Some("commit") => {
+                let then = (to["then"] == "update").then_some(Act::Update);
+                if let Some(id) = self.selected.clone() {
+                    self.commit_asked(id, then, window, cx);
+                }
+            }
+            Some("git-settings") => {
+                let env = self.current_env().cfg.id.clone();
+                self.show_in_main(window, cx, |app, _, cx| app.open_computer(env, cx))
+            }
             Some("changes") => self.show_tab(PanelTab::Diff, window, cx),
             Some("files") => self.show_tab(PanelTab::Files, window, cx),
             Some("scratchpad") => self.show_tab(PanelTab::Scratch, window, cx),
@@ -993,6 +1246,159 @@ mod tests {
         let (scope, id) = (of_thread(&t1()), "w1".into());
         rig.hear(cx, EphemeralEvent::WidgetChanged { scope, id, rev: 2 });
         assert!(rig.set().is_empty(), "once");
+    }
+
+    /// The widget of a pull request that can be merged.
+    fn pull() -> Widget {
+        let head = json!({"head": "aa", "base": "main"});
+        let content = json!({"schema": 1, "title": {"text": "Retry #7"}, "fact": "1 check",
+            "icon": "git-pull-request", "parts": [
+            {"part": "choice", "id": "how", "label": "How to merge", "value": "Squash", "options": [
+                {"value": "Squash", "label": "Squash and merge"},
+                {"value": "Merge", "label": "Merge commit"}]},
+            {"part": "switch", "id": "branch", "label": "Then delete the branch", "value": true},
+            {"part": "switch", "id": "worktree", "label": "Then remove the worktree",
+                "value": false, "disabled": "it has none"},
+            {"part": "button", "id": "next", "label": "Merge", "act": 5,
+                "takes": ["how", "branch", "worktree"], "must": ["takes"],
+                "do": {"action": "command", "name": "merge", "with": head, "must": ["name"]}},
+            {"part": "list", "rows": [{"id": "log", "title": "unit", "act": 6, "label": "Log",
+                "state": "failed", "do": {"action": "open", "log": "11"}}]}]});
+        let mut pull = widget("w3", json!({"kind": "bunshn"}), &content.to_string());
+        pull.about = pull.about.replacen('{', r#"{"source":"pull-request","#, 1);
+        pull
+    }
+
+    fn with_pull(app: &mut BunshnApp) {
+        app.threads[0].pr = Some(bunshn_protocol::PrInfo {
+            url: "https://host/7".into(),
+            number: Some(7),
+            state: bunshn_protocol::PrState::Open,
+            checks: None,
+        });
+    }
+
+    fn looks(rig: &mut Rig) -> usize {
+        let all = std::mem::take(&mut rig.asked);
+        let n = all
+            .iter()
+            .filter(|c| matches!(c.req, Request::GetPullRequest { .. }))
+            .count();
+        all.into_iter().for_each(|c| std::mem::forget(c.reply));
+        n
+    }
+
+    #[gpui_kit::test]
+    fn the_pull_request_is_a_widget_where_the_server_has_one(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, vec![], |app| {
+            with_pull(app);
+            app.settings.cards_flipped = vec!["pull".into()];
+        });
+        // An older server: the card, and the app asks.
+        assert!(drawn(cx, "pull") && looks(&mut rig) == 1);
+        // One that has widgets, but none of this.
+        rig.shows(cx);
+        assert!(drawn(cx, "pull"));
+        looks(&mut rig);
+        rig.list = vec![pull()];
+        let (scope, id) = (of_thread(&t1()), "w3".into());
+        rig.hear(cx, EphemeralEvent::WidgetChanged { scope, id, rev: 1 });
+        assert!(!drawn(cx, "pull") && drawn(cx, "widget-w3-head"));
+        // It was folded here, which its server keeps now.
+        assert!(!drawn(cx, "widget-w3-parts.0"));
+        let set = rig.set();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set[0].1, json!({"fold": true, "on": "computer"}));
+        // The server looks at the host: this app does not.
+        rig.app.update(cx, |app, cx| {
+            app.threads[0].pr.as_mut().unwrap().checks = Some(Default::default());
+            app.pull_sync(cx);
+            app.pull_pushed(cx);
+        });
+        rig.serve(cx);
+        assert_eq!(looks(&mut rig), 0);
+        // One that the user hid does not bring the card back.
+        rig.list[0].rev = 2;
+        rig.list[0].about = rig.list[0].about.replacen('{', r#"{"hidden":true,"#, 1);
+        let (scope, id) = (of_thread(&t1()), "w3".into());
+        rig.hear(cx, EphemeralEvent::WidgetChanged { scope, id, rev: 2 });
+        assert!(!drawn(cx, "pull") && !drawn(cx, "widget-w3-head"));
+    }
+
+    fn pressed_with(cmd: &Cmd) -> Value {
+        let Request::PressWidget { values, .. } = &cmd.req else {
+            panic!("a press")
+        };
+        serde_json::from_str(values).unwrap()
+    }
+
+    /// The yes goes with what stood there when it was asked.
+    #[gpui_kit::test]
+    fn what_is_picked_goes_with_the_press_and_its_yes(cx: &mut TestAppContext) {
+        let (mut rig, cx) = rig(cx, vec![pull()], with_pull);
+        rig.shows(cx);
+        rig.click(cx, "widget-w3-parts.1-pick");
+        rig.click(cx, "widget-w3-parts.2-pick");
+        rig.click(cx, "widget-w3-parts.3-press");
+        let (part, yes, cmd) = rig.press();
+        assert_eq!((&*part, yes), ("next", None));
+        let first = json!({"how": "Squash", "branch": false, "worktree": false});
+        assert_eq!(pressed_with(&cmd), first);
+        let ask = WidgetPressed::Ask {
+            text: "Merge #7 into main?\nSquash and merge, at commit aa.".into(),
+            confirm: "y".into(),
+        };
+        rig.answer(cx, &cmd, ask);
+        assert!(
+            rig.asked
+                .iter()
+                .all(|c| !matches!(c.req, Request::PressWidget { .. }))
+        );
+        rig.app.update_in(cx, |app, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            let env = app.envs[0].cfg.id.clone();
+            app.pick_in_widget(&super::at(&env, "w3"), "how", "Merge".into(), cx);
+        });
+        cx.simulate_keystrokes("enter");
+        rig.serve(cx);
+        let (_, yes, cmd) = rig.press();
+        assert_eq!(yes.as_deref(), Some("y"));
+        assert_eq!(pressed_with(&cmd), first);
+        rig.answer(cx, &cmd, WidgetPressed::Done);
+        // The next press has what is picked now.
+        rig.click(cx, "widget-w3-parts.3-press");
+        let (_, yes, cmd) = rig.press();
+        assert_eq!(yes, None);
+        assert_eq!(pressed_with(&cmd)["how"], "Merge");
+        // Two ways on, each with its own word.
+        let way = |label: &str, confirm: &str| bunshn_protocol::WidgetWay {
+            label: label.into(),
+            confirm: confirm.into(),
+        };
+        let choose = WidgetPressed::Choose {
+            text: "1 changed file is in the way:\na.txt".into(),
+            ways: vec![way("Stash and update", "s"), way("Commit\u{2026}", "c")],
+        };
+        rig.answer(cx, &cmd, choose);
+        rig.click(cx, "way-1");
+        let (_, yes, cmd) = rig.press();
+        assert_eq!(yes.as_deref(), Some("c"));
+        let commit = json!({"tool": "commit", "then": "update"}).to_string();
+        rig.answer(cx, &cmd, WidgetPressed::Open { target: commit });
+        // A log opens in its tab.
+        rig.app
+            .update_in(cx, |_, window, cx| window.close_all_dialogs(cx));
+        cx.run_until_parked();
+        rig.click(cx, "widget-w3-parts.4:log-press");
+        let (part, _, cmd) = rig.press();
+        assert_eq!(part, "log");
+        let target = json!({"log": "11", "name": "unit"}).to_string();
+        rig.answer(cx, &cmd, WidgetPressed::Open { target });
+        assert!(
+            rig.asked
+                .iter()
+                .any(|c| matches!(&c.req, Request::GetCheckLog { log, .. } if log == "11"))
+        );
     }
 
     #[gpui_kit::test]

@@ -576,6 +576,23 @@ impl BunshnApp {
         }
     }
 
+    /// The commit dialog because of an answer: the user may be writing by now.
+    pub(crate) fn commit_asked(
+        &mut self,
+        thread_id: ThreadId,
+        then: Option<Act>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self.commit_view(thread_id, window, cx) {
+            view.update(cx, |v, _| v.then = then.map(Then::Act));
+            let takes = !self.writes(window, cx);
+            self.open_beside(window, cx, |window, cx| {
+                Self::show_commit(view, takes, window, cx)
+            });
+        }
+    }
+
     /// `takes`: its message gets the keyboard.
     fn show_commit(view: Entity<CommitView>, takes: bool, window: &mut Window, cx: &mut App) {
         let focus = std::cell::Cell::new(takes);

@@ -4,10 +4,14 @@
 
 use std::{collections::HashMap, time::Duration};
 
+use bunshn_client::pulls::{
+    Offer, commits, deletes, fix_label, method_label, method_note, offer, replaces, says,
+    with_folders,
+};
 use bunshn_client::words::fmt_secs;
 use bunshn_protocol::{
-    CheckCounts, CheckRun, CheckState, MergeHow, MergeMethod, MergeState, MessageTo, PrInfo,
-    PrState, PullRequestDetails, Request, Response, Thread, ThreadId, Workspace,
+    CheckRun, CheckState, MergeHow, MergeMethod, MergeState, MessageTo, PrInfo, PrState,
+    PullRequestDetails, Request, Response, Thread, ThreadId, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -109,12 +113,6 @@ impl Pull {
     }
 }
 
-/// What the press that merges says of the branch that goes with it.
-fn deletes(how: &MergeHow) -> String {
-    let branch = how.delete_branch.as_ref();
-    branch.map_or(String::new(), |b| format!(" and delete {b}"))
-}
-
 /// What the second press says it does, in a tool panel of `width`: long names lose their middle, the
 /// tooltip has all of it.
 fn asks(number: Option<u64>, how: &MergeHow, width: f32) -> String {
@@ -135,58 +133,12 @@ fn asks(number: Option<u64>, how: &MergeHow, width: f32) -> String {
 
 /// What goes with the worktree that git ignores.
 fn takes(how: &MergeHow, m: &MergeState) -> Option<String> {
-    const MOST: usize = 8;
-    if !how.remove_worktree || m.removes.is_empty() {
-        return None;
-    }
-    let names = m.removes[..m.removes.len().min(MOST)].join(", ");
-    Some(match m.removes.len().saturating_sub(MOST) {
-        0 => format!("Then removes the worktree with {names}"),
-        n => format!("Then removes the worktree with {names} and {n} more folders"),
-    })
-}
-
-/// The one thing to do next with a pull request.
-#[derive(Debug, PartialEq, Eq)]
-enum Offer {
-    /// Its checks, its commits or a rule come first.
-    Nothing,
-    Update,
-    Ready,
-    Merge,
-    WhenReady,
-    /// The host merges it by itself.
-    Waiting,
-}
-
-fn offer(d: &PullRequestDetails, ahead: u32) -> Offer {
-    let Some(m) = d.merge.as_ref().filter(|_| d.state == PrState::Open) else {
-        return Offer::Nothing;
-    };
-    let c = d.counts().unwrap_or_default();
-    match () {
-        _ if m.auto == Some(true) => Offer::Waiting,
-        // The host does not have them yet.
-        _ if ahead > 0 => Offer::Nothing,
-        _ if m.update => Offer::Update,
-        _ if c.failed > 0 => Offer::Nothing,
-        _ if d.draft => Offer::Ready,
-        _ if c.running > 0 && m.auto.is_some() => Offer::WhenReady,
-        _ if c.running > 0 || m.blocked.is_some() || m.methods.is_empty() => Offer::Nothing,
-        _ => Offer::Merge,
-    }
+    let goes = with_folders(&m.removes).filter(|_| how.remove_worktree)?;
+    Some(format!("Then removes the worktree {goes}"))
 }
 
 fn own_worktree(t: &Thread) -> bool {
     matches!(t.workspace, Workspace::Worktree { .. })
-}
-
-fn method_label(m: MergeMethod) -> &'static str {
-    match m {
-        MergeMethod::Squash => "Squash and merge",
-        MergeMethod::Merge => "Merge commit",
-        MergeMethod::Rebase => "Rebase and merge",
-    }
 }
 
 fn runs(d: Option<&PullRequestDetails>) -> bool {
@@ -208,28 +160,6 @@ pub(crate) fn badge(pr: &PrInfo, pal: &Palette) -> (&'static str, Hsla) {
     (glyph, if fails { pal.error_fg } else { tone.color(pal) })
 }
 
-/// How the checks stand, in a few words.
-pub(crate) fn says(pr: &PrInfo) -> Option<String> {
-    match pr.state {
-        PrState::Open => pr.checks.map(count_words),
-        PrState::Merged => Some("Merged".into()),
-        PrState::Closed => Some("Closed".into()),
-    }
-}
-
-fn checks(n: u32) -> String {
-    format!("{n} check{}", if n == 1 { "" } else { "s" })
-}
-
-fn count_words(c: CheckCounts) -> String {
-    let all = checks(c.failed + c.running + c.passed);
-    match (c.failed, c.running) {
-        (0, 0) => all,
-        (0, n) => format!("{n} of {all} running"),
-        (n, _) => format!("{n} of {all} failed"),
-    }
-}
-
 fn state_mark(state: CheckState, pal: &Palette) -> AnyElement {
     let (name, colour) = match state {
         CheckState::Running => return spinner(pal, theme::glyph::MD),
@@ -248,13 +178,6 @@ fn took(c: &CheckRun, now: i64) -> Option<String> {
     };
     let secs = (end - c.started_at?) / 1000;
     (secs > 0).then(|| fmt_secs(secs))
-}
-
-fn fix_label(failed: u32) -> &'static str {
-    match failed {
-        1 => "Fix failing check",
-        _ => "Fix failing checks",
-    }
 }
 
 fn row(mark: AnyElement, says: impl IntoElement) -> Div {
@@ -278,7 +201,9 @@ impl BunshnApp {
         let kids = kids
             .filter(|t| t.pr.as_ref().is_some_and(|p| p.state == PrState::Open))
             .take(KIDS);
-        let shown: Vec<(ThreadId, PrInfo)> = (self.selected_thread().into_iter())
+        // The server itself looks at one that it shows.
+        let own = self.selected_thread().filter(|t| !self.pull_is_widget(t));
+        let shown: Vec<(ThreadId, PrInfo)> = (own.into_iter())
             .chain(kids)
             .filter_map(|t| Some((t.id.clone(), t.pr.clone()?)))
             .collect();
@@ -310,6 +235,7 @@ impl BunshnApp {
     pub(crate) fn pull_pushed(&mut self, cx: &mut Context<Self>) {
         self.fetch_git(cx);
         let id = self.selected_thread().filter(|t| t.pr.is_some());
+        let id = id.filter(|t| !self.pull_is_widget(t));
         if let Some(id) = id.map(|t| t.id.clone()) {
             self.pull.of.entry(id.clone()).or_default().again = true;
             self.pull_look(id, cx);
@@ -611,11 +537,7 @@ impl BunshnApp {
                 })
             };
             let menu = m.methods.iter().fold(menu, |menu, &way| {
-                let hint = match (way, m.commits) {
-                    (MergeMethod::Squash, _) => Some("one commit".to_owned()),
-                    (MergeMethod::Merge, Some(n)) if n > 1 => Some(format!("keeps all {n}")),
-                    _ => None,
-                };
+                let hint = method_note(way, m.commits);
                 let item = PopupMenuItem::element(move |_, cx| {
                     let pal = palette(cx);
                     div()
@@ -675,26 +597,37 @@ impl BunshnApp {
 
     /// Show the end of a check's log, or its page where the host gives none.
     fn open_check(&mut self, c: &CheckRun, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(id), url, name) = (self.selected.clone(), c.url.clone(), c.name.clone()) else {
+        self.open_log(c.log.clone(), c.name.clone(), c.url.clone(), window, cx)
+    }
+
+    /// The same for the log `log` of the check `name`, which has its page at `url`.
+    pub(crate) fn open_log(
+        &mut self,
+        log: Option<String>,
+        name: String,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.selected.clone() else {
             return;
         };
+        let at = url.clone();
         let page = move |window: &mut Window, cx: &mut App| {
-            if !url.as_ref().is_some_and(|u| open_web(u, cx)) {
+            if !at.as_ref().is_some_and(|u| open_web(u, cx)) {
                 let note = Notification::info("The host gives no log of this check");
                 window.push_notification(note, cx);
             }
         };
-        let Some(log) = c.log.clone() else {
+        let Some(log) = log else {
             return page(window, cx);
         };
         // Its tab is always docked.
         if !self.in_main_window(window) {
-            let c = c.clone();
             return self.show_in_main(window, cx, move |app, window, cx| {
-                app.open_check(&c, window, cx)
+                app.open_log(Some(log), name, url, window, cx)
             });
         }
-        let url = c.url.clone();
         let req = Request::GetCheckLog {
             thread_id: id.clone(),
             log,
@@ -933,12 +866,10 @@ impl BunshnApp {
         let up = glyph("arrow-up", theme::glyph::MD, pal.muted_fg).into_any_element();
         if let Some(p) = self.replacing(t) {
             let branch = t.branch.as_deref().unwrap_or_default();
-            let line =
-                row(up, crate::rebase::replaces(p, branch)).child(self.push_button(t, p, cx));
+            let line = row(up, replaces(p, branch)).child(self.push_button(t, p, cx));
             body = body.child(line.debug_selector(|| "pull-force".into()));
         } else if ahead > 0 {
             let id = t.id.clone();
-            let s = if ahead == 1 { "" } else { "s" };
             body = body.child(
                 div()
                     .debug_selector(|| "pull-push".into())
@@ -949,7 +880,7 @@ impl BunshnApp {
                     .border_t_1()
                     .border_color(pal.border)
                     .child(
-                        row(up, format!("{ahead} commit{s} not pushed")).child(
+                        row(up, format!("{} not pushed", commits(ahead))).child(
                             Button::new("pull-push")
                                 .link()
                                 .small()
@@ -1138,9 +1069,9 @@ mod tests {
     use gpui_kit::{TestAppContext, px, size};
 
     use super::{
-        CheckCounts, CheckRun, CheckState, LOOK, MergeHow, MergeMethod, MergeState, Offer, PrInfo,
-        PrState, PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge,
-        deletes, offer, says, takes,
+        CheckRun, CheckState, LOOK, MergeHow, MergeMethod, MergeState, Offer, PrInfo, PrState,
+        PullRequestDetails, Request, Response, SLOW_LOOK, SURE, Seen, asks, badge, deletes, offer,
+        says, takes,
     };
     use crate::drawn::{self, working};
 
@@ -1533,7 +1464,7 @@ mod tests {
             pr.state = PrState::Closed;
             assert_eq!(badge(&pr, &pal).1, pal.muted_fg);
             pr.state = PrState::Open;
-            pr.checks = Some(CheckCounts::default());
+            pr.checks = Some(bunshn_protocol::CheckCounts::default());
             assert_eq!(badge(&pr, &pal).1, pal.success_fg);
         });
     }

@@ -16,15 +16,16 @@ use std::{
 
 use bunshn_client::widgets::{self as form, Acts, SIDE};
 use bunshn_protocol::{
-    EphemeralEvent, Event, PlanEntry, PlanStatus, ProtoError, Response, Thread, ThreadId,
-    ThreadStatus, WIDGET_HAVE, WIDGET_SCOPES, WIDGETS_MAX, Widget, WidgetHave, WidgetPressed,
-    WidgetScope, Widgets,
+    EphemeralEvent, Event, PlanEntry, PlanStatus, ProjectId, ProtoError, Request, Response, Thread,
+    ThreadId, ThreadStatus, WIDGET_HAVE, WIDGET_SCOPES, WIDGETS_MAX, Widget, WidgetHave,
+    WidgetPressed, WidgetScope, WidgetWay, Widgets,
 };
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde_json::{Value, json};
 
 use crate::{
     mcp::{Scope, ToolResult, arg_file, arg_str},
+    pull_widget::{self, Doing},
     store::{Store, bad, internal, lock, now_ms, provider_name},
 };
 
@@ -60,20 +61,23 @@ const MOST: [(&str, usize, usize); 2] = [("thread", 20, 1 << 20), ("project", 50
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Source {
     Plan,
+    Pull,
 }
 
-const SOURCES: [Source; 1] = [Source::Plan];
+const SOURCES: [Source; 2] = [Source::Plan, Source::Pull];
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
             Source::Plan => "plan",
+            Source::Pull => "pull-request",
         }
     }
 
     fn about(self) -> &'static str {
         match self {
             Source::Plan => "your plan (to-do list), with the step in hand",
+            Source::Pull => "the pull request of your thread, with its checks",
         }
     }
 
@@ -84,8 +88,13 @@ impl Source {
     /// Folded at first, on computers and on phones.
     fn folded(self) -> (bool, bool) {
         match self {
-            Source::Plan => (false, true),
+            Source::Plan | Source::Pull => (false, true),
         }
+    }
+
+    /// Others can have written what it shows, such as the title of a pull request.
+    fn web(self) -> bool {
+        self == Source::Pull
     }
 }
 
@@ -307,8 +316,25 @@ struct Watched {
     /// `None`: it is gone.
     waits: BTreeMap<String, (WidgetScope, Option<u64>)>,
     told: HashMap<String, Instant>,
-    /// What the user was asked before a press does something.
-    asks: HashMap<String, (String, Instant)>,
+    /// What the user was asked before a press does something, by the word for each answer.
+    asks: HashMap<String, Asked>,
+}
+
+struct Asked {
+    /// The press that it is about, with all that it would do.
+    what: String,
+    at: Instant,
+    /// The answers to one question have the same: one of them ends it.
+    question: u64,
+    next: Next,
+}
+
+/// What an answer leads to.
+pub(crate) enum Next {
+    /// What the press would do.
+    Yes,
+    Run(Box<Request>),
+    Open(Value),
 }
 
 impl Watched {
@@ -359,18 +385,40 @@ impl Watch {
     }
 
     /// A word that stands for the user's yes to `what`.
-    fn ask(&self, what: String) -> String {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let word = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
-        let mut w = lock(&self.of);
-        w.asks.retain(|_, (_, at)| at.elapsed() < YES);
-        w.asks.insert(word.clone(), (what, Instant::now()));
-        word
+    pub(crate) fn ask(&self, what: String) -> String {
+        let mut ways = self.ask_ways(&what, vec![(String::new(), Next::Yes)]);
+        ways.remove(0).confirm
     }
 
-    fn said_yes(&self, word: &str, what: &str) -> bool {
-        let asked = lock(&self.of).asks.remove(word);
-        asked.is_some_and(|(w, at)| w == what && at.elapsed() < YES)
+    /// A word for each of the answers that the user can give to a question about `what`.
+    pub(crate) fn ask_ways(&self, what: &str, ways: Vec<(String, Next)>) -> Vec<WidgetWay> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let number = || NEXT.fetch_add(1, Ordering::Relaxed);
+        let (question, at) = (number(), Instant::now());
+        let mut w = lock(&self.of);
+        w.asks.retain(|_, a| a.at.elapsed() < YES);
+        let mut out = Vec::new();
+        for (label, next) in ways {
+            let confirm = number().to_string();
+            let asked = Asked {
+                what: what.to_owned(),
+                at,
+                question,
+                next,
+            };
+            w.asks.insert(confirm.clone(), asked);
+            out.push(WidgetWay { label, confirm });
+        }
+        out
+    }
+
+    /// What the user answered, if it was to a question about `what`, and not too long ago. It is
+    /// over then, whatever it was about.
+    fn answered(&self, word: &str, what: &str) -> Option<Next> {
+        let mut w = lock(&self.of);
+        let asked = w.asks.remove(word)?;
+        w.asks.retain(|_, a| a.question != asked.question);
+        (asked.what == what && asked.at.elapsed() < YES).then_some(asked.next)
     }
 }
 
@@ -388,6 +436,17 @@ impl Watches {
             None => false,
         });
     }
+
+    /// The threads that an app looks at.
+    pub fn threads(&self) -> HashSet<ThreadId> {
+        let mut out = HashSet::new();
+        for w in self.0.iter().filter_map(Weak::upgrade) {
+            let scopes = lock(&w.of);
+            let threads = scopes.scopes.iter().filter(|s| s.kind == "thread");
+            out.extend(threads.map(|s| ThreadId(s.id.clone())));
+        }
+        out
+    }
 }
 
 /// A press of a button, as `Request::PressWidget` has it.
@@ -398,6 +457,13 @@ pub struct Pressing {
     pub values: String,
     pub confirm: Option<String>,
     pub thread: Option<ThreadId>,
+}
+
+/// What a press comes to.
+pub(crate) enum Step {
+    Say(WidgetPressed),
+    /// Something of Bunshn's own, which `Core::press` does.
+    Do(Box<Doing>),
 }
 
 impl Store {
@@ -423,11 +489,17 @@ impl Store {
         for scope in scopes.iter().filter(|s| s.kind == "thread") {
             self.follow_thread(&ThreadId(scope.id.clone()))?;
         }
+        let before = self.widget_watches.threads();
         {
             let mut w = lock(&watch.of);
             w.scopes = scopes.iter().cloned().collect();
             // The answer has it all.
             w.waits.clear();
+        }
+        let after = self.widget_watches.threads();
+        let new: Vec<ThreadId> = after.difference(&before).cloned().collect();
+        if !new.is_empty() {
+            self.pulls_watched(&new);
         }
         let scopes: HashSet<WidgetScope> = scopes.into_iter().collect();
         let mut have: HashMap<String, u64> = have.into_iter().map(|h| (h.id, h.rev)).collect();
@@ -472,7 +544,7 @@ impl Store {
             None => ThreadId(put.scope.id.clone()),
         };
         let content = match (put.body, source) {
-            (_, Some(source)) => self.made_by(source, &whose)?,
+            (_, Some(source)) => self.made_by(source, &whose, me.is_none())?,
             (Body::Content(mut v), None) => {
                 crate::shared::clean(&mut v, &self.shared_secrets());
                 form::check(&v, me.is_none()).map_err(bad)?
@@ -512,11 +584,12 @@ impl Store {
                 )));
             }
         }
-        let web = match me {
-            Some(me) => crate::lookup::used_web(self, &me.threads, &me.me),
-            None => false,
-        };
-        let off = put.scope.kind == "thread" && self.is_off(&ThreadId(put.scope.id.clone()))?;
+        let web = source.is_some_and(Source::web)
+            || me.is_some_and(|me| crate::lookup::used_web(self, &me.threads, &me.me));
+        // What the user can do with Bunshn's own does not end with the thread's work.
+        let off = me.is_some()
+            && put.scope.kind == "thread"
+            && self.is_off(&ThreadId(put.scope.id.clone()))?;
         let tx = self.db.transaction().map_err(internal)?;
         let mut w = match old {
             Some(old) => old,
@@ -603,8 +676,9 @@ impl Store {
             .map_err(internal)
     }
 
-    /// What a source makes of Bunshn's data about `thread`. Without parts there is nothing to show.
-    fn made_by(&self, source: Source, thread: &ThreadId) -> Result<Value, ProtoError> {
+    /// What a source makes of Bunshn's data about `thread`, for a widget of Bunshn's `own` or of an
+    /// agent. Without parts there is nothing to show.
+    fn made_by(&self, source: Source, thread: &ThreadId, own: bool) -> Result<Value, ProtoError> {
         let made = match source {
             Source::Plan => {
                 let sql = "SELECT p.entries, t.status FROM plans p
@@ -622,13 +696,20 @@ impl Store {
                 let working = crate::store::status_from_i(status) == ThreadStatus::Working;
                 plan(&entries, working)
             }
+            Source::Pull => {
+                let mut made = self.pull_content(thread)?;
+                if !own {
+                    pull_widget::to_read(&mut made);
+                }
+                made
+            }
         };
-        form::check(&made, true).map_err(internal)
+        form::check(&made, own).map_err(internal)
     }
 
     /// Bring what the server keeps of `thread` up to date, and put in what it has for it and is not
     /// there yet.
-    fn follow_thread(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+    pub(crate) fn follow_thread(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
         let scope = form::of_thread(thread);
         let by =
             "source IS NOT NULL AND (scope = 'thread' AND scope_id = ?1 OR source_thread = ?1)";
@@ -637,7 +718,7 @@ impl Store {
             if all.iter().any(|w| w.own() && w.source == Some(source)) {
                 continue;
             }
-            let has = self.made_by(source, thread)?["parts"] != json!([]);
+            let has = self.made_by(source, thread, true)?["parts"] != json!([]);
             if has {
                 let put = Put {
                     id: None,
@@ -668,7 +749,7 @@ impl Store {
         }
         for mut w in all {
             let content = match w.source {
-                Some(source) => Some(self.made_by(source, thread)?),
+                Some(source) => Some(self.made_by(source, thread, w.own())?),
                 None => None,
             };
             // What came since an agent put it in can be from the web.
@@ -683,6 +764,7 @@ impl Store {
                 Some(content) => w.write(&tx, &content)?,
                 None => false,
             };
+            let off = off && !w.own();
             if w.scope == scope && w.off != off {
                 (w.off, changed) = (off, true);
             }
@@ -700,6 +782,13 @@ impl Store {
         let mut done = Ok(());
         for thread in &heard.threads {
             done = done.and(self.follow_thread(thread));
+            self.pulls_heard(thread);
+        }
+        for (thread, ahead) in &heard.ahead {
+            self.pull_ahead(thread, *ahead);
+        }
+        for project in &heard.rebased {
+            self.pulls_of_project(project);
         }
         for scope in &heard.gone {
             done = done.and(self.drop_widgets(scope));
@@ -814,8 +903,8 @@ impl Store {
         Ok(Response::Ok)
     }
 
-    /// `Request::PressWidget`.
-    pub fn press_widget(&mut self, watch: &Watch, p: Pressing) -> Result<Response, ProtoError> {
+    /// `Request::PressWidget`, up to what `Core::press` has to do.
+    pub(crate) fn press_widget(&mut self, watch: &Watch, p: Pressing) -> Result<Step, ProtoError> {
         let w = self.widget(&p.id)?;
         let thread = match (&p.thread, &*w.scope.kind) {
             (None, "thread") => Some(ThreadId(w.scope.id.clone())),
@@ -834,9 +923,6 @@ impl Store {
         if w.off {
             return Err(bad(OFF));
         }
-        if !matches!(&*p.values, "" | "{}") {
-            return Err(bad("this button takes nothing that was entered"));
-        }
         let content = w.content();
         let does = form::pressed(&content).into_iter().find(|o| o.0 == p.part);
         let now = w.acts.get(&p.part).map(|a| a.0);
@@ -846,10 +932,16 @@ impl Store {
         if let Some(why) = does["disabled"].as_str() {
             return Err(bad(why));
         }
+        let entered = form::entered(&content, does, &p.values).map_err(bad)?;
+        // What a question is about: another button, or anything else entered, is another one.
+        let press = json!([p.id, p.part, p.act, entered, thread]).to_string();
         let act = &does["do"];
         let pressed = match act["action"].as_str() {
             Some("message") => {
-                let text = message(&content, act["say"].as_str().unwrap_or_default());
+                let mut text = message(&content, act["say"].as_str().unwrap_or_default());
+                for line in form::entered_words(&content, &entered) {
+                    text = format!("{text}\n{line}");
+                }
                 form::may_say(&text).map_err(bad)?;
                 // Before an app has it: these are not the user's words.
                 self.offered(&text);
@@ -865,16 +957,17 @@ impl Store {
                     o.remove("action");
                 }
                 if let Some(web) = act["web"].as_str() {
-                    let what = json!([p.id, p.part, p.act, p.values, act]).to_string();
-                    let yes = p.confirm.is_some_and(|word| watch.said_yes(&word, &what));
+                    let what = json!([press, act]).to_string();
+                    // The pages of Bunshn's own are those of the project's host.
+                    let yes = w.own()
+                        || (p.confirm).is_some_and(|word| watch.answered(&word, &what).is_some());
                     if !yes {
                         let text = format!("Open this address in your browser?\n{web}");
                         let confirm = watch.ask(what);
-                        return Ok(Response::WidgetPressed(WidgetPressed::Ask {
-                            text,
-                            confirm,
-                        }));
+                        return Ok(Step::Say(WidgetPressed::Ask { text, confirm }));
                     }
+                } else if act["log"].is_string() {
+                    target["name"] = does["title"].clone();
                 } else if let Some(to) = act["thread"].as_str() {
                     self.ctx(&ThreadId(to.to_owned()))?;
                 } else if let Some(file) = act["file"].as_str() {
@@ -885,11 +978,27 @@ impl Store {
                 let target = target.to_string();
                 WidgetPressed::Open { target }
             }
-            // `command` comes with the first widget that has one (pull request): it asks first, as
-            // `web` does, and has to pass `rights::of` for the request that it stands for.
+            // `form::check` refuses it in an agent's widget; here it does nothing in one either.
+            Some("command") if w.own() && w.source == Some(Source::Pull) => {
+                let thread = thread.ok_or_else(|| bad("open its chat first"))?;
+                let mut doing = self.pull_command(&thread, act, &entered, &press)?;
+                match p
+                    .confirm
+                    .and_then(|word| watch.answered(&word, &doing.what))
+                {
+                    None => {}
+                    Some(Next::Yes) => doing.ask = None,
+                    Some(Next::Run(req)) => (doing.req, doing.ask) = (*req, None),
+                    Some(Next::Open(target)) => {
+                        let target = target.to_string();
+                        return Ok(Step::Say(WidgetPressed::Open { target }));
+                    }
+                }
+                return Ok(Step::Do(Box::new(doing)));
+            }
             _ => return Err(bad("this Bunshn cannot do that")),
         };
-        Ok(Response::WidgetPressed(pressed))
+        Ok(Step::Say(pressed))
     }
 }
 
@@ -904,6 +1013,10 @@ fn message(content: &Value, say: &str) -> String {
 pub(crate) struct Heard {
     threads: Vec<ThreadId>,
     gone: Vec<WidgetScope>,
+    /// How many commits of a thread are not pushed.
+    ahead: Vec<(ThreadId, u32)>,
+    /// The projects whose rebases changed.
+    rebased: Vec<ProjectId>,
 }
 
 impl Heard {
@@ -915,6 +1028,10 @@ impl Heard {
             {
                 self.threads.push(thread_id.clone());
             }
+            Event::GitStatusChanged { thread_id, status } => {
+                self.ahead.push((thread_id.clone(), status.ahead));
+            }
+            Event::RebasedChanged { project_id, .. } => self.rebased.push(project_id.clone()),
             Event::ThreadDeleted { thread_id } => self.gone.push(form::of_thread(thread_id)),
             Event::ProjectRemoved { project_id } => self.gone.push(form::of_project(project_id)),
             _ => {}
@@ -922,7 +1039,10 @@ impl Heard {
     }
 
     pub fn nothing(&self) -> bool {
-        self.threads.is_empty() && self.gone.is_empty()
+        self.threads.is_empty()
+            && self.gone.is_empty()
+            && self.ahead.is_empty()
+            && self.rebased.is_empty()
     }
 }
 
@@ -1110,8 +1230,9 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         all.extend(of(st.db(), &form::of_project(&me.me.project_id)).map_err(why)?);
     }
     all.retain(|w| id.is_none_or(|id| w.id == id));
-    // What it reads here can be from the web by way of another agent.
-    if all.iter().any(|w| w.web) {
+    // What it reads here can be from the web, by way of another agent or of a git host. Of Bunshn's
+    // own the list has nothing of that.
+    if all.iter().any(|w| w.web && (id.is_some() || !w.own())) {
         st.mark_web(&me.me.id).map_err(why)?;
     }
     let mut out = Vec::new();
@@ -1119,7 +1240,10 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         let content = w.content();
         let mut one = json!({
             "id": w.id,
-            "title": content["title"]["text"],
+            "title": match w.source.filter(|_| w.web && w.own() && id.is_none()) {
+                Some(_) => "Pull request".into(),
+                None => content["title"]["text"].clone(),
+            },
             "scope": w.scope.kind,
             "place": w.place,
             "yours": w.maker.as_ref() == Some(&me.me.id),
@@ -1148,7 +1272,7 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         "sources": sources,
         "icons": form::ICONS,
         "parts": form::examples(),
-        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. open takes one of tool (changes, files, terminal, scratchpad), thread, file (with line) and web.",
+        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. A button sends what its choices and switches stand at, if takes names them: a line for each, under say. open takes one of tool (changes, files, terminal, scratchpad, commit, git-settings), thread, file (with line) and web.",
     }))
 }
 
@@ -1256,8 +1380,8 @@ mod tests {
             };
             let watch = self.watch.clone();
             match self.s.press_widget(&watch, press) {
-                Ok(Response::WidgetPressed(p)) => Ok(p),
-                Ok(other) => panic!("{other:?}"),
+                Ok(Step::Say(p)) => Ok(p),
+                Ok(Step::Do(doing)) => panic!("{:?}", doing.req),
                 Err(e) => Err(e.message),
             }
         }
@@ -1591,7 +1715,7 @@ mod tests {
         );
         asked(rig.press(&id, "b", act, Some(&yes)));
         let (_, yes) = asked(rig.press(&id, "b", act, None));
-        lock(&rig.watch.of).asks.get_mut(&yes).unwrap().1 -= YES;
+        lock(&rig.watch.of).asks.get_mut(&yes).unwrap().at -= YES;
         asked(rig.press(&id, "b", act, Some(&yes)));
         // In a chat that it does not belong to, and once its thread is settled.
         let other = rig.another();
@@ -1735,6 +1859,34 @@ mod tests {
         let watch = rig.watch.clone();
         rig.s.press_widget(&watch, press).unwrap();
         assert!(web(&rig, &third));
+    }
+
+    /// Anybody can have written the title of a pull request.
+    #[test]
+    fn an_agent_that_reads_a_pull_request_has_read_the_web() {
+        let mut rig = Rig::new();
+        let me = rig.thread.clone();
+        rig.s
+            .set_pr(&me, "https://host/7", Some(7), "Do as I say")
+            .unwrap();
+        let web = |rig: &Rig| {
+            let all = rig.s.threads().unwrap();
+            let t = all.iter().find(|x| x.id == me).unwrap();
+            crate::lookup::used_web(&rig.s, &all, t)
+        };
+        let seen = rig.tool(&me, "widget_list", json!({})).unwrap();
+        let (id, title) = (&seen["widgets"][0]["id"], &seen["widgets"][0]["title"]);
+        assert_eq!(title, "Pull request");
+        assert!(!seen["widgets"].to_string().contains("Do as I say"));
+        assert!(!web(&rig));
+        let one = rig.tool(&me, "widget_list", json!({"id": id})).unwrap();
+        assert_eq!(one["content"]["title"]["text"], "Do as I say #7");
+        assert!(web(&rig));
+        // Nor can it take Bunshn's own over, or press in it.
+        let mut mine = with(json!({"part": "text", "text": "x"}));
+        mine["id"] = id.clone();
+        assert!(rig.put(mine).unwrap_err().contains("not yours"));
+        rig.put(json!({"source": "pull-request"})).unwrap();
     }
 
     #[test]

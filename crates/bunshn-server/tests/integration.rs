@@ -29084,3 +29084,295 @@ async fn every_harness_hears_once() {
     }
     server.shutdown().await;
 }
+
+/// The widget of the pull request of `m`, once it is as `ready` says.
+async fn pull_widget(
+    rig: &mut Rig,
+    ready: impl Fn(&bunshn_client::widgets::View) -> bool,
+) -> (String, bunshn_client::widgets::View) {
+    let mut last = None;
+    for _ in 0..200 {
+        for w in widgets(rig, Vec::new()).await.list {
+            let about = bunshn_client::widgets::about(&w.about);
+            if about.maker.is_empty() && about.source == "pull-request" {
+                let view = bunshn_client::widgets::read(&w.content);
+                if ready(&view) {
+                    return (w.id, view);
+                }
+                last = Some(view);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("it never comes: {last:#?}");
+}
+
+fn button_of(view: &bunshn_client::widgets::View, part: &str) -> bunshn_client::widgets::Press {
+    let all = view.lines.iter().filter_map(|l| l.press.clone());
+    all.into_iter()
+        .find(|p| p.part == part)
+        .unwrap_or_else(|| panic!("no {part} in {view:#?}"))
+}
+
+fn has_button(
+    part: &'static str,
+    label: &'static str,
+) -> impl Fn(&bunshn_client::widgets::View) -> bool {
+    move |v| {
+        let mut all = v.lines.iter().filter_map(|l| l.press.as_ref());
+        all.any(|p| p.part == part && p.label == label)
+    }
+}
+
+/// Press `part` with what stands in the widget, or with `picks`.
+async fn press_as(
+    rig: &mut Rig,
+    id: &str,
+    view: &bunshn_client::widgets::View,
+    part: &str,
+    picks: &[(&str, &str)],
+    confirm: Option<&str>,
+) -> Result<bunshn_protocol::WidgetPressed, String> {
+    let press = button_of(view, part);
+    let picks = picks.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+    let req = Request::PressWidget {
+        id: id.into(),
+        part: part.into(),
+        act: press.act,
+        values: view.values(&press, &picks.collect()),
+        confirm: confirm.map(str::to_owned),
+        thread: Some(rig.thread.clone()),
+    };
+    match rig.try_call(req).await {
+        Ok(Response::WidgetPressed(p)) => Ok(p),
+        Ok(other) => panic!("{other:?}"),
+        Err(e) => Err(e.message),
+    }
+}
+
+fn question(p: Result<bunshn_protocol::WidgetPressed, String>) -> (String, String) {
+    match p {
+        Ok(bunshn_protocol::WidgetPressed::Ask { text, confirm }) => (text, confirm),
+        other => panic!("no question: {other:?}"),
+    }
+}
+
+/// A yes counts once, on its connection, for the commit, the options and the widget that the
+/// question was about.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widget_merges_only_what_the_user_said_yes_to() {
+    use bunshn_protocol::WidgetPressed;
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let (id, view) = pull_widget(&mut m.rig, has_button("next", "Merge")).await;
+    let merged = |m: &Merging| m.asked("PUT $PULL/merge", &[]);
+    let (text, yes) = question(press_as(&mut m.rig, &id, &view, "next", &[], None).await);
+    let first = format!("Merge #7 into main and delete {}?", m.branch);
+    assert_eq!(text.lines().next(), Some(&*first));
+    assert!(
+        text.contains(&format!("at commit {}", &m.head[..7])),
+        "{text}"
+    );
+    assert!(text.contains("Then removes the worktree"), "{text}");
+
+    // A word that was made up, and one from another connection.
+    question(press_as(&mut m.rig, &id, &view, "next", &[], Some("1")).await);
+    let thread = m.rig.thread.clone();
+    let mut other = Rig::new_existing(m.server.pairing(), &m.dir, thread).await;
+    question(press_as(&mut other, &id, &view, "next", &[], Some(&yes)).await);
+    // Other options than in the question: it is asked anew, and the old word is used up.
+    let merge = [("how", "Merge"), ("branch", "false")];
+    let (text, _) = question(press_as(&mut m.rig, &id, &view, "next", &merge, Some(&yes)).await);
+    assert!(
+        text.starts_with("Merge #7 into main?\nMerge commit"),
+        "{text}"
+    );
+    question(press_as(&mut m.rig, &id, &view, "next", &[], Some(&yes)).await);
+    assert!(!merged(&m));
+
+    // Another commit between the question and the yes, which the server has not seen.
+    let (_, yes) = question(press_as(&mut m.rig, &id, &view, "next", &[], None).await);
+    let was = m.head.clone();
+    std::fs::write(m.worktree.join("g.txt"), "g\n").unwrap();
+    git_in(&m.worktree, &["add", "."]);
+    git_in(&m.worktree, &["commit", "-qm", "more"]);
+    git_in(&m.worktree, &["push", "-q"]);
+    m.head = git_in(&m.worktree, &["rev-parse", "HEAD"]);
+    m.github("clean", serde_json::json!({}));
+    m.checks(&["success"]);
+    let why = press_as(&mut m.rig, &id, &view, "next", &[], Some(&yes)).await;
+    assert!(why.unwrap_err().contains("other commits on the host"));
+    assert!(!merged(&m));
+    // Now it has: the button of before is another one.
+    let act = button_of(&view, "next").act;
+    let (_, now) = pull_widget(&mut m.rig, |v| {
+        has_button("next", "Merge")(v) && button_of(v, "next").act != act
+    })
+    .await;
+    let why = press_as(&mut m.rig, &id, &view, "next", &[], None).await;
+    assert!(why.unwrap_err().contains("has changed"));
+    let (text, yes) = question(press_as(&mut m.rig, &id, &now, "next", &merge, None).await);
+    assert!(
+        text.contains(&m.head[..7]) && !text.contains(&was[..7]),
+        "{text}"
+    );
+    let done = press_as(&mut m.rig, &id, &now, "next", &merge, Some(&yes)).await;
+    assert_eq!(done, Ok(WidgetPressed::Done));
+    assert!(m.asked("PUT $PULL/merge", &[r#""merge_method":"merge""#, &m.head]));
+    assert!(m.on_remote() && !m.worktree.exists());
+    let (_, over) = pull_widget(&mut m.rig, |v| v.finished).await;
+    assert_eq!(over.lines[0].title, "Merged into main");
+    assert!(over.lines.iter().all(|l| l.press.is_none()));
+    m.server.shutdown().await;
+
+    // How it was merged is kept for the next one.
+    let db = rusqlite::Connection::open(m.data.join("bunshn.db")).unwrap();
+    let sql = "SELECT value FROM config WHERE key = 'pull_how'";
+    let how: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+    let how: serde_json::Value = serde_json::from_str(&how).unwrap();
+    assert_eq!(
+        how,
+        serde_json::json!({"method": "Merge", "keep_branch": true, "keep_worktree": false})
+    );
+}
+
+/// Files in the way of an update are named, and both ways on are there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widget_updates_past_changed_files() {
+    use bunshn_protocol::WidgetPressed;
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    // Main gets a file that is here too, and is not committed.
+    std::fs::write(m.dir.join("new.txt"), "main\n").unwrap();
+    git_in(&m.dir, &["add", "new.txt"]);
+    git_in(&m.dir, &["commit", "-qm", "main goes on"]);
+    git_in(&m.dir, &["push", "-q", "origin", "HEAD:main"]);
+    git_in(&m.dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    std::fs::write(m.worktree.join("new.txt"), "mine\n").unwrap();
+    m.github("behind", serde_json::json!({}));
+    m.look().await;
+    let (id, view) = pull_widget(&mut m.rig, has_button("next", "Update from main")).await;
+    let choose = |p| match p {
+        Ok(WidgetPressed::Choose { text, ways }) => (text, ways),
+        other => panic!("{other:?}"),
+    };
+    let (text, ways) = choose(press_as(&mut m.rig, &id, &view, "next", &[], None).await);
+    assert!(
+        text.contains("1 changed file is in the way:\nnew.txt"),
+        "{text}"
+    );
+    let labels: Vec<_> = ways.iter().map(|w| &*w.label).collect();
+    assert_eq!(labels, ["Stash and update", "Commit\u{2026}"]);
+    let commit = press_as(&mut m.rig, &id, &view, "next", &[], Some(&ways[1].confirm)).await;
+    let Ok(WidgetPressed::Open { target }) = commit else {
+        panic!("{commit:?}")
+    };
+    let target: serde_json::Value = serde_json::from_str(&target).unwrap();
+    assert_eq!(
+        target,
+        serde_json::json!({"tool": "commit", "then": "update"})
+    );
+    // That ended the question: the other answer is none any more.
+    let stash = press_as(&mut m.rig, &id, &view, "next", &[], Some(&ways[0].confirm)).await;
+    let (_, ways) = choose(stash);
+    assert_eq!(
+        std::fs::read_to_string(m.worktree.join("new.txt")).unwrap(),
+        "mine\n"
+    );
+    let head = git_in(&m.worktree, &["rev-parse", "HEAD"]);
+    let done = press_as(&mut m.rig, &id, &view, "next", &[], Some(&ways[0].confirm)).await;
+    assert!(
+        matches!(done, Ok(WidgetPressed::Done | WidgetPressed::Choose { .. })),
+        "{done:?}"
+    );
+    assert_ne!(
+        git_in(&m.worktree, &["rev-parse", "HEAD"]),
+        head,
+        "{done:?}"
+    );
+    // What is not pushed comes first, by a press of its own.
+    let (_, view) = pull_widget(&mut m.rig, has_button("push", "Push")).await;
+    let done = press_as(&mut m.rig, &id, &view, "push", &[], None).await;
+    assert_eq!(done, Ok(WidgetPressed::Done));
+    let here = git_in(&m.worktree, &["rev-parse", "HEAD"]);
+    assert_eq!(git_in(&m.bare, &["rev-parse", &m.branch]), here);
+    m.server.shutdown().await;
+}
+
+/// A log opens, and the message about what fails goes into the box, not to the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_widget_shows_logs_and_writes_the_message_about_them() {
+    use bunshn_protocol::WidgetPressed;
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let at = format!(
+        "GET $REPO/commits/{}/check-runs?per_page=100&page=1",
+        m.head
+    );
+    m.set(
+        &at,
+        serde_json::json!({"check_runs": [{"id": 11, "name": "unit", "status": "completed",
+            "conclusion": "failure", "app": {"slug": "github-actions"},
+            "html_url": "https://example.com/job/11"}]}),
+    );
+    m.look().await;
+    let (id, view) = pull_widget(&mut m.rig, has_button("fix", "Fix failing check")).await;
+    assert_eq!(view.fact, "1 of 1 check failed");
+    let log = press_as(&mut m.rig, &id, &view, "check-0", &[], None).await;
+    let Ok(WidgetPressed::Open { target }) = log else {
+        panic!("{log:?}")
+    };
+    let target: serde_json::Value = serde_json::from_str(&target).unwrap();
+    let page = "https://example.com/job/11";
+    assert_eq!(
+        target,
+        serde_json::json!({"log": "11", "name": "unit", "page": page})
+    );
+    let fix = press_as(&mut m.rig, &id, &view, "fix", &[], None).await;
+    let Ok(WidgetPressed::Put { text, .. }) = fix else {
+        panic!("{fix:?}")
+    };
+    assert!(
+        text.starts_with("The check \"unit\" fails on pull request #7"),
+        "{text}"
+    );
+    // The title is the address of the pull request, without a question, as its page is Bunshn's.
+    let web = view.press.clone().expect("the title opens it");
+    let req = Request::PressWidget {
+        id,
+        part: web.part,
+        act: web.act,
+        values: String::new(),
+        confirm: None,
+        thread: None,
+    };
+    let Response::WidgetPressed(WidgetPressed::Open { target }) = m.rig.call(req).await else {
+        panic!("open")
+    };
+    assert!(target.contains(&m.url), "{target}");
+    m.server.shutdown().await;
+}
+
+/// The host is asked because an app looks at the thread, and each ask for the widgets is no look.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_is_looked_at_for_a_widget_on_show() {
+    let mut m = Merging::new(ForgeKind::GitHub).await;
+    let asked = |m: &Merging| {
+        let what = format!("GET {}", m.pull);
+        m.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| **s == what)
+            .count()
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = asked(&m);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(asked(&m), before, "nobody looks at it");
+    pull_widget(&mut m.rig, has_button("next", "Merge")).await;
+    let first = asked(&m);
+    for _ in 0..20 {
+        widgets(&mut m.rig, Vec::new()).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(asked(&m), first);
+    m.server.shutdown().await;
+}

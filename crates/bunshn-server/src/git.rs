@@ -470,6 +470,12 @@ pub fn status(cwd: &Path, is_worktree: bool) -> Result<GitStatus> {
     Ok(st)
 }
 
+/// How many commits its upstream does not have; `None` without an upstream.
+pub fn ahead(cwd: &Path) -> Option<u32> {
+    let args = ["rev-list", "--count", "@{upstream}..HEAD"];
+    ok(cwd, &args).ok()?.parse().ok()
+}
+
 pub fn remote_url(cwd: &Path) -> Option<String> {
     ok(cwd, &["config", "--get", "remote.origin.url"])
         .ok()

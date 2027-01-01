@@ -57,6 +57,7 @@ pub mod port;
 mod project_trust;
 mod provider;
 mod pull;
+mod pull_widget;
 mod questions;
 mod rebase;
 mod repo_actions;
@@ -2571,6 +2572,7 @@ impl Server {
         tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
+        tokio::spawn(core.clone().follow_pulls());
         let ep = endpoint.clone();
         let accept_core = core.clone();
         let strangers = Arc::new(Semaphore::new(MAX_STRANGERS));
@@ -2910,16 +2912,7 @@ async fn serve_connection(
                     return Ok(());
                 };
                 let own = matches!(who, Who::Local);
-                let why = match rights::of(&req) {
-                    _ if own => None,
-                    Right::Any => None,
-                    Right::Trust => Some("only Bunshn on the server's own computer can trust commands"),
-                    Right::Devices => Some("only this machine's own client may manage devices"),
-                    Right::Answer => core.trusts_a_skill(&req).then_some(
-                        "only Bunshn on the server's own computer can always allow this; here you can allow it once",
-                    ),
-                };
-                if let Some(why) = why {
+                if let Some(why) = may_not(&core, own, &req) {
                     let result = Err(store::bad(why));
                     write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
                     continue;
@@ -2951,7 +2944,8 @@ async fn serve_connection(
                                     confirm,
                                     thread,
                                 };
-                                lock(&core.store).press_widget(&watch, press)
+                                let may = |req: &Request| may_not(&core, own, req);
+                                core.press(&watch, press, may).await
                             }
                             req => core.client_asks(req).await,
                         };
@@ -3151,6 +3145,19 @@ enum Lane {
     Work,
     /// ... and the sign-ins to git hosts (network).
     Forge,
+}
+
+/// Why a connection may not send this request. `own`: it is this computer's own client.
+fn may_not(core: &Core, own: bool, req: &Request) -> Option<&'static str> {
+    match rights::of(req) {
+        _ if own => None,
+        Right::Any => None,
+        Right::Trust => Some("only Bunshn on the server's own computer can trust commands"),
+        Right::Devices => Some("only this machine's own client may manage devices"),
+        Right::Answer => core.trusts_a_skill(req).then_some(
+            "only Bunshn on the server's own computer can always allow this; here you can allow it once",
+        ),
+    }
 }
 
 fn lane(req: &Request) -> Lane {

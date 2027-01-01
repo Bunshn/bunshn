@@ -742,7 +742,7 @@ impl BunshnApp {
             // Someone's new commits have the row for a pull.
             if !p.moved {
                 let button = self.push_button(t, p, cx);
-                let what = crate::rebase::replaces(p, &r.branch);
+                let what = bunshn_client::pulls::replaces(p, &r.branch);
                 rows.push(row("arrow-up", what, String::new(), button));
             }
         } else if l.ahead > 0 && l.remote.is_some() {
