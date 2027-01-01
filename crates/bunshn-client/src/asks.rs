@@ -6,9 +6,12 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, Event, Project, ProjectId, Thread, ThreadId,
+    Approval, ApprovalDecision, ApprovalId, Event, Project, ProjectId, Role, Thread, ThreadId,
     ThreadOrigin, ThreadStatus,
 };
+
+use crate::aloud;
+use crate::words::one_line;
 
 /// How long the buttons of the next request are off after an answer: a second press must not
 /// approve what nobody has read.
@@ -137,6 +140,29 @@ pub fn name(t: &Thread) -> String {
         _ => t.title.clone(),
     }
 }
+
+/// What the agent wrote last before it asked for a permission: the last sentence of its prose in
+/// this turn, without Markdown (with the one before it if that is very short). It is the agent's word for why, not Bunshn's: show it as such.
+/// `messages`: those before the request, in order. Call it only for a request without questions.
+pub fn said<'a>(messages: impl DoubleEndedIterator<Item = (Role, &'a str)>) -> Option<String> {
+    let mut own = messages
+        .rev()
+        .take_while(|(role, _)| *role == Role::Assistant);
+    let last = own.find_map(|(_, text)| {
+        let all = aloud::paragraphs(text, |_| false);
+        let prose = |say: &String| ![aloud::CODE, aloud::DIAGRAM].contains(&say.as_str());
+        (all.iter().rev()).find_map(|p| p.say.iter().rfind(|s| prose(s)).cloned())
+    })?;
+    let last = one_line(&last);
+    Some(match last.char_indices().nth(SAID) {
+        Some((at, _)) => format!("{}\u{2026}", last[..at].trim_end()),
+        None => last,
+    })
+    .filter(|s| !s.is_empty())
+}
+
+/// The longest that [`said`] gives, in characters.
+const SAID: usize = 300;
 
 /// When a request was made, in Unix milliseconds: its id says so (`docs/PROTOCOL.md`).
 pub fn asked_at(id: &ApprovalId) -> Option<i64> {
@@ -384,6 +410,23 @@ mod tests {
             .collect();
         out.sort();
         out
+    }
+
+    #[test]
+    fn a_request_has_the_last_sentence_of_its_agent() {
+        use Role::{Assistant, User};
+        let of = |list: &[(Role, &str)]| said(list.iter().copied());
+        let why = "The tests need a **fresh** folder, and this one is not. I will now delete `old/build`, which they fill again.";
+        let said = Some("I will now delete old/build, which they fill again.".to_owned());
+        assert_eq!(of(&[(User, "go"), (Assistant, why)]), said);
+        // What is no sentence is passed over, and so is an empty message.
+        let code = format!("{why}\n\n```sh\nrm -r old/build\n```");
+        assert_eq!(of(&[(Assistant, &code), (Assistant, " ")]), said);
+        // Words of an earlier turn, or of the user, are not about this request.
+        assert_eq!(of(&[(Assistant, why), (User, "go on")]), None);
+        assert_eq!(of(&[]), None);
+        let long = "word ".repeat(80);
+        assert!(of(&[(Assistant, &long)]).unwrap().chars().count() <= SAID + 1);
     }
 
     #[test]
