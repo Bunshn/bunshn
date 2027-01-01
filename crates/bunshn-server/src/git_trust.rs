@@ -683,7 +683,9 @@ mod tests {
     /// What `listed` makes of a git that ends each call with the next of `codes`.
     fn read(codes: &[i32]) -> Result<bool> {
         let mut codes = codes.iter();
-        let (out, scoped) = listed(|_| {
+        let mut with_scopes = false;
+        let (out, scoped) = listed(|args| {
+            with_scopes = args.contains(&"--show-scope");
             let code = *codes.next().expect("one call too many");
             Ok(Output {
                 ok: code == 0,
@@ -693,6 +695,8 @@ mod tests {
             })
         })?;
         assert!(out.ok);
+        // Read as what was asked for.
+        assert_eq!(scoped, with_scopes);
         Ok(scoped)
     }
 
