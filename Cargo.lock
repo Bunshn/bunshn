@@ -1051,7 +1051,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows 0.62.2",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "wry",
  "x11rb",
  "zbus 5.19.1",
@@ -1063,7 +1063,7 @@ version = "0.0.0-dev"
 dependencies = [
  "sha2 0.11.3",
  "thiserror 2.0.24",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1114,7 +1114,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "uuid",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1142,7 +1142,7 @@ dependencies = [
  "libc",
  "ring",
  "serde_json",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
