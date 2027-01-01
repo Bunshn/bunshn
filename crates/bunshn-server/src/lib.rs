@@ -3022,6 +3022,10 @@ impl Follows {
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            // Sent by the connection itself, for what it asked about (`widgets.rs`).
+            | EphemeralEvent::ShowsWidgets { .. }
+            | EphemeralEvent::WidgetChanged { .. }
+            | EphemeralEvent::WidgetGone { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }

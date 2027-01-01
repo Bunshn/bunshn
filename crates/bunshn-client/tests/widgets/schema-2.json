@@ -1,0 +1,42 @@
+{
+ "schema": 2,
+ "title": {
+  "text": "Release",
+  "state": "failed",
+  "do": {
+   "action": "message",
+   "say": "x"
+  },
+  "act": 1
+ },
+ "icon": "bug",
+ "fact": "2 left",
+ "fact_always": true,
+ "parts": [
+  {
+   "part": "steps",
+   "text": "Linux (done)",
+   "rows": [
+    {
+     "title": "Linux",
+     "state": "done"
+    }
+   ]
+  },
+  {
+   "part": "button",
+   "text": "Publish",
+   "id": "p",
+   "label": "Publish",
+   "do": {
+    "action": "message",
+    "say": "Publish"
+   },
+   "act": 2
+  },
+  {
+   "part": "button",
+   "id": "q"
+  }
+ ]
+}

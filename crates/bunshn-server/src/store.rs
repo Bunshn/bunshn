@@ -1787,6 +1787,9 @@ impl Store {
             | Request::CloseTerminal { .. }
             | Request::WatchTerminal { .. }
             | Request::Follow { .. }
+            | Request::GetWidgets { .. }
+            | Request::SetWidget { .. }
+            | Request::PressWidget { .. }
             | Request::ListHarnesses
             | Request::HarnessDefault { .. }
             | Request::PlanLimits { .. }

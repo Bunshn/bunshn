@@ -1,0 +1,115 @@
+{
+ "schema": 1,
+ "title": {
+  "text": "Open bugs",
+  "state": "failed",
+  "do": {
+   "action": "open",
+   "web": "https://example.com/bugs"
+  },
+  "act": 4
+ },
+ "icon": "bug",
+ "fact": "3 open",
+ "now": "Basket is empty",
+ "parts": [
+  {
+   "part": "text",
+   "text": "Two are new."
+  },
+  {
+   "part": "facts",
+   "text": "Version: 2.4.0",
+   "rows": [
+    {
+     "name": "Version",
+     "value": "2.4.0"
+    }
+   ]
+  },
+  {
+   "part": "list",
+   "text": "Basket is empty SHOP-91 (failed)",
+   "rows": [
+    {
+     "id": "s91",
+     "title": "Basket is empty",
+     "note": "SHOP-91",
+     "state": "failed",
+     "since": 1798800000000,
+     "do": {
+      "action": "message",
+      "say": "Look into SHOP-91"
+     },
+     "label": "Look into it",
+     "act": 5
+    }
+   ]
+  },
+  {
+   "part": "steps",
+   "text": "Build (done)\nTest (working)\nPublish",
+   "rows": [
+    {
+     "title": "Build",
+     "state": "done"
+    },
+    {
+     "title": "Test",
+     "state": "working"
+    },
+    {
+     "title": "Publish"
+    }
+   ]
+  },
+  {
+   "part": "notice",
+   "text": "The key ends in 9 days",
+   "state": "warning"
+  },
+  {
+   "part": "group",
+   "text": "Older\nSHOP-12",
+   "title": "Older",
+   "fact": "1",
+   "folded": true,
+   "parts": [
+    {
+     "part": "text",
+     "text": "SHOP-12"
+    }
+   ]
+  },
+  {
+   "part": "button",
+   "text": "Look into all",
+   "id": "all",
+   "label": "Look into all",
+   "warning": "Starts 3 threads",
+   "must": [
+    "warning"
+   ],
+   "do": {
+    "action": "message",
+    "say": "Look into the 3 open bugs"
+   },
+   "act": 6
+  },
+  {
+   "part": "button",
+   "text": "Merge",
+   "id": "merge",
+   "label": "Merge",
+   "disabled": "A check still runs",
+   "must": [
+    "disabled"
+   ],
+   "do": {
+    "action": "message",
+    "say": "Merge it"
+   },
+   "act": 7
+  }
+ ]
+}

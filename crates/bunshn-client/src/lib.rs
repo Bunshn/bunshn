@@ -25,6 +25,7 @@ pub mod server_update;
 pub mod skills;
 pub mod turn;
 pub mod unsent;
+pub mod widgets;
 pub mod words;
 pub mod workers;
 
