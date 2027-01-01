@@ -2286,6 +2286,8 @@ impl Render for BunshnApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_at(window, |app, window, cx| window.focus(&app.focus, cx));
         }
+        // Before the preview, which hides while a tab is dragged.
+        self.sync_drag(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
@@ -2299,7 +2301,6 @@ impl Render for BunshnApp {
         let in_overview = self.view == View::Overview;
         self.sync_narrow(win_w);
         self.sync_ring(window, cx);
-        self.sync_drag(window, cx);
         // The Overview has its own inspector instead of the tools.
         let open = self.side_seen(place::Strip::Dock);
         // The tools stand in the place of the chat.
@@ -2590,8 +2591,10 @@ impl BunshnApp {
     fn sync_narrow(&mut self, win_w: f32) {
         let min = self.tools_dock().map_or(PANEL_MIN, |d| d.min);
         let was = std::mem::replace(&mut self.boards.narrow, layout::narrow(win_w, min));
-        if self.boards.narrow && !was {
-            // What filled the window still does.
+        let resized = std::mem::replace(&mut self.boards.win_w, win_w) != win_w;
+        if self.boards.narrow && !was && resized {
+            // What filled the window still does. Without a new size the tools have moved, and
+            // whoever moved them has said which of the two shows.
             self.boards.turned = self.settings.panel_max;
         }
     }

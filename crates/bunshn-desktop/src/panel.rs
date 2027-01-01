@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint, with_hint};
-use crate::place::{Left, Opens, Places, Spot, Strip};
+use crate::place::{Left, Opens, Spot, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
@@ -584,7 +584,10 @@ impl BunshnApp {
                 cx.notify();
                 return;
             }
-            Some((Strip::Dock, Left::Nothing)) => self.settings.panel_max = false,
+            Some((Strip::Dock, Left::Nothing)) => {
+                self.settings.panel_max = false;
+                self.boards.turned = false;
+            }
             Some(_) => {}
         }
         self.save_settings();
@@ -647,7 +650,8 @@ impl BunshnApp {
                         .child(icon("x").with_size(gpui_kit::component::Size::Size(px(
                             crate::theme::glyph::SM,
                         ))));
-                let drags = strip.is_main() || Places::can_leave(t);
+                // Only the main window takes a tab in.
+                let drags = strip.is_main();
                 let row = div()
                     .id(group)
                     .debug_selector(move || format!("tab-{}", t.label()));

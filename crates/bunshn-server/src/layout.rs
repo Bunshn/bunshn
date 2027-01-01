@@ -38,37 +38,59 @@ pub(crate) struct Apps(Mutex<State>);
 #[derive(Default)]
 struct State {
     apps: HashMap<u64, App>,
-    /// The connection that the user's last message to each thread came from.
-    from: HashMap<ThreadId, u64>,
+    /// Who sent the user's last message to each thread.
+    from: HashMap<ThreadId, Sender>,
+    /// Who queued the prompts that wait, by their ids.
+    queued: HashMap<i64, Sender>,
     /// Who was asked, and who waits for its answer.
     asks: HashMap<u64, (u64, oneshot::Sender<Result<String, String>>)>,
     last_ask: u64,
 }
 
+#[derive(Clone, Copy)]
+struct Sender {
+    n: u64,
+    /// The paired device; `None` for this computer's own app.
+    device: Option<i64>,
+}
+
 struct App {
+    device: Option<i64>,
     /// What `TellLayout` last said is where. A phone never says.
     shows: Option<String>,
     /// What goes to this connection alone.
     tx: mpsc::Sender<EphemeralEvent>,
 }
 
-/// The thread that a request carries a message of the user's to. A thread that a request starts
+/// The thread that a request carries a message of the user's to now. A queued one counts once it
+/// goes (`Apps::queued_goes`): until then the agent works for somebody else's. A thread that a request starts
 /// has no id yet: `Core::start_thread` says it (`Apps::sent_here`).
 pub(crate) fn message_for(req: &Request) -> Option<&ThreadId> {
     match req {
         Request::SendPrompt { thread_id, .. }
-        | Request::QueuePrompt { thread_id, .. }
         | Request::SendWithFiles { thread_id, .. }
         | Request::SteerPrompt { thread_id, .. } => Some(thread_id),
         _ => None,
     }
 }
 
+impl State {
+    fn sender(&self, n: u64) -> Option<Sender> {
+        let device = self.apps.get(&n)?.device;
+        Some(Sender { n, device })
+    }
+}
+
 impl Apps {
     /// A new connection: what is for it alone comes out of the receiver.
-    pub(crate) fn connected(&self, n: u64) -> mpsc::Receiver<EphemeralEvent> {
+    pub(crate) fn connected(&self, n: u64, device: Option<i64>) -> mpsc::Receiver<EphemeralEvent> {
         let (tx, rx) = mpsc::channel(4);
-        lock(&self.0).apps.insert(n, App { shows: None, tx });
+        let app = App {
+            device,
+            shows: None,
+            tx,
+        };
+        lock(&self.0).apps.insert(n, app);
         rx
     }
 
@@ -80,7 +102,26 @@ impl Apps {
     }
 
     pub(crate) fn sent(&self, thread: &ThreadId, n: u64) {
-        lock(&self.0).from.insert(thread.clone(), n);
+        let mut state = lock(&self.0);
+        if let Some(who) = state.sender(n) {
+            state.from.insert(thread.clone(), who);
+        }
+    }
+
+    /// The request in hand queued the prompt `id`.
+    pub(crate) fn queued_here(&self, id: i64) {
+        let mut state = lock(&self.0);
+        if let Some(who) = FROM.try_with(|n| *n).ok().and_then(|n| state.sender(n)) {
+            state.queued.insert(id, who);
+        }
+    }
+
+    /// The queued prompt `id` is sent to `thread` now.
+    pub(crate) fn queued_goes(&self, id: i64, thread: &ThreadId) {
+        let mut state = lock(&self.0);
+        if let Some(who) = state.queued.remove(&id) {
+            state.from.insert(thread.clone(), who);
+        }
     }
 
     /// The request in hand started `thread` with a message. Call it before the agent runs.
@@ -93,16 +134,26 @@ impl Apps {
     /// The app of the first of `line` that has one: its number, what it shows and the way to it.
     fn of(&self, line: &[ThreadId]) -> Result<(u64, String, mpsc::Sender<EphemeralEvent>), String> {
         let state = lock(&self.0);
-        let n = *line
+        let who = *line
             .iter()
             .find_map(|t| state.from.get(t))
             .ok_or("no message from a device is known for this thread")?;
-        let app = state.apps.get(&n).ok_or(GONE)?;
+        // The same device may have connected again since.
+        let again = || {
+            let same = |a: &App| a.device == who.device && a.shows.is_some();
+            let all = state.apps.iter().filter(|(_, a)| same(a));
+            all.max_by_key(|(n, _)| **n)
+        };
+        let (n, app) = state
+            .apps
+            .get_key_value(&who.n)
+            .or_else(again)
+            .ok_or(GONE)?;
         let shows = app.shows.clone().ok_or(
             "the device that sent the message has no layout that an agent can change, such as a \
              phone",
         )?;
-        Ok((n, shows, app.tx.clone()))
+        Ok((*n, shows, app.tx.clone()))
     }
 }
 
@@ -119,11 +170,12 @@ pub(crate) fn request(core: &Core, n: u64, req: Request) -> Result<Response, Pro
                     "a layout is JSON of at most {LAYOUT_MAX} bytes"
                 )));
             }
-            if let Some(app) = lock(&core.apps.0).apps.get_mut(&n) {
-                app.shows = Some(shows);
-            }
+            // The first is what this app had when it connected: nobody used it just now.
+            let first = (lock(&core.apps.0).apps.get_mut(&n))
+                .is_some_and(|app| app.shows.replace(shows).is_none());
             let mut store = lock(&core.store);
-            if store.config(LAST).as_deref() != Some(&keep) {
+            let last = store.config(LAST);
+            if last.is_none() || !first && last.as_deref() != Some(&keep) {
                 store.set_config(LAST, Some(&keep))?;
             }
             Ok(Response::Ok)

@@ -29271,19 +29271,50 @@ async fn an_agent_changes_the_layout_of_the_app_that_sent_the_message() {
     let read = fresh.tool("layout_read", json!({})).await.unwrap();
     assert_eq!(read["layout"], json!({"beside": ["files"]}));
 
-    // The app has gone.
-    drop(other);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        match fresh.words("layout_read", json!({})).await {
-            Err(why) => {
-                assert!(why.contains("not connected any more"), "{why}");
-                break;
+    // What somebody queues does not count while the agent works for another message.
+    other.prompt("[hang]").await;
+    let queue = Request::QueuePrompt {
+        thread_id: new.id.clone(),
+        text: "hello [text]".into(),
+    };
+    assert_eq!(app.call(queue).await, Response::Ok);
+    let read = fresh.tool("layout_read", json!({})).await.unwrap();
+    assert_eq!(read["layout"], json!({"beside": ["files"]}), "{read}");
+    let stop = Request::Interrupt {
+        thread_id: new.id.clone(),
+    };
+    other.call(stop).await;
+    let reads = async |mcp: &mut Mcp, what: Result<&str, &str>| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = mcp.words("layout_read", json!({})).await;
+            if match (&now, what) {
+                (Ok(now), Ok(what)) => now.contains(what),
+                (Err(now), Err(what)) => now.contains(what),
+                _ => false,
+            } {
+                return;
             }
-            Ok(_) => assert!(tokio::time::Instant::now() < deadline),
+            assert!(tokio::time::Instant::now() < deadline, "{now:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    };
+    reads(&mut fresh, Ok("terminal")).await;
+
+    // That connection is over: the same device has another.
+    let again = Request::SendPrompt {
+        thread_id: new.id.clone(),
+        text: "hello [text]".into(),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // Once the queued one is done.
+    while let Err(e) = other.try_call(again.clone()).await {
+        assert!(tokio::time::Instant::now() < deadline, "{e:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    reads(&mut fresh, Ok("files")).await;
+    drop(other);
+    reads(&mut fresh, Ok("terminal")).await;
 
     // A phone sends the next message: it has no layout.
     let mut phone = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
@@ -29296,6 +29327,7 @@ async fn an_agent_changes_the_layout_of_the_app_that_sent_the_message() {
     // After a restart nobody has sent a message, and what was told last is still there.
     app.tell_layout(r#"{"beside":["code"]}"#).await;
     drop((app, phone, mcp));
+    reads(&mut fresh, Err("not connected any more")).await;
     server.shutdown().await;
     let server = start_fake(&data).await;
     let mut app = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;

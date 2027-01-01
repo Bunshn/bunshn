@@ -545,8 +545,9 @@ pub struct Settings {
     /// hold pairing tokens.
     #[serde(skip)]
     pub unread: Option<String>,
-    /// There was no settings file: the tools start as on the device used last.
-    #[serde(skip)]
+    /// There was no settings file, and no arrangement of the tools yet: they start as on the
+    /// device used last, once a server knows of one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub new_device: bool,
 }
 

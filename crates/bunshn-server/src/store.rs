@@ -6818,6 +6818,11 @@ impl Store {
         queue.first().map(|p| p.id)
     }
 
+    pub fn last_queued(&self, thread: &ThreadId) -> Option<i64> {
+        let queue = queue_of(&self.db, Some(thread)).ok()?;
+        queue.last().map(|p| p.id)
+    }
+
     /// Take the queued prompt `id` of `thread` out, wherever it stands.
     pub fn take_queued(
         &mut self,

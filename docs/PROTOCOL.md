@@ -470,7 +470,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 
 | Request | Response | Events |
 |---|---|---|
-| `TellLayout{shows, keep}` | `Ok` | none. Now and after each change. Each text is JSON of at most `LAYOUT_MAX` (64 KiB). `shows` is what is where, for agents, kept for this connection while it lasts; `keep` is the app's own and is stored as the one told last. From then on the server may send `ArrangeLayout` on this connection. A phone does not send it |
+| `TellLayout{shows, keep}` | `Ok` | none. Now and after each change. Each text is JSON of at most `LAYOUT_MAX` (64 KiB). `shows` is what is where, for agents, kept for this connection while it lasts; `keep` is the app's own and is stored as the one told last; the first on a connection only if none is stored, since nobody used that app just now. From then on the server may send `ArrangeLayout` on this connection. A phone does not send it |
 | `LastLayout` | `LastLayout(Option<String>)`: the `keep` that any app told last | none. For an app that has no arrangement yet |
 | `LayoutDone{ask, result}` | `Ok` | none. The answer to `ArrangeLayout`: `Ok` text is what the agent is told, `Err` why nothing changed; of either the first 8 KiB. Only from the connection that was asked, within 10 s |
 
@@ -591,7 +591,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `TracksAutomations` | Sent once on each connection: the server answers `GetAutomationLogs`, `SetAutomationOptions` and `DraftAutomation`, and a client's `SettleThread` deletes the automations that work in the thread. An older client skips it. |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
 | `TakesLayout` | Sent once on each connection: the server answers `TellLayout`, `LastLayout` and `LayoutDone`. An older client skips it. |
-| `ArrangeLayout{ask, thread_id, change}` | An agent of `thread_id` changes what is where in this app: `change` is `{"steps": [..]}` or `{"undo": true}`. The app does it at once, all or nothing, and answers with `LayoutDone`. Only on the connection that the user's last message to the thread, or to one above it, came from, and only after its `TellLayout`. Never dropped. |
+| `ArrangeLayout{ask, thread_id, change}` | An agent of `thread_id` changes what is where in this app: `change` is `{"steps": [..]}` or `{"undo": true}`. The app does it at once, all or nothing, and answers with `LayoutDone`. Only on the connection that the user's last message to the thread, or to one above it, came from, or the same device's newer one, and only after its `TellLayout`. Never dropped. |
 | `AllowedChanged` | Sent once on each connection, and after each change of the list: the server answers `AllowFor`, `ListAllowed` and `TakeBackAllowed`. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |

@@ -135,6 +135,10 @@ pub(crate) struct Boards {
     pub narrow: bool,
     /// The tools are that one.
     pub turned: bool,
+    /// How wide the window was when `narrow` was worked out.
+    pub win_w: f32,
+    /// The places, and `turned`, before and after the Terminal's shortcut brought it.
+    pub term_came: Option<[(Places, bool); 2]>,
     /// The section that the keyboard has gone to (`sections.rs`).
     pub ring: Option<Section>,
     /// The navigation, and the thread there that the arrow keys are at.
@@ -156,6 +160,8 @@ impl Boards {
             asked: Vec::new(),
             narrow: false,
             turned: false,
+            win_w: 0.,
+            term_came: None,
             ring: None,
             nav: cx.focus_handle(),
             nav_at: None,

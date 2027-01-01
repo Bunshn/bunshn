@@ -22,7 +22,7 @@ use crate::places_grid::Node;
 use crate::settings::{Group, PanelTab};
 use crate::sidebar::icon;
 use crate::theme::{glyph, palette, text};
-use crate::{BunshnApp, PANEL_MIN, View, windows};
+use crate::{BunshnApp, PANEL_MIN, View, layout, windows};
 
 /// How many changes of agents can be taken back, one after the other.
 const KEPT: usize = 20;
@@ -33,6 +33,8 @@ const QUIET: Duration = Duration::from_millis(600);
 struct Done {
     before: Places,
     after: Places,
+    /// The width of the tools beside the chat, as it was and as it is.
+    width: (f32, f32),
     /// Each setting as it was, and as it is.
     settings: Vec<(Setting, Setting)>,
 }
@@ -220,7 +222,15 @@ impl BunshnApp {
         if places.place(tool) == Some(Strip::Dock) {
             let columns = places.tree(Strip::Dock).map_or(1, Node::columns);
             let least = PANEL_MIN * columns as f32;
-            self.settings.panel_width = self.settings.panel_width.max(least);
+            self.set_panel_width(self.settings.panel_width.max(least));
+        }
+    }
+
+    fn set_panel_width(&mut self, w: f32) {
+        if self.settings.panel_width != w {
+            self.settings.panel_width = w;
+            // What is drawn has sizes of its own: made anew, it takes this one.
+            self.shells.retain(|key, _| !key.ends_with("-dock"));
         }
     }
 
@@ -257,8 +267,8 @@ impl BunshnApp {
     }
 
     /// An agent may make this of the places: it moves nothing that the user is in, and hides no
-    /// question.
-    fn agent_may(&self, new: &Places, window: &Window, cx: &App) -> Result<(), String> {
+    /// question. If it may, the chat stays in sight when the places are `new`.
+    fn agent_may(&mut self, new: &Places, window: &Window, cx: &App) -> Result<(), String> {
         let now = &self.settings.places;
         let typed = |t: PanelTab| {
             let here = self.boards.focus(t).contains_focused(window, cx)
@@ -283,7 +293,53 @@ impl BunshnApp {
                 return Err("a sub-thread asks the user something there".into());
             }
         }
-        Ok(())
+        if new == now {
+            return Ok(());
+        }
+        if new.windows().iter().any(|w| !now.windows().contains(w)) {
+            return Err("that would open a window, which only the user does".into());
+        }
+        // What the new places do to the rest of the window.
+        let filled = self.settings.panel_max || self.boards.narrow;
+        let chat = !(filled && self.side_seen(Strip::Dock));
+        let typed = self.keyboard_tool(window, cx).filter(|t| self.in_sight(*t));
+        let in_nav = self.sidebar_shown && self.boards.nav.contains_focused(window, cx);
+        let asks = self.in_sight(PanelTab::Thread)
+            && (self.waiting_here().iter()).any(|id| self.kid_beside(id, cx));
+        let (max, narrow, turned) = (
+            self.settings.panel_max,
+            self.boards.narrow,
+            self.boards.turned,
+        );
+        let was_open = now.dock_open();
+        let old = std::mem::replace(&mut self.settings.places, new.clone());
+        if chat {
+            self.boards.turned = false;
+            self.settings.panel_max &= was_open || !new.dock_open();
+        }
+        let win_w = window.viewport_size().width.as_f32();
+        self.sync_narrow(win_w);
+        let (side_w, open) = (self.sidebar_width(cx), self.settings.sidebar_open);
+        let nav = layout::plan(win_w, side_w, open, self.dock_kind()).sidebar;
+        let why = if let Some(tool) = typed.filter(|t| !self.in_sight(*t)) {
+            Some(format!(
+                "the user is in {} now, and there would be no room for it",
+                tool.label()
+            ))
+        } else if in_nav && !nav {
+            Some("the user is in the navigation now, and there would be no room for it".into())
+        } else if asks && !self.in_sight(PanelTab::Thread) {
+            Some("a sub-thread asks the user something, and there would be no room for it".into())
+        } else {
+            None
+        };
+        self.settings.places = old;
+        let Some(why) = why else {
+            return Ok(());
+        };
+        self.settings.panel_max = max;
+        (self.boards.narrow, self.boards.turned) = (narrow, turned);
+        Err(why)
     }
 
     /// What an agent asks for: all of it or nothing, and never a window or the keyboard.
@@ -295,6 +351,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
         let before = self.settings.places.clone();
+        let width = self.settings.panel_width;
         let mut after = before.clone();
         for (i, step) in steps.iter().enumerate() {
             let fails = |why: &str| format!("steps[{i}]: {why}. Nothing was changed.");
@@ -336,6 +393,7 @@ impl BunshnApp {
         self.arranged.done.push(Done {
             before,
             after,
+            width: (width, self.settings.panel_width),
             settings,
         });
         if self.arranged.done.len() > KEPT {
@@ -351,7 +409,7 @@ impl BunshnApp {
     }
 
     /// These places now, without the keyboard and without turning from the chat.
-    fn put_places(&mut self, new: Places, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn put_places(&mut self, new: Places, window: &mut Window, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.settings.places, new);
         let sides = [Strip::Dock, Strip::Below];
         if sides
@@ -375,6 +433,7 @@ impl BunshnApp {
         }
         if self.settings.places.tree(Strip::Dock).is_none() {
             self.settings.panel_max = false;
+            self.boards.turned = false;
         }
     }
 
@@ -396,6 +455,9 @@ impl BunshnApp {
         let changed = places != self.settings.places;
         let last = self.arranged.done.pop().expect("there");
         self.put_places(places, window, cx);
+        if self.settings.panel_width == last.width.1 {
+            self.set_panel_width(last.width.0);
+        }
         let mut settings = 0;
         for (was, is) in last.settings.into_iter().rev() {
             if self.setting_now(is) == is {
@@ -530,10 +592,11 @@ impl BunshnApp {
     /// A server that wants to know where the tools are, on a new connection.
     pub(crate) fn takes_layout(&mut self, env: EnvId, cx: &mut Context<Self>) {
         self.arranged.takes.insert(env.clone());
-        if !std::mem::take(&mut self.settings.new_device) {
+        if !self.settings.new_device {
             return self.tell_layout(Some(&env), cx);
         }
-        // A new device starts with the arrangement used last.
+        // A new device starts with the arrangement used last. Its own server may know of none,
+        // and one that it pairs with later does.
         let Some(rx) = self.env(&env).and_then(|e| e.dispatch(Request::LastLayout)) else {
             return;
         };
@@ -547,6 +610,7 @@ impl BunshnApp {
                     && app.look() == first
                 {
                     app.start_with(&kept);
+                    app.settings.new_device = false;
                     app.save_settings();
                     cx.notify();
                 }
@@ -566,7 +630,7 @@ impl BunshnApp {
         }
         let number = |key: &str| kept[key].as_f64().map(|n| n as f32);
         if let Some(w) = number("width").filter(|w| (PANEL_MIN..=crate::PANEL_MAX).contains(w)) {
-            self.settings.panel_width = w;
+            self.set_panel_width(w);
         }
         if let Some(h) = number("height").filter(|h| (120. ..=2000.).contains(h)) {
             self.settings.terminal_height = h;
@@ -575,6 +639,12 @@ impl BunshnApp {
 
     /// Something may have moved: called at each change of the app.
     pub(crate) fn sync_told(&mut self, cx: &mut Context<Self>) {
+        let a = &self.arranged;
+        if self.settings.new_device && a.told.as_ref().is_some_and(|told| *told != self.look()) {
+            // It has an arrangement of its own now.
+            self.settings.new_device = false;
+            self.save_settings();
+        }
         let a = &self.arranged;
         if a.takes.is_empty() || a.waits || a.asking || a.told.as_ref() == Some(&self.look()) {
             return;

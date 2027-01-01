@@ -2828,7 +2828,11 @@ async fn serve_connection(
         return Ok(());
     };
     let n = listed.1;
-    let mut directed = core.apps.connected(n);
+    let device = match &who {
+        Who::Local => None,
+        Who::Device(d) => Some(d.id),
+    };
+    let mut directed = core.apps.connected(n, device);
     drop(stranger);
     // From here on its one stream has the usual window.
     conn.set_receive_window(quinn::VarInt::MAX);

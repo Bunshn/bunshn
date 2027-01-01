@@ -486,12 +486,35 @@ impl BunshnApp {
         };
         let tool = PanelTab::Terminal;
         if !(self.in_sight(tool) && self.at_home(tool, window, cx)) {
-            return self.pick_terminal(front, window, cx);
+            let now = |app: &Self| (app.settings.places.clone(), app.boards.turned);
+            let before = now(self);
+            self.pick_terminal(front, window, cx);
+            self.boards.term_came = Some([before, now(self)]);
+            return;
         }
-        self.close_panel_tab(tool, window, cx);
+        self.put_terminal_away(window, cx);
         if self.in_main_window(window) {
             window.focus(&self.focus, cx);
         }
+    }
+
+    /// The Terminal goes. If its shortcut brought it and nothing was moved since, all is as it was
+    /// before.
+    pub(crate) fn put_terminal_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some([(before, turned), after]) = self.boards.term_came.take()
+            && after == (self.settings.places.clone(), self.boards.turned)
+            && (&before, turned) != (&after.0, after.1)
+        {
+            let mut places = after.0.clone();
+            places.back(&before, &after.0);
+            self.put_places(places, window, cx);
+            self.boards.turned = turned;
+            self.save_settings();
+            if !self.in_sight(PanelTab::Terminal) {
+                return cx.notify();
+            }
+        }
+        self.close_panel_tab(PanelTab::Terminal, window, cx);
     }
 
     /// The terminal that is in front in the open thread.

@@ -74,7 +74,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 ### Layout
 
-`layout.rs`. The app does a change, not the server: it sends `ArrangeLayout` on one connection, the one that the user's last message to the thread came from, else that to the nearest thread above it, and waits at most 10 s for `LayoutDone`. Which connection that was is kept in memory, so after a restart of the server or of the app the tools say so until the user sends a message again. A phone has no layout. Side chats may only read. `bunshn_client::layout` is the one reader of the steps.
+`layout.rs`. The app does a change, not the server: it sends `ArrangeLayout` on one connection, the one that the user's last message to the thread came from, else that to the nearest thread above it, and waits at most 10 s for `LayoutDone`. If that connection is over, the same device's newest one is asked. A queued message counts once it goes. All of this is in memory: after a restart of the server the tools say so until the user sends a message again. The app refuses what would open a window, hide a question or put out of sight what the user types in, and keeps the chat in sight. A phone has no layout. Side chats may only read. `bunshn_client::layout` is the one reader of the steps.
 
 ### Questions
 

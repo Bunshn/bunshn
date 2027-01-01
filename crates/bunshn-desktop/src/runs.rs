@@ -131,7 +131,7 @@ impl BunshnApp {
                     self.term_front.remove(&thread_id);
                     let typed = self.term_focus.is_focused(window);
                     if here && self.in_sight(PanelTab::Terminal) {
-                        self.close_panel_tab(PanelTab::Terminal, window, cx);
+                        self.put_terminal_away(window, cx);
                         if typed {
                             window.focus(&self.focus, cx);
                         }

@@ -187,6 +187,127 @@ fn a_new_device_starts_with_the_arrangement_used_last(cx: &mut TestAppContext) {
     });
 }
 
+/// Draw the main window `w` px wide.
+fn wide(b: &mut Bunshn, w: f32) {
+    let mut cx = VisualTestContext::from_window(b.main, b.cx);
+    cx.simulate_resize(size(px(w), px(900.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+}
+
+#[gpui_kit::test]
+fn an_agent_never_covers_the_chat(cx: &mut TestAppContext) {
+    let mut b = Bunshn::with(Places::docked(&[Diff]), cx);
+    wide(&mut b, 1600.);
+    b.act(|app, _, _| {
+        app.settings.panel_max = true;
+        app.hide_panel();
+    });
+    wide(&mut b, 1600.);
+    asks(&mut b, &steps(r#"{"do":"open","tool":"files"}"#)).unwrap();
+    wide(&mut b, 1600.);
+    b.act(|app, _, _| assert!(app.side_seen(Strip::Dock) && !app.settings.panel_max));
+    // The last tool is closed where the tools stand in the chat's place.
+    wide(&mut b, 700.);
+    b.act(|app, window, cx| {
+        app.pick_tab(Files, window, cx);
+        app.close_panel_tab(Files, window, cx);
+        app.close_panel_tab(Diff, window, cx);
+    });
+    wide(&mut b, 700.);
+    asks(&mut b, &steps(r#"{"do":"open","tool":"files"}"#)).unwrap();
+    wide(&mut b, 700.);
+    b.act(|app, _, _| assert!(!app.side_seen(Strip::Dock)));
+}
+
+#[gpui_kit::test]
+fn an_agent_hides_nothing_that_the_user_types_in(cx: &mut TestAppContext) {
+    let mut b = Bunshn::with(Places::docked(&[Scratch, Terminal]), cx);
+    wide(&mut b, 1000.);
+    b.act(|app, window, cx| {
+        app.pick_tab(Scratch, window, cx);
+        app.click_tool(Scratch, window, cx);
+    });
+    wide(&mut b, 1000.);
+    let before = places(&mut b);
+    // Two groups beside each other do not fit beside the chat.
+    let split = r#"{"do":"move","tool":"terminal","to":"left","of":"scratchpad"}"#;
+    let why = asks(&mut b, &steps(split)).unwrap_err();
+    assert!(why.contains("the user is in Scratchpad"), "{why}");
+    assert_eq!(places(&mut b), before);
+    wide(&mut b, 1000.);
+    b.act(|app, window, cx| {
+        assert!(app.in_sight(Scratch));
+        // The navigation has the keyboard, and would fold away.
+        app.hide_panel();
+        window.focus(&app.boards.nav, cx);
+    });
+    wide(&mut b, 1000.);
+    let why = asks(&mut b, &steps(r#"{"do":"open","tool":"changes"}"#)).unwrap_err();
+    assert!(why.contains("navigation"), "{why}");
+    wide(&mut b, 1000.);
+    b.act(|app, _, _| assert!(app.sidebar_shown));
+}
+
+#[gpui_kit::test]
+fn tools_that_the_user_splits_stay_in_sight(cx: &mut TestAppContext) {
+    let mut b = Bunshn::with(Places::docked(&[Diff, Files]), cx);
+    wide(&mut b, 1000.);
+    b.act(|app, window, cx| app.send_tool(Files, Spot::Split(Edge::Right, Diff), window, cx));
+    wide(&mut b, 1000.);
+    b.act(|app, _, _| assert!(app.in_sight(Files) && app.in_sight(Diff)));
+}
+
+#[gpui_kit::test]
+fn undo_gives_the_chat_its_width_back(cx: &mut TestAppContext) {
+    let mut b = Bunshn::with(Places::docked(&[Diff, Files]), cx);
+    wide(&mut b, 1900.);
+    b.act(|app, _, _| app.set_panel_width(400.));
+    wide(&mut b, 1900.);
+    let split = r#"{"do":"move","tool":"files","to":"right","of":"changes"}"#;
+    asks(&mut b, &steps(split)).unwrap();
+    wide(&mut b, 1900.);
+    b.act(|app, _, _| assert!(app.panel_w > 700.));
+    asks(&mut b, r#"{"undo":true}"#).unwrap();
+    wide(&mut b, 1900.);
+    b.act(|app, _, _| assert_eq!((app.settings.panel_width, app.panel_w), (400., 400.)));
+}
+
+#[gpui_kit::test]
+fn the_terminals_shortcut_leaves_nothing_behind(cx: &mut TestAppContext) {
+    let mut b = Bunshn::with(Places::docked(&[Session]), cx);
+    wide(&mut b, 1600.);
+    b.act(|app, _, _| app.hide_panel());
+    let before = places(&mut b);
+    b.act(|app, window, cx| app.toggle_terminal(window, cx));
+    wide(&mut b, 1600.);
+    b.act(|app, _, _| assert!(app.in_sight(Terminal)));
+    b.act(|app, window, cx| app.toggle_terminal(window, cx));
+    assert_eq!(places(&mut b), before);
+}
+
+#[gpui_kit::test]
+fn a_new_device_asks_until_a_server_knows(cx: &mut TestAppContext) {
+    let mut last = Places::docked(&[Files, Scratch]);
+    last.arrange(Terminal, Spot::Below).unwrap();
+    let keep = json!({ "places": last }).to_string();
+    let mut b = Bunshn::new(cx);
+    b.act(|app, _, _| app.settings.new_device = true);
+    for known in [None, Some(keep)] {
+        while b.asked.try_recv().is_ok() {}
+        hear(&mut b, EphemeralEvent::TakesLayout);
+        let ask = b.asked.try_recv().expect("asked");
+        assert!(matches!(ask.req, Request::LastLayout), "{:?}", ask.req);
+        ask.reply.try_send(Ok(Response::LastLayout(known))).unwrap();
+        b.cx.run_until_parked();
+        b.second();
+    }
+    assert_eq!(places(&mut b), last);
+    b.act(|app, _, _| assert!(!app.settings.new_device));
+}
+
 // ---- by hand ------------------------------------------------------------------------------------
 
 fn drag(b: &mut Bunshn, tab: &'static str, to: impl Fn(&mut VisualTestContext) -> Point<Pixels>) {
