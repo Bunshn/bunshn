@@ -1488,7 +1488,8 @@ pub struct NoteCard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalDecision {
     AllowOnce,
-    /// Also auto-allow this tool for the rest of the server's lifetime on this thread.
+    /// What the card's `always_allow` says: for a call that can be on the list of what is allowed,
+    /// `AllowFor` with `AllowScope::Thread`; else the harness's or the server's own memory.
     AllowAlways,
     Deny,
 }
@@ -2706,6 +2707,53 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
     },
+    // The list of what runs without asking (appended together, v40). For a person's press only:
+    // agents have no tool for any of them. Send these only to a server that announced
+    // `EphemeralEvent::AllowedChanged`.
+    /// Answer an approval with yes, and put what it asks for on the list. Only for one whose card
+    /// offers it (`bunshn_client::words::offers`), and that scope. Responds `Ok`.
+    AllowFor {
+        approval_id: ApprovalId,
+        scope: AllowScope,
+    },
+    /// Responds `Allowed`.
+    ListAllowed,
+    /// Take a line off the list: from then on it is asked about again. Responds `Ok`, also when it
+    /// is gone already.
+    TakeBackAllowed {
+        id: i64,
+    },
+}
+
+/// How far a yes that lasts goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AllowScope {
+    /// The thread that asks, without its sub-threads.
+    Thread,
+    /// Every thread of its project.
+    Project,
+    /// Every thread of this server.
+    Everywhere,
+}
+
+/// One line of the list of what runs without asking (`Request::ListAllowed`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowedLine {
+    pub id: i64,
+    pub scope: AllowScope,
+    /// Of a line for a thread or a project.
+    pub thread_id: Option<ThreadId>,
+    pub project_id: Option<ProjectId>,
+    /// `command` or `tool`. A later server may have others: show `text` with this word beside it.
+    pub kind: String,
+    /// The whole command, or the tool.
+    pub text: String,
+    /// Where the command runs; in another folder it is asked about.
+    pub folder: Option<String>,
+    /// Who runs it, such as `Claude Code, Bash`: the same words elsewhere are another command.
+    pub by: String,
+    /// Unix milliseconds.
+    pub added_at: i64,
 }
 
 /// What the server measured of a turn, whichever harness ran it. Not fields of `TurnInfo`, which
@@ -3519,7 +3567,10 @@ impl Request {
             | Request::ListClients
             | Request::HarnessModels { .. }
             | Request::SetProjectRuns { .. }
-            | Request::SetChildEffort(_) => None,
+            | Request::SetChildEffort(_)
+            | Request::AllowFor { .. }
+            | Request::ListAllowed
+            | Request::TakeBackAllowed { .. } => None,
         }
     }
 }
@@ -3686,6 +3737,8 @@ pub enum Response {
     /// still runs, or was not recorded: it is from before servers measured this, or the server
     /// stopped while it ran.
     TurnTimes(Vec<TurnTimes>),
+    /// Appended, v40. Only answers `Request::ListAllowed`. Oldest first.
+    Allowed(Vec<AllowedLine>),
 }
 
 /// What one file of a project offers as actions.
@@ -4215,6 +4268,10 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
     /// skip it (appended, v40).
     TimesTurns,
+    /// Sent on each connection and after every change of the list of what runs without asking: this
+    /// server answers `Request::ListAllowed`, `AllowFor` and `TakeBackAllowed`. Older clients skip
+    /// it (appended, v40).
+    AllowedChanged,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

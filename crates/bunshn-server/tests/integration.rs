@@ -5,15 +5,15 @@ use std::path::{Path, PathBuf};
 
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
-    AccountLimits, ApprovalDecision, BranchHolder, BranchList, ChildEffort, ChildOf, ChildReport,
-    ClientInfo, ClientMsg, ConflictFile, ConflictPart, DiffLineKind, DiffScope, Document, Effort,
-    EphemeralEvent, ErrorCode, Event, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason,
-    HarnessModel, Keep, LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome,
-    MessageTo, MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus,
-    PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
-    ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
-    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace,
-    Written,
+    AccountLimits, AllowScope, AllowedLine, ApprovalDecision, ApprovalId, BranchHolder, BranchList,
+    ChildEffort, ChildOf, ChildReport, ClientInfo, ClientMsg, ConflictFile, ConflictPart,
+    DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event, FileDiff,
+    FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep, LimitState, LimitStop,
+    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
+    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
+    Request, Response, Role, RunDefaults, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash,
+    StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
+    TurnTimes, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -13217,7 +13217,10 @@ async fn a_command_runs_only_as_the_user_allows_it() {
         };
         input_json
     });
-    assert_eq!(input, r#"{"command":"echo one > ran.txt"}"#);
+    let card: serde_json::Value = serde_json::from_str(&input).unwrap();
+    assert_eq!(card["command"], "echo one > ran.txt");
+    assert_eq!(card["newer_apps_offer"], "this thread, this project");
+    assert_eq!(card.as_object().unwrap().len(), 3);
     // Nobody can answer it after the turn.
     assert!(said.contains("did not run: your turn ended"), "{said}");
     let mut after = rig
@@ -28471,4 +28474,232 @@ async fn a_reply_to_something_else_does_not_begin_the_answer() {
     }
     server.shutdown().await;
     http.shutdown().await;
+}
+
+/// The question that `prompt` leads to, with what its card says, or `None` if its turn ended
+/// without one.
+async fn asked(rig: &mut Rig, prompt: &str) -> Option<(ApprovalId, serde_json::Value)> {
+    rig.prompt(prompt).await;
+    let me = rig.thread.clone();
+    let next = |e: &Event| match e {
+        Event::ApprovalRequested { thread_id, .. } | Event::TurnCompleted { thread_id, .. } => {
+            *thread_id == me
+        }
+        _ => false,
+    };
+    match rig.wait_event(next).await {
+        Event::ApprovalRequested {
+            approval_id,
+            input_json,
+            ..
+        } => Some((approval_id, serde_json::from_str(&input_json).unwrap())),
+        _ => {
+            rig.wait_idle_after_turn().await;
+            None
+        }
+    }
+}
+
+/// Answer what `prompt` asks, and wait for its end.
+async fn allow_for(rig: &mut Rig, prompt: &str, scope: AllowScope) {
+    let (approval_id, _) = asked(rig, prompt).await.expect("asks");
+    let yes = Request::AllowFor { approval_id, scope };
+    assert_eq!(rig.call(yes).await, Response::Ok);
+    rig.wait_idle_after_turn().await;
+}
+
+/// It asks; the user says no.
+async fn still_asks(rig: &mut Rig, prompt: &str) {
+    let (id, _) = asked(rig, prompt).await.expect("asks");
+    rig.answer(&id, ApprovalDecision::Deny, None).await;
+    rig.wait_idle_after_turn().await;
+}
+
+async fn allowed(rig: &mut Rig) -> Vec<AllowedLine> {
+    match rig.call(Request::ListAllowed).await {
+        Response::Allowed(lines) => lines,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Exactly this command in this folder, in every thread of the project and after a restart, until
+/// the user takes it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allowed_command_runs_until_it_is_taken_back() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    std::fs::create_dir(dir.join("sub")).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let run = "[run .|cargo test]";
+    let (id, card) = asked(&mut rig, run).await.expect("asks");
+    assert_eq!(card["newer_apps_offer"], "this thread, this project");
+    let covers = card["always_allow"].as_str().unwrap();
+    assert!(covers.contains("Exactly this command in") && covers.contains("files"));
+    let yes = |scope| Request::AllowFor {
+        approval_id: id.clone(),
+        scope,
+    };
+    // It starts what the project's files name: never for everywhere. The question stays.
+    assert!(rig.try_call(yes(AllowScope::Everywhere)).await.is_err());
+    assert_eq!(allowed(&mut rig).await, []);
+    rig.call(yes(AllowScope::Project)).await;
+    rig.wait_idle_after_turn().await;
+    let line = allowed(&mut rig).await.remove(0);
+    let (text, project) = (line.text.as_str(), line.project_id.as_ref());
+    assert_eq!((text, project), ("cargo test", Some(&rig.project.id)));
+    assert_eq!(line.by, "Claude Code, Bash");
+
+    assert!(asked(&mut rig, run).await.is_none());
+    assert!(asked(&mut rig, "[run sub/..|cargo test]").await.is_none());
+    for other in [
+        "[run sub|cargo test]",
+        "[run .|cargo  test]",
+        "[run .|cargo test; rm x]",
+    ] {
+        still_asks(&mut rig, other).await;
+    }
+    let first = rig.thread.clone();
+    rig.thread = new_thread(&mut rig, "Other").await;
+    assert!(asked(&mut rig, run).await.is_none());
+    // In plan mode nothing runs by itself.
+    mode(&mut rig, PermissionMode::Plan).await;
+    still_asks(&mut rig, run).await;
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, first).await;
+    assert!(asked(&mut rig, run).await.is_none());
+    rig.call(Request::TakeBackAllowed { id: line.id }).await;
+    still_asks(&mut rig, run).await;
+    assert_eq!(allowed(&mut rig).await, []);
+    server.shutdown().await;
+}
+
+/// A thread's line is its own, a project's goes with the project.
+#[tokio::test(flavor = "multi_thread")]
+async fn allowed_lines_end_with_what_they_are_for() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let run = "[run .|make]";
+    let first = rig.thread.clone();
+    let second = new_thread(&mut rig, "Other").await;
+    rig.thread = second.clone();
+    allow_for(&mut rig, run, AllowScope::Thread).await;
+    assert!(asked(&mut rig, run).await.is_none());
+    rig.thread = first.clone();
+    still_asks(&mut rig, run).await;
+    rig.call(Request::DeleteThread { thread_id: second }).await;
+    assert_eq!(allowed(&mut rig).await, []);
+
+    allow_for(&mut rig, run, AllowScope::Project).await;
+    allow_for(&mut rig, "[run .|ls]", AllowScope::Everywhere).await;
+    let project_id = rig.project.id.clone();
+    rig.call(Request::RemoveProject { project_id }).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let left = allowed(&mut rig).await;
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].scope, AllowScope::Everywhere);
+    still_asks(&mut rig, run).await;
+    // Everywhere is every project, and still that one folder.
+    assert!(asked(&mut rig, "[run .|ls]").await.is_none());
+    server.shutdown().await;
+}
+
+/// The first answer counts, and one that came too late leaves no line.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_answer_that_counts_is_kept() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let (mut tx, mut rx, _w) = connect(server.pairing(), None).await.unwrap();
+    let mut id = 0;
+    for first_allows in [false, true] {
+        let (approval_id, _) = asked(&mut rig, "[run .|make]").await.expect("asks");
+        let yes = Request::AllowFor {
+            approval_id: approval_id.clone(),
+            scope: AllowScope::Thread,
+        };
+        let no = Request::AnswerApproval {
+            approval_id,
+            decision: ApprovalDecision::Deny,
+            message: None,
+        };
+        let (first, second) = if first_allows { (yes, no) } else { (no, yes) };
+        assert_eq!(rig.call(first).await, Response::Ok);
+        id += 1;
+        tx.send(&ClientMsg::Request { id, req: second })
+            .await
+            .unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Response { result, .. } => break assert!(result.is_err()),
+                _ => continue,
+            }
+        }
+        rig.wait_idle_after_turn().await;
+        assert_eq!(allowed(&mut rig).await.len(), usize::from(first_allows));
+    }
+    server.shutdown().await;
+}
+
+/// Each harness hears "once", also when an older app says "always", and is answered for the user
+/// the next time. One that does not say all that matters is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_harness_hears_once() {
+    let once = |log: &str, word: &str| log.matches(word).count();
+    for (provider, http, word) in [
+        (Provider::ClaudeCode, false, r#""behavior":"allow""#),
+        (Provider::Codex, false, r#": "accept""#),
+        (Provider::OpenCode, false, r#""optionId":"once""#),
+        (Provider::OpenCode, true, r#""once""#),
+    ] {
+        let (data, dir) = (temp_dir("data"), temp_dir("project"));
+        let server = match (http, provider) {
+            (true, _) => start_http(&data).await,
+            (_, Provider::ClaudeCode) => start_fake(&data).await,
+            _ => start(&data).await,
+        };
+        let mut rig = provider_rig(server.pairing(), &dir, provider, "m").await;
+        let log = |rig: &Rig| match provider {
+            Provider::ClaudeCode => rig.fake_log(),
+            Provider::Codex => rig.codex_log(),
+            _ if http => http_log(rig),
+            _ => rig.acp_log(),
+        };
+        let run = "[run .|make it]";
+        let (id, card) = asked(&mut rig, run).await.expect("asks");
+        let offers = &card["newer_apps_offer"];
+        assert_eq!(offers, "this thread, this project", "{provider:?} {http}");
+        rig.answer(&id, ApprovalDecision::AllowAlways, None).await;
+        rig.wait_idle_after_turn().await;
+        assert!(asked(&mut rig, run).await.is_none(), "{provider:?} {http}");
+        assert_eq!(once(&log(&rig), word), 2, "{}", log(&rig));
+        for stays in ["acceptForSession", "\"always\""] {
+            assert!(!log(&rig).contains(stays), "{}", log(&rig));
+        }
+        let lines = allowed(&mut rig).await;
+        assert_eq!(lines.len(), 1);
+        rig.call(Request::TakeBackAllowed { id: lines[0].id }).await;
+        still_asks(&mut rig, run).await;
+        server.shutdown().await;
+    }
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start(&data).await;
+    let mut rig = provider_rig(server.pairing(), &dir, Provider::Grok, "m").await;
+    let (_, card) = asked(&mut rig, "[run .|make it]").await.expect("asks");
+    assert!(card["newer_apps_offer"].is_null());
+    server.shutdown().await;
+
+    // Claude told of another command there, or of none.
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    for prompt in ["[run .|blind]", "[asks Bash]"] {
+        let (id, card) = asked(&mut rig, prompt).await.expect("asks");
+        assert!(card["newer_apps_offer"].is_null());
+        rig.answer(&id, ApprovalDecision::Deny, None).await;
+        rig.wait_idle_after_turn().await;
+    }
+    server.shutdown().await;
 }

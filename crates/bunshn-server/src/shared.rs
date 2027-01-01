@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::words::command_words as words;
+use bunshn_client::words::{LANGUAGE_SERVER, command_words as words};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, FoundTool, PermissionMode, ProtoError, Provider, Response,
     Secret, SharedTool, ThreadId, ToolCheck, ToolNeeds, ToolServerState, ToolSource,
@@ -35,6 +35,7 @@ use tokio::{
 };
 
 use crate::{
+    allowed::Call,
     job::{self, Tree},
     oauth, runs,
     store::{Store, bad, internal, lock, now_ms},
@@ -1236,6 +1237,7 @@ impl Shared {
             defs.remove(name);
             Ok(())
         })?;
+        lock(&self.0.store).server_gone(name);
         self.stop(name);
         Ok(())
     }
@@ -1414,10 +1416,11 @@ impl Shared {
         if mode == PermissionMode::Plan && !reads {
             return Err("this thread is in plan mode, in which only tools that read run".into());
         }
-        let always = lock(&self.0.always).contains(&(thread.clone(), name.to_owned()));
+        let call = self.as_call(name);
+        let always = lock(&self.0.store).allows(thread, call.as_ref());
         // What a tool says about itself is no reason not to ask.
         if mode != PermissionMode::BypassPermissions && !always {
-            self.ask(thread, name, args, name.to_owned()).await?;
+            self.ask(thread, name, args, name.to_owned(), call).await?;
         }
         // The user may have changed it while the question was open.
         let (server, tool, per_thread) = self.find(name).ok_or_else(unknown)?;
@@ -1487,7 +1490,7 @@ impl Shared {
         let always = lock(&self.0.always).contains(&(thread.clone(), exact.clone()));
         let given = match always {
             true => Vec::new(),
-            false => self.ask(thread, name, &shown, exact).await?,
+            false => self.ask(thread, name, &shown, exact, None).await?,
         };
         if let Some(def) = &mut new {
             def.give(given)?;
@@ -1578,7 +1581,8 @@ impl Shared {
 
     /// Ask the user about one of Bunshn's own tools, whatever they allowed before.
     pub async fn confirm(&self, thread: &ThreadId, name: &str, args: &Value) -> Result<(), String> {
-        let asked = self.ask(thread, name, args, format!("{name} {args}")).await;
+        let asked = self.ask(thread, name, args, format!("{name} {args}"), None);
+        let asked = asked.await;
         asked.map(|_| ())
     }
 
@@ -1590,7 +1594,7 @@ impl Shared {
         args: &Value,
     ) -> Result<bool, String> {
         let what = format!("{name} {args}");
-        self.ask(thread, name, args, what.clone()).await?;
+        self.ask(thread, name, args, what.clone(), None).await?;
         Ok(lock(&self.0.always).remove(&(thread.clone(), what)))
     }
 
@@ -1601,13 +1605,25 @@ impl Shared {
             .is_some_and(|a| a.always.split(' ').next() == Some(name))
     }
 
-    /// Ask the user. "Always" is for what has the same `always` in this thread.
+    /// A tool of these servers, for the list of what is allowed. Another server by the same name,
+    /// one that runs something else, is not this one.
+    fn as_call(&self, name: &str) -> Option<Call> {
+        let (server, tool, _) = self.find(name)?;
+        let is = lock(&self.0.defs)
+            .get(&server)
+            .map(|d| json!([d.command, d.url]))?;
+        Call::tool("Bunshn", &server, tool["name"].as_str()?, Some(&is))
+    }
+
+    /// Ask the user. "Always" is for `call` if there is one, as long as the user says; else for
+    /// what has the same `always` in this thread, until the server stops.
     async fn ask(
         &self,
         thread: &ThreadId,
         name: &str,
         args: &Value,
         always: String,
+        call: Option<Call>,
     ) -> Result<Vec<(String, Secret)>, String> {
         let id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let (tx, rx) = oneshot::channel();
@@ -1618,7 +1634,12 @@ impl Shared {
         };
         lock(&self.0.asks).insert(id.clone(), ask);
         let question = Question(self, id);
-        runs::ask_user(&self.0.store, thread, &question.1, name, args).map_err(|e| e.message)?;
+        let mut card = args.clone();
+        // A language server's own question says it itself.
+        if name != LANGUAGE_SERVER {
+            lock(&self.0.store).offer(thread, &question.1, call, &mut card);
+        }
+        runs::ask_user(&self.0.store, thread, &question.1, name, &card).map_err(|e| e.message)?;
         match timeout(CALL, rx).await {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err("your turn ended before the user answered".into()),
@@ -1646,7 +1667,7 @@ impl Shared {
         keys: Vec<(String, Secret)>,
     ) -> Option<Result<(), ProtoError>> {
         let (ask, told) = self.settle(id, decision)?;
-        if decision == ApprovalDecision::AllowAlways {
+        if decision == ApprovalDecision::AllowAlways && !lock(&self.0.store).lasting(id) {
             lock(&self.0.always).insert((ask.thread, ask.always));
         }
         let answer = match (decision, message) {

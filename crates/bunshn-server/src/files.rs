@@ -73,7 +73,7 @@ pub(crate) fn resolve(root: &Path, rel: &str) -> Result<PathBuf> {
 }
 
 /// `canonicalize` without Windows' `\\?\` prefix, so `starts_with` compares like with like.
-fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn dunce_canon(p: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(p).map(unmarked)
 }
 

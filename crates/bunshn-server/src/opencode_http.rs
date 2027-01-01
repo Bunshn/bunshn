@@ -26,6 +26,7 @@ use tokio::{io::BufReader, process::Command, sync::oneshot};
 
 use crate::{
     acp_adapter::{approval_json, changes_input, input_json, pick_mode, summarize},
+    allowed::{Call, without},
     checkpoint::fail_turn,
     goalcheck::{self, Judge, Rounds},
     http::{Endpoint, base64},
@@ -2050,6 +2051,9 @@ impl OpenCodeHttp {
             .or_else(|| source.and_then(|c| st.below.get(c).cloned()))
             .filter(|v| v.is_object())
             .unwrap_or_else(|| json!({}));
+        let call = matches!(action.as_str(), "bash" | "shell").then(|| as_call(&s.dir, &input));
+        let call = call.flatten();
+        crate::allowed::clean(&mut input);
         // What it asks for can be more than its call says, such as a folder outside the project.
         let said = |r: &String| {
             input
@@ -2085,11 +2089,15 @@ impl OpenCodeHttp {
             && matches!(action.as_str(), "bash" | "shell")
             && input["command"].as_str().is_some_and(only_reads);
         let own = crate::mcp::own_call(&action, shared);
-        if reads || own.is_some_and(crate::mcp::is_free_tool) {
+        let listed = lock(&self.0.store).allows(&s.thread_id, call.as_ref());
+        if reads || listed || own.is_some_and(crate::mcp::is_free_tool) {
             allow_once(s, sid, req);
             return (events, false);
         }
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        if call.is_some() {
+            lock(&self.0.store).offer(&s.thread_id, &approval_id, call, &mut input);
+        }
         st.pending
             .insert(approval_id.clone(), (sid.to_owned(), req.to_owned(), None));
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
@@ -2133,7 +2141,10 @@ impl OpenCodeHttp {
             t.allowed.retain(|a| a.0 == allowed.0);
             t.allowed.contains(&allowed)
         });
-        if said {
+        // Only the tool servers have names of their own.
+        let call = asked["server"].as_str();
+        let call = call.and_then(|server| Call::tool(NAME, server, action, None));
+        if said || lock(&self.0.store).allows(&s.thread_id, call.as_ref()) {
             allow_once(s, sid, req);
             return (events, false);
         }
@@ -2142,17 +2153,32 @@ impl OpenCodeHttp {
         st.pending.insert(approval_id.clone(), pending);
         lock(&self.0.approvals).insert(approval_id.clone(), s.thread_id.clone());
         let tool_name = opencode_asks::tool_name(action, &origin);
+        let mut card = opencode_asks::card(&asked["input"]);
+        if call.is_some() {
+            lock(&self.0.store).offer(&s.thread_id, &approval_id, call, &mut card);
+        }
         // The input is below a key of its own, so that it cannot pose as the card's fields.
         events.push(Event::ApprovalRequested {
             thread_id: s.thread_id.clone(),
             approval_id,
             input_summary: summarize(&tool_name, "", &asked["input"]),
-            input_json: opencode_asks::card(&asked["input"]),
+            input_json: card.to_string(),
             tool_name,
             call_id,
         });
         (events, true)
     }
+}
+
+/// A command that can be on the list of what is allowed. Each runs in a shell of its own, in the
+/// folder of the session or the one it names (tried on 2.7.0).
+fn as_call(dir: &str, input: &Value) -> Option<Call> {
+    let at = match &input["workdir"] {
+        Value::Null => PathBuf::from(dir),
+        at => Path::new(dir).join(at.as_str()?),
+    };
+    let rest = without(input, &["command", "workdir", "description", "timeout"]);
+    Call::command(NAME, "shell", input["command"].as_str()?, &rest, &at)
 }
 
 /// The end of a card that the user did not answer.
@@ -2347,8 +2373,10 @@ impl ProviderAdapter for OpenCodeHttp {
             st.denied |= deny && st.turn.is_some();
             (p, st.turn.clone())
         };
+        let offered = lock(&self.0.store).lasting(approval_id);
         let word = match decision {
             ApprovalDecision::AllowOnce => "once",
+            ApprovalDecision::AllowAlways if offered => "once",
             // Bunshn keeps that "Always": OpenCode's would last for the whole project, for good.
             ApprovalDecision::AllowAlways if allowed.is_some() => "once",
             ApprovalDecision::AllowAlways => "always",
@@ -2357,7 +2385,7 @@ impl ProviderAdapter for OpenCodeHttp {
         // Kept before the reply: the next call may ask before the POST returns.
         let always = allowed
             .clone()
-            .filter(|_| decision == ApprovalDecision::AllowAlways);
+            .filter(|_| decision == ApprovalDecision::AllowAlways && !offered);
         if let Some(a) = &always {
             self.thread_state(&thread_id, |t| t.allowed.push(a.clone()));
         }

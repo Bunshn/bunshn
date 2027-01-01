@@ -12,6 +12,7 @@
 //! (leaves one at work), `[agent asks]` (which asks something), `[agent late]` (whose result comes
 //! late), `[plan]` (goes into plan mode by itself), `[long]` (a reply of over 17,000 characters)
 //! `[below]` (an agent of its own reads a web page first), `[helpers]` (two sub-agents at once),
+//! `[run FOLDER|COMMAND]` (a command that asks first),
 //! `[nested]` (a sub-agent with one of its own)
 //! or `[behind]` (the prompt waits behind a reply of its own). The agent ends and the timer
 //! goes off once there is a `go-on` file; with `go-silent` the agent ends without a word.
@@ -98,6 +99,8 @@ struct Fake {
     stdin: std::io::StdinLock<'static>,
     /// The agent at work in the background, and whether it was stopped.
     agent: Option<Arc<AtomicBool>>,
+    /// What `initialize` asked to be told of before a command.
+    hook: Option<Value>,
 }
 
 impl Fake {
@@ -122,6 +125,15 @@ impl Fake {
                 let done = json!({"type": "control_response", "response": {"subtype": "success",
                     "request_id": v["request_id"], "response": {"mode": v["request"]["mode"]}}});
                 self.emit(&[done.to_string(), status_line()]);
+                continue;
+            }
+            if v["request"]["subtype"] == "initialize" && !v["request"]["hooks"].is_null() {
+                let hooks = &v["request"]["hooks"]["PreToolUse"][0];
+                assert_eq!(hooks["matcher"], "Bash|PowerShell");
+                self.hook = Some(hooks["hookCallbackIds"][0].clone());
+                let done = json!({"type": "control_response", "response": {"subtype": "success",
+                    "request_id": v["request_id"], "response": {}}});
+                self.emit(&[done.to_string()]);
                 continue;
             }
             if v["request"]["subtype"] == "get_usage" {
@@ -301,6 +313,38 @@ impl Fake {
             *l = v.to_string();
         }
         self.approve(lines);
+    }
+
+    /// Claude says in which folder the command runs to who asked for that, then asks. With `blind`
+    /// in the command it says another command there.
+    fn run(&mut self, folder: &str, command: &str) {
+        let id = format!(
+            "toolu_{}",
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let input = json!({"command": command, "description": "Runs it"});
+        if let Some(hook) = self.hook.clone() {
+            let cwd = std::env::current_dir().unwrap().join(folder);
+            let told = match command.contains("blind") {
+                true => json!({"command": "ls"}),
+                false => input.clone(),
+            };
+            let told = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": cwd,
+                "tool_input": told, "tool_use_id": id});
+            let asks = json!({"type": "control_request", "request_id": format!("hook_{id}"),
+                "request": {"subtype": "hook_callback", "callback_id": hook, "input": told}});
+            self.emit(&[asks.to_string()]);
+            if self.wait_for("control_response").is_none() {
+                return;
+            }
+        }
+        let asks = json!({"type": "control_request", "request_id": format!("ask_{id}"),
+            "request": {"subtype": "can_use_tool", "tool_name": "Bash", "tool_use_id": id,
+                "input": input}});
+        self.emit(&[asks.to_string()]);
+        if self.wait_for("control_response").is_some() {
+            self.emit(&fixture("text_turn"));
+        }
     }
 
     fn approve(&mut self, lines: Vec<String>) {
@@ -738,6 +782,7 @@ fn main() {
             session_id: String::new(),
             stdin: Box::leak(Box::new(std::io::stdin())).lock(),
             agent: None,
+            hook: None,
         };
         while let Some(req) = fake.wait_for("control_request") {
             let open = !args.iter().any(|a| a == "--setting-sources");
@@ -794,6 +839,7 @@ fn main() {
         session_id,
         stdin: Box::leak(Box::new(std::io::stdin())).lock(),
         agent: None,
+        hook: None,
     };
     if forget.is_some() {
         // The same, reported as an error result; the process then waits for more input.
@@ -861,6 +907,10 @@ fn main() {
             t if t.contains("[tool]") => fake.emit(&fixture("tool_turn")),
             t if t.contains("[todo]") => fake.emit(&fixture("todo_turn")),
             t if t.contains("[allow]") => fake.approval("approval_allow"),
+            t if common::run_in(t).is_some() => {
+                let (folder, command) = common::run_in(t).unwrap();
+                fake.run(folder, command);
+            }
             t if t.contains("[asks ") => fake.asks(t),
             t if t.contains("[question]") => fake.approval("question"),
             t if t.contains("[deny]") => fake.approval("approval_deny"),

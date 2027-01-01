@@ -20,6 +20,7 @@ use tokio::process::Command;
 
 use crate::{
     acp::{AcpProcess, Incoming, RpcError},
+    allowed::{Call, without},
     checkpoint::fail_turn,
     goalcheck::{self, Judge, Rounds},
     limits::only_reads,
@@ -67,6 +68,9 @@ pub struct AcpSpec {
     pub command_key: &'static str,
     /// The only tool whose `command_key` is a command, if the agent's name for it is known.
     pub command_tool: Option<&'static str>,
+    /// Each command starts in a shell that knows nothing of those before it, and its `rawInput` has
+    /// its folder as `cwd`. Else the same words can mean something else the next time.
+    pub fresh_shell: bool,
     /// Notifications sent once the session is open (vendor permission controls).
     pub after_open: fn(&ThreadCtx) -> Vec<(&'static str, Value)>,
 }
@@ -114,6 +118,8 @@ struct Pending {
 }
 
 struct Tool {
+    /// A tool of a tool server, which the agent's own call names.
+    served: bool,
     started: bool,
     finished: bool,
     name: String,
@@ -1049,6 +1055,7 @@ impl AcpAdapter {
                     st.tools.insert(
                         call_id.to_owned(),
                         Tool {
+                            served: false,
                             started: false,
                             finished: false,
                             name: String::new(),
@@ -1158,6 +1165,7 @@ impl AcpAdapter {
             st.tools.insert(
                 call_id.clone(),
                 Tool {
+                    served: false,
                     started: false,
                     finished: false,
                     name: String::new(),
@@ -1176,7 +1184,14 @@ impl AcpAdapter {
         let reads =
             st.mode == PermissionMode::Auto && reads_only(&self.0.spec, &tool.name, &tool.input);
         let free = reads || bunshn.is_some_and(crate::mcp::is_free_tool);
+        let once = options.iter().any(|(k, _)| k == "allow_once");
+        let call = match bunshn {
+            None if once => as_call(&self.0.spec, tool),
+            _ => None,
+        };
+        let free = free || lock(&self.0.store).allows(&s.thread_id, call.as_ref());
         let mut input = tool.input.clone();
+        crate::allowed::clean(&mut input);
         // The agent's own "always" can cover far more than this call (Grok: every edit), and only
         // its name says so.
         let always = params["options"].as_array().into_iter().flatten();
@@ -1194,6 +1209,9 @@ impl AcpAdapter {
             && let Some(input) = input.as_object_mut()
         {
             input.insert("harness".to_owned(), json!("antigravity"));
+        }
+        if !free && call.is_some() {
+            lock(&self.0.store).offer(&s.thread_id, &approval_id, call, &mut input);
         }
         let (name, summary, input) = (
             bunshn.map_or_else(|| tool.name.clone(), |t| format!("bunshn__{t}")),
@@ -1477,7 +1495,7 @@ fn merge_tool(st: &mut SessionState, call_id: &str, u: &Value) {
         if let Some((tool, args)) = used_tool(&t.input)
             && (t.name == tool || matches!(t.name.as_str(), "use_tool" | "other"))
         {
-            (t.name, t.input) = (tool.to_owned(), args.clone());
+            (t.name, t.input, t.served) = (tool.to_owned(), args.clone(), true);
         }
     }
 }
@@ -1530,6 +1548,25 @@ fn finish_tool(
 fn reads_only(spec: &AcpSpec, tool: &str, input: &Value) -> bool {
     spec.command_tool.is_none_or(|t| t == tool)
         && input[spec.command_key].as_str().is_some_and(only_reads)
+}
+
+/// A call that can be on the list of what is allowed.
+fn as_call(spec: &AcpSpec, tool: &Tool) -> Option<Call> {
+    if tool.served {
+        let (server, name) = tool.name.split_once("__")?;
+        return Call::tool(spec.name, server, name, None);
+    }
+    let shell = matches!(tool.name.as_str(), "shell" | "bash");
+    if !spec.fresh_shell || !shell {
+        return None;
+    }
+    let command = tool.input[spec.command_key].as_str()?;
+    let rest = without(
+        &tool.input,
+        &[spec.command_key, "cwd", "description", "timeout"],
+    );
+    let cwd = Path::new(tool.input["cwd"].as_str()?);
+    Call::command(spec.name, &tool.name, command, &rest, cwd)
 }
 
 fn tool_output(u: &Value) -> String {
@@ -1728,8 +1765,11 @@ impl ProviderAdapter for AcpAdapter {
             }
             (p, st.pending.len())
         };
+        let offered = lock(&self.0.store).lasting(approval_id);
         let prefer: [&str; 2] = match decision {
             ApprovalDecision::AllowOnce => ["allow_once", "allow_always"],
+            // Bunshn keeps it, and can take it back.
+            ApprovalDecision::AllowAlways if offered => ["allow_once"; 2],
             ApprovalDecision::AllowAlways => ["allow_always", "allow_once"],
             ApprovalDecision::Deny => ["reject_once", "reject_always"],
         };
@@ -1848,6 +1888,7 @@ mod tests {
         ] {
             let mut st = SessionState::default();
             let tool = Tool {
+                served: false,
                 started: false,
                 finished: false,
                 name: String::new(),
@@ -1884,6 +1925,7 @@ mod tests {
         let named = |raw: Value| {
             let mut st = SessionState::default();
             let tool = Tool {
+                served: false,
                 started: false,
                 finished: false,
                 name: String::new(),

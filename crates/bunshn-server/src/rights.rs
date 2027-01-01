@@ -222,6 +222,10 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::RunScript { .. }
         | Request::ProjectFacts { .. }
         | Request::GetTurnTimes { .. }
+        // A yes to what is asked, as `AnswerApproval`: never one to a skill or a project's settings.
+        | Request::AllowFor { .. }
+        | Request::ListAllowed
+        | Request::TakeBackAllowed { .. }
         // What is shown as one entry: it gives no computer a right over another.
         | Request::SetProjectLink { .. } => Right::Any,
     }

@@ -116,6 +116,13 @@ pub fn tag(text: &str, name: &str) -> Option<f64> {
     rest.split_once(']')?.0.parse().ok()
 }
 
+/// `[run FOLDER|COMMAND]` in `text`: a command that asks first, in a folder below the agent's own.
+#[allow(dead_code)]
+pub fn run_in(text: &str) -> Option<(&str, &str)> {
+    let rest = text.split_once("[run ")?.1;
+    rest.split_once(']')?.0.split_once('|')
+}
+
 /// The goal in a prompt of Bunshn's own loop.
 #[allow(dead_code)]
 pub fn goal_in(prompt: &str) -> Option<&str> {

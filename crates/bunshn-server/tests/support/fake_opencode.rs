@@ -568,6 +568,27 @@ impl Fake {
                 reasons();
             }
         }
+        if let Some((at, command)) = common::run_in(&text) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.reply.lock().unwrap() = Some(tx);
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let (call, req) = (format!("call_run_{n}"), format!("per_run_{n}"));
+            self.emit(
+                "session.tool.input.started",
+                json!({"sessionID": s, "id": call, "name": "shell"}),
+            );
+            let input = json!({"command": command, "workdir": at});
+            self.emit(
+                "session.tool.called",
+                json!({"sessionID": s, "id": call, "input": input}),
+            );
+            self.emit(
+                "permission.asked",
+                json!({"id": req, "sessionID": s, "action": "bash", "resources": [command],
+                       "source": {"type": "tool", "id": call}}),
+            );
+            let _ = rx.await;
+        }
         // OpenCode's agent changes to the plan one by itself.
         if text.contains("[to plan]") {
             self.emit(

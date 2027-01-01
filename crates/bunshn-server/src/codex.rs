@@ -7,6 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
+    path::Path,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicI64, AtomicU64, Ordering},
@@ -26,6 +27,7 @@ use tokio::process::Command;
 use crate::{
     acp::{AcpProcess, Incoming},
     acp_adapter::{approval_json, changes_input, input_json, resolve_program, truncate},
+    allowed::{Call, without},
     checkpoint::fail_turn,
     project_trust,
     provider::{Before, Left, ProviderAdapter, compacted, is_compact, tool_state},
@@ -1793,11 +1795,12 @@ impl CodexAdapter {
                         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval",
                         Some(t),
                     ) => {
-                        if ((below && self.only_reads(&t))
-                            || !self.handle_approval(&t, below, id.clone(), &method, &params))
-                            && let Some(r) = rpc.get()
-                        {
-                            r.respond(&id, json!({"decision": "decline"}));
+                        let now = match below && self.only_reads(&t) {
+                            true => Some("decline"),
+                            false => self.handle_approval(&t, below, id.clone(), &method, &params),
+                        };
+                        if let (Some(decision), Some(r)) = (now, rpc.get()) {
+                            r.respond(&id, json!({"decision": decision}));
                         }
                     }
                     ("item/tool/requestUserInput", Some(t)) => {
@@ -2078,7 +2081,8 @@ impl CodexAdapter {
         }
     }
 
-    /// False when no turn is open to ask in. `below`: an agent of the thread asks.
+    /// The decision, when the user is not asked: no turn is open to ask in, or they have allowed
+    /// it. `below`: an agent of the thread asks.
     fn handle_approval(
         &self,
         thread_id: &ThreadId,
@@ -2086,13 +2090,21 @@ impl CodexAdapter {
         rpc_id: Value,
         method: &str,
         p: &Value,
-    ) -> bool {
+    ) -> Option<&'static str> {
         let call_id = p["itemId"].as_str().unwrap_or_default().to_owned();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
+        let call = match method {
+            "item/commandExecution/requestApproval" => as_call(p),
+            _ => None,
+        };
+        let allowed = lock(&self.0.store).allows(thread_id, call.as_ref());
         let mut runs = lock(&self.0.runs);
         let Some(r) = runs.get_mut(thread_id).filter(|r| r.turn.is_some()) else {
-            return false;
+            return Some("decline");
         };
+        if allowed {
+            return Some("accept");
+        }
         // A file change's approval names only the item; its paths and diff came with
         // `item/started`.
         let (tool_name, summary, mut input) = if method == "item/fileChange/requestApproval" {
@@ -2129,6 +2141,9 @@ impl CodexAdapter {
             lock(&self.0.store).clocks.answers(thread_id);
         }
         lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
+        if call.is_some() {
+            lock(&self.0.store).offer(thread_id, &approval_id, call, &mut input);
+        }
         let mut events = events;
         events.push(Event::ApprovalRequested {
             thread_id: thread_id.clone(),
@@ -2139,7 +2154,7 @@ impl CodexAdapter {
             call_id: Some(call_id),
         });
         self.emit(thread_id, Some(ThreadStatus::NeedsYou), events);
-        true
+        None
     }
 
     /// `item/tool/requestUserInput`: questions for the user, shown as a question approval.
@@ -2211,11 +2226,14 @@ impl CodexAdapter {
             .clone()
             .filter(|p| p.generation == generation)
             .ok_or_else(|| bad("approval is no longer pending"))?;
+        let offered = lock(&self.0.store).lasting(approval_id);
         let reply = match ids {
             // A declined question gets no answers.
             Some(ids) => json!({"answers": question_answers(&ids, &answers.unwrap_or_default())}),
             None => json!({"decision": match decision {
                 ApprovalDecision::AllowOnce => "accept",
+                // Bunshn keeps it, and can take it back.
+                ApprovalDecision::AllowAlways if offered => "accept",
                 ApprovalDecision::AllowAlways => "acceptForSession",
                 ApprovalDecision::Deny => "decline",
             }}),
@@ -2334,6 +2352,49 @@ fn flush_msg(r: &mut Run, thread_id: &ThreadId) -> Option<Event> {
 }
 
 /// The command a user would recognise: the parsed action, else the full (shell-wrapped) line.
+/// What a request to run a command says beside what it does.
+const ABOUT: [&str; 13] = [
+    "approvalId",
+    "availableDecisions",
+    "command",
+    "commandActions",
+    "cwd",
+    "environmentId",
+    "itemId",
+    "kind",
+    "proposedExecpolicyAmendment",
+    "proposedNetworkPolicyAmendments",
+    "startedAtMs",
+    "threadId",
+    "turnId",
+];
+
+/// A command that can be on the list of what is allowed: one that starts here by itself. Not a part
+/// of one that runs already, input for it, a host it wants to reach, or what we do not know.
+fn as_call(p: &Value) -> Option<Call> {
+    let here = p["environmentId"].is_null() || p["environmentId"] == "local";
+    let starts = p["kind"].is_null() || p["kind"] == "command";
+    if !here || !starts || !p["approvalId"].is_null() {
+        return None;
+    }
+    let mut rest = without(p, &ABOUT);
+    // It asks for more than its sandbox lets it do; why is in other words each time.
+    if let Some(more) = rest.as_object_mut()?.remove("reason")
+        && !more.is_null()
+    {
+        rest["asks for more"] = json!(true);
+    }
+    let known = rest.as_object()?.iter();
+    if known
+        .clone()
+        .any(|(k, v)| k != "asks for more" && !v.is_null())
+    {
+        return None;
+    }
+    let (command, cwd) = (p["command"].as_str()?, p["cwd"].as_str()?);
+    Call::command("Codex", "shell", command, &rest, Path::new(cwd))
+}
+
 fn command_text(v: &Value) -> String {
     let actions = v["commandActions"].as_array();
     match actions.map(Vec::as_slice) {

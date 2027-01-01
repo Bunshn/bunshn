@@ -45,11 +45,12 @@ pub struct Asks {
 
 /// The card's input, with what an "Always" covers first. An input that is too long for a card is
 /// cut as text, so that the card can still be read.
-pub fn card(input: &Value) -> String {
-    let with = |input: Value| json!({"always_allow": ALWAYS, "input": input}).to_string();
+pub fn card(input: &Value) -> Value {
+    let with = |input: Value| json!({"always_allow": ALWAYS, "input": input});
     let mut card = with(input.clone());
     let mut keep = APPROVAL_JSON_MAX / 2;
-    while card.len() > APPROVAL_JSON_MAX {
+    // With room for what the allow list says there.
+    while card.to_string().len() > APPROVAL_JSON_MAX - 1000 {
         card = with(truncate(&input.to_string(), keep).into());
         keep /= 2;
     }
@@ -267,13 +268,14 @@ mod tests {
             json!({"a": "x".repeat(2 * APPROVAL_JSON_MAX)}),
             json!({"a": "\u{1}".repeat(APPROVAL_JSON_MAX)}),
         ] {
-            let card = card(&input);
+            let card = card(&input).to_string();
             assert!(card.len() <= APPROVAL_JSON_MAX, "{}", card.len());
             assert!(card.starts_with(r#"{"always_allow":"#));
             let read: Value = serde_json::from_str(&card).unwrap();
             assert!(read["input"].is_string());
         }
-        assert!(card(&json!({"a": 1})).ends_with(r#""input":{"a":1}}"#));
+        let card = card(&json!({"a": 1})).to_string();
+        assert!(card.ends_with(r#""input":{"a":1}}"#));
     }
 
     #[test]
