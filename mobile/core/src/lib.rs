@@ -25,6 +25,7 @@ mod memory;
 mod model;
 mod net;
 mod news;
+mod observe;
 mod pads;
 mod places;
 mod play;
@@ -358,6 +359,10 @@ enum Pending {
     Helpers(ThreadId),
     Helper(ThreadId, String),
     Widgets,
+    /// The totals of a thread, a page of its events (`true`: older ones), and one event.
+    Figures(ThreadId),
+    Events(ThreadId, bool),
+    Event,
     /// A change of this widget.
     SetWidget(String),
     /// The newest page of a chat, and then its turns, for what the phone keeps. If one fails, that
@@ -429,6 +434,7 @@ struct Inner {
     lists_skills: Option<u64>,
     /// The connection whose server announced `RunsScripts`.
     runs_scripts: Option<u64>,
+    observed: observe::Observed,
     /// The connection whose server announced `TracksAutomations`.
     tracks_automations: Option<u64>,
     /// A pairing code is not swapped for a token yet.
@@ -1340,6 +1346,7 @@ fn on_net(
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
                 me.runs_scripts = None;
+                me.observed.shows = None;
                 (me.state.keeps_allowed, me.state.allowed) = (false, None);
                 me.tracks_automations = None;
                 me.state.helpers.offline();
@@ -1436,6 +1443,7 @@ fn on_net(
                 me.state.allowed_news += 1;
             }
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::ShowsFigures) => me.observed.shows = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::TracksAutomations) => {
                 me.tracks_automations = Some(conn)
             }
@@ -1568,6 +1576,11 @@ fn on_net(
                         me.have_pages(top, asked, why, reply);
                     }
                     (Pending::Page(top, id), reply) => me.page_saved(top, id, reply),
+                    (Pending::Figures(thread), reply) => me.came_figures(thread, reply),
+                    (Pending::Events(thread, earlier), reply) => {
+                        me.came_events(thread, earlier, reply)
+                    }
+                    (Pending::Event, reply) => me.came_event(reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.part_turns(&thread, &turns);
                         me.state.on_log(&thread, |log, _| log.turns(&turns));
@@ -5621,6 +5634,65 @@ pub(crate) mod tests {
         assert_eq!(asked, [with_key]);
         assert!(!format!("{asked:?}").contains("s3cret"));
         assert_eq!(phone.card().ask, None);
+    }
+
+    #[test]
+    fn a_threads_events_are_read_page_by_page() {
+        use bunshn_protocol::{EventCursor, EventKind, EventResult, Events, ThreadEvent};
+        let phone = Phone::new(vec![]);
+        // A computer that does not say it can is not asked.
+        assert_eq!(phone.core.observation("t".into()), None);
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::ShowsFigures));
+        phone.asked();
+        phone.core.read_figures("t".into());
+        let (asked, last) = phone.asked();
+        assert!(matches!(asked[0], Request::GetFigures { subs: true, .. }));
+        assert!(matches!(asked[1], Request::GetEvents { .. }));
+        let event = |id: &str, result| ThreadEvent {
+            id: id.into(),
+            thread_id: ThreadId("t".into()),
+            kind: EventKind::Tool,
+            at: 1,
+            ms: None,
+            name: "bunshn__show".into(),
+            line: "plan.md".into(),
+            result,
+            turn: Some(1),
+            call_id: None,
+            message: None,
+        };
+        let page = |id: &str, result, next| {
+            let events = vec![event(id, result)];
+            Ok(Response::Events(Events {
+                events,
+                next,
+                total: 2,
+            }))
+        };
+        let next = Some(EventCursor {
+            key: 1,
+            id: "b".into(),
+        });
+        phone.hear(NetMsg::Response(last, page("b", EventResult::Failed, next)));
+        let seen = phone.core.observation("t".into()).unwrap();
+        assert!(seen.more);
+        let first = &seen.events[0];
+        assert_eq!((&*first.name, &*first.took), ("show", ""));
+        assert_eq!((first.failed, &*first.result), (true, "Failed"));
+        phone.core.earlier_events();
+        let (_, last) = phone.asked();
+        phone.hear(NetMsg::Response(last, page("a", EventResult::Done, None)));
+        let seen = phone.core.observation("t".into()).unwrap();
+        assert_eq!((seen.events.len(), seen.more), (2, false));
+        // Another thread's page is not shown as this one's.
+        assert!(
+            phone
+                .core
+                .observation("u".into())
+                .unwrap()
+                .events
+                .is_empty()
+        );
     }
 
     #[test]

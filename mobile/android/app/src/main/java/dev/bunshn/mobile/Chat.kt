@@ -142,6 +142,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var commandsOf by rememberSaveable(chat.key) { mutableStateOf("") }
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var work by rememberSaveable(chat.key) { mutableStateOf(false) }
+    var events by rememberSaveable(chat.key) { mutableStateOf(false) }
     // From the row of the finished ones in the thread list.
     LaunchedEffect(chat.key) {
         if (app.workOf == chat.threadId) work = true
@@ -230,7 +231,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var sheet by remember(chat.key) { mutableStateOf(false) }
     var finding by rememberSaveable(chat.key) { mutableStateOf(false) }
     if (app.voiceAsk) VoiceDialog(app, version)
-    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { work = true }, { finding = true }) { sheet = false }
+    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { work = true }, { finding = true }, { events = true }) { sheet = false }
+    if (events) EventsSheet(app, chat.threadId, version, online) { events = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
