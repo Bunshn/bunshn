@@ -504,6 +504,47 @@ pub struct Automation {
     pub last_error: Option<String>,
 }
 
+/// What the user set for an automation beside what `Automation` holds.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AutomationOptions {
+    /// A thread it started settles by itself when its first turn ends well and asks nothing.
+    pub settles: bool,
+    /// The harness of the threads it starts; `None`: as the project's main thread, or for a
+    /// sub-thread as its parent.
+    pub provider: Option<Provider>,
+    /// The model there; `None`: the harness's default. Only with `provider`.
+    pub model: Option<String>,
+}
+
+/// How one run of an automation went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RunState {
+    Working,
+    Well,
+    /// It ended with a question, or waits for one to be answered.
+    Asks,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationRun {
+    /// Unix milliseconds.
+    pub at: i64,
+    /// The thread it wrote in; `None`: it failed before there was one.
+    pub thread_id: Option<ThreadId>,
+    pub state: RunState,
+    /// The first line of the reply, or why it failed; empty while it works.
+    pub said: String,
+}
+
+/// An automation's options and its latest runs, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutomationLog {
+    pub automation_id: String,
+    pub options: AutomationOptions,
+    pub runs: Vec<AutomationRun>,
+}
+
 /// One entry of `Response::Dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirEntry {
@@ -2706,6 +2747,22 @@ pub enum Request {
         thread_id: ThreadId,
         turn_id: Option<TurnId>,
     },
+    // Automations page (appended together, v40). Send only to a server that announced
+    // `EphemeralEvent::TracksAutomations`.
+    /// The options and latest runs of every automation. Responds `AutomationLogs`.
+    GetAutomationLogs,
+    /// Replace the options of the automation `id`; every client gets it as `AutomationSaved`
+    /// again. Responds `Ok`.
+    SetAutomationOptions {
+        id: String,
+        options: AutomationOptions,
+    },
+    /// Have an agent turn `text`, a sentence of the user's, into an automation, for the form:
+    /// nothing is stored. Responds `Automation` with an empty `id`.
+    DraftAutomation {
+        project_id: ProjectId,
+        text: String,
+    },
 }
 
 /// What the server measured of a turn, whichever harness ran it. Not fields of `TurnInfo`, which
@@ -3451,6 +3508,9 @@ impl Request {
             | Request::SaveAutomation(_)
             | Request::DeleteAutomation { .. }
             | Request::RunAutomation { .. }
+            | Request::GetAutomationLogs
+            | Request::SetAutomationOptions { .. }
+            | Request::DraftAutomation { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
@@ -3686,6 +3746,8 @@ pub enum Response {
     /// still runs, or was not recorded: it is from before servers measured this, or the server
     /// stopped while it ran.
     TurnTimes(Vec<TurnTimes>),
+    /// Appended, v40. Only answers `Request::GetAutomationLogs`.
+    AutomationLogs(Vec<AutomationLog>),
 }
 
 /// What one file of a project offers as actions.
@@ -4215,6 +4277,9 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
     /// skip it (appended, v40).
     TimesTurns,
+    /// Sent once on each connection: this server answers `Request::GetAutomationLogs`,
+    /// `SetAutomationOptions` and `DraftAutomation`. Older clients skip it (appended, v40).
+    TracksAutomations,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

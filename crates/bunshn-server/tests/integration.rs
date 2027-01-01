@@ -11926,6 +11926,82 @@ fn automation(
     }))
 }
 
+/// The Automations page: each run with its thread and how it went, a run that ended well settles
+/// itself where asked, and settling a thread takes the automations that work in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_are_listed_and_settling_takes_a_threads_automations() {
+    use bunshn_protocol::{AutomationOptions, AutomationTarget, RunState, Trigger};
+
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let watcher = rig.new_thread("Watcher").await;
+    let never = Trigger::Daily { minute: 0, days: 1 };
+    // One that starts a thread each run, and one that works in a thread.
+    let Request::SaveAutomation(mut own) =
+        automation(&rig, "[text] look", never.clone(), watcher.clone())
+    else {
+        unreachable!()
+    };
+    own.target = AutomationTarget::NewThread;
+    let Response::Automation(own) = rig.call(Request::SaveAutomation(own)).await else {
+        panic!("expected automation")
+    };
+    let inside = automation(&rig, "[text] again", never, watcher.clone());
+    let Response::Automation(inside) = rig.call(inside).await else {
+        panic!("expected automation")
+    };
+    let options = AutomationOptions {
+        settles: true,
+        ..Default::default()
+    };
+    rig.call(Request::SetAutomationOptions {
+        id: own.id.clone(),
+        options: options.clone(),
+    })
+    .await;
+
+    rig.call(Request::RunAutomation { id: own.id.clone() })
+        .await;
+    let settled = rig
+        .wait_event(
+            |e| matches!(e, Event::ThreadUpdated(t) if t.id != watcher && t.settled_at.is_some()),
+        )
+        .await;
+    let Event::ThreadUpdated(made) = settled else {
+        unreachable!()
+    };
+    let Response::AutomationLogs(logs) = rig.call(Request::GetAutomationLogs).await else {
+        panic!("expected logs")
+    };
+    let log = logs.iter().find(|l| l.automation_id == own.id).unwrap();
+    assert_eq!(log.options, options);
+    assert_eq!(log.runs.len(), 1, "{log:?}");
+    let run = &log.runs[0];
+    assert_eq!(run.thread_id.as_ref(), Some(&made.id));
+    assert_eq!(run.state, RunState::Well);
+    assert!(!run.said.is_empty());
+
+    rig.call(Request::SettleThread {
+        thread_id: watcher.clone(),
+        settled: true,
+    })
+    .await;
+    rig.wait_event(|e| matches!(e, Event::AutomationDeleted { id } if *id == inside.id))
+        .await;
+    rig.call(Request::SettleThread {
+        thread_id: watcher,
+        settled: false,
+    })
+    .await;
+    let Response::AutomationLogs(logs) = rig.call(Request::GetAutomationLogs).await else {
+        panic!("expected logs")
+    };
+    let left: Vec<_> = logs.iter().map(|l| &l.automation_id).collect();
+    assert_eq!(left, [&own.id], "gone for good, and the other goes on");
+    server.shutdown().await;
+}
+
 /// A time trigger that was left enabled without a next run gets one when the server starts.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_weekly_automation_without_a_next_run_is_scheduled_at_start() {

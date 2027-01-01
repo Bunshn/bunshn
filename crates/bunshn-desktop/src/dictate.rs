@@ -14,6 +14,7 @@ use bunshn_dictate::{
 };
 use bunshn_protocol::{Request, Response};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::*;
 
@@ -55,6 +56,8 @@ pub struct Dictation {
     pub phase: Phase,
     /// The box it began in, which gets the words.
     pub seat: Seat,
+    /// The words go to the Automations form's sentence and not to `seat`.
+    sentence: bool,
     cache: Cache,
     last_used: Option<Instant>,
     /// The weights are on disk, once looked up: the composer asks on every redraw.
@@ -164,6 +167,21 @@ impl BunshnApp {
         }
     }
 
+    /// The sentence's box, while a dictation is for it.
+    fn sentence_box(&self) -> Option<Entity<InputState>> {
+        self.dictation.sentence.then(|| self.autos.say())?
+    }
+
+    pub(crate) fn dictating_sentence(&self) -> bool {
+        self.dictation.sentence && self.dictating()
+    }
+
+    /// The microphone beside the sentence on the Automations page.
+    pub(crate) fn dictate_sentence(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autos.wants_words = matches!(self.dictation.phase, Phase::Idle);
+        self.toggle_dictation(&Seat::Main, window, cx);
+    }
+
     /// Microphone button press or shortcut. `seat` gets the words of one that starts here; one
     /// that runs keeps its own.
     pub(crate) fn toggle_dictation(
@@ -175,6 +193,7 @@ impl BunshnApp {
         match std::mem::take(&mut self.dictation.phase) {
             Phase::Idle => {
                 self.dictation.seat = seat.clone();
+                self.dictation.sentence = std::mem::take(&mut self.autos.wants_words);
                 self.start_dictation(window, cx)
             }
             Phase::Recording { rec, .. } => self.finish_dictation(rec, window, cx),
@@ -186,7 +205,7 @@ impl BunshnApp {
     }
 
     fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.cview_of(&self.dictation.seat).is_none() {
+        if !self.dictation.sentence && self.cview_of(&self.dictation.seat).is_none() {
             // No thread is open, so there is no box for the words.
             return;
         }
@@ -213,7 +232,9 @@ impl BunshnApp {
             }
         };
         // Now, and not when the words come: the user may be typing elsewhere by then.
-        if let Some(b) = self.msg_box(&self.dictation.seat) {
+        if let Some(say) = self.sentence_box() {
+            say.update(cx, |i, cx| i.focus(window, cx));
+        } else if let Some(b) = self.msg_box(&self.dictation.seat) {
             b.input.clone().update(cx, |i, cx| i.focus(window, cx));
         }
         self.dictation.phase = Phase::Recording {
@@ -340,6 +361,16 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dictation.sentence {
+            if let Some(say) = self.sentence_box() {
+                say.update(cx, |i, cx| {
+                    let said = joined(&i.value(), text);
+                    let all = format!("{}{said}", i.value());
+                    i.set_value(all, window, cx);
+                });
+            }
+            return;
+        }
         let Some(input) = self.msg_box(&self.dictation.seat).map(|b| b.input.clone()) else {
             return;
         };

@@ -8,6 +8,7 @@ mod actions;
 mod antigravity;
 mod attachments;
 mod automation;
+mod automation_log;
 mod branches;
 mod checkpoint;
 mod claude;
@@ -1003,6 +1004,15 @@ impl Core {
                 let a = lock(&self.store).automation(&id)?;
                 self.run_automation(a, None).await;
                 Ok(Response::Ok)
+            }
+            Request::GetAutomationLogs => lock(&self.store)
+                .automation_logs()
+                .map(Response::AutomationLogs),
+            Request::SetAutomationOptions { id, options } => {
+                lock(&self.store).set_automation_options(&id, options)
+            }
+            Request::DraftAutomation { project_id, text } => {
+                self.draft_automation(project_id, text).await
             }
             Request::CancelResume { thread_id } => {
                 self.cancel_resume(&thread_id);
@@ -2805,6 +2815,8 @@ async fn serve_connection(
     write_frame(&mut send, &projects).await?;
     let times = ServerMsg::Ephemeral(EphemeralEvent::TimesTurns);
     write_frame(&mut send, &times).await?;
+    let tracks = ServerMsg::Ephemeral(EphemeralEvent::TracksAutomations);
+    write_frame(&mut send, &tracks).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -3022,6 +3034,7 @@ impl Follows {
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            | EphemeralEvent::TracksAutomations
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
@@ -3092,6 +3105,7 @@ fn lane(req: &Request) -> Lane {
         | Request::StartWithFiles { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
+        | Request::DraftAutomation { .. }
         | Request::RemoveProject { .. }
         | Request::RemoveProjectStashed { .. }
         | Request::ListBranchesDetailed { .. }

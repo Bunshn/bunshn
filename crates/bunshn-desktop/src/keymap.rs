@@ -72,6 +72,7 @@ commands! {
     Palette "palette" "Command palette" ["ctrl-k", "ctrl-p"] ["cmd-k", "cmd-p"]
     Settings "settings" "Open settings" ["ctrl-,"] ["cmd-,"]
     Overview "overview" "Overview" ["ctrl-shift-o"] ["cmd-shift-o"]
+    Automations "automations" "Automations" ["ctrl-shift-a"] ["cmd-shift-a"]
     NextNeeding "next-needing" "Next thread that needs you" ["ctrl-shift-n"] ["cmd-shift-n"]
     SideChat "side-chat" "Side chat about this thread" ["ctrl-shift-b"] ["cmd-shift-b"]
     OpenEditor "open-editor" "Open in the last used editor" ["ctrl-shift-e"] ["cmd-shift-e"]

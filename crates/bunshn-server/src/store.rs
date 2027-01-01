@@ -325,6 +325,12 @@ CREATE TABLE IF NOT EXISTS plans(thread_id TEXT PRIMARY KEY, entries BLOB NOT NU
 CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, payload BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS automations(
     id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), json TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS automation_runs(
+    automation_id TEXT NOT NULL, at INTEGER NOT NULL, thread_id TEXT, state INTEGER,
+    said TEXT NOT NULL DEFAULT '', PRIMARY KEY(automation_id, at));
+CREATE INDEX IF NOT EXISTS automation_runs_thread ON automation_runs(thread_id);
+CREATE TABLE IF NOT EXISTS automation_options(
+    automation_id TEXT PRIMARY KEY, json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns(
     turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id),
     started_at INTEGER NOT NULL, finished_at INTEGER, before_commit TEXT, after_commit TEXT,
@@ -1829,6 +1835,9 @@ impl Store {
             | Request::FindFiles { .. }
             | Request::SaveAutomation(_)
             | Request::RunAutomation { .. }
+            | Request::GetAutomationLogs
+            | Request::SetAutomationOptions { .. }
+            | Request::DraftAutomation { .. }
             | Request::DeleteThread { .. }
             | Request::DeleteThreadStashed { .. }
             | Request::RemoveProjectStashed { .. }
@@ -6575,12 +6584,30 @@ impl Store {
     }
 
     /// A new top-level thread in `project_id` (for automations).
+    #[cfg(test)]
     pub fn new_top_thread(
         &mut self,
         project_id: &ProjectId,
         title: String,
     ) -> Result<Thread, ProtoError> {
-        let (runs, mode) = self.top_setup(project_id)?;
+        self.new_top_thread_on(project_id, title, None)
+    }
+
+    /// The same, on the agent `chosen` where that is not what the project would start.
+    pub fn new_top_thread_on(
+        &mut self,
+        project_id: &ProjectId,
+        title: String,
+        chosen: Option<(Provider, Option<String>)>,
+    ) -> Result<Thread, ProtoError> {
+        let (mut runs, mode) = self.top_setup(project_id)?;
+        if let Some((provider, model)) = chosen
+            && (provider, &model) != (runs.provider, &runs.model)
+        {
+            check_model(model.as_deref())?;
+            (runs.provider, runs.model) = (provider, model);
+            (runs.effort, runs.extra) = (None, false);
+        }
         let made =
             self.create_thread(project_id.clone(), title, runs.provider, runs.model, mode)?;
         let Response::Thread(t) = made else {
@@ -7634,7 +7661,7 @@ fn queue_changed(
     )
 }
 
-fn check_model(model: Option<&str>) -> Result<(), ProtoError> {
+pub(crate) fn check_model(model: Option<&str>) -> Result<(), ProtoError> {
     if model.is_some_and(|m| m.is_empty() || m.len() > MAX_MODEL) {
         return Err(bad(format!("a model name has 1 to {MAX_MODEL} bytes")));
     }

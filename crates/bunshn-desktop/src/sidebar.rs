@@ -1234,6 +1234,12 @@ impl BunshnApp {
                 nav("overview", "chart-gantt", "Overview", Some(Cmd::Overview))
                     .when(self.view == crate::View::Overview, |d| d.bg(pal.accent))
                     .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Overview, window, cx))),
+            )
+            .child(
+                nav("automations", "zap", "Automations", Some(Cmd::Automations))
+                    .debug_selector(|| "nav-automations".into())
+                    .when(self.view == crate::View::Automations, |d| d.bg(pal.accent))
+                    .on_click(cx.listener(|app, _, window, cx| app.open_automations(window, cx))),
             );
         // Search, grouping and filters stay out of sight until asked for.
         let controls = div()
@@ -1686,7 +1692,7 @@ impl BunshnApp {
             .when(held, |d| d.cursor_not_allowed().opacity(0.4))
             .on_click(cx.listener(move |app, _, window, cx| {
                 // The other lenses show the thread that is selected.
-                if app.limit_lens_open() {
+                if app.limit_lens_open() || app.view == crate::View::Automations {
                     app.view = crate::View::Chat;
                 }
                 app.select(id.clone(), window, cx)
