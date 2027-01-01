@@ -68,6 +68,10 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::GetAutomationLogs
         | Request::SetAutomationOptions { .. }
         | Request::DraftAutomation { .. }
+        // Where the tools of a client's own window are.
+        | Request::TellLayout { .. }
+        | Request::LastLayout
+        | Request::LayoutDone { .. }
         | Request::PolishText { .. }
         | Request::BrowseFolders { .. }
         | Request::ArchiveThread { .. }

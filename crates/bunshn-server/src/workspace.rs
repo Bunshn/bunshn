@@ -617,6 +617,7 @@ impl Core {
                 }
             }
         };
+        self.apps.sent_here(&id);
         // Only what this request brought: the same files may be an earlier message's already.
         let mut brought = Vec::new();
         let mut full = String::new();

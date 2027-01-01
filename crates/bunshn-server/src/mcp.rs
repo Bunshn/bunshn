@@ -39,7 +39,7 @@ pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
 /// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 37] = [
+pub const FREE_TOOLS: [&str; 40] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -77,6 +77,9 @@ pub const FREE_TOOLS: [&str; 37] = [
     "widget_put",
     "widget_configure",
     "widget_remove",
+    "layout_read",
+    "layout_change",
+    "layout_undo",
 ];
 
 /// How a sub-thread asks the user something (`questions.rs`).
@@ -84,7 +87,7 @@ const ASK_USER: &str = "ask_user";
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
-const SIDE_TOOLS: [&str; 24] = [
+const SIDE_TOOLS: [&str; 25] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -110,6 +113,7 @@ const SIDE_TOOLS: [&str; 24] = [
     "memory_write",
     "memory_delete",
     "widget_list",
+    "layout_read",
 ];
 
 pub fn is_free_tool(tool: &str) -> bool {
@@ -837,6 +841,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(server_tools());
     out.extend(crate::notes::tools());
     out.extend(crate::widgets::tools());
+    out.extend(crate::layout::tools());
     out.iter_mut().for_each(|t| {
         if t.get("annotations").is_none() {
             t["annotations"] = json!({"readOnlyHint": false});
@@ -1908,6 +1913,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
     if name == "show" {
         return call_show(core, caller, args);
     }
+    if name.starts_with("layout_") {
+        return crate::layout::call(core, caller, name, args).await;
+    }
     if name.ends_with("_command") {
         return call_run(core, caller, name, args).await;
     }
@@ -2774,7 +2782,9 @@ mod side_tests {
 
     /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
     /// change anything, or reach beyond the side chat?
-    const NOT_ASIDE: [&str; 13] = [
+    const NOT_ASIDE: [&str; 15] = [
+        "layout_change",
+        "layout_undo",
         "widget_put",
         "widget_configure",
         "widget_remove",

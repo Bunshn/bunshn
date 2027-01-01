@@ -1858,6 +1858,9 @@ impl Store {
             | Request::GetAutomationLogs
             | Request::SetAutomationOptions { .. }
             | Request::DraftAutomation { .. }
+            | Request::TellLayout { .. }
+            | Request::LastLayout
+            | Request::LayoutDone { .. }
             | Request::DeleteThread { .. }
             | Request::DeleteThreadStashed { .. }
             | Request::RemoveProjectStashed { .. }
