@@ -1,4 +1,4 @@
-//! Settings > Environments > "Share this computer": let phones and other computers reach this
+//! Settings > This computer > "Share this computer": let phones and other computers reach this
 //! one's server, and pair them by QR code or its link. The code carries the address picked from
 //! this machine's networks (Tailscale, Wi-Fi, Ethernet) plus the certificate and token.
 
@@ -284,7 +284,7 @@ impl BunshnApp {
         } else if addrs.is_empty() {
             "This computer has no network address"
         } else {
-            "A phone scans it, another computer takes its link in Add environment. Works once, for 5 minutes"
+            "A phone scans it, another computer takes its link in Add computer. Works once, for 5 minutes"
         };
         let mut rows = vec![
             crate::prefs::row(

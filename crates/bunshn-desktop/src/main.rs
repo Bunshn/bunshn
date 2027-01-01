@@ -475,7 +475,7 @@ impl BunshnApp {
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
         let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
         let input = main_box.input.clone();
-        let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
+        let host_sel = choice(opts(["This computer", composer::ADD_HOST]), window, cx);
         cx.subscribe_at(
             &host_sel,
             window,
@@ -508,7 +508,7 @@ impl BunshnApp {
                 if let SelectEvent::Confirm(Some(v)) = ev
                     && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
                 {
-                    // Keeps Settings > Default grouping in step.
+                    // Keeps Settings > Group threads in step.
                     this.set_group(*g, window, cx);
                 }
             },
@@ -2803,7 +2803,7 @@ fn main_closes(
     });
 }
 
-/// Close hides the window to the tray (or quits, per Settings > General > Close button); the
+/// Close hides the window to the tray (or quits, per Settings > Appearance > tray); the
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {

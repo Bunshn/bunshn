@@ -727,7 +727,7 @@ mod tests {
             app.envs.push(far);
             app.envs[0].cmds = net;
             let both = [
-                "Always go on after a reset on Local",
+                "Always go on after a reset on This computer",
                 "Always go on after a reset on Laptop",
             ];
             assert_eq!(titles(app, cx), both);

@@ -203,7 +203,7 @@ impl Group {
         match self {
             Group::Inbox => "Inbox",
             Group::Projects => "Projects",
-            Group::Environment => "Environment",
+            Group::Environment => "Computer",
             Group::None => "None",
         }
     }
@@ -329,7 +329,7 @@ impl DictationMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            DictationMode::Verbatim => "Verbatim",
+            DictationMode::Verbatim => "Off",
             DictationMode::Clean => "Clean up",
             DictationMode::Prompt => "Agent prompt",
             DictationMode::Concise => "Concise",

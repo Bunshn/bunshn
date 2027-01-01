@@ -630,7 +630,7 @@ impl BunshnApp {
             self.upload(key, window, cx);
         }
         for (key, at) in fetch {
-            let stays = || State::Failed("Attach it again: another environment".into());
+            let stays = || State::Failed("Attach it again: another computer".into());
             let connected = |id: &&String| self.env(id).is_some_and(|e| e.connected());
             let Some(old) = old.as_ref().filter(connected) else {
                 self.chip_state(key, stays(), cx);

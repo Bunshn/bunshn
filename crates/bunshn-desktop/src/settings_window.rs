@@ -286,7 +286,7 @@ mod tests {
             app.threads = vec![drawn::working(1)];
             app.selected = Some(id.clone());
             app.loading = false;
-            app.open_settings(Page::General, cx);
+            app.open_settings(Page::Appearance, cx);
             env
         });
         let window = opened(cx);
@@ -400,7 +400,7 @@ mod tests {
         let id = bunshn_protocol::ProjectId("p".into());
         app.update(cx, |app, cx| app.open_settings(Page::Voice, cx));
         let window = opened(cx);
-        for page in [Page::Git, Page::Memory, Page::Projects, Page::General] {
+        for page in [Page::Git, Page::Memory, Page::Projects, Page::Appearance] {
             app.update_in(cx, |app, window, cx| {
                 window.activate_window();
                 match page {
@@ -416,14 +416,14 @@ mod tests {
         // The shortcut has no page: the last one stays.
         app.update_in(cx, |app, window, cx| app.run(Cmd::Settings, window, cx));
         cx.run_until_parked();
-        assert!(app.read_with(cx, |app, _| app.page == Page::General));
+        assert!(app.read_with(cx, |app, _| app.page == Page::Appearance));
     }
 
     #[gpui_kit::test]
     fn a_shortcut_for_the_chat_goes_to_the_main_window(cx: &mut TestAppContext) {
         let (app, cx) = drawn::main_window(cx);
         let main = cx.update(|window, _| window.window_handle());
-        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        app.update(cx, |app, cx| app.open_settings(Page::Appearance, cx));
         let window = opened(cx);
         let mut there = VisualTestContext::from_window(window, cx);
         // The theme is for both windows.

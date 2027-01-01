@@ -1,4 +1,4 @@
-//! Environments: machines running a Bunshn server. "Local" is always there (it reads the local
+//! Environments: machines running a Bunshn server. "This computer" is always there (it reads the local
 //! `pairing.json`); remote ones are paired QUIC servers or SSH hosts, kept in `desktop.json`.
 //! Each has its own connection; requests go to the environment that owns their project.
 
@@ -43,7 +43,7 @@ impl EnvConfig {
     pub fn local() -> Self {
         Self {
             id: LOCAL.to_owned(),
-            name: "Local".to_owned(),
+            name: "This computer".to_owned(),
             kind: Kind::Local,
         }
     }
@@ -309,7 +309,10 @@ mod tests {
         // Names stay apart, also from this computer's.
         let c = put(&mut list, quic("10.0.0.6:7878", "cc", "t4"), "Tower");
         assert_eq!(c.name, "Tower 2");
-        assert_eq!(free_name(&list, "Local", Some(&c.id)), "Local 2");
+        assert_eq!(
+            free_name(&list, "This computer", Some(&c.id)),
+            "This computer 2"
+        );
         let ids: std::collections::HashSet<_> = list.iter().map(|e| &e.id).collect();
         assert_eq!(ids.len(), 3);
     }

@@ -33,7 +33,7 @@ pub enum PickTarget {
     View,
     /// Settings > Dictation: the rewrite's harness, model and effort.
     Dictation,
-    /// Settings > Providers: your default for new threads of a harness.
+    /// Settings > Agents: your default for new threads of a harness.
     Default(Provider),
     /// The settings of the unfolded project: what its new threads run on.
     Project,

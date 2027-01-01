@@ -226,10 +226,9 @@ impl BunshnApp {
                 let thread = self.threads.iter().find(|t| &t.id == id);
                 ("Rename thread", thread.map(|t| t.title.clone()))
             }
-            Renamed::Environment(id) => (
-                "Rename environment",
-                self.env(id).map(|e| e.cfg.name.clone()),
-            ),
+            Renamed::Environment(id) => {
+                ("Rename computer", self.env(id).map(|e| e.cfg.name.clone()))
+            }
         };
         let Some(name) = name else { return };
         let input = cx.new(|cx| {

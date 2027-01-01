@@ -1062,7 +1062,7 @@ mod window_tests {
             assert_eq!(app.preferred(&shop), far);
 
             // It goes away: still in the entry, not to be picked, and nothing is lost.
-            app.set_host("Local", window, cx);
+            app.set_host("This computer", window, cx);
             app.envs[1].status = Status::Disconnected("gone".into());
             app.forget_asked(&app.envs[1].cfg.id.clone());
             app.set_host("devbox", window, cx);

@@ -1,5 +1,5 @@
-//! The pages of the Settings window (`settings_window.rs`). General, Appearance and Providers are
-//! implemented, Git & worktrees edits the server's git settings; Models and Environments are read-only info, Advanced says "Coming soon". Layout follows `docs/design/settings-*.png`.
+//! The pages of the Settings window (`settings_window.rs`), in four groups: this app, projects
+//! and agents, computers, Bunshn. Group 1 is about this device only.
 
 use bunshn_client::turn::Detail;
 use bunshn_protocol::{AgentLimits, AgentPriority, ChildEffort, EphemeralEvent, Request, Response};
@@ -32,76 +32,89 @@ use crate::{BunshnApp, Choice, choice, opts, windows};
 /// First entry of the chat font list: follow the UI font.
 const SAME_AS_UI: &str = "Same as UI font";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    General,
     Appearance,
-    Projects,
-    Memory,
-    Providers,
-    Tools,
-    Skills,
-    Voice,
+    Chats,
     Notifications,
-    Keybindings,
-    Environments,
+    Voice,
+    Shortcuts,
+    Projects,
+    Agents,
+    Memory,
+    Skills,
+    Tools,
+    Computers,
     Git,
     Advanced,
+    About,
+    /// A view of its own, opened from About and updates.
     WhatsNew,
 }
 
-impl Page {
-    const ALL: [Page; 14] = [
-        Page::General,
-        Page::Appearance,
-        Page::Projects,
-        Page::Memory,
-        Page::Providers,
-        Page::Tools,
-        Page::Skills,
-        Page::Voice,
-        Page::Notifications,
-        Page::Keybindings,
-        Page::Environments,
-        Page::Git,
-        Page::Advanced,
-        Page::WhatsNew,
-    ];
+/// The list at the left, in the same words and order as on the phone.
+const GROUPS: [(&str, &[Page]); 4] = [
+    (
+        "This app",
+        &[
+            Page::Appearance,
+            Page::Chats,
+            Page::Notifications,
+            Page::Voice,
+            Page::Shortcuts,
+        ],
+    ),
+    (
+        "Projects and agents",
+        &[
+            Page::Projects,
+            Page::Agents,
+            Page::Memory,
+            Page::Skills,
+            Page::Tools,
+        ],
+    ),
+    ("Computers", &[Page::Computers, Page::Git, Page::Advanced]),
+    ("Bunshn", &[Page::About]),
+];
 
+impl Page {
     fn label(self) -> &'static str {
         match self {
-            Page::General => "General",
             Page::Appearance => "Appearance",
-            Page::Projects => "Projects",
-            Page::Memory => "Memory",
-            Page::Providers => "Providers",
-            Page::Tools => "Tools",
-            Page::Skills => "Skills",
-            Page::Voice => "Voice",
+            Page::Chats => "Chats",
             Page::Notifications => "Notifications",
-            Page::Keybindings => "Keybindings",
-            Page::Environments => "Environments",
+            Page::Voice => "Voice",
+            Page::Shortcuts => "Shortcuts",
+            Page::Projects => "Projects",
+            Page::Agents => "Agents",
+            Page::Memory => "Memory",
+            Page::Skills => "Skills",
+            Page::Tools => "Tools",
+            Page::Computers => "Computers",
             Page::Git => "Git & worktrees",
             Page::Advanced => "Advanced",
+            Page::About => "About and updates",
             Page::WhatsNew => "What's new",
         }
     }
 
     fn glyph(self) -> &'static str {
         match self {
-            Page::General => "settings",
             Page::Appearance => "palette",
-            Page::Projects => "folder",
-            Page::Memory => "notebook-pen",
-            Page::Providers => "plug",
-            Page::Tools => "wrench",
-            Page::Skills => "sparkles",
-            Page::Voice => "mic",
+            Page::Chats => "message-square",
             Page::Notifications => "bell",
-            Page::Keybindings => "keyboard",
-            Page::Environments => "server",
+            Page::Voice => "mic",
+            Page::Shortcuts => "keyboard",
+            Page::Projects => "folder",
+            Page::Agents => "plug",
+            Page::Memory => "notebook-pen",
+            Page::Skills => "sparkles",
+            Page::Tools => "wrench",
+            Page::Computers => "server",
             Page::Git => "git-branch",
             Page::Advanced => "sliders-horizontal",
+            Page::About => "info",
             Page::WhatsNew => "sparkles",
         }
     }
@@ -599,6 +612,16 @@ impl BunshnApp {
     }
 
     pub(crate) fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        // Memory and Skills start at the computer of the open thread, as Tools does by itself.
+        if page != self.page {
+            match page {
+                Page::Memory if !self.prefs.memory.changed(cx) => {
+                    self.memory_for(self.current_env().cfg.id.clone())
+                }
+                Page::Skills => self.prefs.skills.project = None,
+                _ => {}
+            }
+        }
         self.page = page;
         self.prefs.git_asked = false;
         self.prefs.limits_asked = false;
@@ -608,7 +631,7 @@ impl BunshnApp {
         self.prefs.memory.asked = false;
         self.prefs.skills.asked = false;
         match page {
-            Page::Environments => self.look_at_servers(cx),
+            Page::Computers | Page::About => self.look_at_servers(cx),
             Page::Voice => self.voice_look(cx),
             _ => {}
         }
@@ -657,8 +680,13 @@ impl BunshnApp {
         self.steering_left(self.page == Page::Projects, cx);
         self.goal_defaults_sync(window, cx);
         let pal = palette(cx);
+        // What's new is reached from About and updates.
+        let here = match self.page {
+            Page::WhatsNew => Page::About,
+            page => page,
+        };
         let nav_item = |p: Page, cx: &mut Context<Self>| {
-            let active = self.page == p;
+            let active = here == p;
             div()
                 .id(p.label())
                 .flex()
@@ -674,21 +702,7 @@ impl BunshnApp {
                 .when(!active, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
                 .child(icon(p.glyph()).with_size(Size::Size(px(crate::theme::glyph::MD))))
                 .child(p.label())
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.page = p;
-                    app.prefs.git_asked = false;
-                    app.prefs.limits_asked = false;
-                    app.prefs.memory.asked = false;
-                    app.prefs.skills.asked = false;
-                    app.prefs.suggests_asked = false;
-                    app.news.close();
-                    match p {
-                        Page::Environments => app.look_at_servers(cx),
-                        Page::Voice => app.voice_look(cx),
-                        _ => {}
-                    }
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |app, _, _, cx| app.show_page(p, cx)))
         };
         let nav = div()
             .flex()
@@ -704,13 +718,29 @@ impl BunshnApp {
             .when(cfg!(target_os = "macos"), |d| d.child(title_strip(false)))
             .child(
                 div()
+                    .id("settings-nav")
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
                     .gap(px(2.))
                     .p_2()
-                    .children(Page::ALL.map(|p| nav_item(p, cx))),
+                    .overflow_y_scroll()
+                    .children(GROUPS.iter().enumerate().flat_map(|(i, (group, pages))| {
+                        let title = div()
+                            .flex_none()
+                            .px_2()
+                            .pb(px(2.))
+                            .when(i > 0, |d| d.mt(px(10.)))
+                            .text_size(px(crate::theme::text::XS))
+                            .text_color(pal.muted_fg)
+                            .child(*group);
+                        let items = pages.iter().map(|p| nav_item(*p, cx).flex_none());
+                        std::iter::once(title.into_any_element())
+                            .chain(items.map(IntoElement::into_any_element))
+                            .collect::<Vec<_>>()
+                    })),
             )
-            .child(div().flex_1())
             .child(
                 div()
                     .h(px(36.))
@@ -724,32 +754,44 @@ impl BunshnApp {
                     .child(format!("Bunshn {}", env!("CARGO_PKG_VERSION"))),
             );
         let body = match self.page {
-            Page::General => self.page_general(&pal, cx),
             Page::Appearance => self.page_appearance(&pal, cx),
-            Page::Projects => self.page_projects(&pal, window, cx),
-            Page::Memory => self.page_memory(&pal, window, cx),
-            Page::Providers => self.page_providers(&pal, cx),
-            Page::Tools => self.page_tools(&pal, window, cx),
-            Page::Skills => self.page_skills(&pal, window, cx),
-            Page::Voice => self.page_voice(&pal, cx),
+            Page::Chats => self.page_chats(&pal, cx),
             Page::Notifications => self.page_notifications(&pal, cx),
-            Page::Keybindings => self.page_keys(&pal, cx),
-            Page::Environments => self.page_environments(&pal, cx),
+            Page::Voice => self.page_voice(&pal, cx),
+            Page::Shortcuts => self.page_keys(&pal, cx),
+            Page::Projects => self.page_projects(&pal, window, cx),
+            Page::Agents => self.page_agents(&pal, cx),
+            Page::Memory => self.page_memory(&pal, window, cx),
+            Page::Skills => self.page_skills(&pal, window, cx),
+            Page::Tools => self.page_tools(&pal, window, cx),
+            Page::Computers => self.page_computers(&pal, cx),
             Page::Git => self.page_git(&pal, window, cx),
             Page::Advanced => self.page_advanced(&pal, window, cx),
+            Page::About => self.page_about(&pal, cx),
             Page::WhatsNew => self.page_whats_new(&pal, cx),
         };
-        let reset = (self.page == Page::Keybindings)
+        let reset = (self.page == Page::Shortcuts)
             .then(|| self.render_reset_keys(cx))
             .flatten();
         let memory = (self.page == Page::Memory)
             .then(|| self.memory_switch(cx))
             .flatten();
         let note = self.render_open_note(cx);
+        let back = (self.page == Page::WhatsNew).then(|| {
+            Button::new("settings-back")
+                .icon(icon("arrow-left"))
+                .ghost()
+                .small()
+                .tooltip(Page::About.label())
+                .on_click(cx.listener(|app, _, _, cx| app.show_page(Page::About, cx)))
+        });
+        // One picker for the pages that are about one computer at a time.
+        let picker = self.page_picker(&pal, cx);
         let head = div()
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(12.))
+            .children(back)
             .child(
                 div()
                     .text_size(px(crate::theme::text::XL))
@@ -757,6 +799,8 @@ impl BunshnApp {
                     .text_color(pal.foreground)
                     .child(self.page.label()),
             )
+            .children(picker)
+            .child(div().flex_1())
             .children(reset)
             .children(memory);
         div()
@@ -796,6 +840,39 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// The computer that Memory, Skills or Tools is about; nothing with one computer.
+    fn page_picker(&self, pal: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let env = match self.page {
+            Page::Memory => &self.prefs.memory.env,
+            Page::Skills => &self.prefs.skills.env,
+            Page::Tools => &self.prefs.tools.env,
+            _ => return None,
+        };
+        let e = self.env(env).filter(|_| self.envs.len() > 1)?;
+        let (app, page) = (cx.entity().downgrade(), self.page);
+        let button = crate::picker::machine_button(
+            app.clone(),
+            e.cfg.id.clone(),
+            crate::picker::machine_name(&e.cfg),
+            false,
+            pal.muted_fg,
+            move |env, window, cx| {
+                app.update(cx, |a, cx| match page {
+                    Page::Memory => {
+                        if a.leave_note(window, cx) {
+                            a.memory_for(env);
+                            cx.notify();
+                        }
+                    }
+                    Page::Skills => a.skills_for(env, None, cx),
+                    _ => a.tools_page_for(env, window, cx),
+                })
+                .ok();
+            },
+        );
+        Some(button.into_any_element())
+    }
+
     pub(crate) fn switch(
         &self,
         id: &'static str,
@@ -813,18 +890,10 @@ impl BunshnApp {
     }
 
     fn page_voice(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let part = |title: &'static str| {
-            div()
-                .mt(px(22.))
-                .mb(px(8.))
-                .text_size(px(theme::text::MD))
-                .font_weight(FontWeight::MEDIUM)
-                .child(title)
-        };
         div()
-            .child(part("Read aloud"))
+            .child(heading("Reading aloud", pal))
             .child(card(pal, self.aloud_rows(pal, cx)))
-            .child(part("Dictation"))
+            .child(heading("Dictation", pal))
             .child(self.card_dictation(pal, cx))
             .into_any_element()
     }
@@ -835,7 +904,7 @@ impl BunshnApp {
         let key = crate::keymap::hint(crate::keymap::Cmd::Dictate, cx).unwrap_or_default();
         let mut mode_rows = vec![row(
             pal,
-            "Mode",
+            "Tidy dictation",
             Some(d.mode.describe()),
             pick(&self.prefs.dict_mode, 200.),
         )];
@@ -871,10 +940,7 @@ impl BunshnApp {
             .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .child("Parakeet TDT 0.6B v3");
-        let mut rows = vec![
-            row(pal, "Dictate", None, kbd(pal, &key)),
-            row(pal, "Speech model", download.as_deref(), mono),
-        ];
+        let mut rows = vec![row(pal, "Dictate", None, kbd(pal, &key))];
         rows.extend(mode_rows);
         if rewrites {
             rows.push(row(
@@ -884,10 +950,11 @@ impl BunshnApp {
                 self.render_settings_pick(PickTarget::Dictation, 300., cx),
             ));
         }
+        rows.push(row(pal, "Speech model", download.as_deref(), mono));
         card(pal, rows)
     }
 
-    fn page_environments(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn page_computers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = |t: String| {
             div()
                 .max_w(px(320.))
@@ -926,7 +993,7 @@ impl BunshnApp {
                             .icon(icon("pencil"))
                             .ghost()
                             .small()
-                            .tooltip("Rename environment")
+                            .tooltip("Rename computer")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 let what = crate::menus::Renamed::Environment(named.clone());
                                 app.open_rename(what, window, cx)
@@ -937,7 +1004,7 @@ impl BunshnApp {
                             .icon(icon("trash"))
                             .ghost()
                             .small()
-                            .tooltip("Remove environment")
+                            .tooltip("Remove computer")
                             .on_click(cx.listener(move |app, _, window, cx| {
                                 app.confirm_remove_environment(id.clone(), window, cx)
                             })),
@@ -1040,7 +1107,7 @@ impl BunshnApp {
                     .child(
                         Button::new("env-add")
                             .icon(icon("plus"))
-                            .label("Add environment")
+                            .label("Add computer")
                             .small()
                             .on_click(cx.listener(|app, _, window, cx| {
                                 app.open_add_env(window, cx);
@@ -1203,6 +1270,25 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let mut rows = Vec::new();
+        for (i, (title, switch)) in self.always_switches(cx).into_iter().enumerate() {
+            let what = "Threads that a usage limit stopped, when it resets within a day";
+            rows.push(row(pal, &title, (i == 0).then_some(what), switch));
+        }
+        let goals = self.goal_defaults(pal).into_iter().enumerate();
+        rows.extend(goals.map(|(i, (title, fields))| {
+            let what = "Whichever comes first. Tokens count where the harness gives no price";
+            row(pal, &title, (i == 0).then_some(what), fields)
+        }));
+        let agents = self.agent_cards(pal, window, cx);
+        div()
+            .mt(px(22.))
+            .child(card(pal, rows))
+            .children(agents)
+            .into_any_element()
+    }
+
+    fn page_about(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = |t: String| {
             div()
                 .max_w(px(360.))
@@ -1212,6 +1298,12 @@ impl BunshnApp {
                 .text_color(pal.muted_fg)
                 .child(t)
         };
+        let mut updates = self.update_rows(pal, cx);
+        let news = Button::new("about-news")
+            .label("Open")
+            .small()
+            .on_click(cx.listener(|app, _, _, cx| app.open_whats_new(cx)));
+        updates.push(row(pal, "What's new", None, news));
         let mut about = vec![
             row(
                 pal,
@@ -1299,9 +1391,9 @@ impl BunshnApp {
                     });
                 }),
         );
-        let agents = self.agent_cards(pal, window, cx);
         div()
-            .children(agents)
+            .child(heading("Updates", pal))
+            .child(card(pal, updates))
             .child(heading("About", pal))
             .child(card(pal, about))
             .child(heading("Files", pal))
@@ -1525,12 +1617,6 @@ impl BunshnApp {
                 .child(Input::new(state).small())
         };
         let forges = self.forge_rows(pal, cx);
-        let delete = self.switch(
-            "git-delete-branch",
-            self.settings.delete_branch,
-            cx,
-            |app, on, _, _| app.settings.delete_branch = on,
-        );
         let machine = self
             .env(&self.prefs.git_env)
             .filter(|_| self.envs.len() > 1);
@@ -1556,17 +1642,16 @@ impl BunshnApp {
                 vec![
                     row(
                         pal,
-                        "Worktree folder",
+                        "New worktrees go in",
                         None,
                         input(&self.prefs.git_dir, 460.),
                     ),
                     row(
                         pal,
-                        "Branch prefix",
+                        "Branch names start with",
                         None,
                         input(&self.prefs.git_prefix, 140.),
                     ),
-                    row(pal, "Delete branch on remove", None, delete),
                     row(pal, "Author", None, author),
                 ],
             ))
@@ -1578,29 +1663,79 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn page_general(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let details = self.switch(
-            "set-details",
-            self.settings.places.dock_open(),
+    fn page_chats(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        const WIDTHS: [ChatWidth; 3] = [ChatWidth::Fixed, ChatWidth::Wider, ChatWidth::Full];
+        let chat_width = RadioGroup::horizontal("chat-width")
+            .child(Radio::new("cw-fixed").label("Fixed"))
+            .child(Radio::new("cw-wider").label("Wider"))
+            .child(Radio::new("cw-full").label("Full"))
+            .selected_index(WIDTHS.iter().position(|w| *w == self.settings.chat_width))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.chat_width = WIDTHS[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
+        let chat_detail = RadioGroup::horizontal("chat-detail")
+            .children(ChatDetail::ALL.map(|d| {
+                let label = Detail::from(d).label();
+                Radio::new(label).label(label)
+            }))
+            .selected_index(
+                ChatDetail::ALL
+                    .iter()
+                    .position(|d| *d == self.settings.chat_detail),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.chat_detail = ChatDetail::ALL[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
+        let stamps = self.switch(
+            "set-stamps",
+            self.settings.show_timestamps,
             cx,
-            |a, v, _, _| a.settings.places.show_dock(v),
+            |a, v, _, _| a.settings.show_timestamps = v,
         );
-        let sidebar = self.switch(
-            "set-sidebar",
-            self.settings.sidebar_open,
-            cx,
-            |a, v, _, _| a.settings.sidebar_open = v,
-        );
-        let key = |c| crate::keymap::hint(c, cx);
-        let mut rows = vec![
-            row(pal, "Sidebar", key(Cmd::ToggleSidebar).as_deref(), sidebar),
-            row(
-                pal,
-                "Details panel",
-                key(Cmd::ToggleDetails).as_deref(),
-                details,
-            ),
-        ];
+        let enter = RadioGroup::horizontal("set-steer")
+            .child(Radio::new("enter-queues").label("Queues it"))
+            .child(Radio::new("enter-steers").label("Gives it at once"))
+            .selected_index(Some(usize::from(self.settings.steer_by_default)))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.steer_by_default = *ix == 1;
+                app.save_settings();
+                cx.notify();
+            }));
+        let sub_threads = SubThreads::ALL
+            .iter()
+            .enumerate()
+            .fold(RadioGroup::horizontal("sub-threads"), |g, (i, m)| {
+                g.child(Radio::new(("sub-threads", i)).label(m.label()))
+            })
+            .selected_index(
+                SubThreads::ALL
+                    .iter()
+                    .position(|m| *m == self.settings.sub_threads),
+            )
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.sub_threads = SubThreads::ALL[*ix];
+                app.save_settings();
+                cx.notify();
+            }));
+        let density = RadioGroup::horizontal("density")
+            .child(Radio::new("d-compact").label("Compact"))
+            .child(Radio::new("d-comfy").label("Comfortable"))
+            .selected_index(Some(
+                (self.settings.density == Density::Comfortable) as usize,
+            ))
+            .on_click(cx.listener(|app, ix: &usize, _, cx| {
+                app.settings.density = if *ix == 0 {
+                    Density::Compact
+                } else {
+                    Density::Comfortable
+                };
+                app.save_settings();
+                cx.notify();
+            }));
         const ARCHIVE_DAYS: [(u32, &str); 4] =
             [(1, "1 day"), (7, "7 days"), (30, "30 days"), (0, "Never")];
         let auto = ARCHIVE_DAYS
@@ -1619,35 +1754,91 @@ impl BunshnApp {
                 app.send_auto_archive(None);
                 cx.notify();
             }));
-        rows.push(row(pal, "Archive settled threads", None, auto));
-        let own = sized(340.)
-            .font_family(theme::mono())
-            .child(Input::new(&self.prefs.own_editor).small());
-        rows.push(row(
+        let orchestrator = self.switch(
+            "set-global",
+            self.settings.global_thread,
+            cx,
+            |a, v, _, cx| {
+                a.settings.global_thread = v;
+                a.ensure_orchestrator(cx);
+            },
+        );
+        let delete = self.switch(
+            "git-delete-branch",
+            self.settings.delete_branch,
+            cx,
+            |app, on, _, _| app.settings.delete_branch = on,
+        );
+        let in_a_chat = vec![
+            row(
+                pal,
+                "Agent's work",
+                Some(Detail::from(self.settings.chat_detail).about()),
+                chat_detail,
+            ),
+            row(pal, "Chat width", None, chat_width),
+            row(pal, "Show timestamps", None, stamps),
+        ];
+        let sending = vec![row(
             pal,
-            "Another editor",
-            crate::open_in::own_problem(&self.settings.own_editor),
-            own,
-        ));
-        for (i, (title, switch)) in self.always_switches(cx).into_iter().enumerate() {
-            let what = "Threads that a usage limit stopped, when it resets within a day";
-            rows.push(row(pal, &title, (i == 0).then_some(what), switch));
-        }
-        let goals = self.goal_defaults(pal).into_iter().enumerate();
-        let goals: Vec<_> = goals
-            .map(|(i, (title, fields))| {
-                let what = "Whichever comes first. Tokens count where the harness gives no price";
-                row(pal, &title, (i == 0).then_some(what), fields)
-            })
-            .collect();
+            "While an agent works, Enter",
+            Some(&format!(
+                "What it does with your message. {OTHER_ENTER} does the other. Grok is stopped first"
+            )),
+            enter,
+        )];
+        let list = vec![
+            row(pal, "Group threads", None, pick(&self.prefs.group, 270.)),
+            row(
+                pal,
+                "Sub-threads",
+                Some(
+                    "Folded lists them only under the open thread; Tabs moves them above the chat",
+                ),
+                sub_threads,
+            ),
+            row(
+                pal,
+                "Density",
+                Some("Comfortable adds project, branch and PR under each thread"),
+                density,
+            ),
+            row(
+                pal,
+                "Inbox: show a thread in",
+                Some("A thread whose sub-thread needs you appears once, under Needs you"),
+                pick(&self.prefs.inbox, 270.),
+            ),
+            row(
+                pal,
+                "Archive settled threads",
+                Some("On all computers"),
+                auto,
+            ),
+            row(
+                pal,
+                "Global orchestrator thread",
+                Some(
+                    "Pin one thread with no project at the top of the sidebar; its agent manages threads in every project through the Bunshn tools",
+                ),
+                orchestrator,
+            ),
+        ];
+        let worktrees = vec![row(
+            pal,
+            "Delete the branch with its worktree",
+            None,
+            delete,
+        )];
         div()
-            .mt(px(22.))
-            .child(card(pal, rows))
-            .when(!goals.is_empty(), |d| {
-                d.child(heading("Goals", pal)).child(card(pal, goals))
-            })
-            .child(heading("Updates", pal))
-            .child(card(pal, self.update_rows(pal, cx)))
+            .child(heading("In a chat", pal))
+            .child(card(pal, in_a_chat))
+            .child(heading("Sending", pal))
+            .child(card(pal, sending))
+            .child(heading("Thread list", pal))
+            .child(card(pal, list))
+            .child(heading("Worktrees", pal))
+            .child(card(pal, worktrees))
             .into_any_element()
     }
 
@@ -1882,59 +2073,6 @@ impl BunshnApp {
                 let _ = cx;
             },
         );
-        let stamps = self.switch(
-            "set-stamps",
-            self.settings.show_timestamps,
-            cx,
-            |a, v, _, _| a.settings.show_timestamps = v,
-        );
-        let steer = self.switch(
-            "set-steer",
-            self.settings.steer_by_default,
-            cx,
-            |a, v, _, _| a.settings.steer_by_default = v,
-        );
-        let density = RadioGroup::horizontal("density")
-            .child(Radio::new("d-compact").label("Compact"))
-            .child(Radio::new("d-comfy").label("Comfortable"))
-            .selected_index(Some(
-                (self.settings.density == Density::Comfortable) as usize,
-            ))
-            .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.density = if *ix == 0 {
-                    Density::Compact
-                } else {
-                    Density::Comfortable
-                };
-                app.save_settings();
-                cx.notify();
-            }));
-        const WIDTHS: [ChatWidth; 3] = [ChatWidth::Fixed, ChatWidth::Wider, ChatWidth::Full];
-        let chat_width = RadioGroup::horizontal("chat-width")
-            .child(Radio::new("cw-fixed").label("Fixed"))
-            .child(Radio::new("cw-wider").label("Wider"))
-            .child(Radio::new("cw-full").label("Full"))
-            .selected_index(WIDTHS.iter().position(|w| *w == self.settings.chat_width))
-            .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.chat_width = WIDTHS[*ix];
-                app.save_settings();
-                cx.notify();
-            }));
-        let chat_detail = RadioGroup::horizontal("chat-detail")
-            .children(ChatDetail::ALL.map(|d| {
-                let label = Detail::from(d).label();
-                Radio::new(label).label(label)
-            }))
-            .selected_index(
-                ChatDetail::ALL
-                    .iter()
-                    .position(|d| *d == self.settings.chat_detail),
-            )
-            .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.chat_detail = ChatDetail::ALL[*ix];
-                app.save_settings();
-                cx.notify();
-            }));
         let diagram_font = RadioGroup::horizontal("diagram-font")
             .child(Radio::new("df-ui").label("UI font"))
             .child(Radio::new("df-code").label("Code font"))
@@ -1964,22 +2102,6 @@ impl BunshnApp {
                 app.settings.palette = PaletteChoice::ALL[*ix];
                 app.apply_style(cx);
             }));
-        let sub_threads = SubThreads::ALL
-            .iter()
-            .enumerate()
-            .fold(RadioGroup::horizontal("sub-threads"), |g, (i, m)| {
-                g.child(Radio::new(("sub-threads", i)).label(m.label()))
-            })
-            .selected_index(
-                SubThreads::ALL
-                    .iter()
-                    .position(|m| *m == self.settings.sub_threads),
-            )
-            .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.sub_threads = SubThreads::ALL[*ix];
-                app.save_settings();
-                cx.notify();
-            }));
         let tab_labels = TabLabels::ALL
             .iter()
             .enumerate()
@@ -1996,115 +2118,104 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
-        let orchestrator = self.switch(
-            "set-global",
-            self.settings.global_thread,
+        let details = self.switch(
+            "set-details",
+            self.settings.places.dock_open(),
             cx,
-            |a, v, _, cx| {
-                a.settings.global_thread = v;
-                a.ensure_orchestrator(cx);
-            },
+            |a, v, _, _| a.settings.places.show_dock(v),
         );
-        let sidebar_rows = vec![
+        let sidebar = self.switch(
+            "set-sidebar",
+            self.settings.sidebar_open,
+            cx,
+            |a, v, _, _| a.settings.sidebar_open = v,
+        );
+        let key = |c| crate::keymap::hint(c, cx);
+        let own = sized(340.)
+            .font_family(theme::mono())
+            .child(Input::new(&self.prefs.own_editor).small());
+        let mut window = vec![
+            row(pal, "Sidebar", key(Cmd::ToggleSidebar).as_deref(), sidebar),
             row(
                 pal,
-                "Global orchestrator thread",
-                Some(
-                    "Pin one thread with no project at the top of the sidebar; its agent manages threads in every project through the Bunshn tools",
-                ),
-                orchestrator,
+                "Details panel",
+                key(Cmd::ToggleDetails).as_deref(),
+                details,
             ),
             row(
                 pal,
-                "Inbox: show a thread in",
-                Some("A thread whose sub-thread needs you appears once, under Needs you"),
-                pick(&self.prefs.inbox, 270.),
+                "Open files in another editor",
+                crate::open_in::own_problem(&self.settings.own_editor),
+                own,
             ),
-            row(pal, "Default grouping", None, pick(&self.prefs.group, 270.)),
+        ];
+        if !cfg!(target_os = "macos") {
+            let tray = self.switch(
+                "close-to-tray",
+                self.settings.close_to_tray,
+                cx,
+                |app, v, _, _| app.settings.close_to_tray = v,
+            );
+            #[cfg(target_os = "linux")]
+            let no_tray = (!crate::linux::in_tray())
+                .then_some("This desktop has no tray for it: the window is minimised instead");
+            #[cfg(not(target_os = "linux"))]
+            let no_tray = None;
+            window.push(row(
+                pal,
+                "Keep running in the tray when the window closes",
+                no_tray,
+                tray,
+            ));
+        }
+        window.push(row(pal, "Tools open in", None, self.render_opens(cx)));
+        window.push(row(pal, "Tool panel tabs", None, tab_labels));
+        let themes = div()
+            .flex()
+            .gap(px(12.))
+            .mb(px(12.))
+            .child(self.theme_card(pal, "th-latte", ThemeChoice::Latte, cx))
+            .child(self.theme_card(pal, "th-mocha", ThemeChoice::Mocha, cx))
+            .child(self.theme_card(pal, "th-system", ThemeChoice::System, cx));
+        let look = vec![
+            row(pal, "Palette", None, family),
+            row(pal, "Reduce motion", None, motion),
+        ];
+        let text = vec![
+            row(pal, "Zoom", None, zoom_ctl),
+            row(pal, "Font", None, pick(&self.prefs.ui_font, 220.)),
+            row(pal, "Font size", None, stepper),
+            row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
+            row(pal, "Chat font size", None, chat_size),
+            row(pal, "Reply font", None, pick(&self.prefs.reply_font, 220.)),
+            row(pal, "Line height", None, line_height),
+            row(pal, "Code font", None, pick(&self.prefs.code_font, 220.)),
+            row(pal, "Code block size", None, code_size),
             row(
                 pal,
-                "Sub-threads",
-                Some(
-                    "Folded lists them only under the open thread; Tabs moves them above the chat",
-                ),
-                sub_threads,
+                "Code colours",
+                None,
+                pick(&self.prefs.syntax_theme, 220.),
+            ),
+            row(
+                pal,
+                "Diagram font",
+                Some("Mermaid diagrams in chat"),
+                diagram_font,
             ),
         ];
         div()
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .child(self.theme_card(pal, "th-latte", ThemeChoice::Latte, cx))
-                    .child(self.theme_card(pal, "th-mocha", ThemeChoice::Mocha, cx))
-                    .child(self.theme_card(pal, "th-system", ThemeChoice::System, cx)),
-            )
-            .child(heading("Display", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(pal, "Palette", None, family),
-                    row(pal, "Zoom", None, zoom_ctl),
-                    row(pal, "UI font", None, pick(&self.prefs.ui_font, 220.)),
-                    row(pal, "UI font size", None, stepper),
-                    row(pal, "Code font", None, pick(&self.prefs.code_font, 220.)),
-                    row(
-                        pal,
-                        "Syntax theme",
-                        None,
-                        pick(&self.prefs.syntax_theme, 220.),
-                    ),
-                    row(
-                        pal,
-                        "Diagram font",
-                        Some("Mermaid diagrams in chat"),
-                        diagram_font,
-                    ),
-                    row(pal, "Reduce motion", None, motion),
-                    row(pal, "Show timestamps", None, stamps),
-                    row(
-                        pal,
-                        "Density",
-                        Some("Comfortable adds project, branch and PR under each thread"),
-                        density,
-                    ),
-                    row(pal, "Chat width", None, chat_width),
-                    row(pal, "Tools open in", None, self.render_opens(cx)),
-                    row(pal, "Tool panel tabs", None, tab_labels),
-                ],
-            ))
-            .child(heading("Chat", pal))
-            .child(card(
-                pal,
-                vec![
-                    row(
-                        pal,
-                        "Agent's work",
-                        Some(Detail::from(self.settings.chat_detail).about()),
-                        chat_detail,
-                    ),
-                    row(
-                        pal,
-                        "Steer the running turn",
-                        Some(&format!(
-                            "Enter gives a working agent your message at once instead of queuing \
-                             it. {OTHER_ENTER} does the other. Grok is stopped first"
-                        )),
-                        steer,
-                    ),
-                    row(pal, "Chat font", None, pick(&self.prefs.chat_font, 220.)),
-                    row(pal, "Reply font", None, pick(&self.prefs.reply_font, 220.)),
-                    row(pal, "Chat font size", None, chat_size),
-                    row(pal, "Line height", None, line_height),
-                    row(pal, "Code block size", None, code_size),
-                ],
-            ))
-            .child(heading("Sidebar", pal))
-            .child(card(pal, sidebar_rows))
+            .child(heading("Look", pal))
+            .child(themes)
+            .child(card(pal, look))
+            .child(heading("Text", pal))
+            .child(card(pal, text))
+            .child(heading("Window and files", pal))
+            .child(card(pal, window))
             .into_any_element()
     }
 
-    fn page_providers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn page_agents(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         if !self.prefs.suggests_asked {
             self.fetch_suggests(cx);
         }
@@ -2346,7 +2457,7 @@ mod tests {
     #[gpui_kit::test]
     fn closing_settings_saves_what_was_typed(cx: &mut TestAppContext) {
         let (app, cx) = drawn::main_window(cx);
-        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        app.update(cx, |app, cx| app.open_settings(Page::Appearance, cx));
         let mut there = settings(cx);
         app.update_in(&mut there, |app, window, cx| {
             let field = app.prefs.own_editor.clone();
@@ -2361,7 +2472,7 @@ mod tests {
             assert_eq!(app.settings.own_editor, "ed {file}");
         });
         // The fields of the next window say so.
-        app.update(cx, |app, cx| app.open_settings(Page::General, cx));
+        app.update(cx, |app, cx| app.open_settings(Page::Appearance, cx));
         settings(cx);
         app.read_with(cx, |app, cx| {
             assert_eq!(app.prefs.own_editor.read(cx).value(), "ed {file}");
@@ -2374,7 +2485,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
         app.update(cx, |app, cx| {
             app.envs[0].cmds = cmds;
-            app.open_settings(Page::General, cx);
+            app.open_settings(Page::Appearance, cx);
         });
         let mut there = settings(cx);
         let refuse = |cx: &mut VisualTestContext| {
@@ -2422,7 +2533,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
         app.update(cx, |app, cx| {
             app.envs[0].cmds = cmds;
-            app.open_settings(Page::General, cx);
+            app.open_settings(Page::Appearance, cx);
         });
         let mut there = settings(cx);
         app.update_in(&mut there, |app, window, cx| {

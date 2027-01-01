@@ -821,7 +821,7 @@ impl BunshnApp {
         )
     }
 
-    /// Make the fields in Settings > General.
+    /// Make the fields in Settings.
     pub(crate) fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let caps: Vec<_> = self
             .envs

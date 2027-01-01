@@ -677,12 +677,7 @@ impl BunshnApp {
                     );
                 }
                 cmd("Add project…", "folder-plus", Right::None, Act::AddProject);
-                cmd(
-                    "Add environment…",
-                    "server",
-                    Right::None,
-                    Act::AddEnvironment,
-                );
+                cmd("Add computer…", "server", Right::None, Act::AddEnvironment);
                 cmd(
                     "Share this computer…",
                     "smartphone",
@@ -1011,7 +1006,7 @@ impl BunshnApp {
             Act::AddEnvironment => {
                 self.open_add_env(window, cx);
             }
-            Act::Share => self.open_settings(crate::prefs::Page::Environments, cx),
+            Act::Share => self.open_settings(crate::prefs::Page::Computers, cx),
             Act::WhatsNew => self.open_whats_new(cx),
             Act::SetAgent(name) => self.pick_agent(&crate::msgbox::Seat::Main, &name, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),

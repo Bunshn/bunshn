@@ -269,7 +269,7 @@ impl BunshnApp {
                 first.update(cx, |i, cx| i.focus(window, cx));
             }
             let enter = view.clone();
-            d.title("Add environment")
+            d.title("Add computer")
                 .w(px(520.))
                 // Enter is the Add button; the form closes itself once added.
                 .on_ok(move |_, window, cx| {
@@ -404,7 +404,7 @@ impl BunshnApp {
                             .child(if any_up {
                                 "Add a project"
                             } else {
-                                "Connect to an environment"
+                                "Connect to a computer"
                             }),
                     )
                     .child(
@@ -425,7 +425,7 @@ impl BunshnApp {
                             .child(
                                 Button::new("onb-env")
                                     .icon(icon("plus"))
-                                    .label("Add environment")
+                                    .label("Add computer")
                                     .when(!any_up, |b| b.primary())
                                     .on_click(cx.listener(|app, _, window, cx| {
                                         app.open_add_env(window, cx);
@@ -855,7 +855,7 @@ impl Render for AddEnvView {
                     .when(!link, |d| {
                         d.child(note(
                             "info",
-                            "On the other computer: Settings > Environments > Show code, then \
+                            "On the other computer: Settings > This computer (or Environments) > Show code, then \
                              Copy link."
                                 .to_owned(),
                             pal.primary,
@@ -1113,27 +1113,29 @@ pub(crate) mod window_tests {
             let names = |app: &BunshnApp| -> Vec<String> {
                 let live = app.envs.iter().map(|e| e.cfg.name.clone()).collect();
                 let saved = app.settings.environments.iter().map(|e| e.name.clone());
-                let all: Vec<String> = std::iter::once("Local".to_owned()).chain(saved).collect();
+                let all: Vec<String> = std::iter::once("This computer".to_owned())
+                    .chain(saved)
+                    .collect();
                 assert_eq!(all, live, "what is saved is what runs");
                 live
             };
-            assert_eq!(names(app), ["Local", "Tower", "box"]);
+            assert_eq!(names(app), ["This computer", "Tower", "box"]);
             let (tower, other) = (app.envs[1].cfg.id.clone(), app.envs[2].cfg.id.clone());
 
             // The composer picks by name, so two never have the same.
             app.rename_environment(&other, "Tower", window, cx);
-            assert_eq!(names(app), ["Local", "Tower", "Tower 2"]);
+            assert_eq!(names(app), ["This computer", "Tower", "Tower 2"]);
 
             // Paired again: the same place in the list and its projects, with the new token.
             let p = crate::drawn::project("p", "t");
             app.put_project(tower.clone(), p.clone());
             app.add_environment(server("aa", "3"), "", window, cx);
-            assert_eq!(names(app), ["Local", "Tower", "Tower 2"]);
+            assert_eq!(names(app), ["This computer", "Tower", "Tower 2"]);
             assert_eq!(app.envs[1].cfg.kind, server("aa", "3"));
             assert_eq!(app.settings.environments[0].kind, server("aa", "3"));
             assert_eq!(app.env_of_project(&p.id).cfg.id, tower);
 
-            app.open_settings(crate::prefs::Page::Environments, cx);
+            app.open_settings(crate::prefs::Page::Computers, cx);
         });
         // The page draws with several of them.
         cx.run_until_parked();

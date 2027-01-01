@@ -34,7 +34,7 @@ const ROWS: usize = 20;
 
 /// What the page shows.
 pub struct MemoryPage {
-    env: EnvId,
+    pub(crate) env: EnvId,
     /// Asked since the page was opened or a note changed.
     pub asked: bool,
     /// The project of the first tab, and whether the other one is open.
@@ -187,7 +187,7 @@ impl BunshnApp {
         });
     }
 
-    fn memory_for(&mut self, env: EnvId) {
+    pub(crate) fn memory_for(&mut self, env: EnvId) {
         let open = self.selected_thread().map(|t| t.project_id.clone());
         let all = self.memory_projects(&env);
         let its = all.iter().find(|p| Some(&p.id) == open.as_ref());
@@ -575,29 +575,9 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The computer, the tabs, the search and New note.
+    /// The tabs, the search and New note.
     fn memory_tools(&self, pal: &Palette, cx: &mut Context<Self>) -> Div {
         let page = &self.prefs.memory;
-        let machine = self.env(&page.env).filter(|_| self.envs.len() > 1);
-        let machine = machine.map(|e| {
-            let app = cx.entity().downgrade();
-            crate::picker::machine_button(
-                app.clone(),
-                e.cfg.id.clone(),
-                crate::picker::machine_name(&e.cfg),
-                false,
-                pal.muted_fg,
-                move |env, window, cx| {
-                    app.update(cx, |a, cx| {
-                        if a.leave_note(window, cx) {
-                            a.memory_for(env);
-                            cx.notify();
-                        }
-                    })
-                    .ok();
-                },
-            )
-        });
         let all = self.memory_projects(&page.env);
         let mine = page.project.as_ref();
         let mine = mine.and_then(|id| all.iter().find(|p| p.id == *id));
@@ -645,25 +625,23 @@ impl BunshnApp {
         let search = icon("search")
             .with_size(Size::Size(px(theme::glyph::MD)))
             .text_color(pal.muted_fg);
-        div()
-            .children(machine.map(|m| div().flex().mt(px(12.)).child(m)))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .mt(px(12.))
-                    .children(tab)
-                    .child(you)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(140.))
-                            .child(Input::new(&page.find).prefix(search)),
-                    )
-                    .child(new),
-            )
+        div().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(12.))
+                .children(tab)
+                .child(you)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.))
+                        .child(Input::new(&page.find).prefix(search)),
+                )
+                .child(new),
+        )
     }
 
     /// One list with its heading; nothing without notes.
@@ -1407,7 +1385,7 @@ mod tests {
             let text = app.prefs.memory.text.clone();
             text.update(cx, |s, cx| s.set_value("Half", window, cx));
             // Also from another page: the note is shown.
-            app.page = Page::General;
+            app.page = Page::Appearance;
         });
         there.update(crate::windows::close);
         assert_eq!(find(cx), Some(window));
@@ -1430,7 +1408,7 @@ mod tests {
             app.prefs.memory.open = Some((1, 3));
             let text = app.prefs.memory.text.clone();
             text.update(cx, |s, cx| s.set_value("Half", window, cx));
-            app.page = Page::General;
+            app.page = Page::Appearance;
         });
         let quits = |cx: &mut VisualTestContext| {
             let went = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -1474,7 +1452,7 @@ mod tests {
             app.prefs.memory.open = Some((1, 3));
             let text = app.prefs.memory.text.clone();
             text.update(cx, |s, cx| s.set_value("Half", window, cx));
-            app.page = Page::General;
+            app.page = Page::Appearance;
         });
         // Not `update_in`: that takes the window that drew the app last.
         let in_main = |cx: &mut VisualTestContext,
@@ -1505,7 +1483,7 @@ mod tests {
         in_main(cx, &|app, window, cx| {
             assert!(writes(app, window, cx));
             assert_eq!(window.notifications(cx).len(), 1, "it is said, once");
-            assert!(app.page == Page::General && app.prefs.memory.changed(cx));
+            assert!(app.page == Page::Appearance && app.prefs.memory.changed(cx));
         });
     }
 
@@ -1539,7 +1517,7 @@ mod tests {
         for (to_tray, asked) in [(true, false), (false, true)] {
             app.update(cx, |app, _| {
                 app.settings.close_to_tray = to_tray;
-                app.page = Page::General;
+                app.page = Page::Appearance;
             });
             assert!(!cx.update(crate::windows::may_close), "never closed");
             cx.run_until_parked();
@@ -1555,7 +1533,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded::<crate::net::Cmd>();
         app.update(cx, |app, cx| {
             app.envs[0].cmds = cmds;
-            app.open_settings(Page::General, cx);
+            app.open_settings(Page::Appearance, cx);
         });
         cx.run_until_parked();
         let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
