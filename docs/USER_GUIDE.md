@@ -80,7 +80,7 @@ is not signed with an Apple certificate:
 │  search, +    ├──────────────────────────────────┼─────────────────────────┤
 │  filter chips │                                  │ Session | Activity |    │
 │  projects     │  Chat timeline                   │ Diff | Files | Code |   │
-│   threads     │                                  │ Automations | Preview   │
+│   threads     │                                  │ Preview                 │
 │    sub-threads├──────────────────────────────────┤                         │
 │               │  Composer                        │                         │
 │               ├──────────────────────────────────┤                         │
@@ -489,10 +489,16 @@ window closes its tools; "+" opens them again. Threads and Preview stay in the p
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
-| Automations | scheduled and triggered prompts for this thread (Every N minutes, Daily at, When a sub-thread finishes a turn, When a sub-thread needs approval) |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also toggles the terminal and has a Git submenu.
+
+### Automations
+
+**Automations** at the top of the sidebar lists the scheduled and triggered prompts of every
+project, with how each last run went; pick one for its runs and their threads. For a new one,
+say or type what should run and when, change what you like in the form, and press Create.
+Settling a thread deletes the automations that work in it; **Undo** brings both back.
 
 ### Thread panels
 
@@ -864,6 +870,7 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+- | Zoom out |
 | Ctrl+0 | Reset zoom |
 | Ctrl+Shift+O | Overview |
+| Ctrl+Shift+A | Automations |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
 | Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |

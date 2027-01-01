@@ -195,12 +195,14 @@ Further limits:
 - **Made by an agent** (`Store::automation_exceeds`): refused when the target (a thread, a new child or a new top-level thread) does more than the agent's own thread may: a wider permission mode, access or list of tools (Antigravity in Default counts as Accept edits), a higher effort, the extra mode, or a harness or model the user has not said they want. It is checked when made and again each time it fires, with what is set then; a refused run leaves its reason in `last_error`. Nobody is asked. A new top-level thread takes the project's default, else the main thread's settings. Automations that the user makes are not checked. Agents have no tool to edit one.
 - The prompt fills in `{title}`, `{result}` and `{thread_id}` from the thread that fired the trigger.
 - Automations are stored in the `automations` table as JSON. They are broadcast as `AutomationSaved` / `AutomationDeleted` and included in `Snapshot.automations`.
+- **Runs** (`automation_log.rs`): each one keeps its thread, how it ended (well, asks, failed) and the first line of the reply; the last 50. With the automation's settle option, a thread that a run made settles itself when it ended well, asks nothing and nothing below it works.
+- **Settled by the user** (`Core::client_asks`): automations that work in the thread or below it are deleted. Settling by an agent or by a run deletes none.
 - **Replies to the parent**: when a sub-thread that an agent gave work (`spawn_thread`, or `send_message` to its own sub-thread) finishes that work, its reply becomes the parent's next prompt, once: later turns there are the user's. This is skipped while the parent is blocked in `wait_thread` on that child, so agents are told to end their turn instead of waiting. A main thread of a one-main-thread project and the orchestrator's own thread get the replies of all their children. **Auto-continue** (`Thread.auto_continue`) does the same for children the user started. If the loop guard refuses a reply an agent asked for, a note in the parent's timeline names the child.
 
 ## Desktop
 
 - The Context tab has an **Agent tools** section with an access menu and the auto-continue switch.
-- The **Automations** tab lists the project's automations, with enable, run now and delete, and has a form for new ones.
+- The **Automations** page (navigation, Ctrl+Shift+A) lists every project's automations with their runs, and has the form for new ones, which an agent can fill in from a sentence.
 
 ## Tests
 

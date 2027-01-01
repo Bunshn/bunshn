@@ -423,6 +423,9 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `SaveAutomation(Automation)` (empty `id`: new; one the server does not have: new with that id, so that a client can save again after a lost answer) | `Automation` | `AutomationSaved` |
 | `DeleteAutomation{id}` | `Ok` | `AutomationDeleted` |
 | `RunAutomation{id}` | `Ok` | `AutomationSaved` (new `last_run`), plus whatever the run starts (a prompt, a new thread) |
+| `GetAutomationLogs` | `AutomationLogs`: for each automation its options and its last 50 runs | none. This and the next two: send only after `TracksAutomations` |
+| `SetAutomationOptions{id, options}` (settle a run that ended well; harness and model) | `Ok` | `AutomationSaved` |
+| `DraftAutomation{project_id, text}` | `Automation` with an empty `id`, filled in from the sentence by a one-off agent call; nothing is stored | none |
 | `SetAgentAccess{thread_id, access}` | `Ok` | `ThreadUpdated` |
 | `SetAutoContinue{thread_id, on}` | `Ok` | `ThreadUpdated` |
 | `ListSharedTools` | `SharedTools{tools, keychain}`: the MCP servers that Bunshn runs for every agent, without their keys. `keychain`: the keys are encrypted with a key from that computer's keychain | none |
@@ -548,6 +551,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `PromptSuggested{thread_id, text}` | What the harness thinks the user asks next. Comes after the `TurnCompleted` of the reply and is over with the thread's next turn. A model wrote it: one line, at most 200 characters, none that do not show; a client never sends it by itself (v32). |
 | `VoiceProgress(VoiceState)` | A voice is being downloaded, or that or a removal ended: a client then asks `GetVoice` for its own voice (v33). |
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
+| `TracksAutomations` | Sent once on each connection: the server answers `GetAutomationLogs`, `SetAutomationOptions` and `DraftAutomation`, and a client's `SettleThread` deletes the automations that work in the thread. An older client skips it. |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
