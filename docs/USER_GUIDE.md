@@ -467,8 +467,8 @@ git answer.
   composer) and **Fork from here**.
 - **Diagrams:** ```` ```mermaid ```` blocks render as images; so do
   ```` ```svg ```` blocks. Click one (or Maximise) to zoom: Ctrl+wheel, drag to pan, Esc to close.
-- **HTML** blocks (Windows only) render as a snapshot. "Interactive" opens the page in the
-  Preview tab with scripts on and network off.
+- **HTML** blocks render as a snapshot (Windows; Linux with Chrome, Chromium, Edge or Brave). "Interactive" opens the page in the
+  Preview tab (Windows) with scripts on and network off.
 - **Images** linked in a message show inline, several as a gallery.
 
 ## Tool panel
@@ -896,11 +896,11 @@ In context:
 ## Platform support
 
 Windows is the primary platform. Linux is built and tested too, and macOS has [test builds](#macos),
-but these features are Windows-only today:
+but these features differ off Windows:
 
 | Feature | Off Windows |
 |---|---|
-| Dictation (microphone capture) | not available |
-| HTML snapshots and the Preview tab (WebView2) | shows an error card |
+| Dictation (microphone capture) | Linux: works, with `pw-record`, `parec` or `arecord`; macOS: not available |
+| HTML snapshots and the Preview tab | snapshots: Linux with Chrome, Chromium, Edge or Brave; the Preview tab is Windows only |
 | Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |
