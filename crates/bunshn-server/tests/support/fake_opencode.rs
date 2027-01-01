@@ -272,6 +272,37 @@ impl Fake {
             e["text"] = json!(t);
             self.emit("session.text.ended", e);
         };
+        let reasons = || {
+            let d = json!({"sessionID": s, "assistantMessageID": "msg_2", "delta": "Hm."});
+            self.emit("session.reasoning.delta", d);
+        };
+        if text.contains("[reasons]") {
+            reasons();
+        }
+        // The model fails in the middle of a thought, and is asked again after a while.
+        if text.contains("[breaks]") {
+            reasons();
+            let error = json!({"type": "api", "message": "overloaded"});
+            self.emit(
+                "session.retry.scheduled",
+                json!({"sessionID": s, "attempt": 1, "error": error}),
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+            self.emit(
+                "session.step.started",
+                json!({"sessionID": s, "agent": "build", "assistantMessageID": "msg_2"}),
+            );
+            reasons();
+        }
+        // A subagent is at work before the model says anything.
+        if text.contains("[child first]") {
+            self.emit(
+                "session.created",
+                json!({"sessionID": "ses_child", "parentID": s}),
+            );
+            self.tool("ses_child", "call_child");
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
         if text.contains("[crash]") {
             eprintln!("boom");
             std::process::exit(1);
@@ -533,6 +564,9 @@ impl Fake {
                 json!({"sessionID": tool_sid, "id": call,
                        "content": [{"type": "text", "text": "wrote a.txt"}]}),
             );
+            if text.contains("[reasons]") {
+                reasons();
+            }
         }
         // OpenCode's agent changes to the plan one by itself.
         if text.contains("[to plan]") {

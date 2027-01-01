@@ -26,7 +26,8 @@ use bunshn_protocol::{
     ProjectAction, ProjectId, ProjectLink, ProjectSetup, ProtoError, Provider, QueuedPrompt,
     Rebased, Request, Response, Role, RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace,
     Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
+    ToolCall, TurnId, TurnInfo, TurnTimes, Unsent, UnsentFile, UpdateMethod, Usage, Wait,
+    Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -89,6 +90,7 @@ pub struct Store {
     db: Connection,
     bus: broadcast::Sender<SeqEvent>,
     eph: broadcast::Sender<EphemeralEvent>,
+    pub(crate) clocks: crate::turn_clock::Clocks,
     /// Changes that are not in the log, but that a client must not miss: unsent text and
     /// scratchpads.
     kept_bus: broadcast::Sender<EphemeralEvent>,
@@ -461,6 +463,9 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // 1 when the turn ended without its after-snapshot. One that a restart cut off has NULL.
     ("turns", "end_missed", "INTEGER"),
+    // `TurnTimes` in milliseconds: NULL is not recorded, -1 is `None`.
+    ("turns", "begin_ms", "INTEGER"),
+    ("turns", "thinking_ms", "INTEGER"),
     // `Project.steering`.
     ("projects", "steering", "TEXT NOT NULL DEFAULT ''"),
     // `Project.actions` as a JSON list.
@@ -859,6 +864,7 @@ impl Store {
             db,
             bus,
             eph,
+            clocks: Default::default(),
             kept_bus,
             ends,
             ends_rx: Some(ends_rx),
@@ -1536,6 +1542,7 @@ impl Store {
 
     /// Broadcast a live-only event (never logged).
     pub fn ephemeral(&self, event: EphemeralEvent) {
+        self.clocks.streamed(&event);
         let _ = self.eph.send(event);
     }
 
@@ -1891,6 +1898,9 @@ impl Store {
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
             Request::NotTyped { texts } => self.pasted(&texts),
             Request::GetHelpers { thread_id } => self.helpers(&thread_id),
+            Request::GetTurnTimes { thread_id, turn_id } => {
+                self.turn_times(&thread_id, turn_id.as_ref())
+            }
             Request::GetHelper {
                 thread_id,
                 call_id,
@@ -2999,6 +3009,7 @@ impl Store {
             .map_err(internal)?;
             set_status(tx, events, thread_id, ThreadStatus::Working)
         })?;
+        self.clocks.start(thread_id, &turn_id);
         self.sent(MessageTo::Thread(thread_id.clone()), text);
         let mut fresh = self.ctx(thread_id)?;
         fresh.rewind_note = ctx.rewind_note;
@@ -3663,6 +3674,7 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
+        let times = self.clocks.take(thread_id, turn_id);
         let early = self.suggested_early.remove(thread_id);
         let early = early.filter(|_| ok && status == Some(ThreadStatus::Idle));
         self.mutate(|tx, events| {
@@ -3673,7 +3685,9 @@ impl Store {
             let changed = tx.execute(
                 "UPDATE turns SET finished_at = ?2, ok = ?3, after_commit = ?4, files_changed = ?5,
                                   additions = ?6, deletions = ?7, usage = ?8,
-                                  end_missed = before_commit IS NOT NULL AND ?4 IS NULL
+                                  end_missed = before_commit IS NOT NULL AND ?4 IS NULL,
+                                  begin_ms = COALESCE(?9, begin_ms),
+                                  thinking_ms = COALESCE(?10, thinking_ms)
                  WHERE turn_id = ?1",
                 params![
                     turn_id.0,
@@ -3683,7 +3697,9 @@ impl Store {
                     files,
                     adds,
                     dels,
-                    usage.and_then(|u| serde_json::to_string(u).ok())
+                    usage.and_then(|u| serde_json::to_string(u).ok()),
+                    times.map(|t| t.begin.unwrap_or(-1)),
+                    times.map(|t| t.thinking.unwrap_or(-1)),
                 ],
             )
             .map_err(internal)?;
@@ -3765,6 +3781,35 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)
+    }
+
+    /// `Request::GetTurnTimes`.
+    fn turn_times(
+        &self,
+        thread_id: &ThreadId,
+        turn_id: Option<&TurnId>,
+    ) -> Result<Response, ProtoError> {
+        self.ctx(thread_id)?;
+        let times = self
+            .db
+            .prepare(
+                "SELECT turn_id, begin_ms, thinking_ms FROM turns
+                 WHERE thread_id = ?1 AND (?2 IS NULL OR turn_id = ?2) AND begin_ms IS NOT NULL
+                 ORDER BY rowid",
+            )
+            .map_err(internal)?
+            .query_map(params![thread_id.0, turn_id.map(|t| &t.0)], |r| {
+                let ms = |i| r.get::<_, i64>(i).map(|ms| u64::try_from(ms).ok());
+                Ok(TurnTimes {
+                    turn_id: TurnId(r.get(0)?),
+                    begin_ms: ms(1)?,
+                    thinking_ms: ms(2)?,
+                })
+            })
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)?;
+        Ok(Response::TurnTimes(times))
     }
 
     /// Turns and approval waits overlapping `since..now`, grouped by thread (threads with
@@ -7919,6 +7964,59 @@ mod tests {
         assert_eq!(pages, MAX_SCRATCH_PAGES);
         let all = Response::Scratch(s.scratch(&t).unwrap());
         assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
+    }
+
+    /// Turns from before this was measured, and one that a restart cut off, are not recorded; that
+    /// is not the same as a turn of which nothing was reported.
+    #[test]
+    fn times_are_told_only_of_turns_that_were_measured() {
+        let dir = crate::temp::temp_dir("store");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        // As an older server left it.
+        let old = "INSERT INTO turns(turn_id, thread_id, started_at, finished_at, ok)
+                   VALUES ('old', ?1, 1, 2, 1)";
+        s.db.execute(old, [&t.0]).unwrap();
+        let end = |s: &mut Store, turn: &TurnId| {
+            let idle = Some(ThreadStatus::Idle);
+            s.finish_turn(&t, turn, true, None, (0, 0, 0), None, idle, Vec::new())
+                .unwrap();
+        };
+        let (_, silent) = s.begin_turn(&t, "a").unwrap();
+        // Still running.
+        assert_eq!(s.turn_times(&t, None).unwrap(), Response::TurnTimes(vec![]));
+        end(&mut s, &silent);
+        let (_, thought) = s.begin_turn(&t, "b").unwrap();
+        s.clocks.handed(&t);
+        s.ephemeral(EphemeralEvent::ReasoningDelta {
+            thread_id: t.clone(),
+            message_id: String::new(),
+            text: "Hm.".into(),
+        });
+        end(&mut s, &thought);
+        // A second end takes nothing back.
+        end(&mut s, &thought);
+        s.begin_turn(&t, "c").unwrap();
+        drop(s);
+        let s = Store::open(&db).unwrap();
+        let ask = |turn: Option<&TurnId>| match s.turn_times(&t, turn) {
+            Ok(Response::TurnTimes(times)) => times,
+            r => panic!("{r:?}"),
+        };
+        let all = ask(None);
+        let ids: Vec<_> = all.iter().map(|x| &x.turn_id).collect();
+        assert_eq!(ids, [&silent, &thought]);
+        assert_eq!((all[0].begin_ms, all[0].thinking_ms), (None, None));
+        assert!(all[1].begin_ms.is_some());
+        assert_eq!(all[1].thinking_ms, Some(1));
+        assert_eq!(ask(Some(&thought)), all[1..]);
+        assert_eq!(ask(Some(&TurnId("old".into()))), []);
+        assert!(s.turn_times(&ThreadId("gone".into()), None).is_err());
     }
 
     #[test]

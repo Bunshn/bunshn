@@ -622,6 +622,21 @@ fn main() {
                     t if t.contains("[limit]") => "usage_limit",
                     _ => "text_turn",
                 };
+                // The model fails in the middle of a thought, and is asked again after a while.
+                if text.contains("[breaks]") {
+                    for (method, mut params) in [
+                        ("item/started", json!({"item": {"type": "reasoning", "id": "rs_1"}})),
+                        (
+                            "error",
+                            json!({"willRetry": true, "error": {"message": "overloaded"}}),
+                        ),
+                    ] {
+                        params["threadId"] = json!(thread);
+                        params["turnId"] = json!(turn);
+                        send(&json!({"method": method, "params": params}));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2000));
+                }
                 if text.contains("[slow]") {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                 }

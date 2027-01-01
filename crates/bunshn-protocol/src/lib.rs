@@ -2699,6 +2699,26 @@ pub enum Request {
         rev: Option<u32>,
         carried: bool,
     },
+    /// How long the model took to begin its answer and how long it thought, for each turn of the
+    /// thread that has ended, or for `turn_id` alone. Responds `TurnTimes` (appended, v40). Send
+    /// only to a server that announced `EphemeralEvent::TimesTurns`.
+    GetTurnTimes {
+        thread_id: ThreadId,
+        turn_id: Option<TurnId>,
+    },
+}
+
+/// What the server measured of a turn, whichever harness ran it. Not fields of `TurnInfo`, which
+/// older clients decode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnTimes {
+    pub turn_id: TurnId,
+    /// Milliseconds from giving the agent the message to the first sign of its answer: thinking,
+    /// text or a tool call. `None`: no answer began, or the agent began the turn by itself.
+    pub begin_ms: Option<u64>,
+    /// Milliseconds the model thought, summed over the turn; never 0. `None`: not reported, the
+    /// harness passed on no thinking.
+    pub thinking_ms: Option<u64>,
 }
 
 /// The most projects that one can be linked to, and the longest of their ids.
@@ -3413,7 +3433,8 @@ impl Request {
             | Request::SetThreadExtra { thread_id, .. }
             | Request::GetHelpers { thread_id }
             | Request::GetHelper { thread_id, .. }
-            | Request::RunScript { thread_id, .. } => Some(thread_id),
+            | Request::RunScript { thread_id, .. }
+            | Request::GetTurnTimes { thread_id, .. } => Some(thread_id),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
             Request::SetUnsent(u) | Request::StartThread(u) => u.to.thread(),
             Request::Upload { to, .. }
@@ -3661,6 +3682,10 @@ pub enum Response {
     Helper(HelperSteps),
     /// Appended, v40. Only answers `Request::ProjectFacts`.
     ProjectFacts(Vec<ProjectFacts>),
+    /// Appended, v40. Only answers `Request::GetTurnTimes`. Oldest first. A turn that is not in it
+    /// still runs, or was not recorded: it is from before servers measured this, or the server
+    /// stopped while it ran.
+    TurnTimes(Vec<TurnTimes>),
 }
 
 /// What one file of a project offers as actions.
@@ -4187,6 +4212,9 @@ pub enum EphemeralEvent {
     /// linked to, for those the user said something of. A server that sends it answers
     /// `Request::SetProjectLink`. Older clients skip it. Never dropped.
     ProjectLinks(Vec<ProjectLink>),
+    /// Sent once on each connection: this server answers `Request::GetTurnTimes`. Older clients
+    /// skip it (appended, v40).
+    TimesTurns,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

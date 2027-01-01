@@ -381,6 +381,31 @@ impl Fake {
         self.goes_on(&lines.collect::<Vec<_>>(), false);
     }
 
+    /// The model fails, in the middle of a thought if it `thinks`, and so does the next try, for
+    /// which Claude waits. What it says then are not the model's words.
+    fn breaks(&self, thinks: bool) {
+        let of = |event: Value| json!({"type": "stream_event", "event": event}).to_string();
+        self.emit(&fixture("text_turn")[..1]);
+        if thinks {
+            let block = json!({"type": "thinking", "thinking": ""});
+            self.emit(&[
+                of(json!({"type": "message_start", "message": {"id": "msg_b"}})),
+                of(json!({"type": "content_block_start", "index": 0, "content_block": block})),
+            ]);
+        }
+        self.emit(&[json!({"type": "system", "subtype": "api_retry", "attempt": 1}).to_string()]);
+        std::thread::sleep(Duration::from_millis(2000));
+        let said = json!([{"type": "text", "text": "API Error: overloaded"}]);
+        self.emit(&[
+            json!({"type": "assistant", "error": "server_error", "message":
+                {"id": "msg_e", "model": "<synthetic>", "content": said}})
+            .to_string(),
+            json!({"type": "result", "subtype": "success", "is_error": true,
+                "result": "API Error: overloaded", "total_cost_usd": 0.0, "usage": {}})
+            .to_string(),
+        ]);
+    }
+
     /// The prompt came while Claude was at a reply of its own (its timer went off).
     fn behind(&self, uuid: &Value) {
         let prompt = |state: &str| {
@@ -897,6 +922,7 @@ fn main() {
                 lines.insert(1, gone.to_string());
                 fake.emit(&lines);
             }
+            t if t.contains("[breaks") => fake.breaks(!t.contains("at once")),
             t if t.contains("[behind]") => fake.behind(&msg["uuid"]),
             _ => fake.emit(&fixture("text_turn")),
         }

@@ -864,6 +864,7 @@ impl CodexAdapter {
 
         if is_compact(&text) {
             let p = json!({"threadId": codex_thread});
+            lock(&self.0.store).clocks.handed(&thread_id);
             if let Err(e) = proc.rpc.request("thread/compact/start", p).await {
                 self.finish_turn(&thread_id, Some(&turn_id), "failed", Some(e.message));
             }
@@ -918,6 +919,7 @@ impl CodexAdapter {
         if let Some(e) = effort {
             p["effort"] = json!(e);
         }
+        lock(&self.0.store).clocks.handed(&thread_id);
         match proc.rpc.request("turn/start", p).await {
             Ok(res) => {
                 let id = res["turn"]["id"].as_str().map(str::to_owned);
@@ -1799,7 +1801,7 @@ impl CodexAdapter {
                         }
                     }
                     ("item/tool/requestUserInput", Some(t)) => {
-                        if !self.handle_question(&t, id.clone(), &params)
+                        if !self.handle_question(&t, below, id.clone(), &params)
                             && let Some(r) = rpc.get()
                         {
                             let ids = parse_questions(&params).0;
@@ -2039,6 +2041,30 @@ impl CodexAdapter {
             _ => {}
         }
         drop(runs);
+        // It says when thinking begins and ends, also where it passes on none of the words.
+        let kind = p["item"]["type"].as_str().unwrap_or_default();
+        match method {
+            "item/started" if kind == "reasoning" => {
+                lock(&self.0.store).clocks.thinks(thread_id);
+            }
+            "item/completed" if kind == "reasoning" => {
+                lock(&self.0.store).clocks.thought(thread_id);
+            }
+            "item/started"
+                if kind == "agentMessage"
+                    || is_agent_item(&p["item"])
+                    || describe(&p["item"]).is_some() =>
+            {
+                lock(&self.0.store).clocks.answers(thread_id);
+            }
+            "turn/plan/updated" => lock(&self.0.store).clocks.answers(thread_id),
+            // It may not have been streamed.
+            "item/completed" if kind == "agentMessage" => {
+                lock(&self.0.store).clocks.answers(thread_id);
+            }
+            "error" => lock(&self.0.store).clocks.again(thread_id),
+            _ => {}
+        }
         if used != (0, false) {
             lock(&self.0.store).goal_progress(thread_id, used.0, used.1);
         }
@@ -2099,6 +2125,9 @@ impl CodexAdapter {
         let events: Vec<Event> = flush_msg(r, thread_id).into_iter().collect();
         r.pending.insert(approval_id.clone(), rpc_id);
         drop(runs);
+        if !below {
+            lock(&self.0.store).clocks.answers(thread_id);
+        }
         lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
         let mut events = events;
         events.push(Event::ApprovalRequested {
@@ -2114,8 +2143,8 @@ impl CodexAdapter {
     }
 
     /// `item/tool/requestUserInput`: questions for the user, shown as a question approval.
-    /// False when no turn is open to ask in.
-    fn handle_question(&self, thread_id: &ThreadId, rpc_id: Value, p: &Value) -> bool {
+    /// False when no turn is open to ask in. `below`: an agent of the thread asks.
+    fn handle_question(&self, thread_id: &ThreadId, below: bool, rpc_id: Value, p: &Value) -> bool {
         let (ids, questions) = parse_questions(p);
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let mut runs = lock(&self.0.runs);
@@ -2126,6 +2155,9 @@ impl CodexAdapter {
         r.pending.insert(approval_id.clone(), rpc_id);
         r.questions.insert(approval_id.clone(), ids);
         drop(runs);
+        if !below {
+            lock(&self.0.store).clocks.answers(thread_id);
+        }
         lock(&self.0.approvals).insert(approval_id.clone(), thread_id.clone());
         let (json, call_id) = (p["questions"].to_string(), p["itemId"].as_str());
         events.extend(crate::questions::events_of(

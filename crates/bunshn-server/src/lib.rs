@@ -80,6 +80,7 @@ mod suggest;
 mod temp;
 mod terminal;
 mod transcribe;
+mod turn_clock;
 pub mod update;
 pub mod vault;
 mod workspace;
@@ -2802,6 +2803,8 @@ async fn serve_connection(
     write_frame(&mut send, &scripts).await?;
     let projects = ServerMsg::Ephemeral(EphemeralEvent::TellsProjects);
     write_frame(&mut send, &projects).await?;
+    let times = ServerMsg::Ephemeral(EphemeralEvent::TimesTurns);
+    write_frame(&mut send, &times).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -3018,6 +3021,7 @@ impl Follows {
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::TellsProjects
+            | EphemeralEvent::TimesTurns
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }

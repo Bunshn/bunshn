@@ -2651,6 +2651,7 @@ pub fn emit(
     if !events.is_empty() {
         lock(store).emit(thread_id, None, events)?;
     }
+    lock(store).clocks.over(thread_id);
     let (store, thread_id) = (store.clone(), thread_id.clone());
     std::thread::spawn(move || finish_turn(&store, &thread_id, status, tail));
     Ok(())

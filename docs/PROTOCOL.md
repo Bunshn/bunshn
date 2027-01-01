@@ -143,6 +143,23 @@ sequenceDiagram
 
 Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
 
+## Times of a turn
+
+The server measures with its own clock, whichever harness runs (`turn_clock.rs`), and stores both with the end of the turn. A sub-thread's turns are its own; the work of a harness's own helpers is no part of them.
+
+| | Runs from | To |
+|---|---|---|
+| `begin_ms` | the message is given to the agent: what Bunshn does or asks first does not count, the start of a Claude Code process does | the first sign of the answer: thinking, text or a tool call |
+| `thinking_ms`, summed over the turn | the first sign of a stretch of thinking | the end that the harness tells (Claude Code, Codex), else its last piece (OpenCode, Grok, Antigravity); a question, a tool call, text or the end of the turn also ends it. A thought that such an agent sends as one piece counts as 1 ms |
+
+| What a client gets | Means |
+|---|---|
+| no entry for an ended turn | not recorded: the turn is from before this, or the server stopped while it ran |
+| `thinking_ms: None` | not reported: no thinking was passed on. It is never 0 |
+| `begin_ms: None` | no answer began, or the agent began the turn by itself |
+
+A steered message, a retry and a goal's next round change nothing about `begin_ms`: the first message of the turn counts. What a harness waits before it asks the model again is in `begin_ms` if no answer had begun. It is not in `thinking_ms`, unless the harness does not tell of it (Grok, Antigravity, OpenCode over ACP). Where Claude Code is still at a reply that it began by itself, `begin_ms` runs to the first sign after that reply, and `thinking_ms` has the thinking of both, as the tokens do.
+
 ## Evolution rules
 
 postcard has no field names or tags, so a change in position changes meaning.
@@ -433,6 +450,7 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `ListSkills{project_id, again}` | `Skills(SkillList)` | none. The skills of every harness in the project's folder, and who was `asked`. Answers within about a second: while one is `waiting` it is still being asked, and the client asks again for the rest. The lists are those of `ListCommands`, kept 5 minutes; `again` drops them first, so it is for the first ask only, never for the asks for the rest. `failed` says why a harness did not answer, `NOT_INSTALLED` if the server's computer does not have it; `closed`: it leaves out skills that wait for the user's trust in the project: the project's own, and also those of folders above it or that its settings name. `SkillFrom::Shared` and `SkillState::Waits` are not sent yet. Send it only after the server sent `EphemeralEvent::ListsSkills`, once on each connection: an older server ends the connection on it (v40) |
 | `GetHelpers{thread_id}` | `Helpers(Vec<HelperNow{call_id, line, said, rev}>)` | then `HelperChanged`. What each helper (a harness's own sub-agent) of the thread did last, in one line; `call_id` is the step that stands for it. None for a harness that does not tell. Send it only after `ShowsHelpers` (v40) |
 | `GetHelper{thread_id, call_id, after}` | `Helper(HelperSteps{messages, tool_calls, rev, cut})` | none. The helper's steps and messages that are new or changed after `after` (`rev` of the last answer, 0 for all); an entry that the client has already is replaced, by its id. Nothing else sends them: a client asks while it has the helper open, at each `HelperChanged`. Stored apart from the thread: the newest 200 of a helper and what it was asked, at most 256 KiB, of the 100 helpers of a thread that did something last; `cut`: older ones are gone. Deleted with the thread. Send it only after `ShowsHelpers` (v40) |
+| `GetTurnTimes{thread_id, turn_id?}` | `TurnTimes(Vec<TurnTimes{turn_id, begin_ms?, thinking_ms?}>)` | none. What the server measured of each turn of the thread that has ended, oldest first, or of `turn_id` alone; ask again after a `TurnCheckpointed`. See "Times of a turn". Send it only after `TimesTurns` (v40) |
 | `PolishText{provider, model, effort, instruction, text}` | `Text` | none |
 | `Transcribe{pcm}` | `Text` | none. Mono 16 kHz samples, at most `MAX_TRANSCRIBE_SAMPLES` (60 s); speech to text on the server, one clip at a time. Without the model it starts the download and refuses with `Downloading` |
 | `Speak{text, voice}` | `Audio{rate, pcm}` | none. At most `MAX_SPEAK_CHARS` (2,000) characters of English in a Kokoro voice (`bf_emma`; unknown voices are refused); mono 16-bit at `rate` (24 kHz). Text to speech on the server, one request at a time. It never downloads anything (before v33 it did): without the voice it refuses, with `Downloading` while that is on its way |
@@ -533,5 +551,6 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |
 | `TellsProjects` | Sent once on each connection: the server answers `ProjectFacts`. An older client skips it. |
+| `TimesTurns` | Sent once on each connection: the server answers `GetTurnTimes`. An older client skips it. |
 | `ShowsHelpers` | Sent once on each connection: the server answers `GetHelpers` and `GetHelper`. An older client skips it. |
 | `HelperChanged{thread_id, helper}` | A helper of the thread began a step, ended one or said something: its `HelperNow`. Only for the threads of a `Follow`. One may be lost, so a client also asks for the steps when the helper's call ends. |
