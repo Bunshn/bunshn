@@ -140,7 +140,7 @@ pub fn secrets(defs: &Defs) -> Vec<String> {
 }
 
 /// Take `secrets` out of all text in `v`.
-fn clean(v: &mut Value, secrets: &[String]) {
+pub(crate) fn clean(v: &mut Value, secrets: &[String]) {
     match v {
         Value::String(s) => clean_text(s, secrets),
         Value::Array(a) => a.iter_mut().for_each(|v| clean(v, secrets)),
