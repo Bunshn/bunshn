@@ -2142,9 +2142,24 @@ impl Core {
         self.change(Request::PinThread { thread_id, pinned });
     }
 
+    /// How many work among a thread and what is settled with it: settling stops them, so the
+    /// app asks first.
+    pub fn still_working(&self, thread_id: String) -> u32 {
+        let me = lock(&self.inner);
+        me.state.working_with(&ThreadId(thread_id)).len() as u32
+    }
+
     pub fn settle(&self, thread_id: String, settled: bool) {
         let thread_id = ThreadId(thread_id);
+        let stops = match settled {
+            true => lock(&self.inner).state.working_with(&thread_id),
+            false => Vec::new(),
+        };
+        // Settling first: the server then knows that what ends now is put away.
         self.change(Request::SettleThread { thread_id, settled });
+        for thread_id in stops {
+            self.change(Request::Interrupt { thread_id });
+        }
     }
 
     /// Take a thread, and all under it, out of the list or back into it.
@@ -8180,6 +8195,28 @@ pub(crate) mod tests {
         };
         assert_eq!(ask("a", ""), ask("far", "x"));
         assert!(ask("far", "x").allow);
+    }
+
+    #[test]
+    fn settling_stops_what_works_in_it() {
+        let phone = Phone::new(vec![]);
+        let mut kid = thread("kid", "p", 1);
+        kid.parent_id = Some(tid("a"));
+        kid.status = ThreadStatus::Working;
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid)));
+        assert_eq!(phone.core.still_working("a".into()), 1);
+        while phone.requests.try_recv().is_ok() {}
+        phone.core.settle("a".into(), true);
+        let asked = std::iter::from_fn(|| phone.requests.try_recv().ok()).map(|(_, r)| r);
+        let asked: Vec<_> = asked.collect();
+        let settle = Request::SettleThread {
+            thread_id: tid("a"),
+            settled: true,
+        };
+        let stop = Request::Interrupt {
+            thread_id: tid("kid"),
+        };
+        assert_eq!(asked, [settle, stop]);
     }
 
     #[test]

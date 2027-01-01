@@ -1072,16 +1072,6 @@ impl BunshnApp {
         );
     }
 
-    pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
-        self.fire(
-            Request::SettleThread {
-                thread_id: id,
-                settled,
-            },
-            cx,
-        );
-    }
-
     /// Tell one environment (or all) how long settled threads wait before they are archived.
     pub(crate) fn send_auto_archive(&self, only: Option<&env::EnvId>) {
         let days = self.settings.auto_archive_days;

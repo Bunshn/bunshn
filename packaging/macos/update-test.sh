@@ -191,6 +191,12 @@ start
 within 180 logged "$broken does not work here" || fail 'it did not give up'
 is_back
 
+# Another byte at 1000, whichever is there: writing a fixed one changes nothing where it is already.
+change() { # FILE
+    local was
+    was=$(dd if="$1" bs=1 skip=1000 count=1 2> /dev/null)
+    if [ "$was" = x ]; then printf y; else printf x; fi | dd of="$1" bs=1 seek=1000 conv=notrunc 2> /dev/null
+}
 refused() {
     start
     within 60 connected 0 || fail 'the old version did not reach its server'
@@ -201,7 +207,8 @@ refused() {
 }
 fresh 'a changed file'
 publish "$new" "$new_zip"
-printf x | dd of="$out/feed/download/v$new/bunshn-$new-macos-aarch64.zip" bs=1 seek=1000 conv=notrunc 2> /dev/null
+change "$out/feed/download/v$new/bunshn-$new-macos-aarch64.zip"
+! cmp -s "$new_zip" "$out/feed/download/v$new/bunshn-$new-macos-aarch64.zip" || fail 'the test did not change the file'
 refused 'a changed file'
 fetched "$new" || fail 'it did not get as far as the file'
 

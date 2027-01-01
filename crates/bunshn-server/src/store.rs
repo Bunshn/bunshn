@@ -6098,7 +6098,11 @@ impl Store {
         if settled && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be settled"));
         }
-        let ids = self.subtree(&thread.id)?;
+        // Reopening takes the forks too: one that the user settled by itself is not minded.
+        let ids = match settled {
+            true => self.settles_with(&thread.id)?,
+            false => self.subtree(&thread.id)?,
+        };
         let now = settled.then(now_ms);
         self.mutate(|tx, events| {
             for id in ids {
@@ -6121,6 +6125,14 @@ impl Store {
             }
             Ok(Response::Ok)
         })
+    }
+
+    /// The threads that settling `id` settles (`bunshn_protocol::settled_with`).
+    pub(crate) fn settles_with(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
+        let threads = self.threads()?;
+        let default = |id: &ThreadId| self.is_default(id).unwrap_or(false);
+        let all = bunshn_protocol::settled_with(&threads, default, id);
+        Ok(all.into_iter().map(|t| t.id.0.clone()).collect())
     }
 
     /// Days after which settled threads are archived; 0 turns it off.
@@ -6907,6 +6919,19 @@ impl Store {
                 .map_err(internal)?;
             if n == 0 {
                 return Err(not_found("queued prompt"));
+            }
+            queue_changed(tx, events, thread)
+        })
+    }
+
+    /// The thread was stopped and put away: the user's queued prompts wait until they write
+    /// again, and what agents queued is dropped.
+    pub fn park_queue(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.hold_queue(thread, true)?;
+        self.mutate(|tx, events| {
+            let sql = "DELETE FROM prompt_queue WHERE thread_id = ?1 AND NOT user";
+            if tx.execute(sql, [&thread.0]).map_err(internal)? == 0 {
+                return Ok(());
             }
             queue_changed(tx, events, thread)
         })

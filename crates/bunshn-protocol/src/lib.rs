@@ -11,6 +11,7 @@ mod frame;
 mod limit;
 mod passed;
 mod report;
+mod settling;
 mod version;
 
 pub use frame::{
@@ -20,6 +21,7 @@ pub use frame::{
 pub use limit::Refusal;
 pub use passed::{PASSED_ON, PassedOn};
 pub use report::{ChildReport, Document, answers as report_answers, answers_in, not_ours};
+pub use settling::settled_with;
 pub use version::Version;
 
 use serde::{Deserialize, Serialize};
