@@ -88,6 +88,8 @@ pub struct Store {
     edited: Mutex<u64>,
     /// Of the list of messages that wait to be sent.
     waiting: Mutex<u64>,
+    /// That list could not be read, nor set aside: it is not to be written.
+    sealed: AtomicBool,
     /// Held while the app runs.
     _lock: fs::File,
 }
@@ -294,6 +296,7 @@ impl Store {
             failed: AtomicBool::new(false),
             edited: Mutex::new(0),
             waiting: Mutex::new(0),
+            sealed: AtomicBool::new(false),
             _lock: lock,
         };
         Opened {
@@ -430,34 +433,57 @@ impl Store {
 
     /// The messages that wait to be sent, and the bytes of their files, are in a folder of their
     /// own beside the other: an older version of the app knows neither, and deletes what it does
-    /// not know.
-    fn waiting_dir(&self) -> PathBuf {
+    /// not know. Each file is called by its id; what the list does not name is deleted.
+    pub fn waiting_dir(&self) -> PathBuf {
         self.dir.with_file_name(format!("{UNSENT_HERE}-waiting"))
     }
 
-    /// The messages that the last run left. If one cannot be read, the whole list is kept as it was
-    /// under another name; the second says so to the user.
+    /// The messages that the last run left. If one cannot be read, the whole folder is kept as it
+    /// was under another name; the second says so to the user.
     pub fn read_waiting(&self) -> (Vec<Waiting>, Option<String>) {
         let dir = self.waiting_dir();
+        let new = dir.with_extension("new");
+        if !dir.exists() {
+            // Setting it aside was cut off before its last step.
+            let _ = fs::rename(&new, &dir);
+        }
         let list = match fs::read(dir.join(LIST)) {
-            Ok(list) => list,
-            Err(_) => return (Vec::new(), None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), None),
+            list => list.ok(),
         };
-        let all: Vec<Value> = serde_json::from_slice(&list).unwrap_or_default();
+        let all: Option<Vec<Value>> = list.and_then(|l| serde_json::from_slice(&l).ok());
+        let whole = all.as_ref().map(Vec::len);
+        let all = all.unwrap_or_default();
         let read: Vec<Waiting> = all.iter().filter_map(Waiting::from_json).collect();
-        if !all.is_empty() && read.len() == all.len() {
+        if whole == Some(read.len()) {
             return (read, None);
         }
-        let names = (1..).map(|n| format!("{UNSENT_HERE}-waiting-unread-{n}.json"));
+        let names = (1..).map(|n| format!("{UNSENT_HERE}-waiting-unread-{n}"));
         let free = |n: &String| !dir.with_file_name(n).exists();
         let name = names.into_iter().find(free).unwrap_or_default();
-        let kept = fs::write(dir.with_file_name(&name), &list).is_ok();
-        let place = match kept {
-            true => format!(" It is kept in the file {name} of Bunshn's data."),
-            false => String::new(),
+        let aside = || -> io::Result<()> {
+            let _ = fs::remove_dir_all(&new);
+            fs::create_dir_all(&new)?;
+            for f in read.iter().flat_map(|w| &w.files) {
+                let from = dir.join(&f.id);
+                if is_id(&f.id) && from.exists() {
+                    link(&from, &new, &f.id)?;
+                }
+            }
+            put_waiting(&new, &read)?;
+            fs::rename(&dir, dir.with_file_name(&name))?;
+            fs::rename(&new, &dir)
         };
         let what = "Bunshn could not read a message that waited to be sent.";
-        (read, Some(format!("{what}{place}")))
+        let more = match aside() {
+            Ok(()) => format!("It is kept in the folder {name} of Bunshn's data."),
+            Err(_) => {
+                // Left alone, for the next start to try again.
+                self.sealed.store(true, Ordering::Relaxed);
+                "Until you start Bunshn again, messages do not wait for a connection.".to_owned()
+            }
+        };
+        (read, Some(format!("{what} {more}")))
     }
 
     /// Write that list, unless a newer one is there already. A file that it names is taken over
@@ -468,6 +494,11 @@ impl Store {
         if version <= *last {
             return Ok(());
         }
+        if self.sealed.load(Ordering::Relaxed) {
+            return Err(io::Error::other(
+                "the messages from before could not be read",
+            ));
+        }
         let dir = self.waiting_dir();
         let files: HashSet<&str> = list
             .iter()
@@ -477,9 +508,9 @@ impl Store {
             fs::create_dir_all(&dir)?;
         }
         for id in &files {
-            // Elsewhere if it is not there: the phone has a place of its own for them.
+            // Else the app brings it there itself, as the phone does.
             if !dir.join(id).exists() && self.disk().files.contains_key(*id) {
-                fs::copy(self.dir.join(id), dir.join(id))?;
+                link(&self.dir.join(id), &dir, id)?;
             }
         }
         if list.is_empty() {
@@ -488,12 +519,10 @@ impl Store {
                 _ => {}
             }
         } else {
-            let json: Vec<Value> = list.iter().map(Waiting::to_json).collect();
-            put(&dir, LIST, &serde_json::to_vec(&json)?)?;
+            put_waiting(&dir, list)?;
         }
         *last = version;
-        // Only what `keep` names so: 32 hex digits.
-        let ours = |n: &str| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit());
+        let ours = |n: &str| is_id(n.strip_suffix(".tmp").unwrap_or(n));
         for f in fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = f.file_name().to_string_lossy().into_owned();
             if ours(&name) && !files.contains(name.as_str()) {
@@ -505,10 +534,28 @@ impl Store {
 
     /// The bytes of a file of a message that waits.
     pub fn read_waiting_file(&self, id: &str) -> io::Result<Vec<u8>> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !is_id(id) {
             return Err(io::ErrorKind::NotFound.into());
         }
         fs::read(self.waiting_dir().join(id)).or_else(|_| self.read(id))
+    }
+
+    /// Such a file goes back into a message box: what it is called there. That takes no more room
+    /// on the disk, and is done also when that is full.
+    pub fn take_back(&self, id: &str) -> Option<String> {
+        let new = crate::random_hex(16).ok()?;
+        let from = self.waiting_dir().join(id);
+        let from = match is_id(id) && from.exists() {
+            true => from,
+            // It never got there.
+            false if self.disk().files.contains_key(id) => self.dir.join(id),
+            false => return None,
+        };
+        fs::create_dir_all(&self.dir).ok()?;
+        let size = fs::metadata(&from).ok()?.len();
+        link(&from, &self.dir, &new).ok()?;
+        self.disk().files.insert(new.clone(), size);
+        Some(new)
     }
 
     /// The last list could not be written: try again.
@@ -538,6 +585,27 @@ fn write_list(dir: &Path, here: &Here) -> io::Result<()> {
     let list: List = (texts.collect(), files.collect());
     fs::create_dir_all(dir)?;
     put(dir, LIST, &serde_json::to_vec(&list)?)
+}
+
+fn put_waiting(dir: &Path, list: &[Waiting]) -> io::Result<()> {
+    let json: Vec<Value> = list.iter().map(Waiting::to_json).collect();
+    put(dir, LIST, &serde_json::to_vec(&json)?)
+}
+
+/// What [`Store::keep`] calls a file.
+fn is_id(name: &str) -> bool {
+    name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The same file also in `dir`, whole or not at all. A copy only where the disk knows no links: no
+/// file is ever changed, only replaced.
+fn link(from: &Path, dir: &Path, name: &str) -> io::Result<()> {
+    let to = dir.join(name);
+    fs::hard_link(from, &to).or_else(|_| {
+        let tmp = dir.join(format!("{name}.tmp"));
+        fs::copy(from, &tmp)?;
+        fs::rename(tmp, to)
+    })
 }
 
 /// Whole or not at all, and for this user only.
@@ -652,6 +720,10 @@ mod tests {
         store.write_waiting(1, &[]).unwrap();
         // The box it was in lets go of it, and the next start cleans that up.
         store.write(1, &Here::default(), std::slice::from_ref(&id));
+        assert!(store.read(&id).is_err());
+        // Back in a box, it outlives the list that named it.
+        let back = store.take_back(&id).unwrap();
+        assert_eq!(store.read(&back).unwrap(), b"one");
         drop(store);
         let (store, _) = open(&data);
         assert_eq!(store.read_waiting(), (vec![w], None));
@@ -659,11 +731,18 @@ mod tests {
         assert!(store.read_waiting_file("../secret").is_err());
         // One from a newer version is not lost.
         let list = store.waiting_dir().join(LIST);
-        fs::write(&list, r#"[{"env": "e"}]"#).unwrap();
+        let whole = fs::read_to_string(&list).unwrap();
+        fs::write(&list, whole.replacen('[', r#"[{"env": "e"},"#, 1)).unwrap();
         let (read, note) = store.read_waiting();
-        assert!(read.is_empty() && note.unwrap().contains("unsent-here-waiting-unread-1.json"));
+        assert!(read.len() == 1 && note.unwrap().contains("unsent-here-waiting-unread-1"));
+        assert_eq!(store.read_waiting_file(&id).unwrap(), b"one");
         store.write_waiting(1, &[]).unwrap();
         assert_eq!(names(&store.waiting_dir()), Vec::<String>::new());
+        let aside = data.join("unsent-here-waiting-unread-1");
+        assert_eq!(fs::read(aside.join(&id)).unwrap(), b"one");
+        // A list that is there and cannot be read is not taken for none.
+        fs::create_dir_all(&list).unwrap();
+        assert!(store.read_waiting().1.is_some());
         drop(store);
         fs::remove_dir_all(&data).unwrap();
     }

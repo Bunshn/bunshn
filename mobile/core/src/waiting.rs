@@ -3,7 +3,6 @@
 //! one go when it is the one again. An older server gets them as before, by `Inner::post`.
 
 use std::fs;
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use bunshn_client::outbox::{HereFile, Next, Outbox, Waiting};
@@ -17,8 +16,6 @@ use crate::chat::{Detail, Item, Shown};
 use crate::quick::QuickEnd;
 use crate::{Core, Inner, Link, Pending, Reply, key, lock, now_ms};
 
-/// The folder for the bytes of their files, beside the computers' `staged`.
-const FILES: &str = "waiting-files";
 /// What the id of such a file begins with (`Attached::id`).
 const FILE: &str = "waiting ";
 const GONE: &str = "The thread is gone. Your message is in a new one.";
@@ -36,18 +33,21 @@ pub fn own_command(text: &str) -> bool {
 
 impl Inner {
     /// Take up what an earlier run left. Says what is to be told to the user.
-    pub fn open_waiting(&mut self, dir: &Path) -> Option<String> {
-        self.waiting_files = dir.join(FILES);
-        let (list, note) = self.store.as_ref()?.read_waiting();
+    pub fn open_waiting(&mut self) -> Option<String> {
+        let store = self.store.as_ref()?;
+        self.waiting_files = store.waiting_dir();
+        let (list, note) = store.read_waiting();
         self.outbox = Outbox::new(list);
-        self.sweep_waiting();
         self.mirror_waiting();
         note
     }
 
     /// Whether `text` goes by the list when it is sent.
     pub fn queues(&self, text: &str) -> bool {
-        !self.computer.is_empty() && self.outbox.takes(&self.computer) && !own_command(text)
+        !self.computer.is_empty()
+            && self.store.is_some()
+            && self.outbox.takes(&self.computer)
+            && !own_command(text)
     }
 
     /// Whether a message of a new thread is kept for `to`: a second one stays in its box.
@@ -72,20 +72,6 @@ impl Inner {
             .collect();
     }
 
-    fn sweep_waiting(&self) {
-        let list = self.outbox.list().iter();
-        let named: Vec<&str> = list.flat_map(|w| w.files.iter().map(|f| &*f.id)).collect();
-        for f in fs::read_dir(&self.waiting_files)
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if !named.contains(&&*f.file_name().to_string_lossy()) {
-                let _ = fs::remove_file(f.path());
-            }
-        }
-    }
-
     /// Write the list to the disk. The error says why it is not there.
     pub fn write_waiting(&mut self) -> Result<(), String> {
         self.mirror_waiting();
@@ -98,9 +84,6 @@ impl Inner {
             None => Err("This phone cannot keep messages.".to_owned()),
         };
         self.unwritten = done.is_err();
-        if done.is_ok() {
-            self.sweep_waiting();
-        }
         done
     }
 
@@ -157,42 +140,41 @@ impl Inner {
         let Some(mut w) = self.waiting_of(u) else {
             return;
         };
-        let mut copies = Vec::new();
-        let _ = fs::create_dir_all(&self.waiting_files);
+        let mut moves = Vec::new();
         for s in &here {
-            let Ok(id) = random_hex(16) else { break };
-            let (from, at) = (s.file(&self.state.store), self.waiting_files.join(&id));
-            // The box lets go of its own only after the list is on the disk.
-            if let Err(e) = fs::copy(&from, &at) {
-                self.error = format!("“{}” could not be kept: {e}", s.goes().0);
-                break;
-            }
+            let Ok(id) = random_hex(16) else { return };
             let (name, size) = s.goes();
             let up = match &s.at {
                 // Its number is when it was picked: it was uploaded no earlier.
                 At::There(upload) => Some((upload.clone(), s.id as i64)),
                 _ => None,
             };
+            moves.push((s.file(&self.state.store), self.waiting_files.join(&id)));
             w.files.push(HereFile { id, name, size, up });
-            copies.push(at);
-        }
-        let forget = |copies: &[std::path::PathBuf]| {
-            for at in copies {
-                let _ = fs::remove_file(at);
-            }
-        };
-        if copies.len() != here.len() {
-            return forget(&copies);
         }
         let id = w.id.clone();
         self.outbox.add(w);
         self.error.clear();
-        if let Err(why) = self.write_waiting()
-            && self.state.conn != Link::Online
-        {
+        // The list first: if the app ends before the files are there, the box still has them.
+        let written = self.write_waiting();
+        let mut why = written.err().filter(|_| self.state.conn != Link::Online);
+        let mut moved = 0;
+        if why.is_none() && !moves.is_empty() {
+            let _ = fs::create_dir_all(&self.waiting_files);
+            for (from, at) in &moves {
+                if let Err(e) = fs::rename(from, at) {
+                    why = Some(format!("This phone could not keep the message: {e}"));
+                    break;
+                }
+                moved += 1;
+            }
+        }
+        if let Some(why) = why {
+            for (from, at) in &moves[..moved] {
+                let _ = fs::rename(at, from);
+            }
             self.outbox.answered(&id);
-            forget(&copies);
-            self.mirror_waiting();
+            let _ = self.write_waiting();
             self.error = why;
             return;
         }
@@ -229,10 +211,12 @@ impl Inner {
     /// since; `there`: its thread still is.
     pub fn give_back(&mut self, w: Waiting, there: bool, note: String) {
         let mut u = w.to_box(there);
-        if self.state.project_of(&u.to).is_none()
-            && let Some(p) = self.state.project_for_new(None)
-        {
-            u.to = MessageTo::New(p.id.clone());
+        if self.state.project_of(&u.to).is_none() {
+            // "No project", which each server has.
+            let none = (self.state.projects.iter()).find(|p| p.main_thread().is_none());
+            if let Some(p) = none.or(self.state.project_for_new(None)) {
+                (u.to, u.setup) = (MessageTo::New(p.id.clone()), None);
+            }
         }
         let to = u.to.clone();
         self.state.restore(u);
@@ -255,7 +239,10 @@ impl Inner {
                 Err(why) => lost.push(why),
             }
         }
-        if let Some(waiter) = self.hearing.remove(&w.id) {
+        // Also those of the later ones that came with it.
+        let list = self.outbox.list();
+        let gone = |id: &String, _: &mut _| !list.iter().any(|w| w.id == *id);
+        for (_, waiter) in self.hearing.extract_if(gone) {
             let why = note.clone();
             let _ = waiter.try_send(QuickEnd::Draft { why, key: key(&to) });
         }
@@ -284,7 +271,11 @@ impl Inner {
     /// The server answered `Request::SendMessage`.
     pub fn message_answered(&mut self, id: &str, reply: Reply) {
         // Not if it was taken out meanwhile.
-        let Some(w) = self.outbox.answered(id) else {
+        let w = match &reply {
+            Ok(_) => self.outbox.answered(id),
+            Err(_) => self.outbox.refused(id),
+        };
+        let Some(w) = w else {
             return;
         };
         let mut u = w.to_box(true);
@@ -322,6 +313,8 @@ impl Inner {
     /// An older server: as if it was sent just now.
     fn as_before(&mut self, w: Waiting, message: Unsent) {
         let _ = self.write_waiting();
+        // `post` queues behind what is on its way.
+        self.outbox.sent_before(&w.env, &message.to);
         if let Some(on) = w.extra {
             self.state.switches.insert(message.to.clone(), on);
         }
@@ -429,7 +422,7 @@ fn upload(inner: &Arc<Mutex<Inner>>, me: &Inner, id: String, to: MessageTo, file
                 me.request(req, Pending::WaitingUpload(id, file.id));
             }
             Err(e) => {
-                if let Some(w) = me.outbox.answered(&id) {
+                if let Some(w) = me.outbox.refused(&id) {
                     let why = format!("“{}” could not be read: {e}", file.name);
                     me.give_back(w, true, why);
                     push(&inner, &mut me);

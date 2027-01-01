@@ -394,7 +394,7 @@ impl BunshnApp {
     /// Send each text that its server does not have yet, and keep here what it cannot have now.
     pub(crate) fn save_unsent(&mut self, cx: &App) {
         // A message that was just written is not on the disk yet: nothing lets go of it.
-        if self.outbox.storing > 0 {
+        if self.outbox.storing() {
             return;
         }
         if let Some(w) = self.unwritten(false, cx) {

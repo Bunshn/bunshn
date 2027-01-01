@@ -489,6 +489,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "notes_told", "TEXT"),
     ("threads", "reads", "TEXT"),
     ("threads", "reads_told", "TEXT"),
+    ("threads", "reads_begun", "TEXT"),
     // 0 when the user switched memory off for the project.
     ("projects", "memory", "INTEGER NOT NULL DEFAULT 1"),
 ];

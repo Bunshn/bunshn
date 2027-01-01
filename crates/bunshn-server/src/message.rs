@@ -74,15 +74,18 @@ fn put_reads(db: &Connection, thread: &ThreadId, reads: Reads) -> rusqlite::Resu
     db.execute(sql, params![thread.0, json]).map(drop)
 }
 
-/// What the agent's session was told of how the user reads (`threads.reads_told`).
+/// What the agent's session knows of how the user reads (`threads.reads_told`).
 #[derive(Serialize, Deserialize)]
 struct Told {
-    /// The turn that told it, and what it knew before: a turn that fails may not have.
+    /// The turn that told it last.
     turn: String,
-    before: Reads,
-    now: Reads,
+    /// What it may have known before that turn, and may know now: a turn that failed may have told
+    /// it or not.
+    before: Vec<Reads>,
+    now: Vec<Reads>,
 }
 
+/// None for a session that was told nothing, or whose conversation was compacted since.
 fn told(db: &Connection, thread: &ThreadId) -> rusqlite::Result<Option<Told>> {
     let sql = "SELECT reads_told FROM threads WHERE id = ?1";
     let json: Option<String> = db.query_row(sql, [&thread.0], |r| r.get(0))?;
@@ -95,14 +98,15 @@ fn put_told(db: &Connection, thread: &ThreadId, told: &Told) -> rusqlite::Result
     db.execute(sql, params![thread.0, json]).map(drop)
 }
 
-/// `turn` failed: what it was to tell the agent goes with the next prompt again.
+/// `turn` failed: nobody can tell whether the agent has what it was to be told.
 pub fn turn_failed(db: &Connection, thread: &ThreadId, turn: &TurnId) -> rusqlite::Result<()> {
     match told(db, thread)? {
         Some(t) if t.turn == turn.0 => {
+            let maybe = [t.before, t.now].concat();
             let back = Told {
                 turn: String::new(),
-                before: t.before,
-                now: t.before,
+                before: maybe.clone(),
+                now: maybe,
             };
             put_told(db, thread, &back)
         }
@@ -123,17 +127,18 @@ fn hidden(r: Reads) -> bool {
     r.shows != Shows::All
 }
 
-/// What an agent that knows `before` is told of `now`.
-fn change(before: Reads, now: Reads) -> Option<String> {
-    let steps = match (hidden(before), hidden(now)) {
-        (false, true) => HIDDEN,
-        (true, false) => SHOWN,
-        _ => "",
+/// What an agent that knows one of `before` is told of `now`.
+fn change(before: &[Reads], now: Reads) -> Option<String> {
+    let differs = |of: fn(Reads) -> bool| before.iter().any(|b| of(*b) != of(now));
+    let steps = match hidden(now) {
+        _ if !differs(hidden) => "",
+        true => HIDDEN,
+        false => SHOWN,
     };
-    let voice = match (before.aloud, now.aloud) {
-        (false, true) => ALOUD,
-        (true, false) => SILENT,
-        _ => "",
+    let voice = match now.aloud {
+        _ if !differs(|r| r.aloud) => "",
+        true => ALOUD,
+        false => SILENT,
     };
     let said: Vec<_> = [steps, voice]
         .into_iter()
@@ -145,19 +150,24 @@ fn change(before: Reads, now: Reads) -> Option<String> {
 /// For the instructions, which a compaction leaves and a session gets once: what holds as it
 /// starts.
 pub fn in_instructions(store: &Store, thread: &ThreadId) -> String {
-    let now = change(Reads::default(), store.reads(thread));
-    now.map_or_else(String::new, |now| {
+    let now = store.reads(thread, "reads");
+    let sql = "UPDATE threads SET reads_begun = reads WHERE id = ?1";
+    if let Err(e) = store.db().execute(sql, [&thread.0]) {
+        eprintln!("message: noting what the instructions say: {e}");
+    }
+    change(&[Reads::default()], now).map_or_else(String::new, |now| {
         format!(" {now} A later note of Bunshn's in a message replaces this. Do not mention it.")
     })
 }
 
 impl Store {
-    /// How the user read `thread` when they last wrote to it.
-    fn reads(&self, thread: &ThreadId) -> Reads {
-        let sql = "SELECT reads FROM threads WHERE id = ?1";
+    /// How the user read `thread` when they last wrote to it (`reads`), or when the instructions of
+    /// its session were written (`reads_begun`).
+    fn reads(&self, thread: &ThreadId, column: &str) -> Reads {
+        let sql = format!("SELECT {column} FROM threads WHERE id = ?1");
         let json = self
             .db()
-            .query_row(sql, [&thread.0], |r| r.get::<_, Option<String>>(0));
+            .query_row(&sql, [&thread.0], |r| r.get::<_, Option<String>>(0));
         let json = json.ok().flatten();
         json.and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default()
@@ -166,18 +176,23 @@ impl Store {
     /// What goes before a prompt of `turn` about how the user reads: only what the session does not
     /// know yet.
     pub fn how_read(&self, thread: &ThreadId, turn: Option<&TurnId>) -> String {
-        let now = self.reads(thread);
+        let now = self.reads(thread, "reads");
         let had = told(self.db(), thread).ok().flatten();
-        let knows = had.as_ref().map(|t| t.now).unwrap_or_default();
-        let Some(text) = change(knows, now) else {
+        // Said in the instructions only, which an agent may not heed: it is told all the same.
+        let knows = had.as_ref().map_or_else(
+            || vec![Reads::default(), self.reads(thread, "reads_begun")],
+            |t| t.now.clone(),
+        );
+        let Some(text) = change(&knows, now) else {
             return String::new();
         };
         let turn = turn.map(|t| t.0.clone()).unwrap_or_default();
-        // Told twice in one turn: if that fails, neither is known.
+        // Told twice in one turn: if that fails, any of it may be known.
         let before = match had {
-            Some(t) if t.turn == turn => t.before,
+            Some(t) if t.turn == turn => [t.before, knows].concat(),
             _ => knows,
         };
+        let now = vec![now];
         if let Err(e) = put_told(self.db(), thread, &Told { turn, before, now }) {
             eprintln!("message: noting what the agent was told: {e}");
         }
@@ -255,7 +270,9 @@ impl Core {
         let busy = || match &to {
             MessageTo::Thread(id) => {
                 let st = lock(&self.store);
-                st.ctx(id).is_ok_and(|c| !st.free(&c.thread))
+                // Behind what is queued already, also before the server has got to that.
+                st.ctx(id)
+                    .is_ok_and(|c| !st.free(&c.thread) || st.has_queued(id))
             }
             _ => false,
         };
@@ -322,6 +339,48 @@ fn taken(st: &Store, thread: &ThreadId, starts: bool) -> Response {
 mod tests {
     use super::*;
 
+    /// The instructions outlive a compaction, what was said since does not.
+    #[test]
+    fn what_the_instructions_said_is_taken_back() {
+        use bunshn_protocol::{PermissionMode, Provider, Request};
+        let dir = crate::temp::temp_dir("reads");
+        let mut st = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Ok(Response::Project(p)) = st.handle(Request::AddProject { path }) else {
+            panic!("project")
+        };
+        let new = Request::CreateThread {
+            project_id: p.id,
+            title: "t".into(),
+            provider: Provider::Codex,
+            model: None,
+            permission_mode: PermissionMode::Default,
+        };
+        let Ok(Response::Thread(t)) = st.handle(new) else {
+            panic!("thread")
+        };
+        let reads = |st: &Store, shows| {
+            let aloud = false;
+            put_reads(st.db(), &t.id, Reads { shows, aloud }).unwrap();
+            st.how_read(&t.id, None)
+        };
+        put_reads(
+            st.db(),
+            &t.id,
+            Reads {
+                shows: Shows::Minimal,
+                aloud: false,
+            },
+        )
+        .unwrap();
+        assert!(in_instructions(&st, &t.id).contains(HIDDEN));
+        assert!(reads(&st, Shows::Minimal).contains(HIDDEN));
+        assert!(reads(&st, Shows::All).contains(SHOWN));
+        assert_eq!(reads(&st, Shows::All), "");
+        crate::notes::forget(st.db(), &t.id).unwrap();
+        assert!(reads(&st, Shows::All).contains(SHOWN));
+    }
+
     #[test]
     fn an_agent_is_told_only_what_changed() {
         let r = |shows, aloud| Reads { shows, aloud };
@@ -335,8 +394,12 @@ mod tests {
             (r(all, false), r(last, true), Some(&*both)),
             (r(last, true), r(last, false), Some(SILENT)),
         ];
+        // It may know either: it is told again, also what is the default.
+        let either = [r(all, false), r(last, false)];
+        assert_eq!(change(&either, r(all, false)).as_deref(), Some(SHOWN));
+        assert_eq!(change(&either, r(short, false)).as_deref(), Some(HIDDEN));
         for (before, now, want) in cases {
-            let got = change(before, now);
+            let got = change(&[before], now);
             assert_eq!(got.as_deref(), want, "{before:?} {now:?}");
         }
     }

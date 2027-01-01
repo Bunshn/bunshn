@@ -1503,6 +1503,7 @@ impl BunshnApp {
             };
             this.update_at(cx, |app, window, cx| {
                 app.unsent.saved.sent(&u.to);
+                app.outbox_sent_before(&u.to, window, cx);
                 match reply {
                     Some(Ok(Response::Thread(t))) => return app.started(&u, t, window, cx),
                     Some(Ok(_)) => return,

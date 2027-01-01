@@ -2,7 +2,7 @@
 //! lets go of them, shown under the chat while there is no connection, and sent by themselves.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     sync::Arc,
 };
@@ -10,7 +10,7 @@ use std::{
 use bunshn_client::here::{self, Store};
 use bunshn_client::outbox::{HereFile, Next, Outbox, Waiting};
 use bunshn_protocol::{
-    FileAt, MessageTo, Outgoing, Reads, Request, Response, Role, Shows, Thread, UnsentFile,
+    FileAt, MessageTo, Outgoing, Project, Reads, Request, Response, Role, Shows, Thread, UnsentFile,
 };
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
@@ -39,10 +39,12 @@ pub(crate) struct OutboxState {
     pub list: Outbox,
     /// Of the list on the disk.
     version: u64,
-    /// Writes on their way: the message boxes are not written to the disk until they are there.
-    pub storing: usize,
+    /// Writes of the list, one after the other: the first is on its way.
+    writes: VecDeque<Write>,
     /// On their way back to their box: still on the disk, with their files.
     leaving: Vec<Waiting>,
+    /// Back in their box, which the disk did not take yet.
+    unsaved: Vec<Waiting>,
     /// The environments it has heard a connect of.
     told: HashSet<EnvId>,
     /// The environments whose connection was lost, until it is back.
@@ -52,7 +54,22 @@ pub(crate) struct OutboxState {
     epochs: HashMap<EnvId, u64>,
 }
 
+type Then = Box<dyn FnOnce(&mut BunshnApp, io::Result<()>, &mut Window, &mut Context<BunshnApp>)>;
+
+/// A write of the list as it is when its turn comes.
+struct Write {
+    /// These are in their boxes now: the list lets go of them once those are on the disk.
+    gone: Vec<Waiting>,
+    then: Then,
+}
+
 impl OutboxState {
+    /// What a box lets go of may not be in the list on the disk yet, and the other way round: the
+    /// boxes are not written meanwhile.
+    pub fn storing(&self) -> bool {
+        !self.writes.is_empty() || !self.leaving.is_empty()
+    }
+
     fn epoch(&self, env: &str) -> u64 {
         self.epochs.get(env).copied().unwrap_or_default()
     }
@@ -67,6 +84,7 @@ impl OutboxState {
             .list()
             .iter()
             .chain(&self.leaving)
+            .chain(&self.unsaved)
             .cloned()
             .collect()
     }
@@ -191,7 +209,6 @@ impl BunshnApp {
                 let why = format!("Message not kept: {e}");
                 return app.outbox_back(w, true, Some(why), window, cx);
             }
-            app.save_unsent(cx);
             app.outbox_run(&env, window, cx);
         });
         if from_box {
@@ -216,33 +233,64 @@ impl BunshnApp {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, io::Result<()>, &mut Window, &mut Context<Self>) + 'static,
     ) {
+        let then = Box::new(then);
+        self.outbox.writes.push_back(Write { gone, then });
+        if self.outbox.writes.len() == 1 {
+            self.outbox_write(window, cx);
+        }
+    }
+
+    /// Do the first of the writes, then the rest.
+    fn outbox_write(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = self.outbox.writes.front_mut() else {
+            return;
+        };
+        let gone = std::mem::take(&mut next.gone);
         let store = self.unsent.store.clone();
         let mut with = self.outbox.all();
-        let boxes = match gone.is_empty() {
+        let boxes = match gone.is_empty() && self.outbox.unsaved.is_empty() {
             true => None,
             false => {
-                with.extend(gone);
+                with.extend(gone.iter().cloned());
                 self.unsent_write(cx)
             }
         };
-        let without = boxes.is_some().then(|| self.outbox.all());
+        self.outbox.unsaved.extend(gone);
+        let list = &self.outbox;
+        let without: Vec<Waiting> = (list.list.list().iter())
+            .chain(&list.leaving)
+            .cloned()
+            .collect();
         self.outbox.version += 2;
         let version = self.outbox.version;
-        self.outbox.storing += 1;
         let write = cx.background_executor().spawn(async move {
             let store: Arc<Store> = store.ok_or_else(no_disk)?;
             store.write_waiting(version - 1, &with)?;
-            if let (Some(boxes), Some(without)) = (boxes, without) {
+            if let Some(boxes) = boxes {
                 boxes();
+                if store.failed() {
+                    return Ok(false);
+                }
                 store.write_waiting(version, &without)?;
             }
-            Ok(())
+            Ok(true)
         });
         cx.spawn_in(window, async move |this, cx| {
             let written = write.await;
             this.update_at(cx, |app, window, cx| {
-                app.outbox.storing = app.outbox.storing.saturating_sub(1);
-                then(app, written, window, cx);
+                if matches!(written, Ok(true)) {
+                    app.outbox.unsaved.clear();
+                }
+                let Some(done) = app.outbox.writes.pop_front() else {
+                    return;
+                };
+                // Before `then`, which may add one.
+                let more = !app.outbox.writes.is_empty();
+                (done.then)(app, written.map(drop), window, cx);
+                if more {
+                    app.outbox_write(window, cx);
+                }
+                app.save_unsent(cx);
             })
             .ok();
         })
@@ -251,8 +299,10 @@ impl BunshnApp {
 
     /// The list, at once: the app ends.
     pub(crate) fn outbox_write_now(&mut self) {
-        self.outbox.storing = 0;
+        self.outbox.leaving.extend(self.outbox.unsaved.drain(..));
         let list = self.outbox.all();
+        self.outbox.leaving.clear();
+        self.outbox.writes.clear();
         if let Some(store) = &self.unsent.store {
             self.outbox.version += 1;
             let _ = store.write_waiting(self.outbox.version, &list);
@@ -367,7 +417,12 @@ impl BunshnApp {
         let Some(reply) = reply else {
             return;
         };
-        let Some(w) = self.outbox.list.answered(id) else {
+        let list = &mut self.outbox.list;
+        let w = match &reply {
+            Ok(_) => list.answered(id),
+            Err(_) => list.refused(id),
+        };
+        let Some(w) = w else {
             return;
         };
         match reply {
@@ -454,7 +509,7 @@ impl BunshnApp {
                         app.outbox_store(Vec::new(), window, cx, |_, _, _, _| {});
                     }
                     Some(Err(why)) => {
-                        if let Some(w) = app.outbox.list.answered(&id) {
+                        if let Some(w) = app.outbox.list.refused(&id) {
                             let there = app.thread_there(&w);
                             let why = format!("Message not sent: {why}");
                             app.outbox_back(w, there, Some(why), window, cx);
@@ -496,8 +551,9 @@ impl BunshnApp {
         if out.is_empty() {
             return;
         }
-        for (id, gone) in out {
-            for w in self.outbox.list.take_out(|w| w.id == id) {
+        for gone in [true, false] {
+            let its = |w: &Waiting| out.contains(&(w.id.clone(), gone));
+            for w in self.outbox.list.take_out(its) {
                 let why = if gone { GONE } else { SETTLED };
                 self.outbox_back(w, !gone, Some(why.into()), window, cx);
             }
@@ -511,6 +567,19 @@ impl BunshnApp {
         self.outbox.lost.remove(env);
         if !self.outbox.list.take_out(|w| w.env == env).is_empty() {
             self.outbox_store(Vec::new(), window, cx, |_, _, _, _| {});
+        }
+    }
+
+    /// An older server has answered what went to it as before, or cannot any more.
+    pub(crate) fn outbox_sent_before(
+        &mut self,
+        to: &MessageTo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(env) = self.unsent_env(to).map(|e| e.cfg.id.clone()) {
+            self.outbox.list.sent_before(&env, to);
+            self.outbox_run(&env, window, cx);
         }
     }
 
@@ -534,12 +603,21 @@ impl BunshnApp {
     /// Put a message, which the list no longer has, back into its box, after reading its files.
     fn outbox_back(
         &mut self,
-        w: Waiting,
-        there: bool,
+        mut w: Waiting,
+        mut there: bool,
         why: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.project_of(&w.to_box(there).to).is_none() {
+            // Its project is gone too: to "No project", which each server has.
+            let its = |p: &&Project| self.project_env.get(&p.id) == Some(&w.env);
+            let mut all = self.projects.iter().filter(its);
+            if let Some(p) = all.find(|p| p.main_thread().is_none()) {
+                (w.message.to, w.message.setup) = (MessageTo::New(p.id.clone()), None);
+                there = true;
+            }
+        }
         let to = w.to_box(there).to;
         let lost = self.project_of(&to).is_none();
         if let Some(why) = why {
@@ -562,10 +640,7 @@ impl BunshnApp {
         self.outbox.leaving.push(w.clone());
         let (store, files) = (self.unsent.store.clone(), w.files.clone());
         let read = cx.background_executor().spawn(async move {
-            let keep = |f: &HereFile| {
-                let store = store.as_ref()?;
-                store.keep(&store.read_waiting_file(&f.id).ok()?)
-            };
+            let keep = |f: &HereFile| store.as_ref()?.take_back(&f.id);
             files.iter().map(keep).collect::<Vec<_>>()
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -613,7 +688,7 @@ impl BunshnApp {
         if self.env(&w.env).is_some_and(|e| e.connected()) {
             self.upload_waiting(&w.env, window, cx);
         }
-        self.outbox_store(vec![w], window, cx, |app, _, _, cx| app.save_unsent(cx));
+        self.outbox_store(vec![w], window, cx, |_, _, _, _| {});
         cx.notify();
     }
 
@@ -996,7 +1071,7 @@ mod tests {
     #[gpui_kit::test]
     fn an_older_server_gets_it_as_before(cx: &mut TestAppContext) {
         let dir = folder("outbox-old");
-        let (app, cx) = app(cx);
+        let (app, cx) = rooted(cx);
         // Written while nobody knows what the server takes.
         let cmds = start(&app, &dir, cx);
         connect(&app, Vec::new(), cx);
@@ -1004,26 +1079,34 @@ mod tests {
         app.update(cx, |app, _| app.outbox.list = Outbox::default());
         let _ = messages(&cmds);
         send(&app, "early", cx);
-        assert_eq!(kept(&app, cx), ["early"]);
+        send(&app, "next", cx);
+        assert_eq!(kept(&app, cx), ["early", "next"]);
         connect(&app, Vec::new(), cx);
         hear(&app, NetEvent::Heard, cx);
         let sent = |cmds: &Receiver<Cmd>| {
-            let all = asked(cmds).into_iter().filter_map(|(req, reply)| {
-                std::mem::forget(reply);
+            let mut all = Vec::new();
+            for (req, reply) in asked(cmds) {
                 match req {
                     Request::SendMessage(_) => panic!("not to an older one"),
-                    Request::QueuePrompt { text, .. } | Request::SteerPrompt { text, .. } => {
-                        Some(text)
-                    }
-                    _ => None,
+                    Request::SendPrompt { text, .. }
+                    | Request::QueuePrompt { text, .. }
+                    | Request::SteerPrompt { text, .. } => all.push((text, reply)),
+                    _ => std::mem::forget(reply),
                 }
-            });
-            all.collect::<Vec<_>>()
+            }
+            all
         };
-        assert_eq!(sent(&cmds), ["early"]);
+        // One at a time: two at once to an idle thread, and the second is refused.
+        for text in ["early", "next"] {
+            let now = sent(&cmds);
+            assert_eq!(now.len(), 1);
+            assert_eq!(now[0].0, text);
+            answer(&now[0].1, Ok(Response::Ok), cx);
+        }
         assert!(kept(&app, cx).is_empty());
         send(&app, "late", cx);
-        assert_eq!(sent(&cmds), ["late"]);
+        let late = sent(&cmds);
+        assert_eq!(late[0].0, "late");
         assert!(kept(&app, cx).is_empty());
     }
 
@@ -1039,6 +1122,34 @@ mod tests {
         answer(&sent[0].1, Err("no".into()), cx);
         assert_eq!(typed(&app, cx), "old\nnew");
         assert!(kept(&app, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn several_go_back_in_order_also_from_a_project_that_is_gone(cx: &mut TestAppContext) {
+        let dir = folder("outbox-several");
+        {
+            let (app, cx) = rooted(cx);
+            let _cmds = away(&app, &dir, cx);
+            send(&app, "1", cx);
+            send(&app, "2", cx);
+            let none = MessageTo::New(bunshn_protocol::ProjectId("none".into()));
+            app.update(cx, |app, _| {
+                let mut p = app.projects[0].clone();
+                p.id = bunshn_protocol::ProjectId("none".into());
+                p.default_thread_id = ThreadId(String::new());
+                app.project_env
+                    .insert(p.id.clone(), app.envs[0].cfg.id.clone());
+                app.projects.push(p);
+            });
+            let project_id = bunshn_protocol::ProjectId("p".into());
+            hear(
+                &app,
+                NetEvent::Event(Event::ProjectRemoved { project_id }),
+                cx,
+            );
+            assert!(kept(&app, cx).is_empty());
+            app.read_with(cx, |app, cx| assert_eq!(app.typed(&none, cx).text, "1\n2"));
+        }
     }
 
     #[gpui_kit::test]
@@ -1076,6 +1187,15 @@ mod tests {
                 assert_eq!(app.outbox.list.list()[0].names(), ["notes.txt"]);
                 assert!(!app.has_attached(&t1()));
             });
+            // Taken back and sent again, it still has its file.
+            app.update_in(cx, |app, window, cx| {
+                let key = app.waiting_in(&t1())[0].0;
+                app.take_back(key, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(app.read_with(cx, |app, _| app.has_attached(&t1())));
+            send(&app, "read this", cx);
+            assert_eq!(kept(&app, cx), ["read this"]);
             kill(&app, cx);
         }
         let (app, cx) = app(cx);

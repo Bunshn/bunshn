@@ -28679,6 +28679,10 @@ async fn an_agent_is_told_once_how_the_user_reads() {
         // This one fails, so the next has to say it again.
         (Shows::Minimal, "[breaks]", (3, 1)),
         (Shows::Minimal, "[text]", (4, 1)),
+        // Nor does anybody know whether a failed turn told it.
+        (Shows::All, "[breaks]", (4, 2)),
+        (Shows::Minimal, "[breaks]", (5, 2)),
+        (Shows::All, "[text]", (5, 3)),
     ] {
         let done = rig.turns_done();
         rig.call(send(shows, text)).await;
@@ -28688,7 +28692,7 @@ async fn an_agent_is_told_once_how_the_user_reads() {
     }
     rig.prompt("[text]").await;
     rig.wait_idle_after_turn().await;
-    assert_eq!(said(&rig), (4, 1));
+    assert_eq!(said(&rig), (5, 3));
     // The chat shows only what the user wrote.
     let texts = user_texts(&mut rig).await;
     assert!(texts.iter().all(|t| !t.contains("Bunshn")), "{texts:?}");

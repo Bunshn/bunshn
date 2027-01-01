@@ -10,6 +10,8 @@ use bunshn_protocol::{
 };
 use serde_json::{Value, json};
 
+use crate::unsent::both;
+
 const HOUR: i64 = 60 * 60 * 1000;
 /// A server keeps an upload that nothing names for a day: after this long it is uploaded again.
 const UPLOAD_LASTS: i64 = 12 * HOUR;
@@ -84,6 +86,16 @@ impl Waiting {
         there
             .chain(self.files.iter().map(|f| f.name.clone()))
             .collect()
+    }
+
+    /// It and a later one of the same box, as one: what goes back into the box goes at once, and in
+    /// order.
+    fn and(mut self, later: Self) -> Self {
+        self.message.text = both(&self.message.text, &later.message.text);
+        self.message.files.extend(later.message.files);
+        self.files.extend(later.files);
+        self.pasted.extend(later.pasted);
+        self
     }
 
     /// What is sent: all its files are at the server.
@@ -167,7 +179,8 @@ pub enum Next {
     /// `refused`.
     Send { out: Outgoing, pasted: Vec<String> },
     /// To an older server: it is not kept here any more. As before, it goes back to its box if the
-    /// answer does not come. `Unsent` has all its files.
+    /// answer does not come. `Unsent` has all its files. Then `sent_before`, which lets the next
+    /// one go.
     AsBefore { w: Waiting, message: Unsent },
     /// Nobody can tell any more whether it arrived. It goes back to its box, and the user is told.
     Unknown(Waiting),
@@ -179,6 +192,8 @@ pub struct Outbox {
     list: Vec<Waiting>,
     /// Those for which an answer is to come.
     busy: HashSet<String>,
+    /// The boxes with one on its way to an older server.
+    before: HashSet<(String, MessageTo)>,
     servers: HashMap<String, Takes>,
     online: HashSet<String>,
 }
@@ -255,16 +270,42 @@ impl Outbox {
         for w in its {
             self.busy.remove(&w.id);
         }
+        self.before.retain(|(of, _)| of != env);
     }
 
     /// The user removed the server, or its list of threads says what is gone: those that `gone`
-    /// names are taken out.
+    /// names are taken out. Those of one box come as one.
     pub fn take_out(&mut self, gone: impl Fn(&Waiting) -> bool) -> Vec<Waiting> {
-        let out: Vec<Waiting> = self.list.extract_if(.., |w| gone(w)).collect();
-        for w in &out {
+        let mut out: Vec<Waiting> = Vec::new();
+        for w in self.list.extract_if(.., |w| gone(w)) {
             self.busy.remove(&w.id);
+            let its = |o: &Waiting| o.env == w.env && o.message.to == w.message.to;
+            match out.iter().position(its) {
+                Some(at) => {
+                    let first = out.remove(at);
+                    out.insert(at, first.and(w));
+                }
+                None => out.push(w),
+            }
         }
         out
+    }
+
+    /// The server refused the message `id`, or a file of it. The later ones to the same thread come
+    /// with it, as one: they were written to follow it.
+    pub fn refused(&mut self, id: &str) -> Option<Waiting> {
+        let at = self.list.iter().position(|w| w.id == id)?;
+        let (env, to) = (self.list[at].env.clone(), self.list[at].message.to.clone());
+        if !matches!(to, MessageTo::Thread(_)) {
+            return self.answered(id);
+        }
+        // None before it: they go in order.
+        self.take_out(|w| w.env == env && w.message.to == to).pop()
+    }
+
+    /// An older server has answered, or cannot any more, the message of `to` that went as before.
+    pub fn sent_before(&mut self, env: &str, to: &MessageTo) {
+        self.before.remove(&(env.to_owned(), to.clone()));
     }
 
     /// What can go to `env` now. Of each message box one at a time, in the order they were written:
@@ -292,6 +333,10 @@ impl Outbox {
                 continue;
             }
             boxes.push(w.message.to.clone());
+            let of = (env.to_owned(), w.message.to.clone());
+            if self.before.contains(&of) {
+                continue;
+            }
             if self.busy.contains(&w.id) {
                 continue;
             }
@@ -306,6 +351,7 @@ impl Outbox {
                 continue;
             }
             if takes == Takes::No {
+                self.before.insert(of);
                 gone.push(w.id.clone());
                 out.push(Next::AsBefore {
                     message: w.whole(),
@@ -341,7 +387,7 @@ impl Outbox {
         }
     }
 
-    /// The server has the message, or refused it: it is not kept here any more.
+    /// The server has the message: it is not kept here any more.
     pub fn answered(&mut self, id: &str) -> Option<Waiting> {
         self.busy.remove(id);
         let at = self.list.iter().position(|w| w.id == id)?;
@@ -464,7 +510,12 @@ mod tests {
         assert!(o.heard("e") && !o.heard("e"));
         let next = o.next("e", 1, Reads::default());
         assert!(matches!(&next[..], [Next::AsBefore { message, .. }] if message.text == "1"));
+        // The next one waits until that is answered.
         assert_eq!(o.list().len(), 1);
+        assert_eq!(o.next("e", 1, Reads::default()), []);
+        o.sent_before("e", &to("a"));
+        let next = o.next("e", 1, Reads::default());
+        assert!(matches!(&next[..], [Next::AsBefore { message, .. }] if message.text == "2"));
         o.disconnected("e");
         assert!(!o.takes("e"), "as it was");
     }
@@ -498,6 +549,20 @@ mod tests {
         assert_eq!(out.message.files[0].at, FileAt::Upload("up1".into()));
         o.disconnected("e");
         assert!(upload(&mut o, DAY));
+    }
+
+    #[test]
+    fn what_goes_back_keeps_its_order() {
+        let mut o = Outbox::default();
+        for (thread, text) in [("a", "1"), ("b", "x"), ("a", "2"), ("a", "3")] {
+            o.add(waiting(thread, text, 0));
+        }
+        let first = o.list()[0].id.clone();
+        assert_eq!(o.refused(&first).unwrap().message.text, "1\n2\n3");
+        o.add(waiting("b", "y", 0));
+        let out = o.take_out(|_| true);
+        let out: Vec<_> = out.iter().map(|w| &*w.message.text).collect();
+        assert_eq!(out, ["x\ny"]);
     }
 
     #[test]

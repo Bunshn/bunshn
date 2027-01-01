@@ -1502,7 +1502,7 @@ fn on_net(
                         let why = reply
                             .err()
                             .map_or("Unexpected answer".to_owned(), |e| e.message);
-                        if let Some(w) = me.outbox.answered(&id) {
+                        if let Some(w) = me.outbox.refused(&id) {
                             me.give_back(w, true, why);
                         }
                     }
@@ -1852,7 +1852,7 @@ impl Core {
             let Opened { store, here, note } = Store::open(&core.dir);
             (me.store, me.here.0) = (store, here);
             let old = me.take_old_texts(&core.dir);
-            let waited = me.open_waiting(&core.dir);
+            let waited = me.open_waiting();
             if let Some(p) = me.computers.current().map(|c| c.pairing.clone()) {
                 connect(&core.inner, &core.listener, &core.dir, &mut me, p);
             }
@@ -3097,7 +3097,7 @@ pub(crate) mod tests {
                 me.computers.current = Some(me.computer.clone());
                 me.room = PHONE;
                 crate::kept::open(&core.inner, &core.listener, &core.dir, &mut me);
-                me.open_waiting(&core.dir);
+                me.open_waiting();
                 let store = attach::store(&core.dir, &me.computer);
                 me.state.open_store(store);
                 let heard = me.kept.heard;
@@ -4689,7 +4689,7 @@ pub(crate) mod tests {
             let Opened { store, here, .. } = Store::open(&self.core.dir);
             assert!(store.is_some());
             (me.store, me.here.0) = (store, here);
-            me.open_waiting(&self.core.dir);
+            me.open_waiting();
             if me.state.conn == Link::Online {
                 let computer = me.computer.clone();
                 me.outbox.connected(&computer);

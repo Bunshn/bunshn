@@ -69,8 +69,8 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 `message.rs`. Each message says how the device it was written on shows the chat (`Outgoing.reads`). If steps are hidden (Summarised, Minimal) the agent is told that its last reply stands by itself (done, failed, decided) and that a question says what it is about and what each answer leads to; if replies are read aloud, to write short sentences without tables or code.
 
-- It goes before a prompt (`[Bunshn: …]`, not stored in the chat), and only when it differs from what the session was told (`threads.reads_told`). A failed turn, or a steered message that the harness refused, takes that back.
-- A new session, a lost one and a compaction begin from nothing, so it is told again. It is also in the instructions that a session starts with. Grok does not say when it compacts.
+- It goes before a prompt (`[Bunshn: …]`, not stored in the chat), and only when it differs from what the session was told (`threads.reads_told`). After a failed turn, or a steered message that the harness refused, nobody knows whether it was told, so it is told again.
+- A new session, a lost one and a compaction begin from nothing, so it is told again. It is also in the instructions that a session starts with (`threads.reads_begun`), and is taken back after a compaction if it no longer holds. Grok does not say when it compacts.
 
 ### Questions
 
