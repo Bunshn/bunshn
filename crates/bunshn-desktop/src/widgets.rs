@@ -396,7 +396,7 @@ impl BunshnApp {
                 };
                 menu.item(item("Hide", "eye-off", json!({"hide": true})))
                     .when(!own, |m| {
-                        m.item(item("Remove", "trash-2", json!({"remove": true})))
+                        m.item(item("Remove", "trash", json!({"remove": true})))
                     })
             })
             .into_any_element()
@@ -590,7 +590,8 @@ impl BunshnApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            // In a narrow window the note gives way first.
+                            .min_w(px(90.))
                             .truncate()
                             .when(dim, |d| d.text_color(pal.muted_fg))
                             .child(line.title.clone()),
@@ -598,7 +599,7 @@ impl BunshnApp {
                     .when(!tail.is_empty(), |d| {
                         d.child(
                             muted(tail.join(" \u{b7} "))
-                                .flex_none()
+                                .min_w_0()
                                 .max_w(relative(0.5))
                                 .truncate(),
                         )

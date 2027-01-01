@@ -28596,3 +28596,89 @@ async fn an_app_is_told_once_that_there_are_widgets() {
     assert!(rig.try_call(none).await.is_err());
     server.shutdown().await;
 }
+
+/// Fifty widgets, of which ten change each second, beside an app that reads and one that does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_app_stays_connected_and_has_the_last_of_many_widgets() {
+    use bunshn_client::widgets::{of_project, read};
+    use serde_json::json;
+    use std::{collections::BTreeMap, time::Instant};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[todo]").await;
+    rig.wait_idle_after_turn().await;
+    let access = Request::SetAgentAccess {
+        thread_id: rig.thread.clone(),
+        access: Some(bunshn_protocol::AgentAccess::Project),
+    };
+    rig.call(access).await;
+    let Response::Projects(projects) = rig.call(Request::ListProjects).await else {
+        panic!("projects")
+    };
+    let project = &projects.iter().find(|p| p.default_thread_id == rig.thread);
+    let scopes = vec![of_project(&project.unwrap_or(&projects[0]).id)];
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let put = |id: Option<&String>, n: usize| {
+        let parts: Vec<_> = (0..3)
+            .map(|_| json!({"part": "text", "text": "x".repeat(3000)}))
+            .collect();
+        let content = json!({"title": {"text": "Many"}, "fact": n.to_string(), "parts": parts});
+        json!({"id": id, "scope": "project", "content": content})
+    };
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        let made = mcp.tool("widget_put", put(None, 0)).await.unwrap();
+        ids.push(made["id"].as_str().unwrap().to_owned());
+    }
+    let ask = |id: u64| ClientMsg::Request {
+        id,
+        req: Request::GetWidgets {
+            scopes: scopes.clone(),
+            have: Vec::new(),
+        },
+    };
+    let (mut slow_tx, mut slow_rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    for id in 0..4 {
+        slow_tx.send(&ask(id)).await.unwrap();
+    }
+    let (mut tx, mut rx, _w) = connect(&rig.pairing, None).await.unwrap();
+    tx.send(&ask(1)).await.unwrap();
+    let begun = Instant::now();
+    let mut worst = Duration::ZERO;
+    for n in 1..=50 {
+        let id = &ids[n % 10];
+        let at = Instant::now();
+        mcp.tool("widget_put", put(Some(id), n)).await.unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Ephemeral(EphemeralEvent::WidgetChanged { id: of, .. }) if of == *id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        worst = worst.max(at.elapsed());
+        tokio::time::sleep_until((begun + Duration::from_millis(100) * n as u32).into()).await;
+    }
+    println!("from the agent to an app, at most {worst:?}");
+    // Now it reads: its answers, and each change once more or less, but the last of each.
+    slow_tx.send(&ask(9)).await.unwrap();
+    let mut facts = BTreeMap::new();
+    loop {
+        if let ServerMsg::Response { id: 9, result } = slow_rx.recv().await.unwrap() {
+            let Ok(Response::Widgets(all)) = result else {
+                panic!("{result:?}")
+            };
+            assert!(!all.more);
+            facts.extend(all.list.into_iter().map(|w| (w.id, read(&w.content).fact)));
+            break;
+        }
+    }
+    let last = |i: usize| if i == 0 { 50 } else { 40 + i };
+    for (i, id) in ids.iter().enumerate() {
+        let want = if i < 10 { last(i) } else { 0 };
+        assert_eq!(facts[id], want.to_string(), "{id}");
+    }
+    server.shutdown().await;
+}
