@@ -1079,8 +1079,13 @@ impl BunshnApp {
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.reset();
         self.save_settings();
+        // The look as at a start, and what the computers are told when they connect.
         crate::theme::apply(self.settings.theme, cx);
+        crate::theme::set_style(&self.settings, cx);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
+        crate::zoom::apply(self.settings.zoom);
+        cx.refresh_windows();
+        self.send_auto_archive(None);
         crate::theme::set_reduce_motion(self.settings.reduce_motion);
         let g = self.settings.group;
         self.set_group(g, window, cx);
