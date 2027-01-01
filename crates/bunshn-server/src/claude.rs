@@ -1079,6 +1079,7 @@ impl ClaudeAdapter {
             }
             // It waits for a limit to reset. The field that says so has no documented name.
             Some("system") if v["subtype"] == "api_retry" => {
+                lock(&self.0.store).clocks.again(thread_id);
                 let wait = v.as_object().into_iter().flat_map(|o| o.values());
                 if let Some(w) = wait.into_iter().find(|w| w["resets_at"].is_number()) {
                     let (name, at) = limit_of(&w["rate_limit_type"], &w["resets_at"]);
@@ -1101,7 +1102,10 @@ impl ClaudeAdapter {
                     .as_ref()
                     .is_some_and(|t| v["command_uuid"] == t.0.as_str())
                 {
-                    st.behind = v["state"] == "queued";
+                    let was = std::mem::replace(&mut st.behind, v["state"] == "queued");
+                    if was && !st.behind {
+                        lock(&self.0.store).clocks.not_yet(thread_id);
+                    }
                 }
                 if v["state"] != "queued"
                     && let Some(i) = st.steers.iter().position(|id| v["command_uuid"] == **id)
@@ -1134,6 +1138,7 @@ impl ClaudeAdapter {
                         }
                         // The model answers again.
                         st.limit = None;
+                        lock(&self.0.store).clocks.again(thread_id);
                         if std::mem::take(&mut st.waits) {
                             drop(st);
                             let over = Event::LimitStopChanged {
@@ -1153,16 +1158,28 @@ impl ClaudeAdapter {
                         lock(&self.0.store).goal_progress(thread_id, used, false);
                     }
                     // An empty delta still opens the "Thinking…" row when the summary is omitted.
+                    Some("content_block_stop") => lock(&self.0.store).clocks.thought(thread_id),
+                    Some("content_block_start")
+                        if ev["content_block"]["type"] == "redacted_thinking" =>
+                    {
+                        lock(&self.0.store).clocks.thinks(thread_id);
+                    }
                     Some("content_block_start") if ev["content_block"]["type"] == "thinking" => {
                         let message_id = v["api_message_id"]
                             .as_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| s.state().stream_message.clone());
-                        lock(&self.0.store).ephemeral(EphemeralEvent::ReasoningDelta {
+                        let store = lock(&self.0.store);
+                        store.clocks.thinks(thread_id);
+                        store.ephemeral(EphemeralEvent::ReasoningDelta {
                             thread_id: thread_id.clone(),
                             message_id,
                             text: String::new(),
                         });
+                    }
+                    // Text, or a tool call, whose input can take long to write.
+                    Some("content_block_start") => {
+                        lock(&self.0.store).clocks.answers(thread_id);
                     }
                     Some("content_block_delta") => {
                         let d = &ev["delta"];
@@ -1255,6 +1272,10 @@ impl ClaudeAdapter {
                     }
                 }
                 if !events.is_empty() {
+                    // Should it not have been streamed. An error is not the model's words.
+                    if !v["error"].is_string() && v["message"]["model"] != "<synthetic>" {
+                        lock(&self.0.store).clocks.answers(thread_id);
+                    }
                     self.emit(thread_id, None, events);
                 }
             }
@@ -1498,6 +1519,7 @@ impl ClaudeAdapter {
             if st.interrupting {
                 return self.end_turn(s, st, Some("interrupted".to_owned()));
             }
+            lock(&self.0.store).clocks.handed(&s.thread_id);
             s.send(prompt);
             return;
         }
@@ -2017,6 +2039,9 @@ fn begin(store: &Mutex<Store>, s: &Session, ctx: &ThreadCtx, turn_id: TurnId, te
             let clear = user_message(ctx, &uuid::Uuid::new_v4().to_string(), "/goal clear");
             st.clearing = Some(std::mem::replace(&mut message, clear));
         }
+    }
+    if !armed {
+        lock(store).clocks.handed(&ctx.thread.id);
     }
     s.send(message);
 }

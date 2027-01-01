@@ -737,6 +737,7 @@ impl AcpAdapter {
         }
         loop {
             let p = json!({"sessionId": session_id, "prompt": prompt});
+            lock(&self.0.store).clocks.handed(&thread_id);
             let mut res = session.proc().request("session/prompt", p).await;
             // A steered prompt causes the earlier `session/prompt` to return early while the turn
             // continues under the steered request. Check `steers` and claim `st.turn` under the
@@ -1041,6 +1042,8 @@ impl AcpAdapter {
                 }
             }
             Some("tool_call") => {
+                // The step shows only once its input is there, which can take long to write.
+                lock(&self.0.store).clocks.answers(thread_id);
                 events.extend(flush_msg(&mut st, thread_id));
                 if let Some(call_id) = u["toolCallId"].as_str() {
                     st.tools.insert(
@@ -1078,6 +1081,7 @@ impl AcpAdapter {
                 }
             }
             Some("plan") => {
+                lock(&self.0.store).clocks.answers(thread_id);
                 events.extend(flush_msg(&mut st, thread_id));
                 events.push(Event::PlanUpdated {
                     thread_id: thread_id.clone(),
@@ -1140,7 +1144,15 @@ impl AcpAdapter {
             })
             .collect();
         let approval_id = ApprovalId(uuid::Uuid::now_v7().to_string());
-        let shared = lock(&self.0.store).shared_servers();
+        let own = s.state().session_id.as_deref() == params["sessionId"].as_str();
+        let shared = {
+            let store = lock(&self.0.store);
+            // An agent below it asks with the id of its own session.
+            if own {
+                store.clocks.answers(&s.thread_id);
+            }
+            store.shared_servers()
+        };
         let mut st = s.state();
         if !st.tools.contains_key(&call_id) {
             st.tools.insert(

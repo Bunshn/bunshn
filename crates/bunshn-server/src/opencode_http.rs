@@ -1349,6 +1349,7 @@ impl OpenCodeHttp {
                 return self.finish_locked(&s, st, "failed", Some(why), false);
             }
         }
+        lock(&self.0.store).clocks.handed(&thread_id);
         let sent = s.call("POST", &path, Some(&body)).await;
         let again = {
             let st = s.state();
@@ -1708,6 +1709,21 @@ impl OpenCodeHttp {
         let mut status = None;
         // What a step of the goal's round used, and whether it was the last.
         let mut used = None;
+        // A subagent's steps and questions show in the thread, but are not its model's answer.
+        let signs = matches!(
+            ty,
+            "session.step.started"
+                | "session.tool.input.started"
+                | "session.tool.called"
+                | "permission.asked"
+        );
+        if is_root && signs {
+            let store = lock(&self.0.store);
+            match ty {
+                "session.step.started" => store.clocks.again(thread_id),
+                _ => store.clocks.answers(thread_id),
+            }
+        }
         match ty {
             "session.text.delta" if is_root => {
                 let delta = d["delta"].as_str().unwrap_or_default();

@@ -12,7 +12,8 @@ use bunshn_protocol::{
     MessageTo, MovePreview, MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus,
     PrState, Project, ProjectId, Provider, Rebased, Request, Response, Role, RunDefaults, STEERED,
     ScratchPage, ServerMsg, ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread,
-    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, Unsent, UpdateMethod, Workspace, Written,
+    ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace,
+    Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -28337,4 +28338,137 @@ async fn a_script_the_user_plays_runs_unchanged_in_its_shell() {
         assert!(rig.try_call(play(ScriptShell::Bash, bad)).await.is_err());
     }
     server.shutdown().await;
+}
+
+// ---- How long the model takes to begin, and how long it thinks (`turn_clock.rs`) ----
+
+async fn turn_times(rig: &mut Rig, turn_id: Option<bunshn_protocol::TurnId>) -> Vec<TurnTimes> {
+    let thread_id = rig.thread.clone();
+    match rig.call(Request::GetTurnTimes { thread_id, turn_id }).await {
+        Response::TurnTimes(t) => t,
+        r => panic!("{r:?}"),
+    }
+}
+
+/// Every harness says when it has the prompt, and its thinking arrives. The user takes their time
+/// with each question, and a harness before it asks a model again that failed: neither is thinking.
+#[tokio::test(flavor = "multi_thread")]
+async fn each_turn_keeps_the_times_of_its_model() {
+    const WAIT: u64 = 2000;
+    // Far below each wait: the fakes think without a pause.
+    const LITTLE: u64 = 1000;
+    let data = temp_dir("data");
+    let server = start(&data).await;
+    // A client asks only a server that said it can answer.
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (id, req) = (1, Request::ListProjects);
+    tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    let mut told = 0;
+    loop {
+        match rx.recv().await.unwrap() {
+            ServerMsg::Response { .. } => break,
+            ServerMsg::Ephemeral(EphemeralEvent::TimesTurns) => told += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(told, 1);
+    server.shutdown().await;
+    // OpenCode over its HTTP API, or not.
+    let (own, acp) = (true, false);
+    let mut cases = tokio::task::JoinSet::new();
+    for (http, provider, prompt, begins, thinks) in [
+        (acp, Provider::ClaudeCode, "[text]", true, false),
+        (acp, Provider::ClaudeCode, "[deny]", true, true),
+        (acp, Provider::ClaudeCode, "[breaks]", true, true),
+        (acp, Provider::ClaudeCode, "[breaks at once]", false, false),
+        (acp, Provider::Codex, "[text]", true, false),
+        (acp, Provider::Codex, "[allow]", true, true),
+        (acp, Provider::Codex, "[breaks]", true, true),
+        (acp, Provider::OpenCode, "[tool]", true, true),
+        (acp, Provider::Grok, "[text]", true, false),
+        (acp, Provider::Antigravity, "[text]", true, false),
+        (own, Provider::OpenCode, "[text]", true, false),
+        // It thinks right before the question and right after the answer.
+        (own, Provider::OpenCode, "[reasons] [write]", true, true),
+        (own, Provider::OpenCode, "[breaks]", true, true),
+    ] {
+        // A server each: a connection hears of every thread.
+        cases.spawn(async move {
+            let data = temp_dir("data");
+            let server = match http {
+                true => start_http(&data).await,
+                false => start_fake(&data).await,
+            };
+            let case = format!("{provider:?} {prompt}");
+            let dir = temp_dir("project");
+            let mut rig = provider_rig(server.pairing(), &dir, provider, "m").await;
+            rig.prompt(prompt).await;
+            loop {
+                let e = rig
+                    .wait_event(|e| {
+                        matches!(
+                            e,
+                            Event::ApprovalRequested { .. } | Event::TurnCompleted { .. }
+                        )
+                    })
+                    .await;
+                let Event::ApprovalRequested { approval_id, .. } = e else {
+                    break;
+                };
+                rig.events.clear();
+                tokio::time::sleep(Duration::from_millis(WAIT)).await;
+                let decision = match prompt {
+                    "[deny]" => ApprovalDecision::Deny,
+                    _ => ApprovalDecision::AllowOnce,
+                };
+                rig.answer(&approval_id, decision, None).await;
+            }
+            let Event::TurnCompleted { turn_id, .. } = rig.wait_idle_after_turn().await else {
+                unreachable!()
+            };
+            let times = turn_times(&mut rig, None).await;
+            assert_eq!(times.len(), 1, "{case}");
+            assert_eq!(times[0].turn_id, turn_id, "{case}");
+            assert_eq!(times[0].begin_ms.is_some(), begins, "{case}: {times:?}");
+            // Each wait comes after the first sign.
+            assert!(
+                times[0].begin_ms.is_none_or(|ms| ms < WAIT),
+                "{case}: {times:?}"
+            );
+            // Not 0 where there is none.
+            let thinking = times[0].thinking_ms;
+            assert_eq!(thinking.is_some(), thinks, "{case}: {thinking:?}");
+            assert!(
+                thinking.is_none_or(|ms| (1..LITTLE).contains(&ms)),
+                "{case}: {thinking:?}"
+            );
+            assert_eq!(turn_times(&mut rig, Some(turn_id)).await, times, "{case}");
+            server.shutdown().await;
+        });
+    }
+    while let Some(case) = cases.join_next().await {
+        case.unwrap();
+    }
+}
+
+/// For half a second Claude is still at a reply that it began by itself, and only a subagent of
+/// OpenCode's works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_to_something_else_does_not_begin_the_answer() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[behind]").await;
+    rig.wait_idle_after_turn().await;
+    let http_data = temp_dir("data");
+    let http = start_http(&http_data).await;
+    let mut other = opencode_rig(http.pairing(), &temp_dir("project")).await;
+    other.prompt("[child first]").await;
+    other.wait_idle_after_turn().await;
+    for rig in [&mut rig, &mut other] {
+        let times = turn_times(rig, None).await;
+        assert!(times[0].begin_ms.is_some_and(|ms| ms >= 500), "{times:?}");
+    }
+    server.shutdown().await;
+    http.shutdown().await;
 }
