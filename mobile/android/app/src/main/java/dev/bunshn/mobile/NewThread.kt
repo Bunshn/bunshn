@@ -150,7 +150,7 @@ fun AgentButton(app: App, runs: Runs, online: Boolean) {
     ) {
         Icon(painterResource(mark(runs.harness)), "Agent", Modifier.size(15.dp), tint = muted)
         // On a small phone, beside Stop, there is only room for the model.
-        Text(runs.model.replace("· ", "·\u00a0"), Modifier.weight(1f, fill = false), muted, 14.sp, maxLines = 1)
+        Text(runs.model.replace("· ", "·\u00a0"), Modifier.weight(1f, fill = false), color = muted, fontSize = 14.sp, maxLines = 1)
         if (runs.mode != "Default" || runs.limits.isNotEmpty())
             Icon(painterResource(R.drawable.shield_check), "Permissions: ${runs.mode}", Modifier.size(15.dp), tint = muted)
     }
@@ -166,7 +166,7 @@ fun Chip(icon: Int, what: String, text: String, enabled: Boolean = true, onClick
     Row(
         Modifier.clip(CircleShape).background(colours.surfaceContainer)
             .border(1.dp, colours.outlineVariant, CircleShape)
-            .clickable(enabled, "Change", Role.Button, onClick)
+            .clickable(enabled, "Change", Role.Button, onClick = onClick)
             .heightIn(min = 36.dp).padding(start = 11.dp, end = 10.dp),
         Arrangement.spacedBy(7.dp), Alignment.CenterVertically,
     ) {
@@ -256,7 +256,7 @@ fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     val version = app.changes()
     val thinks = remember(version) { app.core.thinks() }
     if (thinks.row) {
-        Text("Effort", Modifier.padding(top = 12.dp), colours.onSurfaceVariant, 13.sp)
+        Text("Effort", Modifier.padding(top = 12.dp), color = colours.onSurfaceVariant, fontSize = 13.sp)
         Segments(app, Part.EFFORT)
     }
     thinks.extra?.let { extra ->
@@ -275,7 +275,7 @@ fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     }
     if (runs == null) return
     val what = if (runs.limits.isEmpty()) "Permissions" else "Permissions · ${runs.limits}"
-    Text(what, Modifier.padding(top = 12.dp), colours.onSurfaceVariant, 13.sp)
+    Text(what, Modifier.padding(top = 12.dp), color = colours.onSurfaceVariant, fontSize = 13.sp)
     Segments(app, Part.MODE)
 }
 

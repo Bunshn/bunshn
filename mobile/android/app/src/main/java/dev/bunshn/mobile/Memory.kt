@@ -187,7 +187,7 @@ private fun count(n: Int) = "$n ${if (n == 1) "note" else "notes"}"
 
 @Composable
 private fun Small(text: String, modifier: Modifier = Modifier) = Text(
-    text, modifier, MaterialTheme.colorScheme.onSurfaceVariant, 13.sp, lineHeight = 17.sp,
+    text, modifier, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 13.sp, lineHeight = 17.sp,
 )
 
 /** A row of a list with a line around all of it. */

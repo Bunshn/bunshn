@@ -62,7 +62,7 @@ The phone and the computer must speak the same version of Bunshn's protocol. Thi
 
 ## Build for Android
 
-One-time setup: JDK 17, an Android SDK with platform 36, build-tools 36.1.0 and an NDK, and
+One-time setup: JDK 17, an Android SDK with platform 37.1, build-tools 36.1.0 and an NDK, and
 
 ```sh
 echo "sdk.dir=/path/to/android/sdk" > android/local.properties

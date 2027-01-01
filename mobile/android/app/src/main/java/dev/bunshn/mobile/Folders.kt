@@ -155,7 +155,7 @@ private fun ColumnScope.Browser(
     key(here.here.path) {
         // It keeps its height, or the button would move from folder to folder.
         LazyColumn(Modifier.weight(1f, fill = false).height(320.dp)) {
-            if (here.inside.isEmpty()) item { Text("No folders in it", Modifier.padding(vertical = 12.dp), muted, 14.sp) }
+            if (here.inside.isEmpty()) item { Text("No folders in it", Modifier.padding(vertical = 12.dp), color = muted, fontSize = 14.sp) }
             items(here.inside) { folder ->
                 FolderLine(
                     if (folder.git) R.drawable.folder_git_2 else R.drawable.folder, folder.name, "",

@@ -342,7 +342,7 @@ fun Questions(app: App, ask: Ask, online: Boolean, over: Boolean, sheet: Boolean
                 filled()
             }
             Row(
-                Modifier.fillMaxWidth().toggleable(on, still && sure && !over, if (question.multi) Role.Checkbox else Role.RadioButton, pick)
+                Modifier.fillMaxWidth().toggleable(on, still && sure && !over, if (question.multi) Role.Checkbox else Role.RadioButton, onValueChange = pick)
                     .heightIn(min = 48.dp).padding(vertical = 4.dp),
                 Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
             ) {
