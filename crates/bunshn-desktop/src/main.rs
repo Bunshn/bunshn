@@ -8,11 +8,13 @@ mod activity;
 mod add_tool;
 mod allowed;
 mod aloud;
+mod arrange;
 mod ask;
 mod attach;
 mod automations;
 mod below;
 mod beyond;
+mod board;
 mod branchmenu;
 #[cfg(target_os = "linux")]
 mod browser;
@@ -91,6 +93,7 @@ mod review;
 mod runs;
 mod scratchpad;
 mod search;
+mod sections;
 mod serverupdate;
 mod session;
 mod settings;
@@ -331,7 +334,8 @@ struct BunshnApp {
     focus: FocusHandle,
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
     chat_focus: FocusHandle,
-    panel_focus: FocusHandle,
+    boards: board::Boards,
+    arranged: arrange::Arranged,
     activity_scroll: ScrollHandle,
     renaming: bool,
     focus_rename: bool,
@@ -423,13 +427,9 @@ struct BunshnApp {
     /// The one of a thread's terminals that is in front, if it is not the user's own.
     term_front: HashMap<ThreadId, u64>,
     term_tabs: ScrollHandle,
-    /// The terminal drawer is shown (for whichever thread is selected).
-    term_open: bool,
     term_focus: FocusHandle,
     /// Where the terminal body was laid out last frame, to size the shell.
     term_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
-    /// Dragging the drawer's top edge: (pointer y, height) at the start.
-    term_drag: Option<(f32, f32)>,
     /// What the windows are told now is about the chat alone (`settings_window.rs`).
     only_chat: bool,
     /// See `draw_chat`.
@@ -634,6 +634,7 @@ impl BunshnApp {
             .detach();
         // The windows of the tools follow what `Places` says.
         cx.observe_self(Self::sync_windows).detach();
+        cx.observe_self(Self::sync_told).detach();
         cx.on_app_quit(|app, cx| app.save_settings_at_quit(cx))
             .detach();
         theme::set_reduce_motion(settings.reduce_motion);
@@ -715,13 +716,12 @@ impl BunshnApp {
             runs: HashMap::new(),
             term_front: HashMap::new(),
             term_tabs: ScrollHandle::new(),
-            term_open: false,
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
-            panel_focus: cx.focus_handle(),
+            boards: board::Boards::new(cx),
+            arranged: Default::default(),
             activity_scroll: ScrollHandle::new(),
             term_bounds: Default::default(),
-            term_drag: None,
             term_drawn: std::time::Instant::now(),
             only_chat: false,
             chat_text: cx.new(|_| ()),
@@ -1447,6 +1447,7 @@ impl BunshnApp {
 
     /// [`Self::send_message`]. `steer`: a running turn takes it at once.
     fn send_with(&mut self, u: Unsent, steer: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.arranged.said();
         let starts = !matches!((&u.to, &u.setup), (MessageTo::Thread(_), None));
         let queue = match &u.to {
             MessageTo::Thread(id) => {
@@ -1792,6 +1793,12 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::AllowedChanged) => {
                 self.allowed_changed(env_id, cx);
             }
+            NetEvent::Ephemeral(EphemeralEvent::TakesLayout) => self.takes_layout(env_id, cx),
+            NetEvent::Ephemeral(EphemeralEvent::ArrangeLayout {
+                ask,
+                thread_id,
+                change,
+            }) => self.arrange_asked(&env_id, ask, &thread_id, &change, window, cx),
             NetEvent::Ephemeral(EphemeralEvent::TracksAutomations) => {
                 self.tracks_automations(env_id, cx);
             }
@@ -2279,9 +2286,6 @@ impl Render for BunshnApp {
         if !self.renaming && window.focused(cx).is_none() {
             cx.defer_at(window, |app, window, cx| window.focus(&app.focus, cx));
         }
-        if self.settings.places.dock_open() && self.view == View::Chat {
-            self.ready(place::Strip::Dock, window, cx);
-        }
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
@@ -2293,20 +2297,24 @@ impl Render for BunshnApp {
         // A page of its own: neither chat nor tool panel.
         let on_page = self.view == View::Automations;
         let in_overview = self.view == View::Overview;
-        // The Overview has its own inspector instead of the tool panel.
-        let open = self.settings.places.dock_open() && !in_overview && !on_page;
-        let max = open && self.settings.panel_max;
+        self.sync_narrow(win_w);
+        self.sync_ring(window, cx);
+        self.sync_drag(window, cx);
+        // The Overview has its own inspector instead of the tools.
+        let open = self.side_seen(place::Strip::Dock);
+        // The tools stand in the place of the chat.
+        let max = open && (self.settings.panel_max || self.boards.narrow);
         let dock_kind = self.dock_kind();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock_kind);
         self.sidebar_shown = plan.sidebar;
         self.remember_panel_width(plan.dock_max, cx);
         let dock_w = match dock_kind {
-            Some(d) => self
+            Some(d) if open && !max => self
                 .settings
                 .panel_width
                 .min(plan.dock_max)
                 .max(d.min.min(plan.dock_max)),
-            None => 0.,
+            _ => 0.,
         };
         self.panel_w = if max {
             win_w - if plan.sidebar { sidebar_w } else { 0. }
@@ -2368,19 +2376,27 @@ impl Render for BunshnApp {
                 .child(self.render_header(title, selected.as_ref(), cx))
                 .children(self.render_sub_tabs(selected.as_ref(), cx))
                 .child(
-                    div().flex().flex_1().min_h_0().justify_center().child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .size_full()
-                            .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
-                            .track_focus(&self.chat_focus)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                click_focus(|app| &app.chat_focus, cx),
-                            )
-                            .child(self.render_timeline(view.status == ThreadStatus::Working, cx)),
-                    ),
+                    div()
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .justify_center()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .size_full()
+                                .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                                .track_focus(&self.chat_focus)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    click_focus(|app| &app.chat_focus, cx),
+                                )
+                                .child(
+                                    self.render_timeline(view.status == ThreadStatus::Working, cx),
+                                ),
+                        ),
                 )
                 .child(
                     div().flex().justify_center().px_3().pb_3().child(
@@ -2388,11 +2404,15 @@ impl Render for BunshnApp {
                             .w_full()
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .children(self.render_active(window, cx))
+                            .children(self.render_arranged(cx))
                             .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )
-                .when(self.term_open && !view.draft, |d| {
-                    d.child(self.render_terminal(window, cx))
+                .children(self.render_below(window, cx))
+                .relative()
+                .children(self.render_drop_places(cx))
+                .when(self.ring_on(Some(sections::Section::Chat)), |d| {
+                    d.child(sections::ring(&pal))
                 })
                 .into_any_element(),
             _ => div()
@@ -2411,17 +2431,12 @@ impl Render for BunshnApp {
                 )
                 .into_any_element(),
         };
-        let panel = open.then(|| {
-            let compact = !max && dock_w < PANEL_LABELS;
-            self.render_panel(selected.as_ref(), compact, self.panel_w, cx)
-        });
+        let panel = open
+            .then(|| self.render_board(place::Strip::Dock, window, cx))
+            .flatten();
         let status_bar = self.render_status_bar(usage, cx);
         let content: AnyElement = {
             let sidebar = plan.sidebar.then(|| self.render_sidebar(cx));
-            let range = |min: f32, max: f32| {
-                let top = plan.dock_max.min(max);
-                px(min.min(top))..px(top)
-            };
             let dock = match (open, max) {
                 (false, _) => "none",
                 (true, true) => "max",
@@ -2471,7 +2486,7 @@ impl Render for BunshnApp {
                 Some(panel) => group.child(
                     resizable_panel()
                         .size(px(dock_w))
-                        .size_range(range(PANEL_MIN, PANEL_MAX))
+                        .size_range(px(dock_kind.map_or(0., |d| d.min))..px(plan.dock_max))
                         .fixed()
                         .child(panel),
                 ),
@@ -2535,6 +2550,12 @@ impl Render for BunshnApp {
                     app.answer(id, ApprovalDecision::Deny, None, cx);
                 }
             }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|app, ev: &MouseUpEvent, window, cx| {
+                    app.dropped_outside(ev, window, cx)
+                }),
+            )
             .child(div().flex_1().min_h_0().child(content))
             .children(self.render_gone_line(cx))
             .children(status_bar)
@@ -2547,25 +2568,43 @@ impl Render for BunshnApp {
 }
 
 impl BunshnApp {
-    /// The tool panel as a dock beside the chat: one user-sized dock for every tab. Maximised it
-    /// takes the chat's place instead, and the Overview has none.
-    fn dock_kind(&self) -> Option<layout::Dock> {
-        let s = &self.settings;
-        (s.places.dock_open() && !s.panel_max && self.view == View::Chat).then_some(layout::Dock {
-            min: PANEL_MIN,
-            max: PANEL_MAX,
+    /// The tools beside the chat and the room that their groups need; the Overview has none.
+    fn tools_dock(&self) -> Option<layout::Dock> {
+        let there = self.settings.places.dock_open() && self.view == View::Chat;
+        let tree = there
+            .then(|| self.seen_tree(place::Strip::Dock))
+            .flatten()?;
+        let min = PANEL_MIN + layout::GROUP_MIN * (tree.columns() - 1) as f32;
+        Some(layout::Dock {
+            min,
+            max: PANEL_MAX.max(min),
         })
+    }
+
+    /// Maximised, they take the chat's place, and need no room beside it.
+    fn dock_kind(&self) -> Option<layout::Dock> {
+        let beside = !self.settings.panel_max || self.boards.narrow;
+        self.tools_dock().filter(|_| beside)
+    }
+
+    fn sync_narrow(&mut self, win_w: f32) {
+        let min = self.tools_dock().map_or(PANEL_MIN, |d| d.min);
+        let was = std::mem::replace(&mut self.boards.narrow, layout::narrow(win_w, min));
+        if self.boards.narrow && !was {
+            // What filled the window still does.
+            self.boards.turned = self.settings.panel_max;
+        }
     }
 
     /// With the dock beside the chat, the sidebar stays if it is there.
     fn dock_leaves_sidebar(&self, window: &Window, cx: &App) -> bool {
-        let dock = layout::Dock {
+        let dock = self.tools_dock().unwrap_or(layout::Dock {
             min: PANEL_MIN,
             max: PANEL_MAX,
-        };
+        });
         let (win_w, open) = (window.viewport_size().width, self.settings.sidebar_open);
         let plan = layout::plan(win_w.as_f32(), self.sidebar_width(cx), open, Some(dock));
-        plan.sidebar == open
+        plan.sidebar == open && !plan.narrow
     }
 
     /// Current sidebar width (the user can drag it); the default until it has been measured.
@@ -2674,8 +2713,11 @@ impl BunshnApp {
                 self.save_settings();
                 cx.notify();
             }
-            Key::ToggleDetails if self.settings.places.dock_open() => {
-                self.hide_panel();
+            Key::ToggleDetails if self.side_seen(place::Strip::Dock) => {
+                match self.boards.narrow {
+                    true => self.turn_to_chat(),
+                    false => self.hide_panel(),
+                }
                 self.save_settings();
                 cx.notify();
             }
@@ -2683,13 +2725,16 @@ impl BunshnApp {
                 let places = &self.settings.places;
                 let docked = |t: &PanelTab| places.place(*t) == Some(place::Strip::Dock);
                 let new = self.offers.dots.iter().map(|(t, _)| *t).find(docked);
-                let last = !places.tabs(place::Strip::Dock).is_empty();
-                let last = last.then(|| places.front(place::Strip::Dock));
-                let tab = new.or(last).unwrap_or_default();
-                self.pick_tab(tab, window, cx);
+                let seen = self.seen_tree(place::Strip::Dock);
+                let last = seen.map(|_| places.front(place::Strip::Dock));
+                // The Terminal is only shown: no shell starts for this.
+                match new.or(last.filter(|t| self.fills(*t))).unwrap_or_default() {
+                    PanelTab::Terminal => self.show_tab(PanelTab::Terminal, window, cx),
+                    tab => self.pick_tab(tab, window, cx),
+                }
             }
             Key::ToggleDiff => self.toggle_diff(window, cx),
-            Key::MoveTool => self.move_tool(window, cx),
+            Key::MoveTool => self.move_front(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),
             Key::Dictate => {
                 let seat = self.keyboard_seat(window, cx);
@@ -2717,15 +2762,18 @@ impl BunshnApp {
             Key::PickModel => self.open_model_pick(window, cx),
             Key::Find => self.open_find(window, cx),
             Key::NextNeeding => self.next_needing(window, cx),
-            Key::NextPanel => self.step_pane(true, window, cx),
-            Key::PrevPanel => self.step_pane(false, window, cx),
+            Key::NextPanel => self.step_section(true, window, cx),
+            Key::PrevPanel => self.step_section(false, window, cx),
             Key::EnlargePanel => self.enlarge_pane(window, cx),
             Key::ClosePanel => match self.keyboard_pane(window, cx) {
                 Some(pane) => {
                     self.close_pane(&pane, window, cx);
                 }
-                // On macOS these keys close the window (`mac.rs`).
-                None => cx.propagate(),
+                None => match self.keyboard_tool(window, cx) {
+                    Some(tool) => self.close_panel_tab(tool, window, cx),
+                    // On macOS these keys close the window (`mac.rs`).
+                    None => cx.propagate(),
+                },
             },
             Key::SideChat => self.ask_aside(window, cx),
             Key::OpenEditor => self.open_editor(window, cx),
@@ -2737,6 +2785,7 @@ impl BunshnApp {
     fn open_thread(&mut self, id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
         self.show_in_main(window, cx, |app, window, cx| {
             app.view = View::Chat;
+            app.boards.turned = false;
             app.select(id, window, cx);
         });
     }

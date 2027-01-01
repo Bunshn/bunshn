@@ -259,6 +259,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
+    use crate::settings::PanelTab;
     use std::{cell::Cell, time::Duration};
 
     use bunshn_protocol::{EphemeralEvent, Event, ThreadId};
@@ -320,7 +321,7 @@ mod tests {
         app.update(cx, |app, _| {
             let view = crate::terminal::TermView::new(80, 24);
             app.terms.insert((id.clone(), 0), view);
-            app.term_open = true;
+            app.settings.places.open(PanelTab::Terminal);
             let long_ago = Duration::from_secs(1);
             app.term_drawn = std::time::Instant::now().checked_sub(long_ago).unwrap();
         });
@@ -331,7 +332,7 @@ mod tests {
         });
         let off = NetEvent::Event(Event::AutoResumeChanged { on: false });
         assert!(hear(vec![off, output], cx) > 0, "with a terminal's output");
-        app.update(cx, |app, _| app.term_open = false);
+        app.update(cx, |app, _| app.settings.places.close(PanelTab::Terminal));
         let was = DRAWN.get();
         let mut there = VisualTestContext::from_window(window, cx);
         app.update_in(&mut there, |app, window, cx| {

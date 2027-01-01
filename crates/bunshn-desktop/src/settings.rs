@@ -167,6 +167,8 @@ pub enum PanelTab {
     Handoff,
     /// The end of a check's log; the same.
     Log,
+    /// An older version does not know the word: `place.rs` keeps it out of what that reads.
+    Terminal,
 }
 
 /// How the Scratchpad tab shows a page.
@@ -543,6 +545,9 @@ pub struct Settings {
     /// hold pairing tokens.
     #[serde(skip)]
     pub unread: Option<String>,
+    /// There was no settings file: the tools start as on the device used last.
+    #[serde(skip)]
+    pub new_device: bool,
 }
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
@@ -625,6 +630,7 @@ impl Default for Settings {
             windows: Default::default(),
             version: SETTINGS_VERSION,
             look_reset: false,
+            new_device: false,
             unread: None,
         }
     }
@@ -709,7 +715,10 @@ impl Settings {
                     Err(e) => unread(e),
                 }
             }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
+                new_device: true,
+                ..Self::default()
+            },
             Err(e) => unread(e),
         };
         // 0 -> 1: the look moves to the new defaults; everything else is kept.

@@ -13,12 +13,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::chrome;
 use crate::keymap::{Cmd, hint, with_hint};
-use crate::place::{Left, Places, Strip};
+use crate::place::{Left, Opens, Places, Spot, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
-use crate::theme::{Palette, layout, palette};
+use crate::theme::{Palette, palette};
 
 /// A tab's toolbar row (actions for that tool), under the tab strip.
 pub(crate) fn toolbar(pal: &Palette) -> Div {
@@ -141,7 +140,20 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 8] = [
+    /// Those of the "+" menu; the last three stand apart.
+    pub(crate) const ALL: [PanelTab; 9] = [
+        PanelTab::Diff,
+        PanelTab::Files,
+        PanelTab::Terminal,
+        PanelTab::Thread,
+        PanelTab::Scratch,
+        PanelTab::Preview,
+        PanelTab::Context,
+        PanelTab::Activity,
+        PanelTab::Code,
+    ];
+
+    pub(crate) const EVERY: [PanelTab; 12] = [
         PanelTab::Context,
         PanelTab::Scratch,
         PanelTab::Activity,
@@ -150,21 +162,26 @@ impl PanelTab {
         PanelTab::Code,
         PanelTab::Preview,
         PanelTab::Thread,
+        PanelTab::Terminal,
+        PanelTab::Automations,
+        PanelTab::Handoff,
+        PanelTab::Log,
     ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             PanelTab::Context => "Session",
             PanelTab::Activity => "Activity",
-            PanelTab::Diff => "Diff",
+            PanelTab::Diff => "Changes",
             PanelTab::Files => "Files",
             PanelTab::Automations => "Automations",
             PanelTab::Preview => "Preview",
             PanelTab::Code => "Code",
-            PanelTab::Thread => "Threads",
+            PanelTab::Thread => "Sub-threads",
             PanelTab::Scratch => "Scratchpad",
             PanelTab::Handoff => "Handoff",
             PanelTab::Log => "Log",
+            PanelTab::Terminal => "Terminal",
         }
     }
 
@@ -181,6 +198,7 @@ impl PanelTab {
             PanelTab::Scratch => "notebook-pen",
             PanelTab::Handoff => "arrow-right-left",
             PanelTab::Log => "scroll-text",
+            PanelTab::Terminal => "terminal",
         }
     }
 }
@@ -211,29 +229,66 @@ impl BunshnApp {
         self.settings.places.on_show(PanelTab::Diff)
     }
 
-    /// `tab` is what the user sees of its strip.
+    /// The user sees `tab`: it is in front of a group that is on screen.
     pub(crate) fn in_sight(&self, tab: PanelTab) -> bool {
-        let chat = self.view == crate::View::Chat;
-        self.settings.places.in_sight(tab, chat)
+        match self.settings.places.place(tab) {
+            Some(s) if s.is_main() => self.side_seen(s) && self.front_tools(s).contains(&tab),
+            Some(_) => self.settings.places.on_show(tab),
+            None => false,
+        }
     }
 
-    /// Show or hide the tool panel (in the chat header while it is hidden, beside maximise
-    /// while it is shown).
+    /// Show or hide the tools beside the chat (in the chat header while they are hidden, beside
+    /// maximise while they are shown). In a narrow window it switches between the two.
     pub(crate) fn render_panel_toggle(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
         let places = &self.settings.places;
-        let open = places.dock_open();
+        let open = self.side_seen(Strip::Dock);
         let docked = |t: &PanelTab| places.place(*t) == Some(Strip::Dock);
         let news = !open && self.offers.dots.iter().any(|(t, _)| docked(t));
+        if self.boards.narrow {
+            let thread = self.selected_thread();
+            let asks = open && thread.is_some_and(|t| crate::sidebar::Filter::NeedsYou.matches(t));
+            let part = |id: &'static str, label: &'static str, on: bool, new: bool| {
+                div()
+                    .id(id)
+                    .debug_selector(move || id.into())
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .h(px(22.))
+                    .px_2()
+                    .rounded(px(5.))
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(if on { pal.foreground } else { pal.muted_fg })
+                    .when(on, |d| d.bg(pal.accent))
+                    .cursor_pointer()
+                    .child(label)
+                    .when(new, |d| d.child(dot(&pal)))
+                    .when(!on, |d| {
+                        d.tooltip(tip(with_hint(label, Cmd::ToggleDetails, cx)))
+                            .on_click(cx.listener(|app, _, window, cx| {
+                                app.run(Cmd::ToggleDetails, window, cx)
+                            }))
+                    })
+            };
+            return div()
+                .flex()
+                .flex_none()
+                .p(px(2.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(pal.border)
+                .child(part("switch-chat", "Chat", !open, asks))
+                .child(part("switch-tools", "Tools", open, news))
+                .into_any_element();
+        }
         let button = Button::new("toggle-details")
             .icon(icon("panel-right"))
             .ghost()
             .selected(open)
             .tooltip(with_hint(
-                if open {
-                    "Hide tool panel"
-                } else {
-                    "Show tool panel"
-                },
+                if open { "Hide tools" } else { "Show tools" },
                 Cmd::ToggleDetails,
                 cx,
             ))
@@ -241,7 +296,7 @@ impl BunshnApp {
                 app.settings.panel_max = false;
                 app.run(Cmd::ToggleDetails, window, cx)
             }));
-        let dot = news.then(|| dot(&palette(cx)).absolute().top(px(3.)).right(px(3.)));
+        let dot = news.then(|| dot(&pal).absolute().top(px(3.)).right(px(3.)));
         div()
             .relative()
             .child(button)
@@ -260,7 +315,7 @@ impl BunshnApp {
             ShownPlace::Page(_) => PanelTab::Scratch,
             ShownPlace::Run(id) => {
                 let front = self.term_at().is_some_and(|(_, run)| run == *id);
-                if !(self.term_open && front) {
+                if !(self.in_sight(PanelTab::Terminal) && front) {
                     self.offers.run = Some(*id);
                     cx.notify();
                 }
@@ -299,6 +354,10 @@ impl BunshnApp {
 
     /// The user picks a tab. A dot on it leads to what an agent shows there.
     pub(crate) fn pick_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab == PanelTab::Terminal {
+            let front = self.offers.run.or(self.term_at().map(|(_, run)| run));
+            return self.pick_terminal(front.unwrap_or(0), window, cx);
+        }
         let dot = self.offers.dots.iter().find(|(t, _)| *t == tab);
         match dot.and_then(|(_, place)| place.clone()) {
             Some((id, place)) => self.open_document(&id, place, window, cx),
@@ -307,7 +366,8 @@ impl BunshnApp {
     }
 
     pub(crate) fn has_dot(&self, tab: PanelTab) -> bool {
-        self.offers.dots.iter().any(|(t, _)| *t == tab)
+        let run = tab == PanelTab::Terminal && self.offers.run.is_some() && !self.in_sight(tab);
+        run || self.offers.dots.iter().any(|(t, _)| *t == tab)
     }
 
     /// An agent has something for the open thread in `tab`, at `place` if it is one place. A dot
@@ -332,6 +392,7 @@ impl BunshnApp {
     /// Another thread comes on screen.
     pub(crate) fn leave_thread(&mut self, to: Option<&ThreadId>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != to {
+            self.boards.turned = false;
             self.keep_written();
             // Files and changes are the thread's own; the scratchpad is the whole tree's.
             self.offers.dots.retain(|(t, _)| *t == PanelTab::Scratch);
@@ -356,73 +417,71 @@ impl BunshnApp {
         self.settings.places.show_dock(false);
     }
 
-    /// "+": the tool tabs to open (checked when in the strip), the terminal and git.
-    pub(crate) fn render_tools_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// "+": the tools, checked when open, and git. A closed one opens in the group of `beside`.
+    pub(crate) fn render_tools_menu(
+        &self,
+        beside: Option<PanelTab>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let app = cx.entity();
         let off = self.selected.is_none();
         let git_off = off || !self.connected();
-        let term = self.term_open;
-        let threads = self.has_threads();
         let places = self.settings.places.clone();
-        let dots: Vec<PanelTab> = self.offers.dots.iter().map(|(t, _)| *t).collect();
-        let term_news = self.offers.run.is_some() && !term;
+        let dots: Vec<PanelTab> = (PanelTab::ALL.into_iter())
+            .filter(|t| self.has_dot(*t))
+            .collect();
         // An open tool has the dot at its own place.
-        let news = term_news || dots.iter().any(|t| places.place(*t).is_none());
+        let news = dots.iter().any(|t| places.place(*t).is_none());
+        // With tools set to open in windows, they do so from here too.
+        let beside = beside.filter(|t| places.opens() == Opens::Dock || !places.is_docked(*t));
+        let anchor = match beside {
+            Some(_) => Anchor::TopLeft,
+            None => Anchor::TopRight,
+        };
         let button = Button::new("tools-menu")
+            .debug_selector(|| "tools-menu".into())
             .icon(icon("plus"))
             .ghost()
             .disabled(off)
             .tooltip("Open a tool")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                let on = |f: fn(&mut BunshnApp, &mut Window, &mut Context<BunshnApp>)| {
-                    let app = app.clone();
-                    move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
-                        app.update(cx, |a, cx| f(a, window, cx));
-                    }
-                };
+            .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
                 let git = app.clone();
-                let mut menu = menu.min_w(px(220.)).label("Tabs");
+                let mut menu = menu.min_w(px(220.));
                 for t in PanelTab::ALL {
-                    if t == PanelTab::Preview || t == PanelTab::Thread && !threads {
-                        continue;
-                    }
-                    let key = (t == PanelTab::Diff).then(|| hint(Cmd::ToggleDiff, cx));
-                    let label = match key.flatten() {
+                    let key = match t {
+                        PanelTab::Diff => hint(Cmd::ToggleDiff, cx),
+                        PanelTab::Terminal => hint(Cmd::ToggleTerminal, cx),
+                        _ => None,
+                    };
+                    let label = match key {
                         Some(k) => format!("{}  {k}", t.label()),
                         None => t.label().to_owned(),
                     };
                     let app = app.clone();
-                    let out = places.place(t).is_some_and(|s| s != Strip::Dock);
+                    let place = places.place(t);
+                    let out = place.is_some_and(|s| !s.is_main());
                     let new = dots.contains(&t);
+                    if t == PanelTab::Context {
+                        menu = menu.separator();
+                    }
                     menu = menu.item(
                         menu_item(label, new, out)
                             .icon(icon(t.glyph()))
                             .checked(places.is_open(t) && !out)
                             .on_click(move |_, window, cx| {
-                                app.update(cx, |a, cx| a.pick_tab(t, window, cx));
+                                app.update(cx, |a, cx| {
+                                    if let Some(of) = beside.filter(|_| place.is_none()) {
+                                        a.send_tool(t, Spot::With(of), window, cx);
+                                    }
+                                    a.pick_tab(t, window, cx);
+                                });
                             }),
                     );
                 }
-                let menu = menu
-                    .separator()
-                    .item(
-                        menu_item(
-                            format!(
-                                "Terminal  {}",
-                                hint(Cmd::ToggleTerminal, cx).unwrap_or_default()
-                            ),
-                            term_news,
-                            false,
-                        )
-                        .icon(icon("terminal"))
-                        .checked(term)
-                        .on_click(on(|a, w, cx| a.toggle_terminal(w, cx))),
-                    )
-                    .separator();
                 if git_off {
                     return menu;
                 }
-                menu.submenu_with_icon(
+                menu.separator().submenu_with_icon(
                     Some(icon("git-commit-horizontal")),
                     "Git",
                     window,
@@ -433,6 +492,7 @@ impl BunshnApp {
         let dot = news.then(|| dot(&palette(cx)).absolute().top(px(3.)).right(px(3.)));
         div()
             .relative()
+            .flex_none()
             .child(button)
             .children(dot)
             .into_any_element()
@@ -454,8 +514,20 @@ impl BunshnApp {
 
     /// Make `tab` the front one of its strip, opening it if it is closed, and load what it needs.
     pub(crate) fn show_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
-        self.offers.dots.retain(|(t, _)| *t != tab);
         self.settings.places.open(tab);
+        self.turn_to(tab);
+        self.load_tool(tab, window, cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// `tab` came to the front: its dot goes, and it asks for what it shows.
+    pub(crate) fn load_tool(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.offers.dots.retain(|(t, _)| *t != tab);
+        // Opened with nothing to show, it says what comes there.
+        if matches!(tab, PanelTab::Preview | PanelTab::Thread) && !self.fills(tab) {
+            self.boards.asked.push(tab);
+        }
         match tab {
             PanelTab::Diff => {
                 self.in_tool(tab, window, cx, |app, window, cx| {
@@ -472,10 +544,21 @@ impl BunshnApp {
             | PanelTab::Preview
             | PanelTab::Thread
             | PanelTab::Handoff
+            | PanelTab::Terminal
             | PanelTab::Log => {}
         }
-        self.save_settings();
-        cx.notify();
+    }
+
+    /// Before the front tab `tab` leaves its place: the one that comes to the front there is
+    /// picked, as that marks as read what was on show until now. No shell starts for it.
+    pub(crate) fn pick_next(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        let places = &self.settings.places;
+        let seen = places.on_show(tab);
+        match places.next_after(tab).filter(|_| seen) {
+            Some(PanelTab::Terminal) => self.show_tab(PanelTab::Terminal, window, cx),
+            Some(next) => self.pick_tab(next, window, cx),
+            None => {}
+        }
     }
 
     /// Close `tab` where it is; the panel hides when it was the last one.
@@ -494,19 +577,14 @@ impl BunshnApp {
         if tab == PanelTab::Log {
             self.pull.log = None;
         }
-        // Before `tab` goes: picking marks as read what was on show until now.
-        if let Some(next) = self.settings.places.next_after(tab) {
-            self.pick_tab(next, window, cx);
-        }
+        self.boards.asked.retain(|t| *t != tab);
+        self.pick_next(tab, window, cx);
         match self.settings.places.close(tab) {
             None => {
                 cx.notify();
                 return;
             }
-            Some((Strip::Dock, Left::Nothing)) => {
-                self.hide_panel();
-                self.settings.panel_max = false;
-            }
+            Some((Strip::Dock, Left::Nothing)) => self.settings.panel_max = false,
             Some(_) => {}
         }
         self.save_settings();
@@ -524,40 +602,16 @@ impl BunshnApp {
         tab.label()
     }
 
-    /// The tool to draw in front of `strip`: one with nothing to show gives way.
-    pub(crate) fn front_tool(&self, strip: Strip) -> PanelTab {
-        // Show the Preview tab while it has content.
-        match self.settings.places.front(strip) {
-            PanelTab::Preview if !self.preview => PanelTab::Context,
-            PanelTab::Thread if !self.has_threads() => PanelTab::Context,
-            PanelTab::Handoff if !self.takeover_shown() => PanelTab::Context,
-            PanelTab::Log if self.pull.log.is_none() => PanelTab::Context,
-            t => t,
-        }
-    }
-
-    /// The tabs of `strip` with something to show.
-    fn shown_tabs(&self, strip: Strip) -> Vec<PanelTab> {
-        let tabs = self.settings.places.tabs(strip);
-        tabs.iter()
-            .copied()
-            .filter(|&t| t != PanelTab::Preview || self.preview)
-            .filter(|&t| t != PanelTab::Thread || self.has_threads())
-            .filter(|&t| t != PanelTab::Handoff || self.takeover_shown())
-            .filter(|&t| t != PanelTab::Log || self.pull.log.is_some())
-            .collect()
-    }
-
     /// The tabs of `strip`, with `tab` in front.
     pub(crate) fn render_tabs(
         &self,
         strip: Strip,
+        shown: &[PanelTab],
         tab: PanelTab,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
-        let shown = self.shown_tabs(strip);
         // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
         // the line, so they sat below the header's centre. These fill the header height, centre
         // their labels on it and draw the underline on its border.
@@ -566,7 +620,7 @@ impl BunshnApp {
             .flex()
             .h_full()
             .min_w_0()
-            .children(shown.into_iter().map(|t| {
+            .children(shown.iter().map(|&t| {
                 let on = t == tab;
                 // A narrow panel names only the open tab, so the strip clears the caption buttons.
                 let named = match labels {
@@ -593,9 +647,15 @@ impl BunshnApp {
                         .child(icon("x").with_size(gpui_kit::component::Size::Size(px(
                             crate::theme::glyph::SM,
                         ))));
-                div()
+                let drags = strip.is_main() || Places::can_leave(t);
+                let row = div()
                     .id(group)
-                    .flex()
+                    .debug_selector(move || format!("tab-{}", t.label()));
+                let row = match drags {
+                    true => self.drag_tab(row, t, cx),
+                    false => row,
+                };
+                row.flex()
                     .items_center()
                     .gap(px(6.))
                     .h_full()
@@ -639,28 +699,35 @@ impl BunshnApp {
 
     /// What `tab` shows, `width` px wide.
     pub(crate) fn render_tab_body(
-        &self,
+        &mut self,
         tab: PanelTab,
         thread: Option<&Thread>,
         width: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
+        let says = |text: &'static str| {
+            div()
+                .p_4()
+                .text_size(px(crate::theme::text::MD))
+                .text_color(pal.muted_fg)
+                .child(text)
+                .into_any_element()
+        };
         match thread {
+            _ if tab == PanelTab::Preview && !self.preview => {
+                says("A page opens here when you press Preview on it in the chat or in Files.")
+            }
+            _ if tab == PanelTab::Thread && !self.has_threads() => {
+                says("The sub-threads of this chat appear here.")
+            }
             _ if tab == PanelTab::Preview => self.render_preview(cx),
             _ if tab == PanelTab::Thread => self.render_threads_tab(cx),
             _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
             _ if tab == PanelTab::Log => self.render_log_tab(cx),
-            None => div()
-                .p_4()
-                .text_size(px(crate::theme::text::MD))
-                .text_color(pal.muted_fg)
-                .child(if self.draft.is_some() {
-                    "Tools appear once the first message is sent."
-                } else {
-                    "No thread selected."
-                })
-                .into_any_element(),
+            None if self.draft.is_some() => says("Tools appear once the first message is sent."),
+            None => says("No thread selected."),
             Some(t) => match tab {
                 // Diff and Files lay out and scroll their own parts.
                 PanelTab::Diff => self.render_diff_body(cx),
@@ -669,6 +736,7 @@ impl BunshnApp {
                 // No tab any more (`place.rs`); the page has it.
                 PanelTab::Automations => Empty.into_any_element(),
                 PanelTab::Scratch => self.render_scratch(width, cx),
+                PanelTab::Terminal => self.render_terminal(window, cx),
                 PanelTab::Context
                 | PanelTab::Activity
                 | PanelTab::Preview
@@ -690,104 +758,6 @@ impl BunshnApp {
                     .into_any_element(),
             },
         }
-    }
-
-    /// The right panel, `width` px wide: the tab strip (caption-button high, with maximise), then
-    /// the tab.
-    pub(crate) fn render_panel(
-        &self,
-        thread: Option<&Thread>,
-        compact: bool,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
-        let max = self.settings.panel_max;
-        let has_tabs = !self.shown_tabs(Strip::Dock).is_empty();
-        let tab = self.front_tool(Strip::Dock);
-        let tabs = self.render_tabs(Strip::Dock, tab, compact, cx);
-        let body = self.render_tab_body(tab, thread, width, cx);
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(pal.background)
-            .child(
-                // Same height as the chat header; the caption buttons keep their corner.
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_none()
-                    .h(px(layout::TOPBAR))
-                    .pl_2()
-                    .pr(px(chrome::reserved_right() + 8.))
-                    .border_b_1()
-                    .border_color(pal.border)
-                    // Maximised with the sidebar hidden, this is the leftmost header.
-                    .when(max && !self.sidebar_shown, |d| {
-                        d.child(self.render_sidebar_toggle(cx))
-                    })
-                    // Clip the tabs before they reach the buttons.
-                    .child(
-                        div()
-                            .flex()
-                            .h_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(tabs),
-                    )
-                    .child(
-                        chrome::drag_region(div().flex_1().h_full())
-                            // Maximised, this row is the only place to drag the window by.
-                            .when(max, |d| d.min_w(px(40.))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .h_full()
-                            .when(Places::can_leave(tab) && has_tabs, |d| {
-                                d.child(self.render_move_button(Strip::Dock, cx))
-                            })
-                            .when(has_tabs, |d| {
-                                d.child(
-                                    Button::new("max-panel")
-                                        .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
-                                        .ghost()
-                                        .selected(max)
-                                        .tooltip(if max {
-                                            "Restore panel"
-                                        } else {
-                                            "Maximise panel"
-                                        })
-                                        .on_click(cx.listener(|app, _, _, cx| {
-                                            app.settings.panel_max = !app.settings.panel_max;
-                                            app.save_settings();
-                                            cx.notify();
-                                        })),
-                                )
-                            })
-                            // "+" sits beside the toggle, where the chat header puts it while
-                            // the panel is hidden; picking a tab opens the panel.
-                            .child(self.render_tools_menu(cx))
-                            .child(self.render_panel_toggle(cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .track_focus(&self.panel_focus)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        crate::click_focus(|app| &app.panel_focus, cx),
-                    )
-                    .child(body),
-            )
-            .into_any_element()
     }
 }
 

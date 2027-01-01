@@ -12,7 +12,9 @@ use super::{Key, Node};
 use crate::BunshnApp;
 use crate::drawn::{main_window, project, working};
 use crate::net::{Cmd, NetEvent};
+use crate::place::Spot;
 use crate::settings::PanelTab;
+use bunshn_client::layout::Edge;
 
 thread_local! {
     /// How often each panel was drawn.
@@ -447,9 +449,17 @@ fn the_keyboard_goes_to_the_chat_when_its_panel_goes(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_panel_narrower_than_the_least_shows_one_thread(cx: &mut TestAppContext) {
     let (app, _asked, cx) = rig(cx, 2, 800.);
-    cx.simulate_resize(size(px(640.), px(980.)));
+    app.update_in(cx, |app, window, cx| {
+        // Another group of tools beside theirs.
+        let beside = Spot::Split(Edge::Left, PanelTab::Thread);
+        app.send_tool(PanelTab::Files, beside, window, cx);
+    });
+    cx.simulate_resize(size(px(1090.), px(980.)));
     draw(cx);
-    app.update(cx, |app, cx| assert_eq!(app.panes_in_sight(cx).len(), 1));
+    app.update(cx, |app, cx| {
+        assert!(!app.boards.narrow);
+        assert_eq!(app.panes_in_sight(cx).len(), 1)
+    });
 }
 
 #[gpui_kit::test]
@@ -465,6 +475,10 @@ fn an_enlarged_panel_survives_a_window_made_tiny(cx: &mut TestAppContext) {
             draw(cx);
         }
         cx.simulate_resize(size(px(640.), px(500.)));
+        draw(cx);
+        // The chat or the tools there, one at a time.
+        app.update(cx, |app, cx| assert!(app.panes_in_sight(cx).is_empty()));
+        cx.simulate_keystrokes(&crate::keymap::here("ctrl-shift-d"));
         draw(cx);
         cx.simulate_keystrokes("shift-escape");
         draw(cx);

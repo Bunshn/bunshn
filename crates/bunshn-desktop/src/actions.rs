@@ -20,6 +20,7 @@ use crate::BunshnApp;
 use crate::cards::{fmt_ms, glyph, mono};
 use crate::panel::tip;
 use crate::prefs::card;
+use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::Item;
@@ -155,17 +156,21 @@ impl BunshnApp {
     /// The terminal of an action that has started. It takes the keyboard unless the user went
     /// elsewhere, and does not come in front of one that they type in.
     pub(crate) fn show_started(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.term_focus.is_focused(window) && self.term_at().is_none_or(|(_, at)| at != id) {
+        // In a narrow window it would also take the place of the chat.
+        let free = window.focused(cx).is_none_or(|at| at == self.focus);
+        let covers = self.boards.narrow && !self.in_sight(PanelTab::Terminal) && !free;
+        let typed = self.term_focus.is_focused(window);
+        if covers || typed && self.term_at().is_none_or(|(_, at)| at != id) {
             self.offers.run = Some(id);
             return cx.notify();
         }
         self.show_terminal(id, cx);
-        if window.focused(cx).is_none_or(|at| at == self.focus) {
+        if free {
             window.focus(&self.term_focus, cx);
         }
     }
 
-    /// Beside the tabs of the terminal drawer: a button for each action that has no tab, and one
+    /// Beside the tabs of the terminal: a button for each action that has no tab, and one
     /// that adds an action.
     pub(crate) fn action_buttons(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = self.selected_thread().filter(|t| !t.archived);
@@ -768,6 +773,7 @@ mod tests {
 
     use super::{names, picture};
     use crate::drawn;
+    use crate::settings::PanelTab;
     use crate::timeline::{Item, Row};
 
     fn run(id: u64, name: &str, ended: Option<(i64, i32)>) -> Run {
@@ -896,7 +902,9 @@ mod tests {
                         .insert(ThreadId("t1".into()), vec![run(1, "Dev", None)]);
                     app.show_terminal(1, cx);
                 }
-                app.term_open = open;
+                if !open {
+                    app.settings.places.close(PanelTab::Terminal);
+                }
                 app.input.update(cx, |i, cx| i.focus(window, cx));
                 app.run_action("Test", window, cx);
             });
@@ -921,7 +929,7 @@ mod tests {
             }
             cx.run_until_parked();
             app.update_in(cx, |app, window, cx| {
-                assert_eq!(app.term_open, open || !fails, "{what}");
+                assert_eq!(app.in_sight(PanelTab::Terminal), open || !fails, "{what}");
                 let writing = app.input.read(cx).focus_handle(cx).is_focused(window);
                 assert_eq!(writing, goes == 1, "{what}");
                 let typing = app.term_focus.is_focused(window);

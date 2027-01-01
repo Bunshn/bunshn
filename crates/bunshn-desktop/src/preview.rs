@@ -96,6 +96,8 @@ impl BunshnApp {
     pub(crate) fn preview_seen(&self, window: &mut Window, cx: &mut App) -> bool {
         self.preview
             && self.in_sight(PanelTab::Preview)
+            // It lies over all that is drawn, also over the places to drop a tab.
+            && !self.boards.drags()
             && self.palette.is_none()
             && self.viewer.is_none()
             && !window.has_active_dialog(cx)

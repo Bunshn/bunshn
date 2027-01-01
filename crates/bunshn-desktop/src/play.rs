@@ -268,7 +268,7 @@ mod tests {
         reply.try_send(Ok(Response::Runs(vec![run]))).unwrap();
         cx.run_until_parked();
         app.read_with(cx, |app, _| {
-            assert!(app.term_open);
+            assert!(app.in_sight(crate::settings::PanelTab::Terminal));
             assert_eq!(app.term_at().map(|at| at.1), Some(9));
         });
         // "Run again" on its tab runs the script, not a saved action of that name.

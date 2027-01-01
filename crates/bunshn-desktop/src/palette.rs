@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 
 use bunshn_client::find;
+use bunshn_client::layout::Edge;
 use bunshn_protocol::{ProjectId, Snippet, Thread, ThreadHits, ThreadId, ThreadStatus};
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _,
@@ -16,8 +17,9 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::keymap::{Cmd, hint};
 use crate::menus::Renamed;
+use crate::place::{Places, Spot, Strip};
 use crate::search;
-use crate::settings::Group;
+use crate::settings::{Group, PanelTab};
 use crate::sidebar::{icon, rel_time};
 use crate::theme::{Palette, palette};
 use crate::windows::KeepWindow as _;
@@ -45,6 +47,9 @@ enum Act {
     Message(ThreadId, i64),
     Project(ProjectId),
     Run(Cmd),
+    OpenTool(PanelTab),
+    MoveTool(PanelTab, Spot),
+    CloseTool(PanelTab),
     Rename,
     NewChild,
     Fork,
@@ -554,14 +559,14 @@ impl BunshnApp {
                     Act::ShowArchived,
                 );
                 cmd(
-                    "Toggle details panel",
+                    "Show or hide the tools beside the chat",
                     "panel-right",
                     key(Cmd::ToggleDetails),
                     Act::Run(Cmd::ToggleDetails),
                 );
                 if view.is_some() {
                     cmd(
-                        "Toggle diff",
+                        "Show or hide Changes",
                         "diff",
                         key(Cmd::ToggleDiff),
                         Act::Run(Cmd::ToggleDiff),
@@ -569,7 +574,7 @@ impl BunshnApp {
                 }
                 if view.as_ref().is_some_and(|v| !v.draft) {
                     cmd(
-                        "Toggle terminal",
+                        "Show or hide the Terminal",
                         "terminal",
                         key(Cmd::ToggleTerminal),
                         Act::Run(Cmd::ToggleTerminal),
@@ -583,6 +588,12 @@ impl BunshnApp {
                         key(Cmd::ReadAloud),
                         Act::Run(Cmd::ReadAloud),
                     );
+                }
+                // Many, so only once something is typed.
+                if view.as_ref().is_some_and(|v| !v.draft) && !query.trim().is_empty() {
+                    for (label, glyph, act) in self.tool_moves() {
+                        cmd(&label, glyph, Right::None, act);
+                    }
                 }
                 cmd(
                     "Overview",
@@ -956,6 +967,58 @@ impl BunshnApp {
         )
     }
 
+    /// What dragging a tool's tab does, in words.
+    fn tool_moves(&self) -> Vec<(String, &'static str, Act)> {
+        let places = &self.settings.places;
+        let fronts: Vec<PanelTab> = [Strip::Dock, Strip::Below]
+            .into_iter()
+            .filter_map(|s| places.tree(s))
+            .flat_map(|t| t.groups().into_iter().map(|(all, front)| all[front]))
+            .collect();
+        let mut out = Vec::new();
+        let edges = [
+            (Edge::Left, "to the left of"),
+            (Edge::Right, "to the right of"),
+            (Edge::Above, "above"),
+            (Edge::Under, "under"),
+        ];
+        for tool in PanelTab::ALL {
+            let name = tool.label();
+            let glyph = tool.glyph();
+            let mut add = |label: String, act: Act| out.push((label, glyph, act));
+            let Some(strip) = places.place(tool).filter(|_| self.fills(tool)) else {
+                add(format!("Open {name}"), Act::OpenTool(tool));
+                continue;
+            };
+            let mut to = |label: String, spot| add(label, Act::MoveTool(tool, spot));
+            if strip != Strip::Dock {
+                to(format!("Move {name} beside the chat"), Spot::Beside);
+            }
+            if strip != Strip::Below {
+                to(format!("Move {name} below the chat"), Spot::Below);
+            }
+            if strip.is_main() && Places::can_leave(tool) {
+                to(format!("Move {name} to its own window"), Spot::Window);
+            }
+            for &of in fronts.iter().filter(|of| **of != tool) {
+                let mates = places.tree(strip).and_then(|t| t.group(&of));
+                let other = of.label();
+                if !mates.is_some_and(|(all, _)| all.contains(&tool)) {
+                    to(
+                        format!("Move {name} to the tabs of {other}"),
+                        Spot::With(of),
+                    );
+                }
+                for (edge, side) in edges {
+                    let label = format!("Move {name} {side} {other}");
+                    to(label, Spot::Split(edge, of));
+                }
+            }
+            add(format!("Close {name}"), Act::CloseTool(tool));
+        }
+        out
+    }
+
     fn palette_confirm(&mut self, ix: IndexPath, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.palette else { return };
         let Some(act) = p.acts.get(ix.section).and_then(|g| g.get(ix.row)).cloned() else {
@@ -999,6 +1062,9 @@ impl BunshnApp {
                 }
             }
             Act::Run(cmd) => self.run(cmd, window, cx),
+            Act::OpenTool(tool) => self.pick_tab(tool, window, cx),
+            Act::MoveTool(tool, to) => self.send_tool(tool, to, window, cx),
+            Act::CloseTool(tool) => self.close_panel_tab(tool, window, cx),
             Act::Rename => self.start_rename(window, cx),
             Act::NewChild => self.new_child_draft(window, cx),
             Act::Fork => self.fork_draft(None, None, window, cx),

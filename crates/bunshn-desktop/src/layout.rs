@@ -5,8 +5,8 @@
 pub const MIN_CHAT: f32 = 480.;
 /// Below this chat width the composer's selects become icon-only buttons.
 pub const COMPACT_BELOW: f32 = 560.;
-/// A dock is never squeezed below this, even when the chat column then goes under `MIN_CHAT`.
-pub const DOCK_FLOOR: f32 = 240.;
+/// A group of tools beside another needs at least this.
+pub const GROUP_MIN: f32 = 240.;
 
 /// A right dock (diff or details) and the range it may be dragged in.
 #[derive(Clone, Copy)]
@@ -22,27 +22,58 @@ pub struct Plan {
     pub sidebar: bool,
     /// Widest the dock may be right now.
     pub dock_max: f32,
+    /// There is no room for the chat and the dock: only one of them shows.
+    pub narrow: bool,
+}
+
+/// The chat and a dock of at least `dock_min` do not fit beside each other.
+pub fn narrow(window_w: f32, dock_min: f32) -> bool {
+    window_w - MIN_CHAT < dock_min
+}
+
+/// Tools below the chat are never lower than this.
+pub const BELOW_MIN: f32 = 120.;
+/// What the chat keeps above them: its title, some of its text and the message box.
+const ABOVE_MIN: f32 = 360.;
+
+/// How high the tools below the chat may be.
+pub fn below_max(window_h: f32) -> f32 {
+    (window_h * 0.6).min(window_h - ABOVE_MIN).max(BELOW_MIN)
+}
+
+/// How high they are, of the height that the user gave them.
+pub fn below_height(wanted: f32, window_h: f32) -> f32 {
+    wanted.clamp(BELOW_MIN, below_max(window_h))
 }
 
 /// Keep `MIN_CHAT` for the chat column: the dock shrinks first (down to its own minimum), then
-/// the sidebar auto-collapses; only after that does the dock go below its minimum.
+/// the sidebar auto-collapses; after that, the chat and the dock show one at a time.
 pub fn plan(window_w: f32, sidebar_w: f32, sidebar_open: bool, dock: Option<Dock>) -> Plan {
     let Some(d) = dock else {
         return Plan {
             sidebar: sidebar_open,
             dock_max: 0.,
+            narrow: false,
         };
     };
-    let with_sidebar = window_w - if sidebar_open { sidebar_w } else { 0. } - MIN_CHAT;
-    if with_sidebar >= d.min || !sidebar_open {
+    if narrow(window_w, d.min) {
         return Plan {
-            sidebar: sidebar_open,
-            dock_max: with_sidebar.clamp(DOCK_FLOOR, d.max),
+            sidebar: sidebar_open && window_w - sidebar_w >= MIN_CHAT,
+            dock_max: 0.,
+            narrow: true,
         };
     }
+    let with_sidebar = window_w - sidebar_w - MIN_CHAT;
+    let sidebar = sidebar_open && with_sidebar >= d.min;
+    let room = if sidebar {
+        with_sidebar
+    } else {
+        window_w - MIN_CHAT
+    };
     Plan {
-        sidebar: false,
-        dock_max: (window_w - MIN_CHAT).clamp(DOCK_FLOOR, d.max),
+        sidebar,
+        dock_max: room.min(d.max),
+        narrow: false,
     }
 }
 
@@ -119,7 +150,8 @@ mod tests {
             plan(2000., 256., true, Some(DIFF)),
             Plan {
                 sidebar: true,
-                dock_max: 960.
+                dock_max: 960.,
+                narrow: false,
             }
         );
         // 1440: 1440 - 256 - 480 = 704 left for the dock; the sidebar stays.
@@ -127,7 +159,8 @@ mod tests {
             plan(1440., 256., true, Some(DIFF)),
             Plan {
                 sidebar: true,
-                dock_max: 704.
+                dock_max: 704.,
+                narrow: false,
             }
         );
         // 1100: 364 < 380 minimum, so the sidebar goes and the dock gets 620.
@@ -135,14 +168,19 @@ mod tests {
             plan(1100., 256., true, Some(DIFF)),
             Plan {
                 sidebar: false,
-                dock_max: 620.
+                dock_max: 620.,
+                narrow: false,
             }
         );
     }
 
     #[core::prelude::v1::test]
-    fn dock_never_goes_below_its_floor_and_closed_dock_keeps_the_sidebar() {
-        assert_eq!(plan(600., 256., true, Some(DIFF)).dock_max, DOCK_FLOOR);
+    fn a_narrow_window_folds_the_sidebar_first_and_then_shows_one_of_the_two() {
+        let p = |w| plan(w, 256., true, Some(DIFF));
+        assert_eq!((p(870.).sidebar, p(870.).narrow), (false, false));
+        assert_eq!((p(850.).sidebar, p(850.).narrow), (true, true));
+        assert_eq!((p(700.).sidebar, p(700.).narrow), (false, true));
+        // Without tools the sidebar is the user's.
         let p = plan(600., 256., true, None);
         assert!(p.sidebar);
         // A hand-collapsed sidebar stays collapsed.
@@ -150,8 +188,15 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
+    fn tools_below_leave_the_chat_room_to_be_read() {
+        assert_eq!(below_max(1000.), 600.);
+        assert_eq!(below_max(600.), 240.);
+        assert_eq!(below_max(400.), BELOW_MIN);
+    }
+
+    #[core::prelude::v1::test]
     fn chat_column_is_at_least_min_when_there_is_room() {
-        for w in [1000., 1200., 1440., 1920.] {
+        for w in [900., 1000., 1200., 1440., 1920.] {
             let p = plan(w, 256., true, Some(DIFF));
             let side = if p.sidebar { 256. } else { 0. };
             let dock = p.dock_max.min(640.);

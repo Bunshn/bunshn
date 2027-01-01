@@ -109,7 +109,7 @@ impl BunshnApp {
     }
 
     /// A command is off the list. The tab before it comes to the front, and without any the
-    /// drawer goes.
+    /// Terminal closes.
     pub(crate) fn run_removed(
         &mut self,
         thread_id: ThreadId,
@@ -129,9 +129,12 @@ impl BunshnApp {
                 Some(n) => _ = self.term_front.insert(thread_id, n),
                 None => {
                     self.term_front.remove(&thread_id);
-                    let open = here && std::mem::take(&mut self.term_open);
-                    if open && self.term_focus.is_focused(window) {
-                        window.focus(&self.focus, cx);
+                    let typed = self.term_focus.is_focused(window);
+                    if here && self.in_sight(PanelTab::Terminal) {
+                        self.close_panel_tab(PanelTab::Terminal, window, cx);
+                        if typed {
+                            window.focus(&self.focus, cx);
+                        }
                     }
                 }
             }
@@ -219,6 +222,7 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
+    use crate::settings::PanelTab;
     use async_channel::Receiver;
     use bunshn_protocol::{EphemeralEvent, Request, Response, Run, RunOp, ShownPlace, ThreadId};
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
@@ -368,7 +372,8 @@ mod tests {
         let remove = |id, cx: &mut VisualTestContext| {
             app.update_in(cx, |app, window, cx| {
                 app.run_removed(here(), id, window, cx);
-                app.term_open.then(|| app.term_at().unwrap().1)
+                app.in_sight(PanelTab::Terminal)
+                    .then(|| app.term_at().unwrap().1)
             })
         };
         assert_eq!(remove(8, cx), Some(7));
@@ -382,7 +387,9 @@ mod tests {
         // Which terminal is in front, whether it has the keyboard, and the tab with a dot.
         let now = |cx: &mut VisualTestContext| {
             app.update_in(cx, |app, window, _| {
-                let front = app.term_open.then(|| app.term_at().unwrap().1);
+                let front = app
+                    .in_sight(PanelTab::Terminal)
+                    .then(|| app.term_at().unwrap().1);
                 (front, app.term_focus.is_focused(window), app.offers.run)
             })
         };
@@ -432,7 +439,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             app.input.update(cx, |i, cx| i.focus(window, cx));
             app.run_removed(here(), 7, window, cx);
-            assert!(!app.term_open);
+            assert!(!app.in_sight(PanelTab::Terminal));
             assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
         });
     }

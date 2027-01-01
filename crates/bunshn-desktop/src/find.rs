@@ -183,7 +183,7 @@ impl BunshnApp {
         }
         if !self.find.open {
             // The chat is not there behind a maximised panel.
-            self.settings.panel_max = false;
+            self.turn_to_chat();
             self.unmark(cx);
             self.find.open = true;
             self.find_typed(cx);
@@ -271,7 +271,7 @@ impl BunshnApp {
         if self.selected.as_ref() == Some(&thread)
             && let Some(id) = message
         {
-            self.settings.panel_max = false;
+            self.turn_to_chat();
             self.find.set(text::terms(query));
             self.find.start = false;
             // Once the thread's messages are there, `load` goes on from here.
