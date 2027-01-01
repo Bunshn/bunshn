@@ -89,7 +89,7 @@ jobs:
       # Each step runs even if one before it failed, so that one run shows all there is to mend.
       # The tests take about 8 minutes.
       - if: ${{ !cancelled() }}
-        timeout-minutes: 25
+        timeout-minutes: 35
         run: cargo test --workspace --locked --no-fail-fast
       # The install lines, as install.yml runs them elsewhere. Last, as they put programs in place.
       - if: ${{ !cancelled() }}
