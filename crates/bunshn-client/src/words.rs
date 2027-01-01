@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 
-use bunshn_protocol::{Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
+use bunshn_protocol::{AllowScope, Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
 use serde_json::{Map, Value};
 
 /// Beside an answer in a report that begins with `PASSED_ON`: it is not the user's own.
@@ -1129,6 +1129,31 @@ pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
     }
 }
 
+/// On a card whose yes can last: for what, as [`scope_word`]s. An older app shows it as it stands.
+pub const OFFERS: &str = "newer_apps_offer";
+
+pub fn scope_word(scope: AllowScope) -> &'static str {
+    match scope {
+        AllowScope::Thread => "this thread",
+        AllowScope::Project => "this project",
+        AllowScope::Everywhere => "everywhere",
+    }
+}
+
+/// What `Request::AllowFor` can answer this approval with. None: only the plain "Always allow", if
+/// that.
+pub fn offers(input_json: &str) -> Vec<AllowScope> {
+    let card: Value = serde_json::from_str(input_json).unwrap_or(Value::Null);
+    let said = card[OFFERS].as_str().unwrap_or_default();
+    let all = [
+        AllowScope::Thread,
+        AllowScope::Project,
+        AllowScope::Everywhere,
+    ];
+    let named = |s: &AllowScope| said.split(", ").any(|w| w == scope_word(*s));
+    all.into_iter().filter(named).collect()
+}
+
 /// What the approval of a tool call allows. `thread` names a thread id.
 pub fn permit(
     name: &str,
@@ -1143,6 +1168,8 @@ pub fn permit(
         Value::Null => Map::new(),
         _ => Map::from_iter([("input".to_owned(), v.clone())]),
     };
+    // Its buttons say it.
+    rest.remove(OFFERS);
     let mut p = Permit {
         glyph: "wrench",
         title: format!("Use {}?", visible(name)),

@@ -8,7 +8,7 @@
 //! command and pressed its button. The agent sees them and can stop them, but not start them.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::Path,
     sync::{Arc, Mutex, mpsc::Sender},
     time::Duration,
@@ -36,6 +36,7 @@ use tokio::{
 use crate::{
     acp_adapter::{approval_json, truncate},
     actions,
+    allowed::Call,
     job::{self, Ending, Tree},
     repo_actions,
     scripts::{self, Script},
@@ -339,8 +340,6 @@ impl Entry {
 #[derive(Default)]
 struct All {
     threads: HashMap<ThreadId, Vec<Arc<Entry>>>,
-    /// The commands that need no question again, each as it was allowed, until the server stops.
-    always: HashSet<(ThreadId, String)>,
     last_id: u64,
 }
 
@@ -455,11 +454,13 @@ impl Runs {
         if mode == PermissionMode::Plan {
             return Err("this thread is in plan mode, in which no commands run".into());
         }
+        let (at, none) = (Path::new(&ctx.cwd), Value::Null);
+        let call = Call::command("Bunshn", &shell().1, command, &none, at);
         all.last_id = head.map_err(|e| e.to_string())?.max(all.last_id + 1);
         let id = all.last_id;
         let allowed = mode == PermissionMode::BypassPermissions
             || (mode == PermissionMode::Auto && crate::limits::only_reads(command))
-            || all.always.contains(&(thread.clone(), command.to_owned()));
+            || lock(&self.store).allows(thread, call.as_ref());
         let mine = all.threads.entry(thread.clone()).or_default();
         let going = || mine.iter().filter(|e| e.going());
         // Not a script of the user: it may run in another shell, and was not allowed to the agent.
@@ -478,14 +479,13 @@ impl Runs {
         drop(all);
         if allowed {
             self.start(&entry);
-        } else if let Err(e) = ask_user(
-            &self.store,
-            &entry.thread,
-            &entry.approval,
-            "run_command",
-            &json!({"command": command}),
-        ) {
-            entry.refuse(e.message);
+        } else {
+            let mut card = json!({"command": command});
+            lock(&self.store).offer(thread, &entry.approval, call, &mut card);
+            let asked = ask_user(&self.store, thread, &entry.approval, "run_command", &card);
+            if let Err(e) = asked {
+                entry.refuse(e.message);
+            }
         }
         Ok(entry)
     }
@@ -652,11 +652,6 @@ impl Runs {
         };
         if !entry.claim() {
             return Some(Err(bad("no such pending approval")));
-        }
-        if decision == ApprovalDecision::AllowAlways {
-            let command = lock(&entry.live).run.command.clone();
-            let always = (entry.thread.clone(), command);
-            lock(&self.all).always.insert(always);
         }
         let told = resolved(&self.store, &entry.thread, &entry.approval, decision);
         if decision == ApprovalDecision::Deny {
@@ -871,11 +866,7 @@ impl Runs {
     /// End all of the thread's commands and forget them.
     pub fn close(&self, thread: &ThreadId) {
         self.withdraw(thread);
-        let mine = {
-            let mut all = lock(&self.all);
-            all.always.retain(|(t, _)| t != thread);
-            all.threads.remove(thread)
-        };
+        let mine = lock(&self.all).threads.remove(thread);
         for e in mine.iter().flatten() {
             self.drop_from_lists(e);
             e.kill();

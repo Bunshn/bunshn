@@ -5,19 +5,20 @@ use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
     BEING_WRITTEN, Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text,
-    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, own_tool, permit,
-    scratch_page, shorten, shown_place, step_run, visible,
+    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, offers, own_tool,
+    permit, scratch_page, shorten, shown_place, step_run, visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
-    ApprovalDecision, ApprovalId, HalfAnswer, MessageTo, PlanEntry, PlanStatus, Request, Secret,
-    ShownPlace, Thread, TurnInfo, Workspace,
+    AllowScope, ApprovalDecision, ApprovalId, HalfAnswer, MessageTo, PlanEntry, PlanStatus,
+    Request, Secret, ShownPlace, Thread, TurnInfo, Workspace,
 };
 use gpui_kit::component::{
     Disableable as _, Icon, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     radio::Radio,
     scroll::{ScrollableMask, Scrollbar, ScrollbarMode},
 };
@@ -626,15 +627,44 @@ impl BunshnApp {
         // Asked each time.
         let lasts = may_always(&a.tool_name, &a.input_json, own) && over.is_none();
         let always = Button::new("always")
+            .debug_selector(|| "always".into())
             .outline()
             .disabled(!live)
             .label(always)
             .when(!a.input_json.contains(r#""always_allow":"#), |b| {
                 b.tooltip(until)
-            })
-            .on_click(answers(cx, move |app, cx| {
-                app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
-            }));
+            });
+        let scopes = self.may_allow_for(a, thread);
+        let always = if scopes.is_empty() {
+            always
+                .on_click(answers(cx, move |app, cx| {
+                    app.answer(id2.clone(), ApprovalDecision::AllowAlways, None, cx)
+                }))
+                .into_any_element()
+        } else {
+            let project = thread.and_then(|t| self.project(&t.project_id));
+            let project = project.map_or_else(String::new, |p| format!(" {}", p.name));
+            let app = cx.entity();
+            let menu = move |mut menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+                for &scope in &scopes {
+                    let (app, approval_id) = (app.clone(), id2.clone());
+                    let item = PopupMenuItem::new(match scope {
+                        AllowScope::Thread => "In this thread".to_owned(),
+                        AllowScope::Project => format!("In the project{project}"),
+                        AllowScope::Everywhere => "Everywhere".to_owned(),
+                    });
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        let approval_id = approval_id.clone();
+                        app.update(cx, |app, cx| app.allow_for(approval_id, scope, cx));
+                    }));
+                }
+                menu
+            };
+            always
+                .dropdown_caret(true)
+                .dropdown_menu(menu)
+                .into_any_element()
+        };
         let deny = Button::new("deny")
             .debug_selector(|| "deny".into())
             .ghost()
@@ -1178,6 +1208,30 @@ impl BunshnApp {
             },
             cx,
         );
+    }
+
+    /// For what "Always allow" can count: nothing if the server keeps no list.
+    pub(crate) fn may_allow_for(
+        &self,
+        a: &ApprovalItem,
+        thread: Option<&Thread>,
+    ) -> Vec<AllowScope> {
+        let env = match thread {
+            Some(t) => self.env_of_project(&t.project_id),
+            None => self.current_env(),
+        };
+        match self.allow_servers.contains(&env.cfg.id) {
+            true => offers(&a.input_json),
+            false => Vec::new(),
+        }
+    }
+
+    fn allow_for(&mut self, approval_id: ApprovalId, scope: AllowScope, cx: &mut Context<Self>) {
+        let req = Request::AllowFor {
+            approval_id: approval_id.clone(),
+            scope,
+        };
+        self.send_answer(approval_id, req, cx);
     }
 
     pub(crate) fn answer(

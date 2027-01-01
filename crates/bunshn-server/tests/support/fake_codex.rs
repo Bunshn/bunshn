@@ -591,6 +591,17 @@ fn main() {
                     send(&approval("stranger_ask", "nobody", &turn));
                     fake.answered("stranger_ask");
                 }
+                if let Some((at, command)) = common::run_in(&text) {
+                    let rid = format!("run_{turn}");
+                    fake.asked.insert(rid.clone(), cwd.clone());
+                    let mut ask = approval(&rid, &thread, &turn);
+                    ask["params"]["command"] = json!(command);
+                    ask["params"]["cwd"] = json!(PathBuf::from(&cwd).join(at));
+                    ask["params"]["environmentId"] = json!("local");
+                    ask["params"]["availableDecisions"] = json!(["accept", "cancel"]);
+                    send(&ask);
+                    fake.answered(&rid);
+                }
                 if text.contains("[rounds]") {
                     fake.rounds(&thread, &turn, &cwd, &text);
                     continue;

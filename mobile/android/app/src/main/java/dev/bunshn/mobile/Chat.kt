@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -715,7 +717,18 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
                 }
             } else Instead(app, ask, live, over) {
                 Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
-                if (ask.always) Secondary("Always allow", live) { app.core.answer(ask.id, Answer.ALWAYS) }
+                if (ask.always) Box {
+                    var choose by remember(ask.id) { mutableStateOf(false) }
+                    Secondary("Always allow", live, after = if (ask.lasts.isEmpty()) null else R.drawable.chevron_down) {
+                        if (ask.lasts.isEmpty()) app.core.answer(ask.id, Answer.ALWAYS) else choose = true
+                    }
+                    DropdownMenu(choose && live, { choose = false }) {
+                        for (its in ask.lasts) DropdownMenuItem({ Text(its.label) }, {
+                            choose = false
+                            app.core.answer(ask.id, its.answer)
+                        })
+                    }
+                }
                 Quiet("Deny", live) { app.core.answer(ask.id, Answer.NO) }
             }
         }

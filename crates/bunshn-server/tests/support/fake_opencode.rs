@@ -568,6 +568,42 @@ impl Fake {
                 reasons();
             }
         }
+        if let Some((at, command)) = common::run_in(&text) {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.reply.lock().unwrap() = Some(tx);
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let (call, req) = (format!("call_run_{n}"), format!("per_run_{n}"));
+            self.emit(
+                "session.tool.input.started",
+                json!({"sessionID": s, "id": call, "name": "shell"}),
+            );
+            let mut input = json!({"command": command, "workdir": at});
+            // A script of the agent's, which runs another command.
+            if text.contains("[script]") {
+                input["code"] = json!("run next.txt");
+            }
+            self.emit(
+                "session.tool.called",
+                json!({"sessionID": s, "id": call, "input": input}),
+            );
+            self.emit(
+                "permission.asked",
+                json!({"id": req, "sessionID": s, "action": "bash", "resources": [command],
+                       "source": {"type": "tool", "id": call}}),
+            );
+            let _ = rx.await;
+            // A subagent counts its calls as the session does.
+            if text.contains("[twin]") {
+                self.emit(
+                    "session.created",
+                    json!({"sessionID": "ses_twin", "parentID": s}),
+                );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                *self.reply.lock().unwrap() = Some(tx);
+                self.asks_shell("ses_twin", "per_twin", &call, "rm twin");
+                let _ = rx.await;
+            }
+        }
         // OpenCode's agent changes to the plan one by itself.
         if text.contains("[to plan]") {
             self.emit(

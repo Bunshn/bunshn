@@ -5,6 +5,7 @@
 mod acp;
 mod acp_adapter;
 mod actions;
+mod allowed;
 mod antigravity;
 mod attachments;
 mod automation;
@@ -99,10 +100,10 @@ use std::{
 use acp_adapter::AcpAdapter;
 use anyhow::{Context, Result};
 use bunshn_protocol::{
-    ALPN, ClientInfo, ClientMsg, EphemeralEvent, FACTS_PROJECTS, FrameError, MAX_ATTACHMENTS,
-    MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing, ProtoError, Provider, Request, Response,
-    ServerMsg, TerminalOf, ThreadId, ThreadStatus, close, encode, read_frame, read_frame_within,
-    write_frame,
+    ALPN, AllowScope, ApprovalDecision, ApprovalId, ClientInfo, ClientMsg, EphemeralEvent,
+    FACTS_PROJECTS, FrameError, MAX_ATTACHMENTS, MAX_FRAME, MessageTo, PROTOCOL_VERSION, Pairing,
+    ProtoError, Provider, Request, Response, ServerMsg, TerminalOf, ThreadId, ThreadStatus, close,
+    encode, read_frame, read_frame_within, write_frame,
 };
 use claude::ClaudeAdapter;
 use codex::CodexAdapter;
@@ -770,6 +771,99 @@ impl Core {
         Ok((full, adopted.made))
     }
 
+    /// Answer with a yes that stays: the call goes on the list of what is allowed, and its harness
+    /// hears "once".
+    async fn allow_for(
+        &self,
+        approval_id: ApprovalId,
+        scope: AllowScope,
+    ) -> Result<Response, ProtoError> {
+        let added = lock(&self.store).add_allowed(&approval_id, scope)?;
+        let always = ApprovalDecision::AllowAlways;
+        let told = self.answer_approval(approval_id, always, None).await;
+        if told.is_err() {
+            lock(&self.store).undo_allowed(&added);
+        }
+        told
+    }
+
+    async fn answer_approval(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        message: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let id = approval_id.clone();
+        let told = self.pass_answer(approval_id, decision, message).await;
+        if told.is_ok() {
+            lock(&self.store).answered(&id);
+        }
+        told
+    }
+
+    /// Give the user's answer to whoever asked.
+    async fn pass_answer(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        message: Option<String>,
+    ) -> Result<Response, ProtoError> {
+        let deny = decision == ApprovalDecision::Deny;
+        let message = message.filter(|m| deny && !m.trim().is_empty());
+        let asker = lock(&self.store).asker(&approval_id);
+        if let Some(thread_id) = asker {
+            self.decline_waiting(&thread_id, &approval_id, decision, message)
+                .await?;
+            return Ok(Response::Ok);
+        }
+        let runs = self.terminals.runs.clone();
+        let (id, why) = (approval_id.clone(), message.clone());
+        if let Some(told) = self.shared.answer(&id, decision, why.clone(), Vec::new()) {
+            return told.map(|()| Response::Ok);
+        }
+        let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
+        if let Some(told) = own.await.map_err(internal)? {
+            return told.map(|()| Response::Ok);
+        }
+        if let Some(told) = self.answer_skill(&approval_id, decision).await {
+            let thread_id = told?;
+            if let Some(text) = message {
+                self.queue_user_prompt(&thread_id, text).await?;
+            }
+            return Ok(Response::Ok);
+        }
+        // No turn will end to send what was queued while it waited.
+        let outside = self.opencode.asked_outside_turn(&approval_id);
+        let left = if self.opencode.has_approval(&approval_id) {
+            self.opencode
+                .answer_approval(&approval_id, decision, message)
+                .await?
+        } else if self.codex.has_approval(&approval_id) {
+            self.codex
+                .answer_approval(&approval_id, decision, message)
+                .await?
+        } else if self.grok.has_approval(&approval_id) {
+            self.grok
+                .answer_approval(&approval_id, decision, message)
+                .await?
+        } else if self.antigravity.has_approval(&approval_id) {
+            self.antigravity
+                .answer_approval(&approval_id, decision, message)
+                .await?
+        } else {
+            self.claude
+                .answer_approval(&approval_id, decision, message)
+                .await?
+        };
+        if let Some((thread_id, text)) = left {
+            self.queue_user_prompt(&thread_id, text).await?;
+        }
+        if let Some(thread_id) = outside {
+            self.send_queued(&thread_id).await;
+        }
+        Ok(Response::Ok)
+    }
+
     async fn handle(&self, req: Request) -> Result<Response, ProtoError> {
         match req {
             Request::StartWithFiles { files, start } => self.start_thread(start, files).await,
@@ -1059,64 +1153,17 @@ impl Core {
             }
             Request::AnswerApproval {
                 approval_id,
+                decision: ApprovalDecision::AllowAlways,
+                ..
+            } if lock(&self.store).lasting(&approval_id) => {
+                self.allow_for(approval_id, AllowScope::Thread).await
+            }
+            Request::AllowFor { approval_id, scope } => self.allow_for(approval_id, scope).await,
+            Request::AnswerApproval {
+                approval_id,
                 decision,
                 message,
-            } => {
-                let deny = decision == bunshn_protocol::ApprovalDecision::Deny;
-                let message = message.filter(|m| deny && !m.trim().is_empty());
-                let asker = lock(&self.store).asker(&approval_id);
-                if let Some(thread_id) = asker {
-                    self.decline_waiting(&thread_id, &approval_id, decision, message)
-                        .await?;
-                    return Ok(Response::Ok);
-                }
-                let runs = self.terminals.runs.clone();
-                let (id, why) = (approval_id.clone(), message.clone());
-                if let Some(told) = self.shared.answer(&id, decision, why.clone(), Vec::new()) {
-                    return told.map(|()| Response::Ok);
-                }
-                let own = tokio::task::spawn_blocking(move || runs.answer(&id, decision, why));
-                if let Some(told) = own.await.map_err(internal)? {
-                    return told.map(|()| Response::Ok);
-                }
-                if let Some(told) = self.answer_skill(&approval_id, decision).await {
-                    let thread_id = told?;
-                    if let Some(text) = message {
-                        self.queue_user_prompt(&thread_id, text).await?;
-                    }
-                    return Ok(Response::Ok);
-                }
-                // No turn will end to send what was queued while it waited.
-                let outside = self.opencode.asked_outside_turn(&approval_id);
-                let left = if self.opencode.has_approval(&approval_id) {
-                    self.opencode
-                        .answer_approval(&approval_id, decision, message)
-                        .await?
-                } else if self.codex.has_approval(&approval_id) {
-                    self.codex
-                        .answer_approval(&approval_id, decision, message)
-                        .await?
-                } else if self.grok.has_approval(&approval_id) {
-                    self.grok
-                        .answer_approval(&approval_id, decision, message)
-                        .await?
-                } else if self.antigravity.has_approval(&approval_id) {
-                    self.antigravity
-                        .answer_approval(&approval_id, decision, message)
-                        .await?
-                } else {
-                    self.claude
-                        .answer_approval(&approval_id, decision, message)
-                        .await?
-                };
-                if let Some((thread_id, text)) = left {
-                    self.queue_user_prompt(&thread_id, text).await?;
-                }
-                if let Some(thread_id) = outside {
-                    self.send_queued(&thread_id).await;
-                }
-                Ok(Response::Ok)
-            }
+            } => self.answer_approval(approval_id, decision, message).await,
             Request::AllowWithKeys { approval_id, keys } => {
                 let once = bunshn_protocol::ApprovalDecision::AllowOnce;
                 let told = self.shared.answer(&approval_id, once, None, keys);
@@ -2814,6 +2861,8 @@ async fn serve_connection(
         schema: bunshn_protocol::WIDGET_SCHEMA,
     });
     write_frame(&mut send, &widgets).await?;
+    let allowed = ServerMsg::Ephemeral(EphemeralEvent::AllowedChanged);
+    write_frame(&mut send, &allowed).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -3066,6 +3115,7 @@ impl Follows {
             | EphemeralEvent::ShowsWidgets { .. }
             | EphemeralEvent::WidgetChanged { .. }
             | EphemeralEvent::WidgetGone { .. }
+            | EphemeralEvent::AllowedChanged
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
@@ -3156,6 +3206,7 @@ fn lane(req: &Request) -> Lane {
         | Request::GetConflict { .. }
         | Request::BrowseFolders { .. }
         | Request::AnswerApproval { .. }
+        | Request::AllowFor { .. }
         | Request::AnswerQuestion { .. }
         | Request::AllowWithKeys { .. } => Lane::Free,
         Request::Commit { .. }

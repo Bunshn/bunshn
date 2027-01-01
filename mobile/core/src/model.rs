@@ -92,6 +92,11 @@ pub struct State {
     pub notes: u32,
     /// The last list of skills that came, and its project.
     pub skills: Option<(ProjectId, bunshn_protocol::SkillList)>,
+    /// The server of this connection keeps a list of what is allowed.
+    pub keeps_allowed: bool,
+    pub allowed: Option<Vec<bunshn_protocol::AllowedLine>>,
+    /// Goes up when that list is another one.
+    pub allowed_news: u32,
     pub git: Git,
     pub commands: Commands,
     pub pads: Pads,

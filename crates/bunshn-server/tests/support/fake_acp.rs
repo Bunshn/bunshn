@@ -345,6 +345,27 @@ fn main() {
                     t if t.contains("[cancel_pending]") => fake.play("cancel_pending", &id),
                     t if t.contains("[cancel]") => fake.play("cancel", &id),
                     t if t.contains("[plan]") => fake.play("plan_exit", &id),
+                    t if common::run_in(t).is_some() => {
+                        let (at, command) = common::run_in(t).unwrap();
+                        let cwd = std::env::current_dir().unwrap().join(at);
+                        let n = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+                        let input = json!({command_key(): command, "cwd": cwd});
+                        let mut call = command_call(&format!("call_run_{n}"), command, input);
+                        if agent() == "opencode" {
+                            call["name"] = json!("shell");
+                        }
+                        send(&json!({"jsonrpc": "2.0", "id": 912,
+                        "method": "session/request_permission", "params": {
+                        "sessionId": fake.session_id, "toolCall": call, "options": [
+                            {"kind": "allow_once", "name": "Allow", "optionId": "once"},
+                            {"kind": "allow_always", "name": "Always", "optionId": "always"},
+                            {"kind": "reject_once", "name": "Deny", "optionId": "reject"}
+                        ]}}));
+                        if let Some(m) = next_msg(&mut fake.stdin) {
+                            log(&format!("client: {m}"));
+                        }
+                        fake.reply(&id, json!({"stopReason": "end_turn"}));
+                    }
                     t if t.contains("[auto-read]") => {
                         send(&json!({"jsonrpc": "2.0", "id": 910,
                         "method": "session/request_permission", "params": {

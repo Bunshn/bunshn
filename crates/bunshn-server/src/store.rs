@@ -128,6 +128,8 @@ pub struct Store {
     pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
     /// Who is told when a widget changes.
     pub(crate) widget_watches: crate::widgets::Watches,
+    /// What waits for an answer that can last (`allowed.rs`).
+    pub(crate) open_calls: Vec<crate::allowed::Open>,
 }
 
 /// What the prompt after a compaction begins with.
@@ -820,6 +822,7 @@ impl Store {
         db.execute_batch(crate::questions::SCHEMA)?;
         db.execute_batch(crate::widgets::SCHEMA)?;
         crate::widgets::tidy(&db)?;
+        db.execute_batch(crate::allowed::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -888,6 +891,7 @@ impl Store {
             suggested_early: Default::default(),
             cut_off: Vec::new(),
             widget_watches: Default::default(),
+            open_calls: Vec::new(),
         };
         store.recover()?;
         store.load_models();
@@ -1765,6 +1769,7 @@ impl Store {
             | Request::SendQueuedNow { .. }
             | Request::Interrupt { .. }
             | Request::AnswerApproval { .. }
+            | Request::AllowFor { .. }
             | Request::AnswerQuestion { .. }
             | Request::AllowWithKeys { .. }
             | Request::GetDiff { .. }
@@ -1906,6 +1911,8 @@ impl Store {
             Request::SetThreadExtra { thread_id, on } => self.set_thread_extra(&thread_id, on),
             Request::NotTyped { texts } => self.pasted(&texts),
             Request::GetHelpers { thread_id } => self.helpers(&thread_id),
+            Request::ListAllowed => self.allowed_lines().map(Response::Allowed),
+            Request::TakeBackAllowed { id } => self.take_back(id).map(|()| Response::Ok),
             Request::GetTurnTimes { thread_id, turn_id } => {
                 self.turn_times(&thread_id, turn_id.as_ref())
             }
@@ -5588,6 +5595,7 @@ impl Store {
             }
         }
         let runs = self.run_defaults()?;
+        let allowed = self.allowed_lines()?.len();
         let res = self.mutate(|tx, events| {
             crate::notes::deleted(tx, &doomed.ids, doomed.project.as_ref().map(|p| &p.id))
                 .map_err(internal)?;
@@ -5632,6 +5640,8 @@ impl Store {
                     [&id.0],
                 )
                 .map_err(internal)?;
+                tx.execute("DELETE FROM allowed WHERE of = ?1", [&id.0])
+                    .map_err(internal)?;
                 tx.execute("DELETE FROM threads WHERE id = ?1", [&id.0])
                     .map_err(internal)?;
                 append(
@@ -5663,6 +5673,8 @@ impl Store {
                     .map_err(internal)?;
                 tx.execute("DELETE FROM project_links WHERE project_id = ?1", [&p.id.0])
                     .map_err(internal)?;
+                tx.execute("DELETE FROM allowed WHERE of = ?1", [&p.id.0])
+                    .map_err(internal)?;
                 let new = box_key(&MessageTo::New(p.id.clone()))?;
                 tx.execute("DELETE FROM unsent WHERE box = ?1", [new])
                     .map_err(internal)?;
@@ -5690,6 +5702,9 @@ impl Store {
             Ok(())
         });
         self.tell_runs(&runs);
+        if self.allowed_lines()?.len() < allowed {
+            self.kept(EphemeralEvent::AllowedChanged);
+        }
         self.release_doomed(doomed);
         res
     }
