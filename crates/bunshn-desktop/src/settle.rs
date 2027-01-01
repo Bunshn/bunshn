@@ -296,4 +296,37 @@ mod tests {
         }
         assert!(cx.debug_bounds("row-fold-t1").is_some());
     }
+
+    /// At the narrowest the list can be, a row with much at its end shows fewer buttons.
+    #[gpui_kit::test]
+    fn the_buttons_of_a_row_stay_inside_a_narrow_list(cx: &mut TestAppContext) {
+        let (app, _sent, cx) = app(cx);
+        app.update(cx, |app, cx| {
+            app.selected = None;
+            app.threads = vec![drawn::working(1)];
+            app.threads.extend((2..122).map(|n| {
+                let mut kid = drawn::working(n);
+                kid.parent_id = Some(ThreadId("t1".into()));
+                kid
+            }));
+            app.collapsed.insert(ThreadId("t1".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        app.update_in(cx, |app, window, cx| {
+            let shell = app.shells[&app.shell_key].clone();
+            shell.update(cx, |s, cx| {
+                s.resize_panel(0, gpui_kit::px(200.), window, cx)
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("row-t1").expect("the row is drawn");
+        assert!(row.size.width <= gpui_kit::px(200.), "{row:?}");
+        let acts = cx.debug_bounds("row-acts-t1").expect("the buttons are drawn");
+        assert!(
+            acts.left() >= row.left() + gpui_kit::px(40.),
+            "{acts:?} {row:?}"
+        );
+    }
 }

@@ -269,6 +269,20 @@ impl<'a> Forest<'a> {
     }
 }
 
+/// A button of a row and the space beside it.
+const ACT_W: f32 = 22.;
+/// What the buttons of a row always leave of its title.
+const TITLE_LEFT: f32 = 40.;
+
+/// Which of `there` are shown when only `fit` find a place: the first ones.
+fn acts_kept<const N: usize>(there: [bool; N], mut fit: usize) -> [bool; N] {
+    there.map(|there| {
+        let kept = there && fit > 0;
+        fit -= usize::from(kept);
+        kept
+    })
+}
+
 /// The computer of a project's thread, and whether it is there, for those in a joined entry.
 type HostOf<'a> = dyn Fn(&ProjectId) -> Option<(SharedString, bool)> + 'a;
 
@@ -1644,6 +1658,17 @@ impl BunshnApp {
             0.
         };
         let trailing_w = trailing_w + count_w + fold_w;
+        // In a narrow list the buttons leave part of the title: those that find no place are in
+        // the menu of the row. The first kept: settle, pin, archive, delete.
+        let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
+        let fit = ((room + 2.) / ACT_W).floor().max(0.) as usize;
+        let there = [
+            settle.is_some(),
+            acts.pin.is_some(),
+            archive.is_some(),
+            delete.is_some(),
+        ];
+        let [settle_fits, pin_fits, archive_fits, delete_fits] = acts_kept(there, fit);
         let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
             Button::new(("pin", ix))
@@ -1671,13 +1696,14 @@ impl BunshnApp {
                     .group_hover("thread-row", |s| s.visible())
                     .rounded(px(4.))
                     .bg(if selected { pal.accent } else { pal.sidebar })
-                    .children(pin)
-                    .children(settle)
-                    .children(archive)
-                    .children(delete)
+                    .children(pin.filter(|_| pin_fits))
+                    .children(settle.filter(|_| settle_fits))
+                    .children(archive.filter(|_| archive_fits))
+                    .children(delete.filter(|_| delete_fits))
             });
         let mut wrap = div()
             .id(("thread", ix))
+            .debug_selector(|| format!("row-{}", t.id.0))
             .group("thread-row")
             .relative()
             .w_full()
