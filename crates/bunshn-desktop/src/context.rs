@@ -14,6 +14,19 @@ use crate::shell::ellipsize_middle;
 use crate::sidebar::{icon, spinner};
 use crate::theme::palette;
 
+/// The line of a folding card that is always on show.
+pub(crate) struct CardHead {
+    pub id: SharedString,
+    pub title: AnyElement,
+    /// The title may be longer than its place.
+    pub cut: bool,
+    pub summary: Option<String>,
+    /// Seen under the pointer.
+    pub menu: Option<AnyElement>,
+    /// Brings the card into view.
+    pub reveal: Option<AnyElement>,
+}
+
 impl BunshnApp {
     /// The Session tab: Tasks, Sub-threads, Running and Changes open; Usage and Details closed. A card
     /// with nothing to show is left out.
@@ -155,7 +168,10 @@ impl BunshnApp {
                 .into_any_element()
         };
         let mut c = div().flex().flex_col().gap(px(8.)).p_3();
-        if let Some(plan) = self.tl.plan.as_deref().filter(|p| !p.is_empty()) {
+        let widgets = self.widgets_of(t);
+        if let Some((env, all)) = &widgets {
+            c = c.children(self.render_widgets(t, env, all, cx));
+        } else if let Some(plan) = self.tl.plan.as_deref().filter(|p| !p.is_empty()) {
             let working = t.status == ThreadStatus::Working;
             let done = plan
                 .iter()
@@ -314,6 +330,7 @@ impl BunshnApp {
             .child(self.render_agent_tools(t, cx))
             .into_any_element();
         c.child(self.card("details", "Details", summary, false, details, cx))
+            .children(widgets.and_then(|(env, all)| self.hidden_widgets(&env, &all, cx)))
             .into_any_element()
     }
 
@@ -328,47 +345,90 @@ impl BunshnApp {
         body: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pal = palette(cx);
         let open = open_by_default != self.settings.cards_flipped.iter().any(|k| k == key);
+        let head = CardHead {
+            id: key.into(),
+            title: title.into_any_element(),
+            // Only a title from outside is cut: a heading stays whole beside a long summary.
+            cut: key == "pull",
+            // How far the plan and the work are is not in their rows.
+            summary: (!open || matches!(key, "progress" | "subs")).then_some(summary),
+            menu: None,
+            reveal: self.card_reveal(key).map(IntoElement::into_any_element),
+        };
+        let fold = move |app: &mut Self, cx: &mut Context<Self>| {
+            let flipped = &mut app.settings.cards_flipped;
+            match flipped.iter().position(|k| k == key) {
+                Some(i) => drop(flipped.remove(i)),
+                None => flipped.push(key.to_owned()),
+            }
+            app.save_settings();
+            if key == "usage" {
+                app.limits_look(cx);
+            }
+            cx.notify();
+        };
+        self.card_frame(head, open.then_some(body), fold, cx)
+    }
+
+    /// How a folding card looks. Without a `body` it is folded.
+    pub(crate) fn card_frame(
+        &self,
+        head: CardHead,
+        body: Option<AnyElement>,
+        fold: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let open = body.is_some();
+        let (group, name) = (head.id.clone(), head.id.clone());
+        let menu = head.menu.map(|menu| {
+            // Over the summary, which stays where it is.
+            div()
+                .absolute()
+                .top(px(6.))
+                .right(px(30.))
+                .bg(pal.card)
+                .opacity(0.)
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .child(menu)
+        });
         div()
             .relative()
+            .group(group)
             .flex()
             .flex_col()
             .rounded(px(8.))
             .bg(pal.card)
             .border_1()
             .border_color(pal.border)
-            .children(self.card_reveal(key))
+            .children(head.reveal)
             .child(
                 div()
-                    .id(key)
+                    .id(head.id)
+                    .debug_selector(move || name.to_string())
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(36.))
+                    .min_h(px(36.))
                     .px_3()
                     .cursor_pointer()
                     .text_size(px(crate::theme::text::MD))
                     .child(
                         div()
                             .flex_1()
-                            // Only a title from outside is cut: a heading stays whole beside a
-                            // long summary.
-                            .when(key == "pull", |d| d.min_w_0())
+                            .when(head.cut, |d| d.min_w_0())
                             .font_weight(FontWeight::MEDIUM)
-                            .child(title),
+                            .child(head.title),
                     )
-                    // How far the plan and the work are is not in their rows.
-                    .when(!open || matches!(key, "progress" | "subs"), |d| {
-                        d.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(crate::theme::text::SM))
-                                .text_color(pal.muted_fg)
-                                .child(summary),
-                        )
-                    })
+                    .children(head.summary.map(|summary| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(crate::theme::text::SM))
+                            .text_color(pal.muted_fg)
+                            .child(summary)
+                    }))
                     .child(
                         icon(if open {
                             "chevron-down"
@@ -378,20 +438,10 @@ impl BunshnApp {
                         .with_size(Size::Size(px(crate::theme::glyph::SM)))
                         .text_color(pal.muted_fg),
                     )
-                    .on_click(cx.listener(move |app, _, _, cx| {
-                        let flipped = &mut app.settings.cards_flipped;
-                        match flipped.iter().position(|k| k == key) {
-                            Some(i) => drop(flipped.remove(i)),
-                            None => flipped.push(key.to_owned()),
-                        }
-                        app.save_settings();
-                        if key == "usage" {
-                            app.limits_look(cx);
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(move |app, _, _, cx| fold(app, cx))),
             )
-            .when(open, |d| d.child(div().px_3().pb_3().child(body)))
+            .children(body.map(|body| div().px_3().pb_3().child(body)))
+            .children(menu)
             .into_any_element()
     }
 

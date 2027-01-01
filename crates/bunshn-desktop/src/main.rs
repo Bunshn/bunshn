@@ -117,6 +117,7 @@ mod update;
 mod updater;
 mod viewer;
 mod whatsnew;
+mod widgets;
 mod window_place;
 mod windows;
 mod workers;
@@ -437,6 +438,7 @@ struct BunshnApp {
     /// Microphone dictation into the composer.
     dictation: dictate::Dictation,
     aloud: aloud::Aloud,
+    widgets: widgets::Widgets,
     updates: updater::Updates,
     news: whatsnew::News,
     /// Whether Bunshn may quit is being asked.
@@ -730,6 +732,7 @@ impl BunshnApp {
             server_updates: Default::default(),
             agent_limits: Default::default(),
             skill_servers: Default::default(),
+            widgets: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -1267,6 +1270,7 @@ impl BunshnApp {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
+        self.widgets_sync(cx);
         let Some(id) = self.selected.clone() else {
             return;
         };
@@ -1642,6 +1646,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.widgets_lost(&env_id);
                 self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
@@ -1672,6 +1677,7 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.widgets_lost(&env_id);
                     self.forget_asked(&env_id);
                 }
                 self.ask_remotes(cx);
@@ -1785,6 +1791,11 @@ impl BunshnApp {
                 self.script_servers.insert(env_id);
                 cx.notify();
             }
+            NetEvent::Ephemeral(
+                ev @ (EphemeralEvent::ShowsWidgets { .. }
+                | EphemeralEvent::WidgetChanged { .. }
+                | EphemeralEvent::WidgetGone { .. }),
+            ) => return self.widgets_heard(env_id, &ev, cx),
             NetEvent::Ephemeral(EphemeralEvent::HelperChanged { thread_id, helper }) => {
                 return self.helper_changed(thread_id, helper, cx);
             }
