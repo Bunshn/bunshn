@@ -37,7 +37,7 @@ portable-pty = "0.9.0"
 # The screen of a command that an agent runs, as text (runs.rs). Already in the tree via the desktop.
 alacritty_terminal = { version = "0.26.0", default-features = false }
 # The pairing QR code that `bunshn-server pair` prints for the phone app.
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.15.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 uuid = { version = "1.29.3", features = ["v4", "v7"] }
 # Code map and outlines (code.rs): tree-sitter with tag queries for a handful of grammars
@@ -55,7 +55,7 @@ tree-sitter-java = "0.23.5"
 # Windows: re-read PATH from the registry at start (main.rs `win_path`). Already in the tree via
 # the desktop, so no extra build or memory cost.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_System_Registry", "Win32_System_Diagnostics_Debug", "Win32_System_JobObjects", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem"] }
 
 # Ending a process group (job.rs). Already in the tree via tokio.
 [target.'cfg(unix)'.dependencies]
