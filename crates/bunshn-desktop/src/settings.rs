@@ -641,6 +641,32 @@ fn read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl Settings {
+    /// Defaults for everything that is a preference. What the user set up stays: computers,
+    /// projects and their links, shortcuts, sharing, and where the windows are. Every saved
+    /// field is kept here or listed in the test `a_reset_clears_or_keeps_every_field`.
+    pub fn reset(&mut self) {
+        let old = std::mem::take(self);
+        *self = Self {
+            environments: old.environments,
+            project_order: old.project_order,
+            collapsed_projects: old.collapsed_projects,
+            new_opens: old.new_opens,
+            quiet_projects: old.quiet_projects,
+            joined: old.joined,
+            apart: old.apart,
+            no_offer: old.no_offer,
+            seen: old.seen,
+            waiting: old.waiting,
+            last_used: old.last_used,
+            keys: old.keys,
+            listen_public: old.listen_public,
+            windows: old.windows,
+            // A file that could not be read is still never saved over.
+            unread: old.unread,
+            ..Self::default()
+        };
+    }
+
     pub fn new_opens(&self, project_id: &str) -> NewOpens {
         self.new_opens.get(project_id).copied().unwrap_or_default()
     }
@@ -839,6 +865,66 @@ mod tests {
             "{\"theme\":"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A new field must be put in one of the two lists, and `reset` must agree.
+    #[core::prelude::v1::test]
+    fn a_reset_clears_or_keeps_every_field() {
+        const KEPT: &str = "environments project_order collapsed_projects new_opens \
+            quiet_projects joined apart no_offer seen waiting last_used keys listen_public \
+            windows version";
+        const CLEARED: &str = "theme group global_thread details_open panel_tab panel_tabs tools_open_in \
+            tools_window own_windows sidebar_open \
+            ui_font_size reduce_motion show_timestamps steer_by_default density inbox_mode \
+            disabled_harnesses default_models default_efforts default_extras draft_extras \
+            thread_panels terminal_height diff_split wrap_code markup_source scratch_view \
+            palette code_font syntax_theme panel_width panel_max dictation aloud chat_width \
+            chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
+            chat_line_height reply_font code_block_size zoom auto_archive_days \
+            files_tree_right notify sub_threads cards_flipped tab_labels activity_alone \
+            delete_branch auto_update own_editor last_editor memory_told";
+        let kept: Vec<&str> = KEPT.split_whitespace().collect();
+        let cleared: Vec<&str> = CLEARED.split_whitespace().collect();
+        // With the fields that a default file leaves out.
+        let value = serde_json::to_value(Settings::default()).unwrap();
+        for key in value.as_object().unwrap().keys() {
+            let (k, c) = (kept.contains(&&**key), cleared.contains(&&**key));
+            assert!(
+                k != c,
+                "{key}: list it as kept or as cleared, in one of the two"
+            );
+        }
+
+        let mut s = Settings {
+            environments: vec![crate::env::EnvConfig::local()],
+            project_order: vec![ProjectId("a".into())],
+            collapsed_projects: [ProjectId("a".into())].into(),
+            new_opens: [("a".into(), NewOpens::Default)].into(),
+            quiet_projects: [ProjectId("a".into())].into(),
+            joined: vec![vec![ProjectId("a".into()), ProjectId("b".into())]],
+            apart: [ProjectId("c".into())].into(),
+            no_offer: [ProjectId("d".into())].into(),
+            last_used: vec![ProjectId("a".into())],
+            listen_public: true,
+            zoom: 1.5,
+            theme: ThemeChoice::Mocha,
+            own_editor: "ed {file}".into(),
+            ..Settings::default()
+        };
+        crate::keymap::give(
+            &mut s.keys,
+            crate::keymap::Cmd::ALL[0],
+            vec!["ctrl-x".into()],
+        );
+        let before = serde_json::to_value(&s).unwrap();
+        s.reset();
+        let (after, new) = (serde_json::to_value(&s).unwrap(), value);
+        for key in &kept {
+            assert_eq!(after.get(key), before.get(key), "{key} is kept");
+        }
+        for key in &cleared {
+            assert_eq!(after.get(key), new.get(key), "{key} is cleared");
+        }
     }
 
     /// A newer version may have written names that this one does not know.

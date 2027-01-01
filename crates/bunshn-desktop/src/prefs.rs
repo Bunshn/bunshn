@@ -1286,7 +1286,7 @@ impl BunshnApp {
                         alert
                             .title("Reset desktop settings?")
                             .description(
-                                "Paired environments are kept. Theme, layout and harness choices go back to their defaults.",
+                                "Back to their defaults: appearance and zoom, sidebar and panels, chat and thread list, archiving, notifications, voice, which agents are on and their defaults, your editor, the tray, updates and branch deletion. Computers, projects and their links, shortcuts and \u{201c}Allow other devices\u{201d} are kept.",
                             )
                             .confirm()
                             .ok_text("Reset")
@@ -1310,14 +1310,8 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// Defaults for everything but the paired environments and where the windows are.
     fn reset_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let envs = std::mem::take(&mut self.settings.environments);
-        self.settings = crate::settings::Settings {
-            environments: envs,
-            windows: std::mem::take(&mut self.settings.windows),
-            ..Default::default()
-        };
+        self.settings.reset();
         self.save_settings();
         crate::theme::apply(self.settings.theme, cx);
         gpui_kit::component::Theme::global_mut(cx).font_size = px(self.settings.ui_font_size);
