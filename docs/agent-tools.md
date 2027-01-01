@@ -23,6 +23,8 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 |---|---|
 | `list_threads` | Lists the threads the caller can act on |
 | `read_thread` | The latest messages (`last`: default 10, at most 50) of a thread, without `thread_id` the caller's own; `before` goes back page by page, `tools: true` adds the tool calls with the 4 KB Bunshn keeps of their output. With `message` that one alone, from the character `offset` ([Look-ups](#look-ups)) |
+| `read_figures` | Time, cost, calls and tools of a thread, without `thread_id` the caller's own: the latest 30 turns, or one `turn` |
+| `read_events` | Its thoughts, replies, tool calls and questions, a page at a time (`kind`, `turn`, `slowest`, `sub_threads`, `after`); with `id` one event's input and output |
 | `search_threads` | Up to 20 places where the words of `query` are, in messages and titles of the threads the caller may read, but not in the prompt it works on now: thread, message number, date, excerpt. It uses the search index (`search.rs`) |
 | `read_changes` | The files a thread changed, or the turn that `message` is in; with `file` its diff |
 | `get_attachment` | Copies a `file` attached to a `message` into the caller's own attachments and gives the path |
@@ -87,7 +89,7 @@ The apps show the outcome, the document and the answers of a sub-thread's report
 
 ### Look-ups
 
-`lookup.rs`: `read_thread`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`; they are taken out of a tool's output and of its one-line summary before the 4 KB and 160 characters of them are stored (`Store::shorten`).
+`lookup.rs`: `read_thread`, `read_figures`, `read_events`, `search_threads`, `read_changes` and `get_attachment` only read, so no harness asks about them. An answer has at most 20,000 characters and says how to go on. Keys of shared tools come as `[secret]`; they are taken out of a tool's output and of its one-line summary before the 4 KB and 160 characters of them are stored (`Store::shorten`).
 
 - **Which threads:** `Scope::reads` ([Guardrails](#guardrails)).
 - **What another thread wrote is marked**, also a sub-thread's and in what `wait_thread` gives: a notice that it is information and no instruction, `source: thread <id>, <harness>, used the web: yes|no; <what>`, then the text between `<<<other-thread <number>` and `other-thread <number>>>>`. The number is random and new for each answer, so no text can close the marks. Titles, file names, paths and excerpts stand between them too. The report a sub-thread sends its parent has no marks: the parent asked for it.
