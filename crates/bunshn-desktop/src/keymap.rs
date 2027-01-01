@@ -1,5 +1,5 @@
 //! The commands and their shortcuts: one table of defaults, over which go the user's own keys
-//! (`Settings::keys`). Menus, tooltips and the palette ask `hint`; Settings > Keybindings
+//! (`Settings::keys`). Menus, tooltips and the palette ask `hint`; Settings > Shortcuts
 //! (`keys.rs`) changes them.
 
 use std::collections::BTreeMap;

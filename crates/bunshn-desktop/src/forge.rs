@@ -1,4 +1,4 @@
-//! Signing in to git hosts, from Settings > Git & worktrees or from the pull request dialog.
+//! Signing in to git hosts, from a computer's page in Settings or from the pull request dialog.
 //! Written for people who do not know what a token or a scope is: one "Sign in" button, the
 //! host's page opened for them, and the token route as numbered steps.
 

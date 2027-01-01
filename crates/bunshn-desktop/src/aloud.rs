@@ -981,7 +981,7 @@ impl BunshnApp {
             })
     }
 
-    /// Settings, Voice: "Read aloud".
+    /// Settings, Voice: "Reading aloud".
     pub(crate) fn aloud_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let button =
             |id: &'static str, label: String| Button::new(id).outline().small().label(label);
@@ -1021,11 +1021,11 @@ impl BunshnApp {
             .on_click(cx.listener(|app, on: &bool, _, cx| app.set_every(*on, cx)));
         let key = crate::keymap::hint(Cmd::ReadAloud, cx).unwrap_or_default();
         vec![
-            row(pal, "English voice", said.as_deref(), control),
+            row(pal, "Read replies aloud", None, every),
             row(pal, "Voice", None, self.voice_menu(cx)),
             row(pal, "Speed", None, self.speed_menu(true, cx)),
-            row(pal, "Read every reply of the open thread", None, every),
             row(pal, "Read the last reply", None, kbd(pal, &key)),
+            row(pal, "English voice", said.as_deref(), control),
         ]
     }
 }

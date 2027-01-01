@@ -58,7 +58,12 @@ fn mode_label(per_thread: bool) -> &'static str {
 }
 
 impl BunshnApp {
-    fn tools_page_for(&mut self, env: EnvId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn tools_page_for(
+        &mut self,
+        env: EnvId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.prefs.tools = ToolsPage {
             env,
             asked: true,
@@ -270,21 +275,6 @@ impl BunshnApp {
         }
         let page = &self.prefs.tools;
         let busy = page.busy.is_some();
-        let machine = self.env(&page.env).filter(|_| self.envs.len() > 1);
-        let machine = machine.map(|e| {
-            let app = cx.entity().downgrade();
-            crate::picker::machine_button(
-                app.clone(),
-                e.cfg.id.clone(),
-                crate::picker::machine_name(&e.cfg),
-                false,
-                pal.muted_fg,
-                move |env, window, cx| {
-                    app.update(cx, |a, cx| a.tools_page_for(env, window, cx))
-                        .ok();
-                },
-            )
-        });
         let rows = page.list.iter().enumerate();
         let rows: Vec<_> = rows
             .map(|(ix, t)| self.tool_row(pal, ix, t, cx).into_any_element())
@@ -313,7 +303,6 @@ impl BunshnApp {
         let found: Vec<_> = found.collect();
         div()
             .mt(px(16.))
-            .children(machine.map(|m| div().flex().mb(px(12.)).child(m)))
             .child(if rows.is_empty() {
                 div()
                     .text_size(px(theme::text::MD))

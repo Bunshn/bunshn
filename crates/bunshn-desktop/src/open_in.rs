@@ -989,7 +989,7 @@ impl BunshnApp {
                     }
                     (None, _) => window.push_notification(
                         Notification::warning(
-                            "No editor found. You can name one in Settings > General.",
+                            "No editor found. You can name one in Settings > Appearance.",
                         ),
                         cx,
                     ),

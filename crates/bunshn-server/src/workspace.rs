@@ -1013,7 +1013,7 @@ fn create_pr(
     // The desktop reads the host out of this message to offer sign-in on the spot.
     let sign_in = || {
         bad(format!(
-            "sign in to {} in Settings > Git & worktrees to create pull requests",
+            "sign in to {} in Settings, under Git, to create pull requests",
             remote.host
         ))
     };

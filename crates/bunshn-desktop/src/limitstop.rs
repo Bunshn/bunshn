@@ -21,7 +21,7 @@ use gpui_kit::*;
 
 use crate::{
     BunshnApp,
-    env::{Env, EnvId},
+    env::EnvId,
     limits::when,
     modelpick::PickTarget,
     providers,
@@ -209,20 +209,6 @@ impl BunshnApp {
             // The server says so to everybody; until then the switch does not jump back.
             e.auto_resume = on;
         }
-    }
-
-    /// For Settings: the switch of each machine, with the machine's name when there are several.
-    pub(crate) fn always_switches(&self, cx: &mut Context<Self>) -> Vec<(String, Switch)> {
-        let several = self.envs.len() > 1;
-        let one = |e: &Env| {
-            let title = match several {
-                true => format!("Always go on after a reset on {}", e.cfg.name),
-                false => "Always go on after a reset".to_owned(),
-            };
-            let id = SharedString::from(format!("always-go-on-{}", e.cfg.id));
-            (title, self.always_switch(id, e.cfg.id.clone(), cx))
-        };
-        self.envs.iter().map(one).collect()
     }
 
     /// Once for each card: how much room the other harnesses have, and a redraw each minute, for
@@ -650,7 +636,7 @@ mod tests {
         Effort, EphemeralEvent, Event, HarnessInfo, LimitStop, Provider, Request, Response,
         ThreadId, ThreadStatus,
     };
-    use gpui_kit::{Context, Entity, TestAppContext, VisualTestContext};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use super::{AFTER, TRIES, now, span, words};
     use crate::{BunshnApp, drawn, env::EnvConfig, net::NetEvent, net::Status};
@@ -712,25 +698,15 @@ mod tests {
     #[gpui_kit::test]
     fn each_machine_has_a_switch_of_its_own(cx: &mut TestAppContext) {
         let (app, cx) = drawn::app(cx);
-        let titles = |app: &BunshnApp, cx: &mut Context<BunshnApp>| {
-            let all = app.always_switches(cx).into_iter();
-            all.map(|(title, _)| title).collect::<Vec<_>>()
-        };
         let (net, sent) = async_channel::unbounded();
         let (other, theirs) = async_channel::unbounded();
         app.update(cx, |app, cx| {
-            assert_eq!(titles(app, cx), ["Always go on after a reset"]);
             let mut cfg = EnvConfig::local();
             (cfg.id, cfg.name) = ("far".into(), "Laptop".into());
             let mut far = crate::start_env(cfg, &app.data_dir, &app.net_tx, cx);
             far.cmds = other;
             app.envs.push(far);
             app.envs[0].cmds = net;
-            let both = [
-                "Always go on after a reset on Local",
-                "Always go on after a reset on Laptop",
-            ];
-            assert_eq!(titles(app, cx), both);
             app.set_always(&"far".into(), true);
             assert_eq!([0, 1].map(|i| app.envs[i].auto_resume), [false, true]);
         });

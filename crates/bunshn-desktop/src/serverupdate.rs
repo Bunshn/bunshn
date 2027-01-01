@@ -1,4 +1,4 @@
-//! Updating another computer's server from Settings > Environments: asking it, asking again
+//! Updating another computer's server from a computer's page in Settings: asking it, asking again
 //! while it is at it, and the line with its buttons. What it says is
 //! `bunshn_client::server_update`; the server's side is `bunshn-server`'s `update.rs`.
 
@@ -162,7 +162,7 @@ impl BunshnApp {
         .detach();
     }
 
-    /// The line under a server in Settings > Environments, when there is something to say.
+    /// The line under a server in a computer's page in Settings, when there is something to say.
     pub(crate) fn server_update_line(
         &self,
         id: &str,

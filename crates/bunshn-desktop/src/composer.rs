@@ -47,7 +47,7 @@ fn has_agents(p: Provider) -> bool {
         Provider::OpenCode | Provider::Grok | Provider::ClaudeCode
     )
 }
-pub const ADD_HOST: &str = "Add environment…";
+pub const ADD_HOST: &str = "Add computer…";
 
 pub fn model_label(model: &Option<String>) -> &str {
     model.as_deref().unwrap_or(DEFAULT_MODEL)
@@ -441,7 +441,7 @@ impl BunshnApp {
                     d.child(self.compact_menu(
                         "c-host",
                         "monitor",
-                        format!("Environment: {host_name}"),
+                        format!("Computer: {host_name}"),
                         host_items,
                         !view.draft,
                         pick_host,

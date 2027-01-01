@@ -21,6 +21,7 @@ mod chrome;
 mod codemap;
 mod complete;
 mod composer;
+mod computer;
 mod conflict;
 mod context;
 mod delete;
@@ -311,6 +312,8 @@ struct BunshnApp {
     view: View,
     overview: overview::OverviewState,
     page: prefs::Page,
+    /// The computer of Settings' computer page.
+    computer: env::EnvId,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
     keys: keys::KeysPage,
@@ -475,7 +478,7 @@ impl BunshnApp {
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
         let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
         let input = main_box.input.clone();
-        let host_sel = choice(opts(["Local", composer::ADD_HOST]), window, cx);
+        let host_sel = choice(opts(["This computer", composer::ADD_HOST]), window, cx);
         cx.subscribe_at(
             &host_sel,
             window,
@@ -508,7 +511,7 @@ impl BunshnApp {
                 if let SelectEvent::Confirm(Some(v)) = ev
                     && let Some(g) = Group::ALL.iter().find(|g| g.label() == v.as_ref())
                 {
-                    // Keeps Settings > Default grouping in step.
+                    // Keeps Settings > Group threads in step.
                     this.set_group(*g, window, cx);
                 }
             },
@@ -626,7 +629,13 @@ impl BunshnApp {
             .detach();
         theme::set_reduce_motion(settings.reduce_motion);
         let envs = std::iter::once(env::EnvConfig::local())
-            .chain(settings.environments.iter().cloned())
+            .chain(
+                settings
+                    .environments
+                    .iter()
+                    .cloned()
+                    .map(env::not_the_own_name),
+            )
             .map(|cfg| start_env(cfg, &data_dir, &net_tx, cx))
             .collect();
         let focus = cx.focus_handle();
@@ -638,6 +647,7 @@ impl BunshnApp {
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
+            computer: env::LOCAL.to_owned(),
             palette: None,
             prefs,
             keys,
@@ -2803,7 +2813,7 @@ fn main_closes(
     });
 }
 
-/// Close hides the window to the tray (or quits, per Settings > General > Close button); the
+/// Close hides the window to the tray (or quits, per Settings > Appearance > tray); the
 /// tray's Quit ends the app, and with it the server this desktop started.
 #[cfg(windows)]
 fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) {

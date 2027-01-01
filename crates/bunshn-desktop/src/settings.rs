@@ -203,7 +203,7 @@ impl Group {
         match self {
             Group::Inbox => "Inbox",
             Group::Projects => "Projects",
-            Group::Environment => "Environment",
+            Group::Environment => "Computer",
             Group::None => "None",
         }
     }
@@ -329,7 +329,7 @@ impl DictationMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            DictationMode::Verbatim => "Verbatim",
+            DictationMode::Verbatim => "Off",
             DictationMode::Clean => "Clean up",
             DictationMode::Prompt => "Agent prompt",
             DictationMode::Concise => "Concise",
@@ -925,6 +925,22 @@ mod tests {
         for key in &cleared {
             assert_eq!(after.get(key), new.get(key), "{key} is cleared");
         }
+    }
+
+    /// Settings that only moved or were renamed on screen keep their keys and values: a file
+    /// written before the four groups loads and saves with nothing changed.
+    #[core::prelude::v1::test]
+    fn a_file_from_before_the_groups_keeps_every_value() {
+        const BEFORE: &str = r#"{"theme":"mocha","group":"environment","global_thread":true,"details_open":false,"panel_tab":"context","panel_tabs":["context"],"sidebar_open":false,"ui_font_size":15.0,"reduce_motion":true,"show_timestamps":false,"steer_by_default":true,"density":"comfortable","inbox_mode":"every","new_opens":{"a":"default"},"quiet_projects":["a"],"project_order":["a"],"collapsed_projects":["a"],"joined":[["a","b"]],"apart":["a"],"no_offer":["a"],"seen":[],"waiting":[],"last_used":["a"],"disabled_harnesses":["grok"],"default_models":{"claude":"opus"},"default_efforts":{"claude":"Low"},"default_extras":["claude"],"draft_extras":[],"environments":[],"terminal_height":250.0,"diff_split":true,"wrap_code":false,"markup_source":["md"],"scratch_view":"both","palette":"sumi","code_font":"Mono","syntax_theme":"Nord","panel_width":500.0,"panel_max":true,"dictation":{"mode":"verbatim","custom":"shorter","provider":"ClaudeCode","model":"haiku","effort":"Low"},"aloud":{"voice":"bf_emma","speed":1.5,"every":true},"chat_width":"full","chat_detail":"minimal","close_to_tray":false,"ui_font":"Sans","diagram_font":"code","chat_font":"Serif","chat_font_size":16.0,"chat_line_height":"relaxed","reply_font":"Reply","code_block_size":12.0,"zoom":1.5,"keys":{"new-thread":["ctrl-x"]},"auto_archive_days":30,"files_tree_right":false,"notify":{"needs_you":true,"finished":true,"failed":true,"goal":true,"limit":true,"in_front":true,"sound":true,"mark":true},"listen_public":true,"sub_threads":"tabs","cards_flipped":["usage"],"tab_labels":"icons","activity_alone":true,"delete_branch":true,"auto_update":false,"own_editor":"ed {file}","last_editor":"Ed","memory_told":true,"windows":{},"version":1}"#;
+        let dir = std::env::temp_dir().join(format!("bunshn-groups-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("desktop.json"), BEFORE).unwrap();
+        let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
+        let before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
+        assert_eq!(loaded, before);
+        assert!(!dir.join("desktop.json.bad").exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// A newer version may have written names that this one does not know.

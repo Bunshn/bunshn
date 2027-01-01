@@ -1,4 +1,4 @@
-//! Settings > Keybindings: every command with its keys, and changing them by pressing new ones.
+//! Settings > Shortcuts: every command with its keys, and changing them by pressing new ones.
 
 use std::time::Duration;
 
@@ -166,7 +166,7 @@ impl BunshnApp {
             return false;
         };
         let here = Some(window.window_handle()) == windows::find(SETTINGS, cx);
-        if !here || self.page != Page::Keybindings {
+        if !here || self.page != Page::Shortcuts {
             self.keys.edit = None;
             return false;
         }
@@ -558,7 +558,7 @@ mod tests {
     #[gpui_kit::test]
     fn pressing_keys_changes_a_shortcut_everywhere(cx: &mut TestAppContext) {
         let (app, cx) = drawn::main_window(cx);
-        app.update(cx, |app, cx| app.open_settings(Page::Keybindings, cx));
+        app.update(cx, |app, cx| app.open_settings(Page::Shortcuts, cx));
         cx.run_until_parked();
         let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx).unwrap());
         let cx = &mut VisualTestContext::from_window(window, cx);
@@ -628,7 +628,7 @@ mod tests {
     #[gpui_kit::test]
     fn keys_are_recorded_only_while_settings_is_in_front(cx: &mut TestAppContext) {
         let (app, cx) = drawn::main_window(cx);
-        app.update(cx, |app, cx| app.open_settings(Page::Keybindings, cx));
+        app.update(cx, |app, cx| app.open_settings(Page::Shortcuts, cx));
         cx.run_until_parked();
         let window = cx.update(|_, cx| crate::windows::find(SETTINGS, cx));
         let window = window.expect("a window of its own");

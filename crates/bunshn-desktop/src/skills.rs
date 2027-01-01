@@ -26,8 +26,8 @@ const ROWS: usize = 20;
 
 /// What the page shows.
 pub struct SkillsPage {
-    env: EnvId,
-    project: Option<ProjectId>,
+    pub(crate) env: EnvId,
+    pub(crate) project: Option<ProjectId>,
     /// Asked since the page was opened.
     pub asked: bool,
     /// The next ask is for new lists.
@@ -66,7 +66,12 @@ impl SkillsPage {
 
 impl BunshnApp {
     /// The page of `env`'s `project`, else of the open thread's one, else of the first.
-    fn skills_for(&mut self, env: EnvId, project: Option<ProjectId>, cx: &mut Context<Self>) {
+    pub(crate) fn skills_for(
+        &mut self,
+        env: EnvId,
+        project: Option<ProjectId>,
+        cx: &mut Context<Self>,
+    ) {
         let open = self.selected_thread().map(|t| t.project_id.clone());
         let all = self.memory_projects(&env);
         let find = |id: &Option<ProjectId>| all.iter().find(|p| Some(&p.id) == id.as_ref());
@@ -242,23 +247,9 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The computer, the project and the search.
+    /// The project and the search.
     fn skills_tools(&self, pal: &Palette, cx: &mut Context<Self>) -> Div {
         let page = &self.prefs.skills;
-        let machine = self.env(&page.env).filter(|_| self.envs.len() > 1);
-        let machine = machine.map(|e| {
-            let app = cx.entity().downgrade();
-            crate::picker::machine_button(
-                app.clone(),
-                e.cfg.id.clone(),
-                crate::picker::machine_name(&e.cfg),
-                false,
-                pal.muted_fg,
-                move |env, _, cx| {
-                    app.update(cx, |a, cx| a.skills_for(env, None, cx)).ok();
-                },
-            )
-        });
         let all = self.memory_projects(&page.env);
         let mine = page.project.as_ref();
         let mine = mine.and_then(|id| all.iter().find(|p| p.id == *id));
@@ -294,23 +285,21 @@ impl BunshnApp {
             .tooltip("Refresh")
             .disabled(!asks || page.project.is_none())
             .on_click(cx.listener(|app, _, _, cx| app.skills_refresh(cx)));
-        div()
-            .children(machine.map(|m| div().flex().mt(px(12.)).child(m)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .mt(px(12.))
-                    .children(project)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(140.))
-                            .child(Input::new(&page.find).prefix(search)),
-                    )
-                    .child(refresh),
-            )
+        div().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mt(px(12.))
+                .children(project)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(140.))
+                        .child(Input::new(&page.find).prefix(search)),
+                )
+                .child(refresh),
+        )
     }
 }
 
@@ -470,7 +459,7 @@ mod tests {
         let cmd = std::iter::from_fn(|| asked.try_recv().ok())
             .find(|c| matches!(c.req, Request::ListSkills { .. }))
             .expect("asked again when the page is opened");
-        app.update(cx, |app, cx| app.show_page(Page::General, cx));
+        app.update(cx, |app, cx| app.show_page(Page::Appearance, cx));
         let _ = cmd.reply.try_send(Ok(Response::Skills(list(true))));
         assert_eq!(answer(&[], cx), 0);
     }

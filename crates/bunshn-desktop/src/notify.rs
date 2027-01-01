@@ -446,25 +446,6 @@ impl BunshnApp {
             let mark = switch("notify-mark", on, |n| &mut n.mark, cx);
             how.push(row(pal, "Mark the taskbar button", None, mark));
         }
-        if !cfg!(target_os = "macos") {
-            let tray = self.switch(
-                "close-to-tray",
-                self.settings.close_to_tray,
-                cx,
-                |app, v, _, _| app.settings.close_to_tray = v,
-            );
-            #[cfg(target_os = "linux")]
-            let no_tray = (!crate::linux::in_tray())
-                .then_some("This desktop has no tray for it: the window is minimised instead");
-            #[cfg(not(target_os = "linux"))]
-            let no_tray = None;
-            how.push(row(
-                pal,
-                "Keep running in the tray when the window closes",
-                no_tray,
-                tray,
-            ));
-        }
         div()
             .child(heading("Tell me when", pal))
             .child(card(pal, when.into()))

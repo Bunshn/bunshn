@@ -1,4 +1,4 @@
-//! Updates in the window: when to look for one, what Settings > General says about it, and
+//! Updates in the window: when to look for one, what Settings > About and updates says about it, and
 //! "Restart to update". What an update does to the files is in `update.rs`.
 
 use std::path::Path;
@@ -285,7 +285,7 @@ impl BunshnApp {
         }
     }
 
-    /// The rows of Settings > General.
+    /// The rows of Settings > About and updates.
     pub(crate) fn update_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(current) = update::current() else {
             let why = if Version::parse(update::CURRENT).is_some() {
@@ -362,7 +362,7 @@ impl BunshnApp {
             _ => return None,
         };
         let open = |app: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            app.open_settings(Page::General, cx)
+            app.open_settings(Page::About, cx)
         };
         Some(
             Button::new("update")

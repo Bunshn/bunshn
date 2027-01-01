@@ -381,7 +381,7 @@ impl BunshnApp {
         }
         let text = if down > 0 {
             format!(
-                "{text}   ·   {down} other environment{} offline",
+                "{text}   ·   {down} other computer{} offline",
                 if down == 1 { "" } else { "s" }
             )
         } else {

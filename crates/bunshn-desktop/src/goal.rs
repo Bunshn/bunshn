@@ -821,7 +821,7 @@ impl BunshnApp {
         )
     }
 
-    /// Make the fields in Settings > General.
+    /// Make the fields in Settings.
     pub(crate) fn goal_defaults_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let caps: Vec<_> = self
             .envs
@@ -931,26 +931,17 @@ impl BunshnApp {
         .detach();
     }
 
-    /// For Settings: where new goals stop, for each machine, with its name when there are several.
-    pub(crate) fn goal_defaults(&self, pal: &Palette) -> Vec<(String, AnyElement)> {
-        let several = self.envs.len() > 1;
-        let envs = self.envs.iter();
-        envs.filter_map(|e| {
-            let [rounds, money, tokens] = &self.goals.defaults.get(&e.cfg.id)?.fields;
-            let title = match several {
-                true => format!("A new goal on {} stops at", e.cfg.name),
-                false => "A new goal stops at".to_owned(),
-            };
-            let fields = div()
-                .flex()
-                .flex_wrap()
-                .gap(px(16.))
-                .child(field("Rounds", rounds, 56., pal))
-                .child(field("Cost", money, 64., pal))
-                .child(field("Tokens", tokens, 64., pal));
-            Some((title, fields.into_any_element()))
-        })
-        .collect()
+    /// For Settings: where new goals stop on the computer `env`, one that said so.
+    pub(crate) fn goal_default_fields(&self, env: &str, pal: &Palette) -> Option<AnyElement> {
+        let [rounds, money, tokens] = &self.goals.defaults.get(env)?.fields;
+        let fields = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(16.))
+            .child(field("Rounds", rounds, 56., pal))
+            .child(field("Cost", money, 64., pal))
+            .child(field("Tokens", tokens, 64., pal));
+        Some(fields.into_any_element())
     }
 }
 
