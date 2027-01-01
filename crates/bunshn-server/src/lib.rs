@@ -2874,7 +2874,7 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let mut result = core.handle(req).await;
+                        let mut result = core.from_client(req).await;
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
                         }
@@ -2895,7 +2895,7 @@ async fn serve_connection(
                         Ok(Response::Ok)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
-                    req => core.handle(req).await,
+                    req => core.from_client(req).await,
                 };
                 (id, result)
             }

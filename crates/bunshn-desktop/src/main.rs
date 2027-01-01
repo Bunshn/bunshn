@@ -1077,13 +1077,26 @@ impl BunshnApp {
     }
 
     pub(crate) fn settle(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
-        self.fire(
-            Request::SettleThread {
-                thread_id: id,
-                settled,
-            },
-            cx,
-        );
+        // What the server deletes along with it, noted before it does.
+        let gone = match settled {
+            true => self.ends_with(&id),
+            false => Vec::new(),
+        };
+        let req = Request::SettleThread {
+            thread_id: id.clone(),
+            settled,
+        };
+        if gone.is_empty() {
+            return self.fire(req, cx);
+        }
+        self.request(req, cx, move |app, r, cx| {
+            match r {
+                Some(Ok(_)) => app.settled_with(id, gone),
+                Some(Err(e)) => app.error = Some(e),
+                None => {}
+            }
+            cx.notify();
+        });
     }
 
     /// Tell one environment (or all) how long settled threads wait before they are archived.
