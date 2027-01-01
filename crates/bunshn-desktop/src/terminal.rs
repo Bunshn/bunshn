@@ -754,6 +754,8 @@ impl BunshnApp {
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
             | EphemeralEvent::TracksAutomations
+            | EphemeralEvent::TakesLayout
+            | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::AllowedChanged

@@ -13,6 +13,7 @@ pub mod find;
 pub mod goals;
 pub mod helpers;
 pub mod here;
+pub mod layout;
 pub mod limits;
 pub mod listed;
 pub mod notes;
