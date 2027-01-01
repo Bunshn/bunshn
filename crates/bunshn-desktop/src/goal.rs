@@ -1,4 +1,4 @@
-//! A thread's goal: the strip above the message box, its rounds in the Activity tab, the mark on
+//! A thread's goal: the strip above the message box, its rounds in Observability, the mark on
 //! its sidebar row, and where a new goal stops (Settings). The server runs it (`goal.rs` there).
 
 use std::{
@@ -28,13 +28,12 @@ use crate::{
     BunshnApp, View,
     env::EnvId,
     flow::is_side,
-    settings::PanelTab,
     sidebar::{icon, spinner},
     theme::{Palette, glyph, palette, text},
     tokens,
 };
 
-/// Rounds listed in the Activity tab.
+/// Rounds listed in Observability.
 const MAX_ROUNDS: usize = 30;
 
 #[derive(Default)]
@@ -314,7 +313,7 @@ impl BunshnApp {
         }
         match goals::command(&u.text) {
             Some(Word::Show) if self.goals.by.contains_key(id) => {
-                self.set_panel_tab(PanelTab::Activity, window, cx);
+                self.observe_rounds(window, cx);
                 true
             }
             Some(Word::Set(_)) => {
@@ -596,9 +595,7 @@ impl BunshnApp {
                 .line_clamp(2)
                 .font_weight(FontWeight::MEDIUM)
                 .child(g.text.clone())
-                .on_click(cx.listener(|app, _, window, cx| {
-                    app.set_panel_tab(PanelTab::Activity, window, cx)
-                }))
+                .on_click(cx.listener(|app, _, window, cx| app.observe_rounds(window, cx)))
                 .into_any_element(),
         };
         Some(
@@ -715,7 +712,7 @@ impl BunshnApp {
             )
     }
 
-    /// The goal's figures and its rounds, first in the Activity tab.
+    /// The goal's figures and its rounds, first among a thread's figures.
     pub(crate) fn render_rounds(&self, pal: &Palette, id: &ThreadId) -> Option<Div> {
         let g = self.goals.by.get(id).filter(|g| !g.rounds.is_empty())?;
         let p = self.threads.iter().find(|t| &t.id == id)?.provider;
@@ -726,7 +723,7 @@ impl BunshnApp {
             ("worked", minutes(worked_ms(g, now))),
             ("stops at", amount(&g.cap, by_money(g, p))),
         ];
-        let tiles = tiles.map(|(l, v)| crate::activity::tile(pal, l, v, None));
+        let tiles = tiles.map(|(l, v)| crate::observe::tile(pal, l, v, None));
         let early = g.rounds.len().saturating_sub(MAX_ROUNDS);
         let small = || div().text_size(px(text::SM)).text_color(pal.muted_fg);
         let rows = g.rounds[early..].iter().map(|r| {

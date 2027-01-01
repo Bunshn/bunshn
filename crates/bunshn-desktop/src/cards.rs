@@ -250,7 +250,7 @@ impl BunshnApp {
     /// The step that runs may be changing files.
     pub(crate) fn writes_now(&self) -> bool {
         self.running_step()
-            .is_some_and(|t| crate::activity::writes(&t.name))
+            .is_some_and(|t| crate::observe::writes(&t.name))
     }
 
     /// What a step looked up in threads.

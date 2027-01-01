@@ -4,7 +4,6 @@
 
 mod actions;
 mod active;
-mod activity;
 mod add_tool;
 mod allowed;
 mod aloud;
@@ -334,7 +333,6 @@ struct BunshnApp {
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
     chat_focus: FocusHandle,
     panel_focus: FocusHandle,
-    activity_scroll: ScrollHandle,
     renaming: bool,
     focus_rename: bool,
     rename_input: Entity<InputState>,
@@ -366,10 +364,6 @@ struct BunshnApp {
     diff_base_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
-    /// The turn the Activity tab is narrowed to; `None` covers the whole thread.
-    activity_turn: Option<usize>,
-    /// What the selected thread's sub-threads did, for the Activity tab's totals.
-    activity_subs: HashMap<ThreadId, activity::SubAct>,
     /// Git status by thread, from `GetGitStatus` and `GitStatusChanged`.
     git: HashMap<ThreadId, GitStatus>,
     /// The composer's workspace choice (new worktree and its base) for the thread to start.
@@ -686,8 +680,6 @@ impl BunshnApp {
             turn_sel,
             diff_base_sel,
             latest: None,
-            activity_turn: None,
-            activity_subs: HashMap::new(),
             git: HashMap::new(),
             ws: git::WsDraft::default(),
             branches: Vec::new(),
@@ -722,7 +714,6 @@ impl BunshnApp {
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
-            activity_scroll: ScrollHandle::new(),
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
@@ -1167,15 +1158,12 @@ impl BunshnApp {
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
-        self.activity_turn = None;
-        self.activity_subs.clear();
         self.latest = None;
         self.diff.reset();
         self.ws = git::WsDraft::default();
         self.put_setup(&typed, window, cx);
         self.load(cx);
         self.fetch_turns(window, cx);
-        self.activity_sync(cx);
         self.fetch_git(cx);
         self.files_sync(window, cx);
         self.code_sync(cx);
@@ -2076,7 +2064,6 @@ impl BunshnApp {
                     if self.selected.as_ref() == Some(&thread_id) {
                         self.fetch_tools(thread_id.clone(), false, cx);
                     }
-                    self.activity_refresh(&thread_id, cx);
                 }
                 if matches!(
                     ev,

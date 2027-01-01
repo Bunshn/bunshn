@@ -25,7 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::activity::tile;
+use crate::observe::tile;
 use crate::panel::section;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};

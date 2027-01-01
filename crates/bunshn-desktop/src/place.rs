@@ -148,9 +148,10 @@ impl Places {
     /// in the strip, and each tool is in one place, whatever the file says.
     pub fn restore(&mut self) {
         let gone = |t: PanelTab| {
-            use PanelTab::{Automations, Handoff, Log, Preview};
-            // Automations has a page now; a file from before may still name the tab.
-            matches!(t, Preview | Handoff | Log | Automations)
+            use PanelTab::{Activity, Automations, Handoff, Log, Preview};
+            // Automations and Observability have pages now; a file from before may still name
+            // their tabs.
+            matches!(t, Preview | Handoff | Log | Automations | Activity)
         };
         let mut out: Vec<PanelTab> = Vec::new();
         let mut keep = |t: &PanelTab| {
@@ -346,8 +347,8 @@ impl Places {
 impl Places {
     /// `tool` may be in a window. The others stay docked in every mode.
     pub fn can_leave(tool: PanelTab) -> bool {
-        use PanelTab::{Activity, Code, Context, Diff, Files, Scratch};
-        matches!(tool, Context | Scratch | Activity | Diff | Files | Code)
+        use PanelTab::{Code, Context, Diff, Files, Scratch};
+        matches!(tool, Context | Scratch | Diff | Files | Code)
     }
 
     pub fn opens(&self) -> Opens {

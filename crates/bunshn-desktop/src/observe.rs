@@ -155,6 +155,45 @@ fn merged(newest: Vec<ThreadEvent>, old: Vec<ThreadEvent>) -> Vec<ThreadEvent> {
     newest.into_iter().chain(older).collect()
 }
 
+/// It changes files, or runs a command that can.
+pub(crate) fn writes(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let words = [
+        "bash", "shell", "command", "exec", "terminal", "edit", "write", "patch", "create",
+        "delete",
+    ];
+    words.iter().any(|w| n.contains(w))
+}
+
+pub(crate) fn tile(pal: &Palette, label: &str, value: String, tone: Option<Hsla>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(pal.card)
+        .border_1()
+        .border_color(pal.border)
+        .child(
+            div()
+                .text_size(px(crate::theme::text::XL))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(tone.unwrap_or(pal.foreground))
+                .truncate()
+                .child(value),
+        )
+        .child(
+            div()
+                .text_size(px(crate::theme::text::XS))
+                .text_color(pal.muted_fg)
+                .truncate()
+                .child(label.to_owned()),
+        )
+}
+
 fn tone(pal: &Palette, e: &ThreadEvent) -> Hsla {
     match (e.result, e.kind) {
         (EventResult::Failed, _) => pal.error,
@@ -199,7 +238,7 @@ fn tiles(pal: &Palette, facts: Vec<figures::Fact>) -> Div {
         .gap(px(8.))
         .children(facts.into_iter().map(|f| {
             let tone = f.bad.then_some(pal.error_fg);
-            crate::activity::tile(pal, &f.label, f.value, tone)
+            tile(pal, &f.label, f.value, tone)
                 .flex_basis(px(120.))
                 .min_w(px(110.))
         }))
@@ -245,6 +284,15 @@ impl BunshnApp {
             app.open_overview(cx);
             app.observe_load(cx);
         });
+    }
+
+    /// The selected thread's figures, which begin with its goal's rounds.
+    pub(crate) fn observe_rounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.observe_thread(id, None, window, cx);
+        self.observe.tab = Tab::Figures;
     }
 
     /// Back to all threads.
