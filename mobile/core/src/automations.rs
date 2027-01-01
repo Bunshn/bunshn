@@ -4,7 +4,7 @@
 use bunshn_client::choices::{harness_name, mode_label};
 use bunshn_protocol::{
     Automation, AutomationTarget, MessageTo, PermissionMode, Project, ProjectId, Provider, Request,
-    Response, Thread, ThreadId, Trigger,
+    Response, RunState, Thread, ThreadId, Trigger,
 };
 
 use crate::model::State;
@@ -36,6 +36,31 @@ pub struct AutoRow {
     /// Why the last run failed, "" if it did not.
     pub error: String,
     pub on: bool,
+    /// The title of the thread it works inside, "" if it starts threads of its own. Settling
+    /// that thread deletes it.
+    pub thread: String,
+    /// "at 09:00 · 2 packages updated", "" before the first run.
+    pub last: String,
+    pub result: Option<AutoResult>,
+    /// When it last ran: a new value says to ask for the runs again.
+    pub ran: i64,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoResult {
+    Working,
+    Well,
+    Asks,
+    Failed,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct AutoRun {
+    pub said: String,
+    pub when: String,
+    pub result: AutoResult,
+    /// The thread to open, "" if there is none any more.
+    pub thread: String,
 }
 
 /// One that is looked at.
@@ -47,6 +72,10 @@ pub struct AutoInfo {
     pub place: String,
     /// `Core::automation_form` has it.
     pub editable: bool,
+    /// Newest first.
+    pub runs: Vec<AutoRun>,
+    /// A run that ended well settles itself; `None`: nothing to choose here.
+    pub settles: Option<bool>,
 }
 
 /// What the form of an automation says.
@@ -295,7 +324,18 @@ impl State {
             when += &format!(" · next {next}");
         }
         let project = self.project(&a.project_id.0);
+        let thread = match &a.target {
+            AutomationTarget::Thread(id) | AutomationTarget::NewChild(id) => {
+                self.thread(id).map_or(String::new(), |t| t.title.clone())
+            }
+            AutomationTarget::NewThread => String::new(),
+        };
+        let last = self.runs_of(a, now, phone).into_iter().next();
         AutoRow {
+            thread,
+            result: last.as_ref().map(|r| r.result),
+            last: last.map_or(String::new(), |r| format!("{} · {}", r.when, r.said)),
+            ran: a.last_run.unwrap_or(0),
             id: a.id.clone(),
             project: project.map_or(String::new(), |p| p.name.clone()),
             name: a.name.clone(),
@@ -306,6 +346,44 @@ impl State {
             },
             on: a.enabled,
         }
+    }
+
+    fn runs_of(&self, a: &Automation, now: i64, phone: &dyn Fn(i64) -> i32) -> Vec<AutoRun> {
+        let Some(log) = self.auto_logs.get(&a.id) else {
+            return Vec::new();
+        };
+        let run = |r: &bunshn_protocol::AutomationRun| {
+            let (result, otherwise) = match r.state {
+                RunState::Working => (AutoResult::Working, "Working"),
+                RunState::Well => (AutoResult::Well, "No reply"),
+                RunState::Asks => (AutoResult::Asks, "Needs you"),
+                RunState::Failed => (AutoResult::Failed, "Failed"),
+            };
+            let said = match r.said.is_empty() || r.state == RunState::Working {
+                true => otherwise.to_owned(),
+                false => start(&r.said, 200),
+            };
+            let there = r.thread_id.as_ref().filter(|t| self.thread(t).is_some());
+            AutoRun {
+                said,
+                when: at(r.at, now, phone),
+                result,
+                thread: there.map_or(String::new(), |t| t.0.clone()),
+            }
+        };
+        log.runs.iter().map(run).collect()
+    }
+
+    /// The automations that settling `id` deletes.
+    fn ends_with(&self, id: &ThreadId) -> Vec<Automation> {
+        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
+        let all = bunshn_protocol::settled_with(&self.threads, default, id);
+        let below = |id: &ThreadId| all.iter().any(|t| &t.id == id);
+        let ends = |a: &&Automation| match &a.target {
+            AutomationTarget::Thread(t) | AutomationTarget::NewChild(t) => below(t),
+            AutomationTarget::NewThread => false,
+        };
+        self.automations.iter().filter(ends).cloned().collect()
     }
 
     /// By project, in the order of the projects, the oldest first.
@@ -547,6 +625,16 @@ impl Core {
             text: a.prompt.clone(),
             place: me.state.auto_place(&a.target, &a.project_id),
             editable: me.state.auto_form(&id).is_some(),
+            runs: me
+                .state
+                .runs_of(a, now_ms(), &|at| self.listener.offset(at)),
+            // Only a thread that it made may settle itself.
+            settles: (me.tracks_automations == Some(me.conn)
+                && !matches!(a.target, AutomationTarget::Thread(_)))
+            .then(|| {
+                let log = me.state.auto_logs.get(&id);
+                log.is_some_and(|l| l.options.settles)
+            }),
         })
     }
 
@@ -602,11 +690,95 @@ impl Core {
         self.change(Request::DeleteAutomation { id });
     }
 
+    /// Ask for the runs and options, of a computer that keeps them.
+    pub async fn load_automations(&self) {
+        {
+            let me = lock(&self.inner);
+            if me.tracks_automations != Some(me.conn) {
+                return;
+            }
+        }
+        let Ok(Response::AutomationLogs(logs)) = self.ask(Request::GetAutomationLogs).await else {
+            return;
+        };
+        let logs: std::collections::HashMap<_, _> = (logs.into_iter())
+            .map(|l| (l.automation_id.clone(), l))
+            .collect();
+        let mut me = lock(&self.inner);
+        // Only news: the screen asks again when something changes.
+        if me.state.auto_logs != logs {
+            me.state.auto_logs = logs;
+            drop(me);
+            self.listener.changed();
+        }
+    }
+
+    pub fn set_automation_settles(&self, id: String, on: bool) {
+        let options = {
+            let mut me = lock(&self.inner);
+            let Some(log) = me.state.auto_logs.get_mut(&id) else {
+                return;
+            };
+            log.options.settles = on;
+            log.options.clone()
+        };
+        self.change(Request::SetAutomationOptions { id, options });
+    }
+
+    /// What the last settle deleted, in one line; "" if nothing.
+    pub fn automations_gone(&self) -> String {
+        match &lock(&self.inner).state.auto_gone {
+            Some((_, gone)) => match gone.as_slice() {
+                [one] => format!("Settled. Its automation “{}” is deleted.", one.name),
+                many => format!("Settled. Its {} automations are deleted.", many.len()),
+            },
+            None => String::new(),
+        }
+    }
+
+    pub fn dismiss_gone(&self) {
+        lock(&self.inner).state.auto_gone = None;
+        self.listener.changed();
+    }
+
+    /// The thread and the automations that went with it come back.
+    pub fn undo_settle(&self) {
+        let gone = {
+            let mut me = lock(&self.inner);
+            // What cannot be sent would be lost: keep the line.
+            if me.state.conn != Link::Online {
+                return;
+            }
+            me.state.auto_gone.take()
+        };
+        let Some((thread, automations)) = gone else {
+            return;
+        };
+        self.settle(thread.0, false);
+        for a in automations {
+            self.change(Request::SaveAutomation(Box::new(a)));
+        }
+    }
+
     /// They can be shown: the computer has said which it has, now or before.
     pub fn has_automations(&self) -> bool {
         let me = lock(&self.inner);
         me.state.conn == Link::Online && !me.state.projects.is_empty()
             || !me.state.automations.is_empty()
+    }
+}
+
+impl Core {
+    /// Before `thread` is settled: what the computer deletes along with it.
+    pub(crate) fn note_gone(&self, thread: &ThreadId, settled: bool) {
+        let mut me = lock(&self.inner);
+        let tracks = me.tracks_automations == Some(me.conn) && me.state.conn == Link::Online;
+        if settled && tracks {
+            let gone = me.state.ends_with(thread);
+            if !gone.is_empty() {
+                me.state.auto_gone = Some((thread.clone(), gone));
+            }
+        }
     }
 }
 

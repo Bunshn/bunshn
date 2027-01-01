@@ -753,6 +753,7 @@ impl BunshnApp {
             | EphemeralEvent::ShowsHelpers
             | EphemeralEvent::TellsProjects
             | EphemeralEvent::TimesTurns
+            | EphemeralEvent::TracksAutomations
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::AllowedChanged

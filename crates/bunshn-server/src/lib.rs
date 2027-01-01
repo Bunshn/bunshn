@@ -9,6 +9,7 @@ mod allowed;
 mod antigravity;
 mod attachments;
 mod automation;
+mod automation_log;
 mod branches;
 mod checkpoint;
 mod claude;
@@ -1098,6 +1099,15 @@ impl Core {
                 let a = lock(&self.store).automation(&id)?;
                 self.run_automation(a, None).await;
                 Ok(Response::Ok)
+            }
+            Request::GetAutomationLogs => lock(&self.store)
+                .automation_logs()
+                .map(Response::AutomationLogs),
+            Request::SetAutomationOptions { id, options } => {
+                lock(&self.store).set_automation_options(&id, options)
+            }
+            Request::DraftAutomation { project_id, text } => {
+                Box::pin(self.draft_automation(project_id, text)).await
             }
             Request::CancelResume { thread_id } => {
                 self.cancel_resume(&thread_id);
@@ -2863,6 +2873,8 @@ async fn serve_connection(
     write_frame(&mut send, &widgets).await?;
     let allowed = ServerMsg::Ephemeral(EphemeralEvent::AllowedChanged);
     write_frame(&mut send, &allowed).await?;
+    let tracks = ServerMsg::Ephemeral(EphemeralEvent::TracksAutomations);
+    write_frame(&mut send, &tracks).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -2941,7 +2953,7 @@ async fn serve_connection(
                                 };
                                 lock(&core.store).press_widget(&watch, press)
                             }
-                            req => core.handle(req).await,
+                            req => core.client_asks(req).await,
                         };
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
@@ -2966,7 +2978,7 @@ async fn serve_connection(
                         lock(&core.store).get_widgets(&watch, scopes, have)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
-                    req => core.handle(req).await,
+                    req => core.client_asks(req).await,
                 };
                 (id, result)
             }
@@ -3116,6 +3128,7 @@ impl Follows {
             | EphemeralEvent::WidgetChanged { .. }
             | EphemeralEvent::WidgetGone { .. }
             | EphemeralEvent::AllowedChanged
+            | EphemeralEvent::TracksAutomations
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
@@ -3186,6 +3199,7 @@ fn lane(req: &Request) -> Lane {
         | Request::StartWithFiles { .. }
         | Request::SpawnThread { worktree: true, .. }
         | Request::RunAutomation { .. }
+        | Request::DraftAutomation { .. }
         | Request::RemoveProject { .. }
         | Request::RemoveProjectStashed { .. }
         | Request::ListBranchesDetailed { .. }

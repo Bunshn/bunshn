@@ -53,11 +53,7 @@ impl BunshnApp {
             false => Vec::new(),
         };
         if working.is_empty() {
-            let req = Request::SettleThread {
-                thread_id: id,
-                settled,
-            };
-            return self.fire(req, cx);
+            return self.settle_now(id, settled, cx);
         }
         let title = match working.len() {
             1 => "1 is still working".to_owned(),
@@ -86,14 +82,34 @@ impl BunshnApp {
     /// Settling first: the server then knows that what ends now is put away.
     fn stop_and_settle(&mut self, id: ThreadId, cx: &mut Context<Self>) {
         let working = self.working_in(&id);
-        let req = Request::SettleThread {
-            thread_id: id,
-            settled: true,
-        };
-        self.fire(req, cx);
+        self.settle_now(id, true, cx);
         for thread_id in working {
             self.fire(Request::Interrupt { thread_id }, cx);
         }
+    }
+
+    /// Without asking. The server deletes the automations that work in what is settled: say so.
+    pub(crate) fn settle_now(&mut self, id: ThreadId, settled: bool, cx: &mut Context<Self>) {
+        // Noted before they go.
+        let gone = match settled {
+            true => self.ends_with(&id),
+            false => Vec::new(),
+        };
+        let req = Request::SettleThread {
+            thread_id: id.clone(),
+            settled,
+        };
+        if gone.is_empty() {
+            return self.fire(req, cx);
+        }
+        self.request(req, cx, move |app, r, cx| {
+            match r {
+                Some(Ok(_)) => app.automations_gone(id, gone),
+                Some(Err(e)) => app.error = Some(e),
+                None => {}
+            }
+            cx.notify();
+        });
     }
 
     /// The thread `id` and what is settled with it.

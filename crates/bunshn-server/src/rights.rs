@@ -65,6 +65,9 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::SaveAutomation(..)
         | Request::DeleteAutomation { .. }
         | Request::RunAutomation { .. }
+        | Request::GetAutomationLogs
+        | Request::SetAutomationOptions { .. }
+        | Request::DraftAutomation { .. }
         | Request::PolishText { .. }
         | Request::BrowseFolders { .. }
         | Request::ArchiveThread { .. }
