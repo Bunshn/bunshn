@@ -400,7 +400,12 @@ mod tests {
         let id = bunshn_protocol::ProjectId("p".into());
         app.update(cx, |app, cx| app.open_settings(Page::Voice, cx));
         let window = opened(cx);
-        for page in [Page::Git, Page::Memory, Page::Projects, Page::Appearance] {
+        for page in [
+            Page::Computer,
+            Page::Memory,
+            Page::Projects,
+            Page::Appearance,
+        ] {
             app.update_in(cx, |app, window, cx| {
                 window.activate_window();
                 match page {

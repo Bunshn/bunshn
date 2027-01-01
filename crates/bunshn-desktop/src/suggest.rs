@@ -142,26 +142,16 @@ impl BunshnApp {
         .detach();
     }
 
-    /// For Settings: the switch of each machine that said how it stands, with its name when there
-    /// are several.
-    pub(crate) fn suggest_switches(&self, cx: &mut Context<Self>) -> Vec<(String, Switch)> {
-        let several = self.envs.len() > 1;
-        let one = |e: &crate::env::Env| {
-            let on = e.suggests?;
-            let title = match several {
-                true => format!("Suggest the next prompt on {}", e.cfg.name),
-                false => "Suggest the next prompt".to_owned(),
-            };
-            let env = e.cfg.id.clone();
-            let switch = Switch::new(SharedString::from(format!("suggest-{env}")))
-                .checked(on)
-                .disabled(!e.connected())
-                .on_click(
-                    cx.listener(move |app, on: &bool, _, cx| app.set_suggests(&env, *on, cx)),
-                );
-            Some((title, switch))
-        };
-        self.envs.iter().filter_map(one).collect()
+    /// For Settings: the switch of the computer `env`, once it said how it stands.
+    pub(crate) fn suggest_switch(&self, env: &str, cx: &mut Context<Self>) -> Option<Switch> {
+        let e = self.env(env)?;
+        let on = e.suggests?;
+        let env = e.cfg.id.clone();
+        let switch = Switch::new("suggest")
+            .checked(on)
+            .disabled(!e.connected())
+            .on_click(cx.listener(move |app, on: &bool, _, cx| app.set_suggests(&env, *on, cx)));
+        Some(switch)
     }
 }
 

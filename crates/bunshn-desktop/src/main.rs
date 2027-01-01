@@ -21,6 +21,7 @@ mod chrome;
 mod codemap;
 mod complete;
 mod composer;
+mod computer;
 mod conflict;
 mod context;
 mod delete;
@@ -311,6 +312,8 @@ struct BunshnApp {
     view: View,
     overview: overview::OverviewState,
     page: prefs::Page,
+    /// The computer of Settings' computer page.
+    computer: env::EnvId,
     palette: Option<palette::PaletteUi>,
     prefs: prefs::PrefSelects,
     keys: keys::KeysPage,
@@ -638,6 +641,7 @@ impl BunshnApp {
             view: View::Chat,
             overview: Default::default(),
             page: prefs::Page::Appearance,
+            computer: env::LOCAL.to_owned(),
             palette: None,
             prefs,
             keys,

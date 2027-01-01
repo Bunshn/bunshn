@@ -1135,7 +1135,7 @@ pub(crate) mod window_tests {
             assert_eq!(app.settings.environments[0].kind, server("aa", "3"));
             assert_eq!(app.env_of_project(&p.id).cfg.id, tower);
 
-            app.open_settings(crate::prefs::Page::Computers, cx);
+            app.open_computer(crate::env::LOCAL.to_owned(), cx);
         });
         // The page draws with several of them.
         cx.run_until_parked();

@@ -23,7 +23,6 @@ use crate::BunshnApp;
 use crate::branchmenu::Act;
 use crate::cards::glyph;
 use crate::linked_image::open_web;
-use crate::prefs::Page;
 use crate::settings::PanelTab;
 use crate::shell::ellipsize_middle;
 use crate::sidebar::{icon, spinner};
@@ -918,11 +917,15 @@ impl BunshnApp {
                             .link()
                             .small()
                             .label("Git settings")
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.show_in_main(window, cx, |app, _, cx| {
-                                    app.open_settings(Page::Git, cx)
+                            .on_click({
+                                let env = self.env_of_project(&t.project_id).cfg.id.clone();
+                                cx.listener(move |app, _, window, cx| {
+                                    let env = env.clone();
+                                    app.show_in_main(window, cx, |app, _, cx| {
+                                        app.open_computer(env, cx)
+                                    })
                                 })
-                            })),
+                            }),
                     ),
             );
         }

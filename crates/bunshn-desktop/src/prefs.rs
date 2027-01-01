@@ -2,7 +2,7 @@
 //! and agents, computers, Bunshn. Group 1 is about this device only.
 
 use bunshn_client::turn::Detail;
-use bunshn_protocol::{AgentLimits, AgentPriority, ChildEffort, EphemeralEvent, Request, Response};
+use bunshn_protocol::{Request, Response};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
@@ -44,9 +44,8 @@ pub enum Page {
     Memory,
     Skills,
     Tools,
-    Computers,
-    Git,
-    Advanced,
+    /// The page of one computer, `BunshnApp::computer`.
+    Computer,
     About,
     /// A view of its own, opened from About and updates.
     WhatsNew,
@@ -74,7 +73,8 @@ const GROUPS: [(&str, &[Page]); 4] = [
             Page::Tools,
         ],
     ),
-    ("Computers", &[Page::Computers, Page::Git, Page::Advanced]),
+    // One row for each computer, then "Add computer".
+    ("Computers", &[]),
     ("Bunshn", &[Page::About]),
 ];
 
@@ -91,9 +91,7 @@ impl Page {
             Page::Memory => "Memory",
             Page::Skills => "Skills",
             Page::Tools => "Tools",
-            Page::Computers => "Computers",
-            Page::Git => "Git & worktrees",
-            Page::Advanced => "Advanced",
+            Page::Computer => "Computer",
             Page::About => "About and updates",
             Page::WhatsNew => "What's new",
         }
@@ -111,9 +109,7 @@ impl Page {
             Page::Memory => "notebook-pen",
             Page::Skills => "sparkles",
             Page::Tools => "wrench",
-            Page::Computers => "server",
-            Page::Git => "git-branch",
-            Page::Advanced => "sliders-horizontal",
+            Page::Computer => "server",
             Page::About => "info",
             Page::WhatsNew => "sparkles",
         }
@@ -153,21 +149,23 @@ pub struct PrefSelects {
     dict_custom: Entity<gpui_kit::component::input::TextareaState>,
     pub(crate) steering: crate::projects::Steering,
     pub(crate) offered: crate::actions::Offered,
-    git_dir: Entity<InputState>,
-    git_prefix: Entity<InputState>,
+    pub(crate) git_dir: Entity<InputState>,
+    pub(crate) git_prefix: Entity<InputState>,
     pub(crate) own_editor: Entity<InputState>,
     /// The server's git settings, once it has answered.
-    git: Option<bunshn_protocol::GitSettings>,
+    pub(crate) git: Option<bunshn_protocol::GitSettings>,
     /// The git hosts and who is signed in to each.
-    forges: Vec<bunshn_protocol::Forge>,
-    /// Asked since the Git page was last opened.
-    git_asked: bool,
-    /// Agent limits were asked for since the Advanced page was last opened.
-    limits_asked: bool,
-    /// The same of the Providers page.
+    pub(crate) forges: Vec<bunshn_protocol::Forge>,
+    /// Asked since a computer's page was last opened.
+    pub(crate) git_asked: bool,
+    /// The same of the agent limits.
+    pub(crate) limits_asked: bool,
+    /// And of the prompt suggestions.
     pub(crate) suggests_asked: bool,
-    /// The computer the Git page is about.
-    git_env: EnvId,
+    /// The computer whose git settings the fields are about.
+    pub(crate) git_env: EnvId,
+    /// The page that was drawn last, and its computer.
+    shown: Option<(Page, EnvId)>,
     pub(crate) tools: crate::tools::ToolsPage,
     pub(crate) skills: crate::skills::SkillsPage,
     pub(crate) memory: crate::memory::MemoryPage,
@@ -428,6 +426,7 @@ impl PrefSelects {
             limits_asked: false,
             suggests_asked: false,
             git_env: crate::env::LOCAL.to_owned(),
+            shown: None,
             tools: Default::default(),
             skills: crate::skills::SkillsPage::new(window, cx),
             memory: crate::memory::MemoryPage::new(window, cx),
@@ -473,6 +472,8 @@ pub(crate) fn row(
     desc: Option<&str>,
     control: impl IntoElement,
 ) -> AnyElement {
+    #[cfg(test)]
+    tests::SHOWN.with_borrow_mut(|all| all.push(title.to_owned()));
     wrapping()
         .min_h(px(46.))
         .px(px(16.))
@@ -631,7 +632,7 @@ impl BunshnApp {
         self.prefs.memory.asked = false;
         self.prefs.skills.asked = false;
         match page {
-            Page::Computers | Page::About => self.look_at_servers(cx),
+            Page::Computer => self.look_at_servers(cx),
             Page::Voice => self.voice_look(cx),
             _ => {}
         }
@@ -678,6 +679,17 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.steering_left(self.page == Page::Projects, cx);
+        if self.env(&self.computer).is_none() {
+            self.computer = crate::env::LOCAL.to_owned();
+        }
+        // A field loses no focus when its page goes: what was typed is saved then.
+        let here = (self.page, self.computer.clone());
+        if self.prefs.shown.as_ref() != Some(&here) {
+            self.prefs.shown = Some(here);
+            self.git_settings_save(window, cx);
+            self.save_own_editor(cx);
+            self.save_all_goal_defaults(cx);
+        }
         self.goal_defaults_sync(window, cx);
         let pal = palette(cx);
         // What's new is reached from About and updates.
@@ -704,6 +716,24 @@ impl BunshnApp {
                 .child(p.label())
                 .on_click(cx.listener(move |app, _, _, cx| app.show_page(p, cx)))
         };
+        let mut items: Vec<AnyElement> = Vec::new();
+        for (i, (group, pages)) in GROUPS.iter().enumerate() {
+            let title = div()
+                .flex_none()
+                .px_2()
+                .pb(px(2.))
+                .when(i > 0, |d| d.mt(px(10.)))
+                .text_size(px(crate::theme::text::XS))
+                .text_color(pal.muted_fg)
+                .child(*group);
+            items.push(title.into_any_element());
+            for p in *pages {
+                items.push(nav_item(*p, cx).flex_none().into_any_element());
+            }
+            if pages.is_empty() {
+                items.extend(self.computer_nav(&pal, cx));
+            }
+        }
         let nav = div()
             .flex()
             .flex_col()
@@ -726,20 +756,7 @@ impl BunshnApp {
                     .gap(px(2.))
                     .p_2()
                     .overflow_y_scroll()
-                    .children(GROUPS.iter().enumerate().flat_map(|(i, (group, pages))| {
-                        let title = div()
-                            .flex_none()
-                            .px_2()
-                            .pb(px(2.))
-                            .when(i > 0, |d| d.mt(px(10.)))
-                            .text_size(px(crate::theme::text::XS))
-                            .text_color(pal.muted_fg)
-                            .child(*group);
-                        let items = pages.iter().map(|p| nav_item(*p, cx).flex_none());
-                        std::iter::once(title.into_any_element())
-                            .chain(items.map(IntoElement::into_any_element))
-                            .collect::<Vec<_>>()
-                    })),
+                    .children(items),
             )
             .child(
                 div()
@@ -764,9 +781,7 @@ impl BunshnApp {
             Page::Memory => self.page_memory(&pal, window, cx),
             Page::Skills => self.page_skills(&pal, window, cx),
             Page::Tools => self.page_tools(&pal, window, cx),
-            Page::Computers => self.page_computers(&pal, cx),
-            Page::Git => self.page_git(&pal, window, cx),
-            Page::Advanced => self.page_advanced(&pal, window, cx),
+            Page::Computer => self.page_computer(&pal, window, cx),
             Page::About => self.page_about(&pal, cx),
             Page::WhatsNew => self.page_whats_new(&pal, cx),
         };
@@ -797,7 +812,12 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::XL))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(pal.foreground)
-                    .child(self.page.label()),
+                    .child(match self.env(&self.computer) {
+                        Some(e) if self.page == Page::Computer => {
+                            crate::picker::machine_name(&e.cfg)
+                        }
+                        _ => self.page.label().into(),
+                    }),
             )
             .children(picker)
             .child(div().flex_1())
@@ -954,340 +974,6 @@ impl BunshnApp {
         card(pal, rows)
     }
 
-    fn page_computers(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let mono = |t: String| {
-            div()
-                .max_w(px(320.))
-                .truncate()
-                .font_family(theme::mono())
-                .text_size(px(crate::theme::text::SM))
-                .text_color(pal.muted_fg)
-                .child(t)
-        };
-        let rows: Vec<AnyElement> = self
-            .envs
-            .iter()
-            .enumerate()
-            .map(|(i, e)| {
-                let (dot, state) = match &e.status {
-                    // The green dot says connected; the version is on Advanced.
-                    crate::net::Status::Connected => (pal.success, None),
-                    crate::net::Status::Connecting => {
-                        (pal.warning_fg, Some(e.cfg.kind.connecting().to_owned()))
-                    }
-                    crate::net::Status::Disconnected(r) => (pal.error, Some(r.clone())),
-                };
-                let detail = match &e.cfg.kind {
-                    crate::env::Kind::Quic { cert_sha256, .. } => format!(
-                        "{} · cert {}",
-                        e.cfg.describe(),
-                        crate::env::short_fingerprint(cert_sha256)
-                    ),
-                    _ => e.cfg.describe(),
-                };
-                let update = self.server_update_line(&e.cfg.id, i, pal, cx);
-                let (id, named) = (e.cfg.id.clone(), e.cfg.id.clone());
-                let action = div().flex().when(id != crate::env::LOCAL, |d| {
-                    d.child(
-                        Button::new(("env-name", i))
-                            .icon(icon("pencil"))
-                            .ghost()
-                            .small()
-                            .tooltip("Rename computer")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                let what = crate::menus::Renamed::Environment(named.clone());
-                                app.open_rename(what, window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("env-rm", i))
-                            .icon(icon("trash"))
-                            .ghost()
-                            .small()
-                            .tooltip("Remove computer")
-                            .on_click(cx.listener(move |app, _, window, cx| {
-                                app.confirm_remove_environment(id.clone(), window, cx)
-                            })),
-                    )
-                });
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px_4()
-                    .py(px(10.))
-                    .child(
-                        icon(e.cfg.icon())
-                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                            .text_color(pal.muted_fg),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(div().size(px(7.)).rounded_full().bg(dot))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(e.cfg.name.clone()),
-                                    ),
-                            )
-                            .child(mono(detail).max_w_full())
-                            .when_some(state, |d, state| {
-                                d.child(
-                                    div()
-                                        .text_size(px(crate::theme::text::SM))
-                                        .text_color(pal.muted_fg)
-                                        .truncate()
-                                        .child(state),
-                                )
-                            })
-                            .children(update),
-                    )
-                    .child(action)
-                    .into_any_element()
-            })
-            .collect();
-        let pairing = bunshn_client::load_pairing(&self.data_dir).ok();
-        let local = vec![
-            row(
-                pal,
-                "Server address",
-                None,
-                mono(
-                    pairing
-                        .as_ref()
-                        .map_or("unknown".into(), |p| p.addr.to_string()),
-                ),
-            ),
-            row(
-                pal,
-                "Certificate",
-                None,
-                mono(pairing.as_ref().map_or("unknown".into(), |p| {
-                    crate::env::short_fingerprint(&p.cert_sha256)
-                })),
-            ),
-            row(
-                pal,
-                "Allow other devices",
-                self.pair_restart()
-                    .then_some("Applies when Bunshn next starts"),
-                self.switch(
-                    "set-listen-public",
-                    self.settings.listen_public,
-                    cx,
-                    |a, v, _, cx| {
-                        a.settings.listen_public = v;
-                        crate::net::set_listen_public(v);
-                        a.hide_pair_code(cx);
-                    },
-                ),
-            ),
-        ];
-        let mut local = local;
-        local.extend(self.pair_phone_rows(pal, cx));
-        let devices = self.device_rows(pal, cx);
-        div()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .mt(px(22.))
-                    .mb(px(8.))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new("env-add")
-                            .icon(icon("plus"))
-                            .label("Add computer")
-                            .small()
-                            .on_click(cx.listener(|app, _, window, cx| {
-                                app.open_add_env(window, cx);
-                            })),
-                    ),
-            )
-            .child(card(pal, rows))
-            .child(heading("Share this computer", pal))
-            .child(card(pal, local))
-            .when(!devices.is_empty(), |d| {
-                d.child(heading("Paired devices", pal))
-                    .child(card(pal, devices))
-            })
-            .into_any_element()
-    }
-
-    /// Ask `env` for its agent limits, or to change them.
-    fn agent_limits_ask(
-        &self,
-        env: &EnvId,
-        req: Request,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let id = env.clone();
-        let done = move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
-            use gpui_kit::component::notification::Notification;
-            match reply {
-                Some(Ok(Response::AgentLimits(limits))) => {
-                    app.agent_limits.insert(id, limits);
-                    cx.notify();
-                }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
-                _ => {}
-            }
-        };
-        self.request_to(env, req, window, cx, done);
-    }
-
-    /// The limits on agents, for each connected computer whose server has them.
-    fn agent_cards(
-        &mut self,
-        pal: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let known: Vec<_> = self
-            .envs
-            .iter()
-            .filter(|e| e.connected())
-            .filter_map(|e| Some((e, *self.agent_limits.get(&e.cfg.id)?)))
-            .map(|(e, limits)| (e.cfg.id.clone(), e.cfg.name.clone(), limits))
-            .collect();
-        // Another desktop may have changed them.
-        if !std::mem::replace(&mut self.prefs.limits_asked, true) {
-            for (env, ..) in &known {
-                self.agent_limits_ask(env, Request::GetAgentLimits, window, cx);
-            }
-        }
-        let many = self.envs.len() > 1;
-        known
-            .into_iter()
-            .enumerate()
-            .map(|(i, (env, name, limits))| {
-                let title = match many {
-                    true => format!("Agents on {name}"),
-                    false => "Agents".to_owned(),
-                };
-                let rows = self.agent_rows(pal, i, &env, limits, cx);
-                div()
-                    .child(heading(&title, pal))
-                    .child(card(pal, rows))
-                    .into_any_element()
-            })
-            .collect()
-    }
-
-    fn agent_rows(
-        &self,
-        pal: &Palette,
-        card: usize,
-        env: &EnvId,
-        limits: AgentLimits,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let change = |sub_thread_minutes, other_minutes, warm, priority| Request::SetAgentLimits {
-            sub_thread_minutes,
-            other_minutes,
-            warm,
-            priority,
-        };
-        let radios = |id: &'static str,
-                      labels: &[&'static str],
-                      selected: Option<usize>,
-                      request: Box<dyn Fn(usize) -> Request>| {
-            let env = env.clone();
-            labels
-                .iter()
-                .enumerate()
-                .fold(RadioGroup::horizontal((id, card)), |g, (i, l)| {
-                    g.child(Radio::new((id, card * 16 + i)).label(*l))
-                })
-                .selected_index(selected)
-                .on_click(cx.listener(move |app, ix: &usize, window, cx| {
-                    app.agent_limits_ask(&env, request(*ix), window, cx);
-                }))
-        };
-        let at = |all: &[u32], value| all.iter().position(|v| *v == value);
-        const SUB: [u32; 4] = [1, 5, 15, 30];
-        const OTHER: [u32; 4] = [5, 15, 30, 60];
-        const WARM: [u32; 5] = [0, 2, 4, 8, 16];
-        const PRIORITY: [AgentPriority; 3] = [
-            AgentPriority::Normal,
-            AgentPriority::BelowNormal,
-            AgentPriority::Low,
-        ];
-        let sub = radios(
-            "sub-idle",
-            &["1 min", "5 min", "15 min", "30 min"],
-            at(&SUB, limits.sub_thread_minutes),
-            Box::new(move |i| change(Some(SUB[i]), None, None, None)),
-        );
-        let other = radios(
-            "other-idle",
-            &["5 min", "15 min", "30 min", "60 min"],
-            at(&OTHER, limits.other_minutes),
-            Box::new(move |i| change(None, Some(OTHER[i]), None, None)),
-        );
-        let warm = radios(
-            "warm",
-            &["0", "2", "4", "8", "16"],
-            at(&WARM, limits.warm),
-            Box::new(move |i| change(None, None, Some(WARM[i]), None)),
-        );
-        let priority = radios(
-            "priority",
-            &["Normal", "Below normal", "Low"],
-            PRIORITY.iter().position(|p| *p == limits.priority),
-            Box::new(move |i| change(None, None, None, Some(PRIORITY[i]))),
-        );
-        vec![
-            row(pal, "End idle sub-thread agents after", None, sub),
-            row(pal, "End other idle agents after", None, other),
-            row(pal, "Idle agents kept warm", None, warm),
-            row(
-                pal,
-                "Agent CPU priority",
-                Some(
-                    "Agents and what they start themselves. Commands they run through Bunshn stay \
-                     at normal. Applies to agents started after the change",
-                ),
-                priority,
-            ),
-        ]
-    }
-
-    fn page_advanced(
-        &mut self,
-        pal: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut rows = Vec::new();
-        for (i, (title, switch)) in self.always_switches(cx).into_iter().enumerate() {
-            let what = "Threads that a usage limit stopped, when it resets within a day";
-            rows.push(row(pal, &title, (i == 0).then_some(what), switch));
-        }
-        let goals = self.goal_defaults(pal).into_iter().enumerate();
-        rows.extend(goals.map(|(i, (title, fields))| {
-            let what = "Whichever comes first. Tokens count where the harness gives no price";
-            row(pal, &title, (i == 0).then_some(what), fields)
-        }));
-        let agents = self.agent_cards(pal, window, cx);
-        div()
-            .mt(px(22.))
-            .child(card(pal, rows))
-            .children(agents)
-            .into_any_element()
-    }
-
     fn page_about(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mono = |t: String| {
             div()
@@ -1304,7 +990,7 @@ impl BunshnApp {
             .small()
             .on_click(cx.listener(|app, _, _, cx| app.open_whats_new(cx)));
         updates.push(row(pal, "What's new", None, news));
-        let mut about = vec![
+        let about = vec![
             row(
                 pal,
                 "Bunshn desktop",
@@ -1318,18 +1004,6 @@ impl BunshnApp {
                 mono(format!("v{}", bunshn_protocol::PROTOCOL_VERSION)),
             ),
         ];
-        for e in &self.envs {
-            about.push(row(
-                pal,
-                &format!("{} server", e.cfg.name),
-                None,
-                mono(match (&e.version, e.connected()) {
-                    (Some(v), true) => v.to_string(),
-                    (Some(v), false) => format!("{v} (offline)"),
-                    (None, _) => "not connected yet".to_owned(),
-                }),
-            ));
-        }
         let dir = self.data_dir.clone();
         let files = vec![
             row(
@@ -1419,24 +1093,13 @@ impl BunshnApp {
         cx.notify();
     }
 
-    /// Show the git settings and sign-ins of the computer `env`.
-    fn git_page_for(&mut self, env: EnvId, window: &mut Window, cx: &mut Context<Self>) {
-        self.prefs.git_asked = true;
-        if self.prefs.git_env != env {
-            self.prefs.git_env.clone_from(&env);
-            self.prefs.git = None;
-            self.prefs.forges.clear();
-            for input in [&self.prefs.git_dir, &self.prefs.git_prefix] {
-                input.update(cx, |i, cx| i.set_value("", window, cx));
-            }
-        }
-        self.git_settings_ask(Request::GetGitSettings, window, cx);
-        self.forges_ask(Request::ListForges, window, cx);
-        cx.notify();
-    }
-
     /// Ask the page's computer for its git settings, or to change them.
-    fn git_settings_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn git_settings_ask(
+        &self,
+        req: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let env = self.prefs.git_env.clone();
         let done = {
             let env = env.clone();
@@ -1448,7 +1111,7 @@ impl BunshnApp {
     }
 
     /// Ask the page's computer for its sign-ins, or to change them.
-    fn forges_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn forges_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         use gpui_kit::component::notification::Notification;
         let env = self.prefs.git_env.clone();
         let done = {
@@ -1511,7 +1174,7 @@ impl BunshnApp {
     }
 
     /// One row per git host: who is signed in, or one button to sign in.
-    fn forge_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(crate) fn forge_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         self.prefs
             .forges
             .iter()
@@ -1586,81 +1249,6 @@ impl BunshnApp {
             worktree_dir,
             branch_prefix,
         })
-    }
-
-    fn page_git(
-        &mut self,
-        pal: &Palette,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if !self.prefs.git_asked {
-            let env = self.current_env().cfg.id.clone();
-            self.git_page_for(env, window, cx);
-        }
-        let mono = |t: String| {
-            div()
-                .font_family(theme::mono())
-                .text_size(px(crate::theme::text::SM))
-                .text_color(pal.muted_fg)
-                .child(t)
-        };
-        let info = self.prefs.git.as_ref();
-        let author = match info.map(|g| g.author.clone()) {
-            Some(Some(a)) => mono(a),
-            Some(None) => mono("not set".into()),
-            None => div(),
-        };
-        let input = |state: &Entity<InputState>, w: f32| {
-            sized(w)
-                .font_family(theme::mono())
-                .child(Input::new(state).small())
-        };
-        let forges = self.forge_rows(pal, cx);
-        let machine = self
-            .env(&self.prefs.git_env)
-            .filter(|_| self.envs.len() > 1);
-        let machine = machine.map(|e| {
-            let app = cx.entity().downgrade();
-            crate::picker::machine_button(
-                app.clone(),
-                e.cfg.id.clone(),
-                crate::picker::machine_name(&e.cfg),
-                false,
-                pal.muted_fg,
-                move |env, window, cx| {
-                    app.update(cx, |a, cx| a.git_page_for(env, window, cx)).ok();
-                },
-            )
-        });
-        div()
-            .when_some(machine, |d, m| {
-                d.child(card(pal, vec![row(pal, "Computer", None, m)]).mb(px(16.)))
-            })
-            .child(card(
-                pal,
-                vec![
-                    row(
-                        pal,
-                        "New worktrees go in",
-                        None,
-                        input(&self.prefs.git_dir, 460.),
-                    ),
-                    row(
-                        pal,
-                        "Branch names start with",
-                        None,
-                        input(&self.prefs.git_prefix, 140.),
-                    ),
-                    row(pal, "Author", None, author),
-                ],
-            ))
-            // Hosts come from the projects' remotes: with none, there is nothing to sign in to.
-            .when(!forges.is_empty(), |d| {
-                d.child(heading("Pull requests", pal))
-                    .child(card(pal, forges))
-            })
-            .into_any_element()
     }
 
     fn page_chats(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -2216,43 +1804,28 @@ impl BunshnApp {
     }
 
     fn page_agents(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        if !self.prefs.suggests_asked {
-            self.fetch_suggests(cx);
-        }
         let mut rows = Vec::new();
         for (i, h) in HARNESSES.iter().enumerate() {
             let p = h.provider;
-            // One entry per environment: where the harness would run.
             let many = self.envs.len() > 1;
-            let status = div()
-                .flex()
-                .flex_wrap()
-                .gap_x(px(12.))
-                .children(self.envs.iter().map(|e| {
-                    let found = e.harnesses.as_ref().and_then(|l| {
-                        l.iter()
-                            .find(|x| x.provider == p)
-                            .map(|x| x.version.clone())
-                    });
-                    let (glyph, colour, text) = match (found, e.connected()) {
-                        (Some(Some(v)), _) => ("check", pal.success_fg, format!("v{v}")),
-                        (Some(None), _) => ("circle-alert", pal.warning_fg, "not found".to_owned()),
-                        (None, true) => ("loader-circle", pal.muted_fg, "checking…".to_owned()),
-                        (None, false) => ("circle-off", pal.muted_fg, "offline".to_owned()),
-                    };
-                    let label = match (many, text.as_str()) {
-                        (true, t) => format!("{} · {t}", e.cfg.name),
-                        (false, "not found") => "Not found".to_owned(),
-                        (false, t) => t.to_owned(),
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .text_color(colour)
-                        .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::MD))))
-                        .child(label)
-                }));
+            let missing: Vec<_> = self
+                .envs
+                .iter()
+                .filter(|e| {
+                    let found = e.harnesses.as_ref();
+                    found.is_some_and(|l| l.iter().any(|x| x.provider == p && x.version.is_none()))
+                })
+                .map(|e| match many {
+                    true => format!("Not found on {}", crate::picker::machine_name(&e.cfg)),
+                    false => "Not found".to_owned(),
+                })
+                .collect();
+            let status = (!missing.is_empty()).then(|| {
+                div()
+                    .text_size(px(crate::theme::text::SM))
+                    .text_color(pal.warning_fg)
+                    .child(missing.join(", "))
+            });
             let key = h.key;
             let switch = Switch::new(("harness", i))
                 .checked(self.settings.harness_enabled(key))
@@ -2266,23 +1839,6 @@ impl BunshnApp {
                     cx.notify();
                 }));
             let model = self.render_settings_pick(PickTarget::Default(p), 240., cx);
-            // Below the harness, where its name begins.
-            let suggests = match p == crate::suggest::HARNESS {
-                true => self.suggest_switches(cx),
-                false => Vec::new(),
-            };
-            let suggests = suggests
-                .into_iter()
-                .enumerate()
-                .map(|(i, (title, switch))| {
-                    let what = "One more request after each reply, from your plan";
-                    let row = div()
-                        .ml(px(32.))
-                        .border_t_1()
-                        .border_color(pal.border)
-                        .child(row(pal, &title, (i == 0).then_some(what), switch));
-                    div().ml_4().child(row)
-                });
             rows.push(
                 div()
                     .child(
@@ -2325,12 +1881,7 @@ impl BunshnApp {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child(h.name),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(crate::theme::text::SM))
-                                                    .text_color(pal.muted_fg)
-                                                    .child(status),
-                                            ),
+                                            .children(status),
                                     ),
                             )
                             .child(
@@ -2340,69 +1891,17 @@ impl BunshnApp {
                                     .child(switch),
                             ),
                     )
-                    .children(suggests)
                     .into_any_element(),
             );
         }
-        let children = self.child_effort_rows(pal, cx);
         div()
             .child(div().mt(px(14.)).child(card(pal, rows)))
-            .when(!children.is_empty(), |d| {
-                d.child(div().mt(px(14.)).child(card(pal, children)))
-            })
             .into_any_element()
-    }
-
-    /// The effort of sub-threads that agents start: each server keeps its own, one that says so.
-    fn child_effort_rows(&self, pal: &Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        const CHOICES: [(&str, ChildEffort); 2] = [
-            ("The model's default effort", ChildEffort::ModelDefault),
-            ("The parent's effort", ChildEffort::Parent),
-        ];
-        let known = self.envs.iter().filter(|e| e.connected());
-        let known = known.filter_map(|e| Some((e, e.runs.get()?.children)));
-        known
-            .enumerate()
-            .map(|(i, (env, now))| {
-                let env_id = env.cfg.id.clone();
-                let pick = RadioGroup::horizontal(("child-effort", i))
-                    .children(CHOICES.map(|(label, _)| Radio::new(label).label(label)))
-                    .selected_index(CHOICES.iter().position(|(_, c)| *c == now))
-                    .on_click(cx.listener(move |app, ix: &usize, _, cx| {
-                        app.set_child_effort(&env_id, CHOICES[*ix].1, cx);
-                    }));
-                let title = match self.envs.len() {
-                    1 => "Sub-threads that agents start".to_owned(),
-                    _ => format!("Sub-threads that agents start \u{b7} {}", env.cfg.name),
-                };
-                row(pal, &title, None, pick)
-            })
-            .collect()
-    }
-
-    fn set_child_effort(&mut self, env: &str, effort: ChildEffort, cx: &mut Context<Self>) {
-        let Some(e) = self.env_mut(env) else {
-            return;
-        };
-        let Some(mut told) = e.runs.get().cloned() else {
-            return;
-        };
-        // Shown at once; what the server says then holds.
-        told.children = effort;
-        e.runs.hear(&EphemeralEvent::RunDefaults(told));
-        if let Some(rx) = e.dispatch(Request::SetChildEffort(effort)) {
-            cx.spawn(async move |this, cx| {
-                let reply = rx.recv().await.ok();
-                this.update(cx, |app, cx| app.on_reply(reply, cx)).ok();
-            })
-            .detach();
-        }
-        cx.notify();
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
         InteractiveElement as _, ParentElement as _, Styled as _, TestAppContext,
@@ -2412,13 +1911,18 @@ mod tests {
     use super::{Page, Request};
     use crate::{drawn, settings_window::SETTINGS, windows};
 
-    fn settings(cx: &mut VisualTestContext) -> VisualTestContext {
+    thread_local! {
+        /// The titles of the rows built since it was last emptied.
+        pub(crate) static SHOWN: std::cell::RefCell<Vec<String>> = Default::default();
+    }
+
+    pub(crate) fn settings(cx: &mut VisualTestContext) -> VisualTestContext {
         cx.run_until_parked();
         let window = cx.update(|_, cx| windows::find(SETTINGS, cx).unwrap());
         VisualTestContext::from_window(window, cx)
     }
 
-    fn git() -> bunshn_protocol::GitSettings {
+    pub(crate) fn git() -> bunshn_protocol::GitSettings {
         bunshn_protocol::GitSettings {
             worktree_dir: String::new(),
             branch_prefix: "bunshn/".into(),
@@ -2562,7 +2066,7 @@ mod tests {
     fn a_reset_reaches_the_fields_of_both_windows(cx: &mut TestAppContext) {
         let (app, cx) = drawn::main_window(cx);
         app.update_in(cx, |app, window, cx| {
-            app.open_settings(Page::Advanced, cx);
+            app.open_settings(Page::Computer, cx);
             app.set_group(crate::settings::Group::ALL[1], window, cx);
         });
         let mut there = settings(cx);
@@ -2595,7 +2099,7 @@ mod tests {
         app.update(cx, |app, cx| {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
-            app.open_settings(Page::Advanced, cx);
+            app.open_settings(Page::Computer, cx);
         });
         let there = settings(cx);
         let asks = || {
@@ -2612,7 +2116,7 @@ mod tests {
                 priority: bunshn_protocol::AgentPriority::BelowNormal,
             };
             app.agent_limits.insert(app.envs[0].cfg.id.clone(), limits);
-            app.show_page(Page::Advanced, cx);
+            app.show_page(Page::Computer, cx);
         });
         there.run_until_parked();
         assert_eq!(asks(), 1);

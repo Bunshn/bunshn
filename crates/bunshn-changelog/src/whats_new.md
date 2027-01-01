@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Desktop settings are now sorted into four groups with plainer names, and each computer has a page of its own. (computer)
 - Resetting the desktop settings now keeps your computers, projects, shortcuts and "Allow other devices", and says what it clears. (computer)
 - Bunshn no longer sometimes refuses to use git because of your own git settings after one failed attempt to read them.
 - Linking or unlinking projects now counts on all your devices, so you no longer do it on each one. (computer)

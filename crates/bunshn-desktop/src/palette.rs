@@ -1006,7 +1006,7 @@ impl BunshnApp {
             Act::AddEnvironment => {
                 self.open_add_env(window, cx);
             }
-            Act::Share => self.open_settings(crate::prefs::Page::Computers, cx),
+            Act::Share => self.open_computer(crate::env::LOCAL.to_owned(), cx),
             Act::WhatsNew => self.open_whats_new(cx),
             Act::SetAgent(name) => self.pick_agent(&crate::msgbox::Seat::Main, &name, cx),
             Act::SetGroup(g) => self.set_group(g, window, cx),
