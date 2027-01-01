@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- The pull request beside the chat is now a card like Plan, so your phone has it too: you can read its checks there, push, update and merge.
 - Settling a thread while it or a sub-thread still works now asks first and then stops them; forks of a main thread are left alone.
 - In a narrow thread list the buttons of a row no longer cover its title, a plain list chosen again stays after going back to an older version, and each group's number counts its own threads only. (computer)
 - Agents can now put small cards beside the chat, such as open bugs or the state of a release; they fold like Plan, and you can hide or remove them.

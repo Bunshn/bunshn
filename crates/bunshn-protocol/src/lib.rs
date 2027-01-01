@@ -2775,7 +2775,8 @@ pub enum Request {
         part: String,
         /// Its `act`: another one than it has now is refused, as what it does has changed.
         act: u64,
-        /// What was entered, as a JSON object; empty for none.
+        /// What was entered in the parts that the button `takes`, as a JSON object by their ids: a
+        /// text of a `choice`, a boolean of a `switch`. Empty for none.
         values: String,
         /// From `WidgetPressed::Ask`, once the user said yes to its text.
         confirm: Option<String>,
@@ -2890,10 +2891,26 @@ pub enum WidgetPressed {
         text: String,
         files: Vec<UnsentFile>,
     },
-    /// Open this: JSON, an object with one of `tool`, `thread`, `file` (with `line`) and `web`.
+    /// Open this: JSON, an object with one of `tool`, `thread`, `file` (with `line`), `web` and `log`
+    /// (a check's, for `Request::GetCheckLog`, with its `name` and maybe its `page`).
     Open {
         target: String,
     },
+    /// As `Ask`, with more than one way to go on: press again with the `confirm` of the one that the
+    /// user picks, and any of them ends the question. Without `ways` it only tells something. It
+    /// answers only the action `command`, which a client from before it does not offer (appended,
+    /// v40).
+    Choose {
+        text: String,
+        ways: Vec<WidgetWay>,
+    },
+}
+
+/// One way on from `WidgetPressed::Choose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WidgetWay {
+    pub label: String,
+    pub confirm: String,
 }
 
 /// How far a yes that lasts goes.

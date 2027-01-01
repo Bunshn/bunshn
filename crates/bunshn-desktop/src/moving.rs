@@ -1,6 +1,7 @@
 //! The dialog that moves a thread to a worktree of its own, or back to the local checkout. It
 //! shows what the server found (`Request::PreviewMove`), and asks each time.
 
+use bunshn_client::pulls::commits;
 use bunshn_protocol::{
     MoveFile, MovePreview, MoveTo, PrState, Request, Response, SyncOutcome, Thread, ThreadId,
     ThreadStatus, Workspace,
@@ -19,7 +20,6 @@ use crate::{
     BunshnApp,
     branchmenu::mark,
     git::{ask, notify_err, status_letter},
-    rebase::commits,
     theme::{self, Palette, palette, text},
 };
 

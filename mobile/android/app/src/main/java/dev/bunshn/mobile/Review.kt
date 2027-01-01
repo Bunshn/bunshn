@@ -110,6 +110,9 @@ fun ChangedRow(item: Item.Changed, away: String, onOpen: () -> Unit) = Column {
     )
 }
 
+/** The `file` of `Changes` that has it ask for the commit at once. */
+const val COMMIT = "commit:"
+
 /**
  * The files that a turn changed, or, with `turn` "", those of the thread and its repository, and what
  * git can do with them. Each opens to its lines, which wrap: a phone shows about 45 characters, so
@@ -133,7 +136,7 @@ fun Changes(
         var asked by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
         var seen by rememberSaveable { mutableStateOf(if (chat.changes > 0u) Seen.THREAD else Seen.UNCOMMITTED) }
-        var sheet by rememberSaveable { mutableStateOf("") }
+        var sheet by rememberSaveable { mutableStateOf(if (file == COMMIT) "commit" else "") }
         val read = suspend {
             try {
                 if (!app.core.readGit(id)) seen = Seen.THREAD

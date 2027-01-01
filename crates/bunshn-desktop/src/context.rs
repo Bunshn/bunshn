@@ -170,7 +170,9 @@ impl BunshnApp {
         let mut c = div().flex().flex_col().gap(px(8.)).p_3();
         let widgets = self.widgets_of(t);
         if let Some((env, all)) = &widgets {
-            c = c.children(self.render_widgets(t, env, all, cx));
+            let others = all.iter().filter(|w| !w.is_pull());
+            let others: Vec<_> = others.copied().collect();
+            c = c.children(self.render_widgets(t, env, &others, cx));
         } else if let Some(plan) = self.tl.plan.as_deref().filter(|p| !p.is_empty()) {
             let working = t.status == ThreadStatus::Working;
             let done = plan
@@ -204,7 +206,17 @@ impl BunshnApp {
             let summary = format!("{n} file{}", if n == 1 { "" } else { "s" });
             c = c.child(self.card("changes", "Changes", summary, true, block, cx));
         }
-        c = c.children(self.render_pull(t, width, cx));
+        let pull = widgets.as_ref().map(|(env, all)| {
+            let pull = all.iter().filter(|w| w.is_pull());
+            (env, pull.copied().collect::<Vec<_>>())
+        });
+        c = match pull {
+            Some((env, pull)) if !pull.is_empty() => {
+                c.children(self.render_widgets(t, env, &pull, cx))
+            }
+            _ if self.pull_is_widget(t) => c,
+            _ => c.children(self.render_pull(t, width, cx)),
+        };
         if let Some((summary, rows)) = self.render_stashes(t, cx) {
             c = c.child(self.card("stashed", "Stashed", summary, true, rows, cx));
         }

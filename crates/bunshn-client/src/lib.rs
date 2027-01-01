@@ -17,6 +17,7 @@ pub mod limits;
 pub mod listed;
 pub mod notes;
 pub mod outbox;
+pub mod pulls;
 pub mod questions;
 pub mod reports;
 pub mod review;

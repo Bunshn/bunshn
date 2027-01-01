@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::unsent::{all, both};
-use bunshn_client::widgets::{self as form, Board, Held, Kind, Line, Press, View};
+use bunshn_client::widgets::{self as form, Board, Held, Kind, Line, Picks, Press, View};
 use bunshn_protocol::{
     EphemeralEvent, MessageTo, PlanEntry, PlanStatus, Request, ThreadId, ThreadStatus, Unsent,
     WidgetPressed,
@@ -29,6 +29,11 @@ pub struct Widgets {
     folds: HashMap<String, (u64, bool)>,
     /// Plan is open here, where the computer does not keep that.
     plan_open: bool,
+    /// By widget, what the user picked and did not press with yet.
+    picks: HashMap<String, Picks>,
+    /// The values that the computer asked about, by the `confirm` of its question: a yes goes with
+    /// these, whatever is picked by then.
+    asked: HashMap<String, String>,
 }
 
 /// A widget, ready to be drawn.
@@ -79,6 +84,10 @@ pub enum LineIs {
     Notice,
     Group,
     Button,
+    /// One of `options`, for `pick_widget`.
+    Choice,
+    /// `value` is "true" or "false", for `pick_widget`.
+    Switch,
     /// Something this app cannot do; `title` says so.
     Update,
 }
@@ -96,6 +105,19 @@ pub struct WidgetLine {
     pub press: Option<WidgetPress>,
     /// Of a group.
     pub open: bool,
+    /// The rest is of a choice or a switch: its id, and what it stands at.
+    pub id: String,
+    pub value: String,
+    pub options: Vec<WidgetOption>,
+    /// Why it cannot be changed.
+    pub locked: String,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct WidgetOption {
+    pub value: String,
+    pub label: String,
+    pub note: String,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -107,6 +129,15 @@ pub struct WidgetPress {
     pub warning: String,
     /// Why it cannot be pressed now.
     pub disabled: String,
+    /// Over what is asked before it: never a label that an agent wrote.
+    pub asks: String,
+}
+
+/// A way to go on after a press.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct WidgetWay {
+    pub label: String,
+    pub confirm: String,
 }
 
 /// What is left to do for the app after a press.
@@ -120,6 +151,18 @@ pub enum WidgetDid {
         text: String,
         confirm: String,
     },
+    /// The same with several ways, maybe none: then it only says why it could not be done.
+    Choose {
+        text: String,
+        ways: Vec<WidgetWay>,
+    },
+    /// The end of a check's log.
+    Log {
+        name: String,
+        text: String,
+    },
+    /// Where what is changed is committed.
+    Commit,
     Place {
         spot: Spot,
     },
@@ -156,11 +199,12 @@ impl From<&Press> for WidgetPress {
             label: p.label.clone(),
             warning: p.warning.clone(),
             disabled: p.disabled.clone(),
+            asks: if p.command { &*p.label } else { "Open" }.to_owned(),
         }
     }
 }
 
-fn line(l: &Line, open: bool, now: i64) -> WidgetLine {
+fn line(l: &Line, open: bool, picks: &Picks, now: i64) -> WidgetLine {
     let time = form::took(l.since, l.until, now);
     let note = Some(l.note.clone()).filter(|n| !n.is_empty());
     let note: Vec<String> = note.into_iter().chain(time).collect();
@@ -173,6 +217,8 @@ fn line(l: &Line, open: bool, now: i64) -> WidgetLine {
             Kind::Notice => LineIs::Notice,
             Kind::Group => LineIs::Group,
             Kind::Button => LineIs::Button,
+            Kind::Choice => LineIs::Choice,
+            Kind::Switch => LineIs::Switch,
             Kind::Update => LineIs::Update,
         },
         depth: l.depth.into(),
@@ -182,12 +228,33 @@ fn line(l: &Line, open: bool, now: i64) -> WidgetLine {
         state: l.state.into(),
         press: l.press.as_ref().map(WidgetPress::from),
         open,
+        id: l.id.clone(),
+        value: l.picked(picks).to_owned(),
+        options: l.options.iter().map(WidgetOption::from).collect(),
+        locked: l.locked.clone(),
     }
 }
 
-fn widget(id: &str, v: &View, open: bool, turned: Option<&HashSet<String>>) -> Widget {
-    let none = HashSet::new();
+impl From<&form::Opt> for WidgetOption {
+    fn from(o: &form::Opt) -> Self {
+        Self {
+            value: o.value.clone(),
+            label: o.label.clone(),
+            note: o.note.clone(),
+        }
+    }
+}
+
+fn widget(
+    id: &str,
+    v: &View,
+    open: bool,
+    turned: Option<&HashSet<String>>,
+    picks: Option<&Picks>,
+) -> Widget {
+    let (none, unpicked) = (HashSet::new(), Picks::new());
     let turned = turned.unwrap_or(&none);
+    let picks = picks.unwrap_or(&unpicked);
     let mut lines = form::shown(&v.lines, turned);
     let first = match (open, turned.contains(ALL)) {
         (false, _) => 0,
@@ -209,7 +276,10 @@ fn widget(id: &str, v: &View, open: bool, turned: Option<&HashSet<String>>) -> W
         open,
         hidden: false,
         off: String::new(),
-        lines: lines.iter().map(|(l, o)| line(l, *o, now_ms())).collect(),
+        lines: lines
+            .iter()
+            .map(|(l, o)| line(l, *o, picks, now_ms()))
+            .collect(),
         more: more as u32,
     }
 }
@@ -236,7 +306,8 @@ fn own_plan(plan: &[PlanEntry], open: bool, turned: Option<&HashSet<String>>) ->
         "now": now.content,
         "parts": [{"part": "steps", "rows": rows.collect::<Vec<_>>()}],
     });
-    Some(widget("", &form::read(&content.to_string()), open, turned))
+    let view = form::read(&content.to_string());
+    Some(widget("", &view, open, turned, None))
 }
 
 impl State {
@@ -244,7 +315,8 @@ impl State {
         let of = &self.widgets;
         let fold = of.folds.get(&w.id).filter(|(rev, _)| *rev == w.rev);
         let open = !fold.map_or(w.about.folded.1, |(_, fold)| *fold);
-        let mut drawn = widget(&w.id, &w.view, open, of.turned.get(&w.id));
+        let (turned, picks) = (of.turned.get(&w.id), of.picks.get(&w.id));
+        let mut drawn = widget(&w.id, &w.view, open, turned, picks);
         // What an agent said is at work does not turn for ever: only while the open chat works.
         let works = self
             .open_thread()
@@ -360,6 +432,21 @@ impl Inner {
 }
 
 impl Widgets {
+    /// What goes with a press of this part.
+    fn values(&self, id: &str, part: &str, act: u64) -> String {
+        let none = Picks::new();
+        let picks = self.picks.get(id).unwrap_or(&none);
+        let view = self.board.get(id).map(|w| &w.view);
+        let its = view.and_then(|v| {
+            let all = v.lines.iter().filter_map(|l| l.press.as_ref());
+            let press = all
+                .chain(&v.press)
+                .find(|p| p.part == part && p.act == act)?;
+            Some(v.values(press, picks))
+        });
+        its.unwrap_or_else(|| "{}".into())
+    }
+
     pub fn offline(&mut self) {
         self.board.lost();
     }
@@ -381,6 +468,10 @@ fn target(json: &str) -> Result<WidgetDid, CoreError> {
     }
     match text("tool").as_deref() {
         Some("changes") => Ok(WidgetDid::Changes),
+        Some("commit") => Ok(WidgetDid::Commit),
+        Some("git-settings") => Err(failed(
+            "These settings are on your computer only: open Settings there, and Git on its page",
+        )),
         Some("terminal") => Ok(WidgetDid::Commands),
         Some("scratchpad") => Ok(WidgetDid::Scratchpad),
         Some("files") => Err(failed("The files open on your computer only")),
@@ -437,7 +528,17 @@ impl Core {
         self.listener.changed();
     }
 
-    /// Press a part of a widget in the chat `thread_id`. `confirm` is the one of `WidgetDid::Ask`.
+    /// Set a choice or a switch of a widget, on this phone; it goes with the next press.
+    pub fn pick_widget(&self, id: String, part: String, value: String) {
+        let mut me = lock(&self.inner);
+        let picks = me.state.widgets.picks.entry(id).or_default();
+        picks.insert(part, value);
+        drop(me);
+        self.listener.changed();
+    }
+
+    /// Press a part of a widget in the chat `thread_id`. `confirm` is the one of `WidgetDid::Ask` or
+    /// of a way of `WidgetDid::Choose`.
     pub async fn press_widget(
         &self,
         thread_id: String,
@@ -446,13 +547,21 @@ impl Core {
         act: u64,
         confirm: Option<String>,
     ) -> Result<WidgetDid, CoreError> {
-        let on = lock(&self.inner).computer.clone();
         let thread = ThreadId(thread_id);
+        let (on, values) = {
+            let mut me = lock(&self.inner);
+            let of = &mut me.state.widgets;
+            let said = confirm.as_ref().and_then(|c| of.asked.get(c).cloned());
+            // One question at a time is on the screen.
+            of.asked.clear();
+            let values = said.unwrap_or_else(|| of.values(&id, &part, act));
+            (me.computer.clone(), values)
+        };
         let req = Request::PressWidget {
             id,
             part,
             act,
-            values: "{}".into(),
+            values: values.clone(),
             confirm,
             thread: Some(thread.clone()),
         };
@@ -461,8 +570,30 @@ impl Core {
         };
         let (text, files) = match did {
             WidgetPressed::Done => return Ok(WidgetDid::Done),
-            WidgetPressed::Ask { text, confirm } => return Ok(WidgetDid::Ask { text, confirm }),
-            WidgetPressed::Open { target: to } => return target(&to),
+            WidgetPressed::Ask { text, confirm } => {
+                let asked = &mut lock(&self.inner).state.widgets.asked;
+                asked.insert(confirm.clone(), values);
+                return Ok(WidgetDid::Ask { text, confirm });
+            }
+            WidgetPressed::Choose { text, ways } => {
+                let asked = &mut lock(&self.inner).state.widgets.asked;
+                let ways = ways.into_iter().map(|w| {
+                    asked.insert(w.confirm.clone(), values.clone());
+                    WidgetWay {
+                        label: w.label,
+                        confirm: w.confirm,
+                    }
+                });
+                let ways = ways.collect();
+                return Ok(WidgetDid::Choose { text, ways });
+            }
+            WidgetPressed::Open { target: to } => {
+                let log: Value = serde_json::from_str(&to).unwrap_or_default();
+                if log["log"].is_string() {
+                    return self.check_log(&on, thread, &log).await;
+                }
+                return target(&to);
+            }
             WidgetPressed::Put { text, files } => (text, files),
         };
         let mut me = lock(&self.inner);
@@ -479,6 +610,28 @@ impl Core {
         drop(me);
         self.listener.changed();
         Ok(WidgetDid::Written)
+    }
+}
+
+impl Core {
+    /// The log that `of` names; its page where the host gives none.
+    async fn check_log(
+        &self,
+        on: &str,
+        thread_id: ThreadId,
+        of: &Value,
+    ) -> Result<WidgetDid, CoreError> {
+        let text = |name: &str| of[name].as_str().unwrap_or_default().to_owned();
+        let log = text("log");
+        let req = Request::GetCheckLog { thread_id, log };
+        match self.ask_of(Some(on), req).await? {
+            Response::CheckLog(Some(end)) => Ok(WidgetDid::Log {
+                name: text("name"),
+                text: end,
+            }),
+            _ if form::is_web(&text("page")) => Ok(WidgetDid::Web { url: text("page") }),
+            _ => Err(failed("The host gives no log of this check")),
+        }
     }
 }
 

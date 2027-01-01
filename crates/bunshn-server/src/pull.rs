@@ -869,7 +869,25 @@ pub fn look(
     Ok(look_at(store, thread_id, &pr, &repo)?.0)
 }
 
+/// Ask the host, and have the widget show what it says.
 fn look_at(
+    store: &Arc<Mutex<Store>>,
+    thread_id: &ThreadId,
+    pr: &PrInfo,
+    repo: &Result<Repo, String>,
+) -> Result<(PullRequestDetails, Value), ProtoError> {
+    let look = lock(store).pull_look();
+    let (d, v) = ask_host(store, thread_id, pr, repo)?;
+    let ahead = workspace::ctx(store, thread_id)
+        .and_then(|ctx| workspace::repo_cwd(&ctx))
+        .ok()
+        .and_then(|cwd| git::ahead(&cwd));
+    let ahead = ahead.unwrap_or_default();
+    lock(store).pull_seen(thread_id, look, &d, ahead);
+    Ok((d, v))
+}
+
+fn ask_host(
     store: &Arc<Mutex<Store>>,
     thread_id: &ThreadId,
     pr: &PrInfo,
@@ -1274,7 +1292,12 @@ fn merge(
     }
     d.state = PrState::Merged;
     (d.checks, d.merge) = (Vec::new(), None);
-    lock(store).set_pr_state(id, d.state, "", None)?;
+    let mut s = lock(store);
+    s.set_pr_state(id, d.state, "", None)?;
+    // The host may say something else for another moment: it is not asked again.
+    let look = s.pull_look();
+    s.pull_seen(id, look, &d, 0);
+    drop(s);
     Ok((d, v))
 }
 

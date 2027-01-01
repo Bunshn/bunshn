@@ -2082,7 +2082,7 @@ fn pr_badge(ix: usize, pr: &PrInfo, number: bool, pal: &Palette) -> Stateful<Div
         .when_some(pr.number.filter(|_| number), |d, n| {
             d.child(format!("#{n}"))
         })
-        .when_some(crate::pull::says(pr), |d, says| {
+        .when_some(bunshn_client::pulls::says(pr), |d, says| {
             d.tooltip(crate::panel::tip(says))
         })
         .on_click(move |_, _, cx| {

@@ -11,6 +11,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
@@ -20,6 +24,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -106,6 +111,8 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
     var error by remember { mutableStateOf("") }
     // What was pressed, and what the computer asks about it.
     var asks by remember { mutableStateOf<Triple<Widget, WidgetPress, WidgetDid.Ask>?>(null) }
+    var ways by remember { mutableStateOf<Triple<Widget, WidgetPress, WidgetDid.Choose>?>(null) }
+    var log by remember { mutableStateOf<WidgetDid.Log?>(null) }
     fun press(widget: Widget, its: WidgetPress, confirm: String?) {
         if (busy) return
         busy = true
@@ -114,6 +121,8 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
                 when (val did = app.core.pressWidget(thread, widget.id, its.part, its.act, confirm)) {
                     is WidgetDid.Done -> {}
                     is WidgetDid.Ask -> asks = Triple(widget, its, did)
+                    is WidgetDid.Choose -> if (did.ways.isEmpty()) error = did.text else ways = Triple(widget, its, did)
+                    is WidgetDid.Log -> log = did
                     is WidgetDid.Web -> web.openUri(did.url)
                     else -> onDid(did)
                 }
@@ -147,17 +156,43 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
     asks?.let { (widget, its, ask) ->
         AlertDialog(
             onDismissRequest = { asks = null },
-            // Not the label, which an agent wrote.
-            title = { Text("Open") },
+            title = { Text(its.asks) },
             text = { Text(ask.text) },
             confirmButton = {
                 TextButton({
                     asks = null
                     press(widget, its, ask.confirm)
-                }, enabled = online) { Text("Open") }
+                }, enabled = online) { Text(its.asks) }
             },
             dismissButton = { TextButton({ asks = null }) { Text("Cancel") } },
         )
+    }
+    ways?.let { (widget, its, choose) ->
+        AlertDialog(
+            onDismissRequest = { ways = null },
+            title = { Text(its.asks) },
+            text = { Text(choose.text) },
+            confirmButton = {
+                Column(horizontalAlignment = Alignment.End) {
+                    for (way in choose.ways) TextButton({
+                        ways = null
+                        press(widget, its, way.confirm)
+                    }, enabled = online) { Text(way.label) }
+                    TextButton({ ways = null }) { Text("Cancel") }
+                }
+            },
+        )
+    }
+    log?.let { its ->
+        Full(its.name, { log = null }) {
+            val lines = remember(its) { its.text.lines() }
+            // What went wrong is at the end.
+            LazyColumn(
+                Modifier.fillMaxWidth(), rememberLazyListState((lines.size - 1).coerceAtLeast(0)), PaddingValues(16.dp),
+            ) {
+                items(lines) { Text(it, style = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)) }
+            }
+        }
     }
     if (error.isNotEmpty()) AlertDialog(
         onDismissRequest = { error = "" },
@@ -267,6 +302,41 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
                 Text(line.note, color = muted, style = small, maxLines = 1)
             }
             LineIs.BUTTON -> press?.let { button(it) }
+            LineIs.CHOICE -> Box {
+                var menu by remember { mutableStateOf(false) }
+                Row(
+                    Modifier.fillMaxWidth().clickable(ready && line.locked.isEmpty(), role = Role.DropdownList) { menu = true }
+                        .heightIn(min = 44.dp),
+                    Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+                ) {
+                    Text(line.title, Modifier.weight(1f), style = body)
+                    Text(line.options.find { it.value == line.value }?.label ?: line.value, color = muted, style = small)
+                    Icon(painterResource(R.drawable.chevron_down), null, Modifier.size(16.dp), tint = muted)
+                }
+                DropdownMenu(menu, { menu = false }) {
+                    for (option in line.options) DropdownMenuItem({
+                        Column {
+                            Text(option.label, color = if (option.value == line.value) colours.primary else colours.onSurface)
+                            if (option.note.isNotEmpty()) Text(option.note, color = muted, style = small)
+                        }
+                    }, {
+                        menu = false
+                        app.core.pickWidget(widget.id, line.id, option.value)
+                    })
+                }
+            }
+            LineIs.SWITCH -> Row(
+                Modifier.fillMaxWidth().toggleable(line.value == "true", ready && line.locked.isEmpty(), Role.Switch) {
+                    app.core.pickWidget(widget.id, line.id, it.toString())
+                }.heightIn(min = 44.dp),
+                Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(line.title, style = body)
+                    if (line.note.isNotEmpty()) Text(line.note, color = muted, style = small)
+                }
+                Switch(line.value == "true", null, enabled = ready && line.locked.isEmpty())
+            }
             LineIs.ROW, LineIs.STEP -> {
                 val step = line.kind == LineIs.STEP
                 val dim = step && (line.state == WidgetMark.NOTHING || line.state == WidgetMark.DONE || line.state == WidgetMark.SKIPPED)
@@ -288,6 +358,7 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
                 }
             }
         }
+        if (line.locked.isNotEmpty()) Text(line.locked, color = muted, style = small)
         // Why it cannot be pressed, else what it brings.
         if (press != null) press.disabled.ifEmpty { press.warning }.let {
             if (it.isNotEmpty()) Text(it, color = if (press.disabled.isEmpty()) colours.tertiary else muted, style = small)

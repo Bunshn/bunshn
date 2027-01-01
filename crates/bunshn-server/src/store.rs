@@ -128,6 +128,8 @@ pub struct Store {
     pub(crate) cut_off: Vec<(ThreadId, TurnId)>,
     /// Who is told when a widget changes.
     pub(crate) widget_watches: crate::widgets::Watches,
+    /// What the git hosts said of the pull requests (`pull_widget.rs`).
+    pub(crate) pulls: crate::pull_widget::Pulls,
     /// What waits for an answer that can last (`allowed.rs`).
     pub(crate) open_calls: Vec<crate::allowed::Open>,
 }
@@ -901,6 +903,7 @@ impl Store {
             suggested_early: Default::default(),
             cut_off: Vec::new(),
             widget_watches: Default::default(),
+            pulls: Default::default(),
             open_calls: Vec::new(),
         };
         store.recover()?;

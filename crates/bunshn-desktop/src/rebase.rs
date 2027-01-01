@@ -2,6 +2,7 @@
 //! the questions about commits that are on a remote. The server does the rebasing (`rebase.rs`
 //! there); its conflicts are on the merge card (`conflict.rs`).
 
+use bunshn_client::pulls::{commits, replaces};
 use bunshn_protocol::{
     MergeOf, PrInfo, PrState, ProjectId, RebaseAsk, Rebased, Replaces, Request, Thread, ThreadId,
     UpdateMethod,
@@ -21,26 +22,6 @@ use crate::{
     sidebar::icon,
     theme::{self, Palette, palette, text},
 };
-
-pub(crate) fn commits(n: u32) -> String {
-    format!("{n} commit{}", if n == 1 { "" } else { "s" })
-}
-
-/// "3 commits replace 3 on origin/mine", for the branch `branch`: only one of the same name is
-/// replaced.
-pub(crate) fn replaces(p: &Replaces, branch: &str) -> String {
-    let verb = if p.commits == 1 {
-        "replaces"
-    } else {
-        "replace"
-    };
-    format!(
-        "{} {verb} {} on {}/{branch}",
-        commits(p.commits),
-        p.on_remote,
-        p.remote
-    )
-}
 
 /// What the question says of the remote, with the whole name of its branch: it is the same as here.
 fn must_replace(ask: &RebaseAsk) -> String {

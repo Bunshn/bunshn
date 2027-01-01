@@ -231,3 +231,130 @@ fn a_press_writes_a_message_or_asks_first() {
     assert!(press(open(r#"{"tool":"files"}"#)).is_err());
     assert!(press(open(r#"{"planet":"x"}"#)).is_err());
 }
+
+/// Presses, and answers the requests that it leads to, in turn.
+fn press(
+    phone: &Phone,
+    (part, act): (&str, u64),
+    yes: Option<&str>,
+    answers: Vec<Response>,
+) -> (Result<WidgetDid, CoreError>, Vec<Request>) {
+    let core = &phone.core;
+    let yes = yes.map(str::to_owned);
+    let press = core.press_widget("a".into(), "w3".into(), part.into(), act, yes);
+    let mut seen = vec![];
+    let answering = async {
+        for answer in answers {
+            let (id, req) = loop {
+                let (id, req) = phone.requests.recv().await.unwrap();
+                if matches!(
+                    req,
+                    Request::PressWidget { .. } | Request::GetCheckLog { .. }
+                ) {
+                    break (id, req);
+                }
+            };
+            seen.push(req);
+            phone.hear(NetMsg::Response(id, Ok(answer)));
+        }
+        std::future::pending().await
+    };
+    let did = smol::block_on(smol::future::or(press, answering));
+    (did, seen)
+}
+
+fn sent(req: &Request) -> (Value, Option<&str>) {
+    let Request::PressWidget {
+        values, confirm, ..
+    } = req
+    else {
+        panic!("{req:?}")
+    };
+    (serde_json::from_str(values).unwrap(), confirm.as_deref())
+}
+
+#[test]
+fn a_pull_request_is_merged_as_it_was_asked() {
+    let content = json!({"schema": 1, "title": {"text": "Retry #7"}, "parts": [
+        {"part": "choice", "id": "how", "label": "How to merge", "value": "Squash", "options": [
+            {"value": "Squash", "label": "Squash and merge"},
+            {"value": "Merge", "label": "Merge commit"}]},
+        {"part": "switch", "id": "branch", "label": "Then delete the branch", "value": true},
+        {"part": "button", "id": "next", "label": "Merge", "act": 5, "takes": ["how", "branch"],
+            "must": ["takes"], "do": {"action": "command", "name": "merge", "must": ["name"]}},
+        {"part": "button", "id": "web", "label": "Look", "act": 6,
+            "do": {"action": "open", "web": "https://example.com"}}]});
+    let about = json!({"maker": {"kind": "bunshn"}, "source": "pull-request", "order": 1,
+        "folded": {"computer": false, "phone": false}});
+    let phone = phone();
+    shows(&phone);
+    give(&phone, vec![wire("w3", 1, about, &content.to_string())]);
+    let pick = |part: &str, value: &str| {
+        let core = &phone.core;
+        core.pick_widget("w3".into(), part.into(), value.into());
+    };
+    pick("branch", "false");
+    // Not one of its options.
+    pick("how", "Rebase");
+    let lines = phone.core.widgets().remove(0).lines;
+    assert_eq!((&*lines[0].value, lines[0].options.len()), ("Squash", 2));
+    assert_eq!((lines[1].kind, &*lines[1].value), (LineIs::Switch, "false"));
+    let asks: Vec<_> = lines.iter().filter_map(|l| l.press.as_ref()).collect();
+    let asks: Vec<_> = asks.iter().map(|p| &*p.asks).collect();
+    assert_eq!(asks, ["Merge", "Open"]);
+
+    let pressed = |did| vec![Response::WidgetPressed(did)];
+    let ask = || WidgetPressed::Ask {
+        text: "Merge #7 into main?".into(),
+        confirm: "c".into(),
+    };
+    let first = json!({"how": "Squash", "branch": false});
+    let (did, reqs) = press(&phone, ("next", 5), None, pressed(ask()));
+    assert!(matches!(did.unwrap(), WidgetDid::Ask { .. }));
+    assert_eq!(sent(&reqs[0]), (first.clone(), None));
+    // What is picked while it asks is not what the user says yes to.
+    pick("how", "Merge");
+    let (did, reqs) = press(&phone, ("next", 5), Some("c"), pressed(WidgetPressed::Done));
+    assert_eq!(did.unwrap(), WidgetDid::Done);
+    assert_eq!(sent(&reqs[0]), (first, Some("c")));
+
+    let way = |label: &str, confirm: &str| bunshn_protocol::WidgetWay {
+        label: label.into(),
+        confirm: confirm.into(),
+    };
+    let ways = vec![way("Stash and update", "s"), way("Commit\u{2026}", "t")];
+    let choose = WidgetPressed::Choose {
+        text: "1 changed file is in the way".into(),
+        ways,
+    };
+    let (did, _) = press(&phone, ("next", 5), None, pressed(choose));
+    let WidgetDid::Choose { ways, .. } = did.unwrap() else {
+        panic!("a choice")
+    };
+    assert_eq!((ways.len(), &*ways[1].confirm), (2, "t"));
+    let open = |target: &str| {
+        Response::WidgetPressed(WidgetPressed::Open {
+            target: target.into(),
+        })
+    };
+    let commit = vec![open(r#"{"tool":"commit","then":"update"}"#)];
+    let (did, reqs) = press(&phone, ("next", 5), Some("t"), commit);
+    assert_eq!(did.unwrap(), WidgetDid::Commit);
+    assert_eq!(sent(&reqs[0]).0["how"], "Merge");
+
+    // A log, or the page of the check.
+    let to = r#"{"log":"11","name":"unit","page":"https://example.com/11"}"#;
+    let end = Response::CheckLog(Some("FAIL retry".into()));
+    let (did, reqs) = press(&phone, ("web", 6), None, vec![open(to), end]);
+    let log = WidgetDid::Log {
+        name: "unit".into(),
+        text: "FAIL retry".into(),
+    };
+    assert_eq!(did.unwrap(), log);
+    assert!(matches!(&reqs[1], Request::GetCheckLog { log, .. } if log == "11"));
+    let none = vec![open(to), Response::CheckLog(None)];
+    let (did, _) = press(&phone, ("web", 6), None, none);
+    assert!(matches!(did.unwrap(), WidgetDid::Web { .. }));
+    let settings = vec![open(r#"{"tool":"git-settings"}"#)];
+    assert!(press(&phone, ("web", 6), None, settings).0.is_err());
+}

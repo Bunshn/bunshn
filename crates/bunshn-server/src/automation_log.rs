@@ -329,8 +329,12 @@ impl Core {
             } => Some(thread_id.clone()),
             _ => None,
         };
+        let pull = crate::pull_widget::concerns(&req).then(|| req.clone());
         // Boxed: a worker's stack is small for one more level of this future.
         let res = Box::pin(self.handle(req)).await;
+        if let Some(req) = pull {
+            lock(&self.store).pulls_after(&req, &res);
+        }
         if let (Some(id), Ok(_)) = (settled, &res)
             && let Err(e) = lock(&self.store).delete_settled_automations(&id)
         {

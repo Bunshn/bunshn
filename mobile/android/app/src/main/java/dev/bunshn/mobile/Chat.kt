@@ -319,6 +319,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             is WidgetDid.Place -> go(it.spot)
             is WidgetDid.Thread -> if (!app.held()) core.open(it.id)
             is WidgetDid.Changes -> diff = ALL
+            is WidgetDid.Commit -> diff = Triple(ALL.first, ALL.second, COMMIT)
             is WidgetDid.Commands -> commands = ANY
             is WidgetDid.Scratchpad -> pad = ANY
             else -> {}

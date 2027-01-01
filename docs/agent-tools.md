@@ -41,7 +41,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
 | `widget_list` | The widgets of the caller's thread, and of its project with Project access; also what one is made of: places, sources, icons and an example of each part. With `id`, that widget's content |
-| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state` |
+| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"` or `"pull-request"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state` |
 | `widget_configure` | Folds a widget of the caller's, or unfolds it |
 | `widget_remove` | Removes a widget of the caller's |
 | `memory_read` | The notes from earlier work ([Memory](#memory)): one, a search, or all titles. Listed only while memory is on, as are the next two |
