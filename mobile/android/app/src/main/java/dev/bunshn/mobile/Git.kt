@@ -446,7 +446,7 @@ fun PrSheet(app: App, chat: Chat, online: Boolean, work: Work, onClose: () -> Un
         Trouble(work.error)
         if (page.isNotEmpty()) Note(
             R.drawable.circle_alert, "${app.computerName()} is not signed in to ${new.host}", colours.tertiary,
-            "Sign in there, in Settings > Git & worktrees, or open it in the browser.",
+            "Sign in there, in Settings under Git, or open it in the browser.",
         )
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val idle = online && work.doing.isEmpty() && title.isNotBlank() && base.isNotBlank()
