@@ -6,6 +6,7 @@ mod actions;
 mod active;
 mod activity;
 mod add_tool;
+mod allowed;
 mod aloud;
 mod ask;
 mod attach;
@@ -237,6 +238,8 @@ struct BunshnApp {
     helper_servers: std::collections::HashSet<env::EnvId>,
     /// Servers that run a script of the chat (`EphemeralEvent::RunsScripts`).
     script_servers: std::collections::HashSet<env::EnvId>,
+    /// Those that keep a list of what is allowed.
+    allow_servers: std::collections::HashSet<env::EnvId>,
     flow: flow::Flow,
     /// What works below the open chat, as of the last render.
     work: bunshn_client::workers::Work,
@@ -778,6 +781,7 @@ impl BunshnApp {
             helpers_asked: Default::default(),
             helper_servers: Default::default(),
             script_servers: Default::default(),
+            allow_servers: Default::default(),
             flow: flow::Flow::default(),
             work: Default::default(),
             work_open: Default::default(),
@@ -1642,6 +1646,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.allow_servers.remove(&env_id);
                 self.forget_facts_server(&env_id);
                 if let Some(e) = self.env_mut(&env_id) {
                     e.version = Some(v);
@@ -1672,6 +1677,7 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.allow_servers.remove(&env_id);
                     self.forget_asked(&env_id);
                 }
                 self.ask_remotes(cx);
@@ -1780,6 +1786,9 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::TellsProjects) => {
                 self.tells_projects(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::AllowedChanged) => {
+                self.allowed_changed(env_id, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);

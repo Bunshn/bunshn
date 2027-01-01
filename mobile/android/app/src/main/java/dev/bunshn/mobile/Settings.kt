@@ -46,6 +46,7 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
                 }
             }
             page == "skills" -> key(using) { SkillsScreen(app, version, back) }
+            page == "allowed" -> key(using) { AllowedPage(app, version, back) }
             page == "about" -> AboutPage(app, back)
             else -> {
                 val its = computers.find { COMPUTER_PAGE + it.id == page }
@@ -90,6 +91,7 @@ private fun First(app: App, version: Int, computers: List<ComputerInfo>, onBack:
             Nav("Projects", { open("projects") }, count, R.drawable.folder)
             Nav("Memory", { open("memory") }, icon = R.drawable.notebook_pen)
             Nav("Skills", { open("skills") }, icon = R.drawable.sparkles)
+            Nav("Allowed", { open("allowed") }, icon = R.drawable.shield_check)
         }
         Group("Computers") {
             for (its in computers) {

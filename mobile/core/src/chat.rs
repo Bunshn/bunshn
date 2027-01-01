@@ -10,6 +10,7 @@ use bunshn_protocol::{
     ThreadOrigin, TurnInfo, Workspace,
 };
 
+use crate::allowed::{Lasting, lasting};
 use crate::attach::{self, Attached};
 use crate::beyond::{self, Over};
 use crate::log::{Log, Place, Row};
@@ -217,6 +218,8 @@ pub struct Ask {
     pub lines: Vec<AskLine>,
     /// Whether the yes can be for good (`Answer::Always`).
     pub always: bool,
+    /// For what, and until the user takes it back. If empty, `always` is as long as it says.
+    pub lasts: Vec<Lasting>,
     /// An agent wants more than it has itself: drawn in place of `lines`.
     pub beyond: Option<Over>,
     /// It is whether a project's own settings are loaded: the answers have other names, and a no
@@ -675,6 +678,10 @@ impl State {
     /// What an agent asks, with the answers begun to it.
     pub fn ask(&self, a: &Approval) -> Ask {
         let mut ask = Ask::new(a, &self.place(&a.thread_id));
+        // An older server shows what the agent wrote, and does not know the answer.
+        if !self.keeps_allowed {
+            ask.lasts.clear();
+        }
         let to = MessageTo::Answer(a.thread_id.clone(), a.approval_id.clone());
         let begun = self.unsent.get(&to).map(answers_in).unwrap_or_default();
         ask.fill(begun);
@@ -754,6 +761,7 @@ impl Ask {
             loads: may_load(&a.input_json),
             always: may_always(&a.tool_name, &a.input_json, false)
                 && !beyond::asks_beyond(&a.tool_name, &a.input_json),
+            lasts: lasting(&a.input_json, at.project()),
             beyond,
             keys: permit.keys,
             questions: a.questions.iter().map(question).collect(),

@@ -4,6 +4,7 @@
 
 uniffi::setup_scaffolding!();
 
+mod allowed;
 mod around;
 mod ask;
 mod attach;
@@ -65,10 +66,10 @@ use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request,
 use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
 use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
-    Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode, Event,
-    FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo, PAIR_CODE_PREFIX,
-    Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response, TerminalOf, Thread,
-    ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
+    AllowScope, Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode,
+    Event, FileText, HalfAnswer, MAX_ATTACHMENTS, MAX_TRANSCRIBE_SAMPLES, MessageTo,
+    PAIR_CODE_PREFIX, Pairing, ProjectId, ProtoError, Provider, QueuedPrompt, Request, Response,
+    TerminalOf, Thread, ThreadId, ThreadStatus, Unsent, UpdateAsk, VoiceState,
 };
 use chat::{Chat, Detail};
 use computers::{Computers, id as id_of};
@@ -243,6 +244,10 @@ pub enum Answer {
     Once,
     /// Until the thread's harness session ends or the server restarts.
     Always,
+    /// Until the user takes it back: one of `Ask::lasts`.
+    InThread,
+    InProject,
+    Everywhere,
     No,
 }
 
@@ -1328,6 +1333,7 @@ fn on_net(
             NetMsg::Offline(link) => {
                 me.lists_skills = None;
                 me.runs_scripts = None;
+                (me.state.keeps_allowed, me.state.allowed) = (false, None);
                 me.state.helpers.offline();
                 me.state.commands.pause();
                 me.pads_away();
@@ -1416,6 +1422,10 @@ fn on_net(
                 me.keep_here();
             }
             NetMsg::Ephemeral(EphemeralEvent::ListsSkills) => me.lists_skills = Some(conn),
+            NetMsg::Ephemeral(EphemeralEvent::AllowedChanged) => {
+                me.state.keeps_allowed = true;
+                me.state.allowed_news += 1;
+            }
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::ShowsHelpers) => {
                 me.state.helpers.shows = Some(conn);
@@ -2629,14 +2639,25 @@ impl Core {
 
     /// Answer a permission that an agent asks for (`chat::Ask`).
     pub fn answer(&self, id: String, answer: Answer) {
-        lock(&self.inner).answer(id, Vec::new(), |approval_id, _| Request::AnswerApproval {
-            approval_id,
-            decision: match answer {
-                Answer::Once => ApprovalDecision::AllowOnce,
-                Answer::Always => ApprovalDecision::AllowAlways,
-                Answer::No => ApprovalDecision::Deny,
-            },
-            message: None,
+        lock(&self.inner).answer(id, Vec::new(), |approval_id, _| {
+            let scope = match answer {
+                Answer::InThread => Some(AllowScope::Thread),
+                Answer::InProject => Some(AllowScope::Project),
+                Answer::Everywhere => Some(AllowScope::Everywhere),
+                _ => None,
+            };
+            if let Some(scope) = scope {
+                return Request::AllowFor { approval_id, scope };
+            }
+            Request::AnswerApproval {
+                approval_id,
+                decision: match answer {
+                    Answer::Once => ApprovalDecision::AllowOnce,
+                    Answer::Always => ApprovalDecision::AllowAlways,
+                    _ => ApprovalDecision::Deny,
+                },
+                message: None,
+            }
         });
         self.listener.changed();
     }
@@ -5592,6 +5613,57 @@ pub(crate) mod tests {
         let page = phone.core.skills_page("p".into(), "".into()).unwrap();
         assert_eq!(page.groups[0].title, "In Shop");
         assert_eq!(phone.core.skills_page("q".into(), "".into()), None);
+    }
+
+    /// What the card offers goes to the computer, but not to one that keeps no list; and the list
+    /// is asked for again when it is another one.
+    #[test]
+    fn what_is_always_allowed_says_for_what() {
+        let phone = Phone::new(vec![]);
+        let card = r#"{"command":"make","newer_apps_offer":"this thread, this project"}"#;
+        let ask = bunshn_protocol::Approval {
+            approval_id: ApprovalId("a".into()),
+            thread_id: tid("t"),
+            tool_name: "Bash".into(),
+            input_summary: "make".into(),
+            input_json: card.into(),
+            questions: vec![],
+            call_id: None,
+        };
+        let lasts = || lock(&phone.core.inner).state.ask(&ask).lasts;
+        assert!(lasts().is_empty());
+        let list = || smol::block_on(phone.core.ask_allowed());
+        assert!(list().is_err());
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::AllowedChanged));
+        let answers: Vec<_> = lasts().into_iter().map(|l| l.answer).collect();
+        assert_eq!(answers, [Answer::InThread, Answer::InProject]);
+        phone.asked();
+        let line = bunshn_protocol::AllowedLine {
+            id: 7,
+            scope: AllowScope::Everywhere,
+            thread_id: None,
+            project_id: None,
+            kind: "command".into(),
+            text: "ls".into(),
+            folder: Some("/shop".into()),
+            by: "Codex, shell".into(),
+            added_at: 0,
+        };
+        let (got, wanted) = smol::block_on(smol::future::zip(phone.core.ask_allowed(), async {
+            let (id, req) = phone.requests.recv().await.unwrap();
+            phone.hear(NetMsg::Response(id, Ok(Response::Allowed(vec![line]))));
+            req
+        }));
+        got.unwrap();
+        assert_eq!(wanted, Request::ListAllowed);
+        let page = phone.core.allowed_page().unwrap();
+        assert_eq!(
+            (page[0].title.as_str(), page[0].rows[0].id),
+            ("Everywhere", 7)
+        );
+        let why = "gone".into();
+        phone.hear(NetMsg::Offline(Link::Offline { why }));
+        assert!(lasts().is_empty() && phone.core.allowed_page().is_none());
     }
 
     /// An older server ends the connection on a request it does not know.

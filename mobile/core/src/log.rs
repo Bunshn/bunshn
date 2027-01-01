@@ -270,6 +270,13 @@ impl<'a> Place<'a> {
         }
     }
 
+    /// The name of its project.
+    pub fn project(&self) -> Option<&'a str> {
+        let t = self.thread(&self.id.0)?;
+        let its = self.projects.iter().find(|p| p.id == t.project_id)?;
+        Some(&its.name)
+    }
+
     /// What another thread is called: its title, or the start of its id when it is not known.
     pub fn label(&self, id: &str) -> String {
         match self.thread(id) {

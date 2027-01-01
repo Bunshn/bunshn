@@ -384,9 +384,15 @@ When an agent asks to run a tool, an approval card appears and the thread shows 
 | You do | Result |
 |---|---|
 | Enter (composer empty) or "Allow once" | allow this call |
-| "Always allow" | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
+| "Always allow" with an arrow | choose for how long: in this thread, in this project or everywhere. It counts until you take it back in Settings > Allowed |
+| "Always allow" without one | allow calls like it on this thread until the server restarts (Codex: until its session ends; Claude: also until you change the permission mode) |
 | Esc (in the chat or composer) or "Deny" | deny |
 | Type a reply, then Enter | deny, and send your reply to the agent as feedback |
+
+**What is always allowed.** Settings > Allowed (on the phone too) lists every command and tool that
+runs without asking you, and for what. Press the x and it asks again. A command counts only word for
+word and in the same folder, so a worktree asks again. "Everywhere" is offered only where a project's
+files cannot change what runs: never for `git` or a build. Plan mode asks all the same.
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
@@ -714,7 +720,7 @@ on a terminal that you both see.
 
 - **Ask for it:** "start the dev server and keep it running".
 - **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
-  this thread, until the server restarts. In the Bypass mode it runs at once, in Plan not at all.
+  its folder, until you take it back. In the Bypass mode it runs at once, in Plan not at all.
 - **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
   has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
   answer a question.
