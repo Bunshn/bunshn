@@ -20,7 +20,9 @@ pub fn settled_with<'a>(
             let Some(up) = &t.parent_id else {
                 return true;
             };
-            if default(up) && t.origin != Some(ThreadOrigin::Side) {
+            // The orchestrator is no project's, so no app has it as one's main thread.
+            let orchestrator = || by(up).is_some_and(|p| p.projectless() && p.parent_id.is_none());
+            if (default(up) || orchestrator()) && t.origin != Some(ThreadOrigin::Side) {
                 return true;
             }
             match by(up).filter(|_| t.origin == Some(ThreadOrigin::Fork)) {
@@ -111,5 +113,17 @@ mod tests {
         // The fork itself, with what is below it.
         assert_eq!(with("a-fork"), ["a-fork", "a-fork-kid"]);
         assert_eq!(with("sub"), ["sub", "sub-fork"]);
+    }
+
+    #[test]
+    fn what_the_orchestrator_starts_is_a_main_thread() {
+        let mut all = vec![
+            thread("o", "", None),
+            thread("x", "o", Some(ThreadOrigin::Agent)),
+            thread("x-fork", "x", Some(ThreadOrigin::Fork)),
+        ];
+        all[0].project_id = ProjectId(crate::ORCHESTRATOR_PROJECT.into());
+        let with = settled_with(&all, |_| false, &ThreadId("x".into()));
+        assert_eq!(with.len(), 1);
     }
 }

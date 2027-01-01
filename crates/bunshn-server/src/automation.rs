@@ -611,12 +611,14 @@ impl Core {
         if self.goal_turn_ended(thread_id).await {
             return;
         }
-        // Stopped as it was settled: what waits in its queue would take it up again.
+        // Stopped as it was settled: what waits in its queue would take it up again, also after
+        // a restart.
         let put_away = error.as_deref() == Some("interrupted")
             && (lock(&self.store).ctx(thread_id)).is_ok_and(|c| c.thread.settled_at.is_some());
-        if !put_away {
-            self.send_queued(thread_id).await;
+        if put_away && let Err(e) = lock(&self.store).park_queue(thread_id) {
+            eprintln!("automation: holding the queue: {}", e.message);
         }
+        self.send_queued(thread_id).await;
         let (threads, autos) = {
             let st = lock(&self.store);
             (
@@ -759,9 +761,8 @@ impl Core {
         more: bool,
     ) {
         let thread_id = &t.id;
-        // Settled with its parent: a report would take that one up again.
-        let settled = |p: &Thread| Some(&p.id) == t.parent_id.as_ref() && p.settled_at.is_some();
-        if t.settled_at.is_some() && threads.iter().any(settled) {
+        // Stopped, and settled with its parent: a report would take that one up again.
+        if !ok && settled_with_parent(threads, t) {
             lock(&self.store).claim_report(turn_id);
             return;
         }
@@ -776,7 +777,13 @@ impl Core {
             {
                 let (core, t, turn) = (self.clone(), t.clone(), turn_id.clone());
                 tokio::spawn(async move {
-                    if core.background_over(&t.id, &turn).await {
+                    let over = core.background_over(&t.id, &turn).await;
+                    // Settled meanwhile, with no dialog for what was only in the background.
+                    let now = lock(&core.store).threads().unwrap_or_default();
+                    let put_away = now
+                        .iter()
+                        .any(|n| n.id == t.id && settled_with_parent(&now, n));
+                    if over && !put_away {
                         core.report(&pid, &t, &turn, ok, owed, more).await;
                     } else {
                         // A later turn reports instead.
@@ -961,6 +968,12 @@ fn named(shown: &ShownPlace) -> Option<Document<'_>> {
         ShownPlace::Page(n) => Some(Document::Page(*n)),
         _ => None,
     }
+}
+
+/// Whether `t` and the thread above it are both settled.
+fn settled_with_parent(threads: &[Thread], t: &Thread) -> bool {
+    let parent = |p: &Thread| Some(&p.id) == t.parent_id.as_ref() && p.settled_at.is_some();
+    t.settled_at.is_some() && threads.iter().any(parent)
 }
 
 fn matches_source(threads: &[Thread], t: &Thread, source: &ThreadId, children: bool) -> bool {

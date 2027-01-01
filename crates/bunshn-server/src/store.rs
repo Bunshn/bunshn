@@ -6924,6 +6924,19 @@ impl Store {
         })
     }
 
+    /// The thread was stopped and put away: the user's queued prompts wait until they write
+    /// again, and what agents queued is dropped.
+    pub fn park_queue(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.hold_queue(thread, true)?;
+        self.mutate(|tx, events| {
+            let sql = "DELETE FROM prompt_queue WHERE thread_id = ?1 AND NOT user";
+            if tx.execute(sql, [&thread.0]).map_err(internal)? == 0 {
+                return Ok(());
+            }
+            queue_changed(tx, events, thread)
+        })
+    }
+
     /// Prompts waiting to be sent; held user prompts do not count.
     pub fn has_queued(&self, thread: &ThreadId) -> bool {
         self.db

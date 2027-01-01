@@ -27978,6 +27978,9 @@ async fn stopping_what_works_in_a_settled_thread_does_not_reopen_it() {
     turn_of(&mut rig, &watcher).await;
     assert_eq!(prompts_of(&mut rig, &parent).await, before);
     assert_eq!(prompts_of(&mut rig, &child).await, ["[allow]"]);
+    // Held, so that no restart sends it: the user's next words let it go.
+    let queued = rig.snapshot().await.queued;
+    assert!(queued.iter().any(|q| q.thread_id == child), "{queued:?}");
     for id in [&parent, &child] {
         assert!(rig.snapshot_thread(id).await.settled_at.is_some());
     }
