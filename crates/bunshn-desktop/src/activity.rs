@@ -1184,7 +1184,11 @@ impl BunshnApp {
             .flex_col()
             .gap(px(8.))
             .p_3()
-            .children(self.render_rounds(&pal))
+            .children(
+                self.selected
+                    .as_ref()
+                    .and_then(|id| self.render_rounds(&pal, id)),
+            )
             .children(parts.next())
             .child(list)
             .children(parts)

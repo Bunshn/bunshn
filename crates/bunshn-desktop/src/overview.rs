@@ -675,6 +675,9 @@ impl BunshnApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.observe.thread.is_some() {
+            return self.render_observe(window, cx);
+        }
         let pal = palette(cx);
         let now = now_ms();
         let model = self.overview_model();
@@ -896,11 +899,11 @@ impl BunshnApp {
                     .text_size(px(crate::theme::text::LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(
-                        icon("chart-gantt")
+                        icon("activity")
                             .with_size(Size::Size(px(crate::theme::glyph::MD)))
                             .text_color(pal.muted_fg),
                     )
-                    .child("Overview"),
+                    .child("Observability"),
             )
             .child(lenses)
             .child(crate::chrome::drag_region(div().flex_1().h_full()))
@@ -1533,14 +1536,10 @@ impl BunshnApp {
             cx.notify();
             return;
         }
-        let turn: &bunshn_protocol::TurnInfo = &turns[0];
-        let (id, turn_id, checkpoint): (ThreadId, TurnId, bool) =
-            (l.id.clone(), turn.turn_id.clone(), turn.has_checkpoint);
+        let (id, turn_id): (ThreadId, TurnId) = (l.id.clone(), turns[0].turn_id.clone());
         self.overview.hover = None;
-        self.open_thread(id, window, cx);
-        if checkpoint {
-            self.open_diff_turn(Some(turn_id), window, cx);
-        }
+        self.select(id.clone(), window, cx);
+        self.observe_pick(id, turn_id, cx);
     }
 
     fn breakdown_lens(
@@ -1850,6 +1849,101 @@ impl BunshnApp {
             )
     }
 
+    /// The summary of the turn picked on the lanes, above the thread's own numbers.
+    fn picked_turn(
+        &self,
+        pal: &Palette,
+        t: &Thread,
+        model: &Model,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let pick = self.observe.pick.as_ref().filter(|p| p.thread == t.id)?;
+        let act = model.lane(&t.id)?.act.as_ref()?;
+        let i = act.turns.iter().position(|x| x.turn_id == pick.turn)?;
+        let turn = &act.turns[i];
+        let ms = turn.finished_at.unwrap_or(now) - turn.started_at;
+        let cost = turn.usage.as_ref().map(|u| money(u.cost_usd));
+        let (id, turn_id) = (t.id.clone(), turn.turn_id.clone());
+        let checkpoint = turn.has_checkpoint;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .pb(px(12.))
+                .border_b_1()
+                .border_color(pal.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                // Of the period on show: the lanes begin no earlier.
+                                .child("Turn"),
+                        )
+                        .child(
+                            Button::new("ov-pick-close")
+                                .ghost()
+                                .xsmall()
+                                .icon(icon("x"))
+                                .on_click(cx.listener(|app, _, _, cx| {
+                                    app.observe.pick = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(tile(pal, "Time", span_text(ms), None))
+                        .children(cost.map(|c| tile(pal, "Cost", c, None))),
+                )
+                .children(self.observe_picked(pal, turn.started_at))
+                .when(checkpoint, |d| {
+                    d.child(
+                        div().flex().child(
+                            Button::new("ov-changes").small().label("Changes").on_click(
+                                cx.listener(move |app, _, window, cx| {
+                                    app.open_thread(id.clone(), window, cx);
+                                    app.open_diff_turn(Some(turn_id.clone()), window, cx);
+                                }),
+                            ),
+                        ),
+                    )
+                }),
+        )
+    }
+
+    /// The chat at the message that began this turn.
+    fn turn_in_chat(
+        &mut self,
+        thread: ThreadId,
+        turn: Option<TurnId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(turn) = turn else {
+            return self.open_thread(thread, window, cx);
+        };
+        let ask = Request::GetFigures {
+            thread_id: thread.clone(),
+            subs: false,
+            turn: None,
+        };
+        self.request_in(ask, window, cx, move |app, reply, window, cx| {
+            let Some(Ok(Response::Figures(f))) = reply else {
+                return;
+            };
+            let found = f.turns.iter().find(|t| t.turn_id == turn);
+            app.show_in_chat(thread, found.and_then(|t| t.message), None, window, cx);
+        });
+    }
+
     fn overview_inspector(
         &self,
         pal: &Palette,
@@ -2087,6 +2181,7 @@ impl BunshnApp {
                 ),
             )
         });
+        let picked = self.picked_turn(pal, t, model, now, cx);
         let id = t.id.clone();
         let settled = t.settled_at.is_some();
         let can_settle = t.status == ThreadStatus::Idle;
@@ -2096,12 +2191,25 @@ impl BunshnApp {
             .gap(px(6.))
             .child(
                 Button::new("ov-open")
-                    .label("Open thread")
+                    .label("Open the thread")
                     .primary()
                     .small()
                     .on_click(cx.listener({
                         let id = id.clone();
-                        move |app, _, window, cx| app.open_thread(id.clone(), window, cx)
+                        move |app, _, window, cx| app.observe_thread(id.clone(), None, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("ov-chat")
+                    .label("In the chat")
+                    .small()
+                    .on_click(cx.listener({
+                        let id = id.clone();
+                        move |app, _, window, cx| {
+                            let turn = app.observe.pick.as_ref().filter(|p| p.thread == id);
+                            let turn = turn.map(|p| p.turn.clone());
+                            app.turn_in_chat(id.clone(), turn, window, cx)
+                        }
                     })),
             )
             .when(can_settle, |d| {
@@ -2158,6 +2266,7 @@ impl BunshnApp {
                     )
                     .child(div().flex().flex_wrap().gap(px(5.)).children(tags)),
             )
+            .children(picked)
             .child(grid)
             .children(context)
             .children(turns)

@@ -679,6 +679,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": readable,
                 "sub_threads": {"type": "boolean", "description": "Add in its sub-threads."},
+                "turn": {"type": "integer", "description": "Totals and tools of this turn alone, from 1."},
             }},
             "annotations": {"readOnlyHint": true},
         }),

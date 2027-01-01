@@ -246,6 +246,8 @@ impl Store {
                     (Some(_), _) if question => EventResult::Done,
                     (Some(_), _) => EventResult::Allowed,
                     (None, None) => EventResult::Waiting,
+                    // Neither was kept of one from before.
+                    (None, Some(_)) if !question && e.name.is_empty() => EventResult::Unknown,
                     (None, Some(_)) => EventResult::Dropped,
                 };
                 Ok(e)
@@ -328,23 +330,46 @@ impl Store {
     }
 
     /// `Request::GetFigures`.
-    pub(crate) fn figures(&self, id: &ThreadId, subs: bool) -> Result<Figures, ProtoError> {
+    pub(crate) fn figures(
+        &self,
+        id: &ThreadId,
+        subs: bool,
+        turn: Option<&TurnId>,
+    ) -> Result<Figures, ProtoError> {
         let family = self.family(id, true)?;
         let parts: Vec<Part> = family
             .into_iter()
             .map(|t| self.part(t))
             .collect::<Result<_, _>>()?;
         let (own, below) = parts.split_first().ok_or_else(|| internal("no thread"))?;
-        let counted = if subs { &parts[..] } else { &parts[..1] };
-
-        let events = || counted.iter().flat_map(|p| &p.events);
+        // A picked turn's work is this thread's alone: a sub-thread's is tied to no turn of it.
+        let picked = match turn {
+            None => None,
+            Some(turn) => {
+                let i = own.turns.iter().position(|t| &t.turn_id == turn);
+                Some(i.ok_or_else(|| internal("that turn is not of this thread"))?)
+            }
+        };
+        let counted = match subs && picked.is_none() {
+            true => &parts[..],
+            false => &parts[..1],
+        };
+        let in_picked = |e: &&ThreadEvent| picked.is_none_or(|i| e.turn == Some(i as u32 + 1));
+        let events = || counted.iter().flat_map(|p| &p.events).filter(in_picked);
+        let turns = || {
+            counted
+                .iter()
+                .flat_map(|p| p.turns.iter().zip(&p.ends).enumerate())
+                .filter(|(i, _)| picked.is_none_or(|p| p == *i))
+                .map(|(_, t)| t)
+        };
         let spans_of = |kind| {
             events()
                 .filter(|e| e.kind == kind)
                 .map(|e| (e.at, e.at + e.ms.unwrap_or(0) as i64))
                 .collect::<Vec<_>>()
         };
-        let whole: Vec<Span> = counted.iter().flat_map(Part::spans).collect();
+        let whole: Vec<Span> = turns().map(|(t, &end)| (t.started_at, end)).collect();
         let [waited, tools_ms, thinking, model] = split(
             whole,
             spans_of(EventKind::Ask),
@@ -357,13 +382,17 @@ impl Store {
             tools_ms: tools_ms as u64,
             thinking_ms: thinking as u64,
             model_ms: model as u64,
-            started: match subs {
-                true => below.len() as u32,
-                false => below
-                    .iter()
-                    .filter(|p| p.thread.parent_id.as_ref() == Some(id))
-                    .count() as u32,
-            },
+            started: below
+                .iter()
+                .filter(|p| match picked {
+                    // Those it started while the turn ran.
+                    Some(i) => {
+                        let next = own.turns.get(i + 1).map_or(i64::MAX, |t| t.started_at);
+                        p.thread.created_at >= own.turns[i].started_at && p.thread.created_at < next
+                    }
+                    None => subs || p.thread.parent_id.as_ref() == Some(id),
+                })
+                .count() as u32,
             ..Totals::default()
         };
         for e in events() {
@@ -380,7 +409,7 @@ impl Store {
                 _ => {}
             }
         }
-        for t in counted.iter().flat_map(|p| &p.turns) {
+        for (t, _) in turns() {
             totals.files_changed += t.files_changed;
             totals.additions += t.additions;
             totals.deletions += t.deletions;
@@ -389,7 +418,11 @@ impl Store {
                 *totals.tokens.get_or_insert_default() += u.input_tokens + u.output_tokens;
             }
         }
-        let mut used = own.turns.iter().rev().filter_map(|t| t.usage.as_ref());
+        let last = picked.map_or(own.turns.len(), |i| i + 1);
+        let mut used = own.turns[..last]
+            .iter()
+            .rev()
+            .filter_map(|t| t.usage.as_ref());
         if let Some(u) = used.find(|u| u.context_used.is_some()) {
             totals.context_used = u.context_used;
             totals.context_window = u.context_window;
@@ -739,7 +772,9 @@ mod tests {
         s.finish_turn(&t, &turn, true, None, (1, 3, 2), Some(&usage), idle, vec![])
             .unwrap();
 
-        let f = s.figures(&t, false).unwrap();
+        let f = s.figures(&t, false, None).unwrap();
+        let one = s.figures(&t, true, Some(&turn)).unwrap();
+        assert_eq!((one.totals.calls, one.turns.len()), (2, 1));
         let n = &f.totals;
         assert_eq!((n.calls, n.failed, n.commands, n.denied), (2, 1, 2, 1));
         assert_eq!((n.cost_usd, n.tokens), (Some(0.25), Some(100)));
@@ -807,7 +842,7 @@ mod tests {
         );
         assert_eq!(only(EventFilter::SubThreads), 0);
         assert!(s.event_detail(&t, "t:nope").is_err());
-        assert!(s.figures(&ThreadId("gone".into()), false).is_err());
+        assert!(s.figures(&ThreadId("gone".into()), false, None).is_err());
     }
 
     /// Not run with the others: `cargo test -p bunshn-server --lib figures:: -- --ignored --nocapture`.
@@ -842,7 +877,7 @@ mod tests {
         let size = |r: &Response| postcard::to_stdvec(r).unwrap().len();
         for round in 0..2 {
             let now = std::time::Instant::now();
-            let f = s.figures(&t, true).unwrap();
+            let f = s.figures(&t, true, None).unwrap();
             let figures = now.elapsed();
             assert_eq!(f.totals.calls, 5000);
             let now = std::time::Instant::now();

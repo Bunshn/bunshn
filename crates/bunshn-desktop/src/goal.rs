@@ -716,9 +716,9 @@ impl BunshnApp {
     }
 
     /// The goal's figures and its rounds, first in the Activity tab.
-    pub(crate) fn render_rounds(&self, pal: &Palette) -> Option<Div> {
-        let g = self.goal_on_screen().filter(|g| !g.rounds.is_empty())?;
-        let p = self.selected_thread()?.provider;
+    pub(crate) fn render_rounds(&self, pal: &Palette, id: &ThreadId) -> Option<Div> {
+        let g = self.goals.by.get(id).filter(|g| !g.rounds.is_empty())?;
+        let p = self.threads.iter().find(|t| &t.id == id)?.provider;
         let now = now();
         let longest = g.rounds.iter().map(|r| round_ms(r, now)).max()?.max(1);
         let tiles = [
@@ -732,7 +732,8 @@ impl BunshnApp {
         let rows = g.rounds[early..].iter().map(|r| {
             let ms = round_ms(r, now);
             let runs = r.ended_at.is_none();
-            let doing = runs.then(|| self.step_now()).flatten();
+            let on_screen = self.selected.as_ref() == Some(id);
+            let doing = (runs && on_screen).then(|| self.step_now()).flatten();
             let below = match (&doing, r.reason.as_str()) {
                 (Some(step), _) => Some(step.clone()),
                 (None, "") => None,

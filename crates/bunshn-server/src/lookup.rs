@@ -8,7 +8,7 @@ use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
     DiffLineKind, DiffScope, EventAsk, EventCursor, EventFilter, FileDiff, Message, ProtoError,
-    Provider, Response, Role, STEERED, Thread, ThreadId, ThreadOrigin, split_attachments,
+    Provider, Response, Role, STEERED, Thread, ThreadId, ThreadOrigin, TurnId, split_attachments,
 };
 use serde_json::Value;
 
@@ -267,10 +267,24 @@ pub(crate) fn call(
     }
 }
 
+/// The turn that `turn` names by its number.
+fn turn_of(store: &Store, t: &Thread, args: &Value) -> Result<Option<TurnId>, String> {
+    let Some(n) = number(args, "turn") else {
+        return Ok(None);
+    };
+    let turns = store.turns(&t.id).map_err(|e| e.message)?;
+    let found = usize::try_from(n - 1).ok().and_then(|i| turns.get(i));
+    let found = found.ok_or("that thread has no such turn")?;
+    Ok(Some(found.turn_id.clone()))
+}
+
 /// A thread's totals and figures, the turns and sub-threads with their titles.
 fn figures(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<String, String> {
     let subs = args["sub_threads"].as_bool() == Some(true);
-    let mut f = store.figures(&t.id, subs).map_err(|e| e.message)?;
+    let turn = turn_of(store, t, args)?;
+    let mut f = store
+        .figures(&t.id, subs, turn.as_ref())
+        .map_err(|e| e.message)?;
     // The latest turns are enough for an agent, and keep the answer short.
     let earlier = f.turns.len().saturating_sub(30);
     f.turns.drain(..earlier);
@@ -295,14 +309,7 @@ fn events(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<Stri
         let next = next.map_or_else(String::new, |n| format!("more of the output: offset {n}"));
         return Ok(answer(scope, store, t, "1 event", &no_entry(&body), &next));
     }
-    let turn = match number(args, "turn") {
-        None => None,
-        Some(n) => {
-            let turns = store.turns(&t.id).map_err(|e| e.message)?;
-            let found = usize::try_from(n - 1).ok().and_then(|i| turns.get(i));
-            Some(found.ok_or("that thread has no such turn")?.turn_id.clone())
-        }
-    };
+    let turn = turn_of(store, t, args)?;
     let filter = match args["kind"].as_str().unwrap_or("all") {
         "all" => EventFilter::All,
         "tools" => EventFilter::Tools,

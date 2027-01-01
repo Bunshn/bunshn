@@ -2821,6 +2821,9 @@ pub enum Request {
     GetFigures {
         thread_id: ThreadId,
         subs: bool,
+        /// The totals and tools of this turn alone, without the sub-threads' work. `turns` still
+        /// has them all.
+        turn: Option<TurnId>,
     },
     /// One page of a thread's events, as `EventAsk` says. Responds `Events`.
     GetEvents {
@@ -3106,6 +3109,8 @@ pub enum EventResult {
     Waiting,
     /// The turn ended without an answer.
     Dropped,
+    /// An approval from before its answer was kept.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

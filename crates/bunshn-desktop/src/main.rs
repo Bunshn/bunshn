@@ -67,6 +67,7 @@ mod msgbox;
 mod net;
 mod notes;
 mod notify;
+mod observe;
 mod open_in;
 mod overview;
 mod pairphone;
@@ -319,6 +320,7 @@ struct BunshnApp {
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
+    observe: observe::Observe,
     page: prefs::Page,
     /// The computer of Settings' computer page.
     computer: env::EnvId,
@@ -655,6 +657,7 @@ impl BunshnApp {
             main_box,
             view: View::Chat,
             overview: Default::default(),
+            observe: Default::default(),
             page: prefs::Page::Appearance,
             computer: env::LOCAL.to_owned(),
             palette: None,
@@ -1644,6 +1647,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.observe.servers.remove(&env_id);
                 self.widgets_lost(&env_id);
                 self.allow_servers.remove(&env_id);
                 self.forget_automations_server(&env_id);
@@ -1677,6 +1681,7 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.observe.servers.remove(&env_id);
                     self.widgets_lost(&env_id);
                     self.allow_servers.remove(&env_id);
                     self.forget_automations_server(&env_id);
@@ -1794,6 +1799,11 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::TracksAutomations) => {
                 self.tracks_automations(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ShowsFigures) => {
+                self.observe.servers.insert(env_id);
+                self.observe_load(cx);
+                cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);
@@ -1978,6 +1988,7 @@ impl BunshnApp {
                 // The turn's after-snapshot is taken: its numbers are final.
                 if matches!(ev, Event::TurnCheckpointed { .. }) {
                     self.overview_queue(cx);
+                    self.observe_heard(thread_id, cx);
                 }
                 if self.selected.as_ref() == Some(thread_id) {
                     match &ev {
@@ -2075,6 +2086,7 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                self.observe_heard(&thread_id, cx);
                 if let Event::ApprovalResolved { approval_id, .. } = &ev {
                     let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
                     self.unsent.texts.remove(&begun);

@@ -1942,8 +1942,12 @@ impl Store {
             Request::GetHelpers { thread_id } => self.helpers(&thread_id),
             Request::ListAllowed => self.allowed_lines().map(Response::Allowed),
             Request::TakeBackAllowed { id } => self.take_back(id).map(|()| Response::Ok),
-            Request::GetFigures { thread_id, subs } => self
-                .figures(&thread_id, subs)
+            Request::GetFigures {
+                thread_id,
+                subs,
+                turn,
+            } => self
+                .figures(&thread_id, subs, turn.as_ref())
                 .map(|f| Response::Figures(Box::new(f))),
             Request::GetEvents { thread_id, ask } => {
                 self.events(&thread_id, &ask).map(Response::Events)

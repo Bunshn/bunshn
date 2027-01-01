@@ -39,6 +39,8 @@ enum Place {
 struct Goal {
     id: i64,
     nth: u32,
+    /// A tool call after that message to show instead.
+    call: Option<String>,
 }
 
 /// What the matches in the loaded messages were counted for.
@@ -251,7 +253,11 @@ impl BunshnApp {
             Place::Loaded(key) => self.show_match(key, nth),
             Place::Older(id) => {
                 self.find.at = Some((place, nth));
-                self.find.goal = Some(Goal { id, nth });
+                self.find.goal = Some(Goal {
+                    id,
+                    nth,
+                    call: None,
+                });
                 self.seek(cx);
             }
         }
@@ -275,7 +281,37 @@ impl BunshnApp {
             self.find.set(text::terms(query));
             self.find.start = false;
             // Once the thread's messages are there, `load` goes on from here.
-            self.find.goal = Some(Goal { id, nth: 0 });
+            self.find.goal = Some(Goal {
+                id,
+                nth: 0,
+                call: None,
+            });
+        }
+    }
+
+    /// Open the thread's chat at a message, or at a tool call that came after it (`message` is
+    /// then the one to load back to).
+    pub(crate) fn show_in_chat(
+        &mut self,
+        thread: ThreadId,
+        message: Option<i64>,
+        call: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_thread(thread.clone(), window, cx);
+        if self.selected.as_ref() != Some(&thread) || (message.is_none() && call.is_none()) {
+            return;
+        }
+        self.settings.panel_max = false;
+        self.find.goal = Some(Goal {
+            id: message.unwrap_or(i64::MAX),
+            nth: 0,
+            call,
+        });
+        // A thread that is loading goes on from here in `load`.
+        if !self.loading {
+            self.seek(cx);
         }
     }
 
@@ -283,6 +319,15 @@ impl BunshnApp {
     pub(crate) fn seek(&mut self, cx: &mut Context<Self>) {
         let Some(goal) = &self.find.goal else { return };
         let (id, nth) = (goal.id, goal.nth);
+        if let Some(call) = goal.call.clone() {
+            let found = (self.tl.items.iter())
+                .position(|i| matches!(i, Item::Tool(t) if t.call_id == call));
+            if let Some(ix) = found {
+                self.find.goal = None;
+                self.reveal_item(ix);
+                return;
+            }
+        }
         let key = self.tl.items.iter().find_map(|i| match i {
             Item::Msg { id: Some(m), .. } if *m == id => Some(i.key()),
             _ => None,
@@ -298,6 +343,35 @@ impl BunshnApp {
         } else {
             // It is gone.
             self.find.goal = None;
+        }
+    }
+
+    /// Scroll the chat to a loaded item, also one that a line or a folded turn holds.
+    fn reveal_item(&mut self, ix: usize) {
+        let working = self
+            .selected_thread()
+            .is_some_and(|t| t.status == ThreadStatus::Working);
+        self.sync_timeline(working);
+        self.tl_list.pause_following_tail();
+        self.asked.hold.held.set(false);
+        let is_it =
+            |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) | Row::Step(a) if a.ix == ix);
+        let its_line = |row: &Row| match row {
+            Row::Line(a, ..) => (self.tl_laid.lines.get(a.ix)).is_some_and(|l| l.iter().any(is_it)),
+            _ => false,
+        };
+        // What the chat leaves out (a card shows it, or its turn is folded) is found at the row
+        // before it, which is in the same turn: its user message always shows.
+        let before = |row: &Row| matches!(row, Row::User(a, _) | Row::Item(a) if a.ix <= ix);
+        let rows = || self.tl_rows.iter().map(|r| &r.row);
+        let row = (rows().position(is_it))
+            .or_else(|| rows().position(its_line))
+            .or_else(|| rows().rposition(before));
+        if let Some(item_ix) = row {
+            self.tl_list.scroll_to(ListOffset {
+                item_ix,
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -911,7 +985,11 @@ mod tests {
         let (app, cx) = chat(all, cx);
         app.update(cx, |app, cx| {
             app.find.set(text::terms("\"step 5\""));
-            app.find.goal = Some(Goal { id: 5, nth: 0 });
+            app.find.goal = Some(Goal {
+                id: 5,
+                nth: 0,
+                call: None,
+            });
             app.seek(cx);
             cx.notify();
         });

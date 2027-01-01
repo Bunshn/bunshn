@@ -1682,7 +1682,8 @@ impl BunshnApp {
                     app.fork_draft(Some(n), Some(prompt.clone()), window, cx)
                 }))
         });
-        let actions = edit.into_iter().chain(fork).collect();
+        let observe = turn.and_then(|t| self.observe_button(ix, t.turn_id.clone(), cx));
+        let actions = edit.into_iter().chain(fork).chain(observe).collect();
         self.user_bubble(
             crate::timeline::At { ix, key },
             text,
