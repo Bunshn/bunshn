@@ -225,6 +225,9 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::RunScript { .. }
         | Request::ProjectFacts { .. }
         | Request::GetTurnTimes { .. }
+        | Request::GetFigures { .. }
+        | Request::GetEvents { .. }
+        | Request::GetEventDetail { .. }
         | Request::GetWidgets { .. }
         | Request::SetWidget { .. }
         // What the press does is asked about by itself, with its own right (`Core::press`).

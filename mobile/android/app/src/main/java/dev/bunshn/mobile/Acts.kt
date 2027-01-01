@@ -117,6 +117,7 @@ fun Fullness(context: Context, style: TextStyle) = Row(
 @Composable
 fun ThreadSheet(
     app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onWork: () -> Unit, onFind: () -> Unit,
+    onEvents: () -> Unit,
     onClose: () -> Unit,
 ) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
@@ -145,8 +146,18 @@ fun ThreadSheet(
             if (it.cost.isNotEmpty()) line("Cost", "${it.cost} · $turns")
             line("Tokens", "${it.input} in · ${it.output} out" + if (it.cost.isEmpty()) " · $turns" else "")
         }
+        // What the computer worked out over the whole thread, sub-threads included.
+        val totals = remember(version) { app.core.observation(chat.threadId) }?.totals.orEmpty()
+        for (t in totals.filter { it.label in listOf("Worked", "Waited for you", "Tool calls", "Failed") }) {
+            line(t.label, t.value)
+        }
     }
     HorizontalDivider(color = colours.outlineVariant)
+    LaunchedEffect(online) { app.core.readFigures(chat.threadId) }
+    SheetLine(R.drawable.list_tree, "Events", online, opens = true) {
+        onEvents()
+        close()
+    }
     // In a repository there is more than what the turns did.
     if (chat.changes > 0u || chat.branch.isNotEmpty()) {
         SheetLine(R.drawable.file_diff, "Changes", opens = true) {

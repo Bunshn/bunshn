@@ -141,10 +141,9 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    pub(crate) const ALL: [PanelTab; 8] = [
+    pub(crate) const ALL: [PanelTab; 7] = [
         PanelTab::Context,
         PanelTab::Scratch,
-        PanelTab::Activity,
         PanelTab::Diff,
         PanelTab::Files,
         PanelTab::Code,
@@ -466,9 +465,9 @@ impl BunshnApp {
             PanelTab::Files => self.in_tool(tab, window, cx, Self::files_sync),
             PanelTab::Code => self.code_sync(cx),
             PanelTab::Context => self.refresh_latest(cx),
-            PanelTab::Activity => self.activity_sync(cx),
             PanelTab::Scratch => self.in_tool(tab, window, cx, Self::pad_show),
             PanelTab::Automations
+            | PanelTab::Activity
             | PanelTab::Preview
             | PanelTab::Thread
             | PanelTab::Handoff
@@ -666,11 +665,10 @@ impl BunshnApp {
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(width, cx),
                 PanelTab::Code => self.render_code(cx),
-                // No tab any more (`place.rs`); the page has it.
-                PanelTab::Automations => Empty.into_any_element(),
+                // No tabs any more (`place.rs`): each has a page.
+                PanelTab::Automations | PanelTab::Activity => Empty.into_any_element(),
                 PanelTab::Scratch => self.render_scratch(width, cx),
                 PanelTab::Context
-                | PanelTab::Activity
                 | PanelTab::Preview
                 | PanelTab::Thread
                 | PanelTab::Handoff
@@ -678,15 +676,8 @@ impl BunshnApp {
                     .id("panel-body")
                     .size_full()
                     .overflow_y_scroll()
-                    .track_scroll(match tab {
-                        PanelTab::Activity => &self.activity_scroll,
-                        _ => &self.limits.scroll,
-                    })
-                    .child(if tab == PanelTab::Context {
-                        self.render_context(t, width, cx)
-                    } else {
-                        self.render_activity(cx)
-                    })
+                    .track_scroll(&self.limits.scroll)
+                    .children((tab == PanelTab::Context).then(|| self.render_context(t, width, cx)))
                     .into_any_element(),
             },
         }

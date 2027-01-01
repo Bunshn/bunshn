@@ -1244,7 +1244,7 @@ impl BunshnApp {
                     })),
             )
             .child(
-                nav("overview", "chart-gantt", "Overview", Some(Cmd::Overview))
+                nav("overview", "activity", "Observability", Some(Cmd::Overview))
                     .when(self.view == crate::View::Overview, |d| d.bg(pal.accent))
                     .on_click(cx.listener(|app, _, window, cx| app.run(Cmd::Overview, window, cx))),
             )

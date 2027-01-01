@@ -9,6 +9,7 @@ pub mod asks;
 pub mod choices;
 pub mod complete;
 pub mod edit;
+pub mod figures;
 pub mod find;
 pub mod goals;
 pub mod helpers;

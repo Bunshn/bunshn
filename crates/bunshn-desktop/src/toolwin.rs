@@ -18,11 +18,10 @@ use crate::theme::{glyph, layout, palette, text};
 use crate::{BunshnApp, PANEL_LABELS, View, chrome, windows};
 
 /// Those of the tools that can have one, and the one with tabs.
-const WINDOWS: [Strip; 7] = [
+const WINDOWS: [Strip; 6] = [
     Strip::Tabs,
     Strip::Own(PanelTab::Context),
     Strip::Own(PanelTab::Scratch),
-    Strip::Own(PanelTab::Activity),
     Strip::Own(PanelTab::Diff),
     Strip::Own(PanelTab::Files),
     Strip::Own(PanelTab::Code),
@@ -34,7 +33,6 @@ fn name(strip: Strip) -> Option<windows::Name> {
         Strip::Tabs => "tools",
         Strip::Own(PanelTab::Context) => "session",
         Strip::Own(PanelTab::Scratch) => "scratchpad",
-        Strip::Own(PanelTab::Activity) => "activity",
         Strip::Own(PanelTab::Diff) => "diff",
         Strip::Own(PanelTab::Files) => "files",
         Strip::Own(PanelTab::Code) => "code",
@@ -308,7 +306,7 @@ impl BunshnApp {
         let width = window.viewport_size().width.as_f32();
         let thread = self.selected_thread().cloned();
         let tab = self.front_tool(strip);
-        if matches!(tab, PanelTab::Context | PanelTab::Activity) {
+        if tab == PanelTab::Context {
             // Drawn with it, this window draws again each second.
             self.clock.read(cx);
         }
@@ -439,7 +437,7 @@ pub(crate) mod tests {
     use crate::drawn;
     use crate::settings::ScratchView;
 
-    use PanelTab::{Activity, Code, Context as Session, Diff, Files, Scratch};
+    use PanelTab::{Code, Context as Session, Diff, Files, Scratch};
 
     fn id(n: usize) -> ThreadId {
         ThreadId(format!("t{n}"))
@@ -960,7 +958,7 @@ pub(crate) mod tests {
     fn a_closed_window_closes_its_tools(cx: &mut TestAppContext) {
         let mut b = Bunshn::new(cx);
         b.opens(Opens::Tabs);
-        for tool in [Diff, Activity, Session] {
+        for tool in [Diff, Code, Session] {
             b.act(|app, window, cx| app.pick_tab(tool, window, cx));
         }
         b.act_in(Strip::Tabs, |app, window, cx| {
@@ -1115,7 +1113,7 @@ pub(crate) mod tests {
     fn streamed_text_does_not_draw_the_windows(cx: &mut TestAppContext) {
         use crate::net::NetEvent;
         use bunshn_protocol::{EphemeralEvent as Now, Event};
-        let mut b = Bunshn::with(Places::docked(&[Session, Activity, Files]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Session, Code, Files]), cx);
         b.opens(Opens::Windows);
         b.act(|app, _, _| {
             app.loading = false;
@@ -1185,11 +1183,9 @@ pub(crate) mod tests {
             DRAWN.get() - was
         };
         assert_eq!(five(&mut b), 0);
-        for tool in [Session, Activity] {
-            b.act(|app, window, cx| app.pick_tab(tool, window, cx));
-        }
+        b.act(|app, window, cx| app.pick_tab(Session, window, cx));
         b.serve();
         b.second();
-        assert_eq!(five(&mut b), 10, "their clocks run");
+        assert_eq!(five(&mut b), 5, "its clock runs");
     }
 }

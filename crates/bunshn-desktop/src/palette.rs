@@ -585,7 +585,7 @@ impl BunshnApp {
                     );
                 }
                 cmd(
-                    "Overview",
+                    "Observability",
                     "chart-gantt",
                     key(Cmd::Overview),
                     Act::Run(Cmd::Overview),

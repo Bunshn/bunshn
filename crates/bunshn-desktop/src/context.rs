@@ -346,7 +346,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// One folding card of the Session and Activity tabs: a header that toggles the body. The
+    /// One folding card of the Session tab: a header that toggles the body. The
     /// one-line summary stands in for a folded body, so an open card does not show it. A click flips the card from its default and saves the choice.
     pub(crate) fn card(
         &self,

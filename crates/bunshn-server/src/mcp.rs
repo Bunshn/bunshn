@@ -39,12 +39,14 @@ pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
 /// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 37] = [
+pub const FREE_TOOLS: [&str; 39] = [
     "list_threads",
     "list_projects",
     "read_thread",
     "search_threads",
     "read_changes",
+    "read_figures",
+    "read_events",
     "get_attachment",
     "wait_thread",
     "list_automations",
@@ -84,12 +86,14 @@ const ASK_USER: &str = "ask_user";
 
 /// All that a side chat may use, whatever its harness can be held to. Named one by one, so that a
 /// new free tool is not a side chat's by itself.
-const SIDE_TOOLS: [&str; 24] = [
+const SIDE_TOOLS: [&str; 26] = [
     "list_threads",
     "list_projects",
     "read_thread",
     "search_threads",
     "read_changes",
+    "read_figures",
+    "read_events",
     "get_attachment",
     "wait_thread",
     "list_automations",
@@ -671,6 +675,32 @@ fn tools(access: AgentAccess) -> Vec<Value> {
                 "tools": {"type": "boolean", "description": "Also the tool calls, each with the first 4 KB of its output."},
                 "message": {"type": "integer", "description": "Instead: this message alone, from `offset`."},
                 "offset": {"type": "integer", "description": "With `message`: the character to start at."},
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "read_figures",
+            "description": "A thread's totals and figures from observability, for the threads read_thread reaches: time (worked, waited for the user, tools, thinking, model), calls, failed, cost, tokens, context, each turn (with the time to begin and the thinking time where recorded) and each tool.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": readable,
+                "sub_threads": {"type": "boolean", "description": "Add in its sub-threads."},
+                "turn": {"type": "integer", "description": "Totals and tools of this turn alone, from 1."},
+            }},
+            "annotations": {"readOnlyHint": true},
+        }),
+        json!({
+            "name": "read_events",
+            "description": "A thread's events (thoughts, replies, tool calls, approvals and questions), newest first, page by page; with `id`, that event's input and output.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread_id": readable,
+                "id": {"type": "string", "description": "An event's id."},
+                "offset": {"type": "integer", "description": "With `id`: the character of the output to go on from."},
+                "turn": {"type": "integer", "description": "Only this turn, from 1."},
+                "kind": {"type": "string", "enum": ["all", "tools", "model", "thinking", "questions", "sub_threads", "errors"]},
+                "slowest": {"type": "boolean", "description": "Longest first."},
+                "sub_threads": {"type": "boolean"},
+                "limit": {"type": "integer", "description": "Default 50, at most 100."},
+                "after": {"type": "string", "description": "What `next` said in the last answer."},
             }},
             "annotations": {"readOnlyHint": true},
         }),
@@ -1928,7 +1958,8 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
                 .collect();
             Ok(json!({"access": format!("{:?}", scope.access), "threads": list}))
         }
-        "read_thread" | "search_threads" | "read_changes" | "get_attachment" => {
+        "read_thread" | "search_threads" | "read_changes" | "get_attachment" | "read_figures"
+        | "read_events" => {
             let (store, name, args) = (core.store.clone(), name.to_owned(), args.clone());
             let look = move || {
                 let found = crate::lookup::call(&store, &scope, &name, &args)?;

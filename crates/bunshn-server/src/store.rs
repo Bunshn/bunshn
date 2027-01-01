@@ -347,6 +347,13 @@ CREATE TABLE IF NOT EXISTS waits(
     approval_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, started_at INTEGER NOT NULL,
     ended_at INTEGER);
 CREATE INDEX IF NOT EXISTS waits_ended ON waits(ended_at);
+CREATE INDEX IF NOT EXISTS waits_thread ON waits(thread_id);
+CREATE INDEX IF NOT EXISTS turns_thread ON turns(thread_id);
+CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id, id);
+CREATE TABLE IF NOT EXISTS spans(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT NOT NULL, reply INTEGER NOT NULL,
+    at INTEGER NOT NULL, ms INTEGER NOT NULL, key TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS spans_thread ON spans(thread_id);
 CREATE INDEX IF NOT EXISTS turns_finished ON turns(finished_at);
 CREATE TABLE IF NOT EXISTS prompt_queue(
     seq INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL);
@@ -475,6 +482,12 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("turns", "branch", "TEXT"),
     // 1 when the turn ended without its after-snapshot. One that a restart cut off has NULL.
     ("turns", "end_missed", "INTEGER"),
+    // What was asked and how it was answered (an `ApprovalDecision`, 0..2), for observability.
+    ("waits", "tool_name", "TEXT NOT NULL DEFAULT ''"),
+    ("waits", "summary", "TEXT NOT NULL DEFAULT ''"),
+    ("waits", "input_json", "TEXT NOT NULL DEFAULT ''"),
+    ("waits", "question", "INTEGER NOT NULL DEFAULT 0"),
+    ("waits", "decision", "INTEGER"),
     // `TurnTimes` in milliseconds: NULL is not recorded, -1 is `None`.
     ("turns", "begin_ms", "INTEGER"),
     ("turns", "thinking_ms", "INTEGER"),
@@ -667,7 +680,7 @@ pub(crate) fn status_from_i(i: i64) -> ThreadStatus {
     }
 }
 
-fn role_to_i(r: Role) -> i64 {
+pub(crate) fn role_to_i(r: Role) -> i64 {
     match r {
         Role::User => 0,
         Role::Assistant => 1,
@@ -1937,6 +1950,19 @@ impl Store {
             Request::GetHelpers { thread_id } => self.helpers(&thread_id),
             Request::ListAllowed => self.allowed_lines().map(Response::Allowed),
             Request::TakeBackAllowed { id } => self.take_back(id).map(|()| Response::Ok),
+            Request::GetFigures {
+                thread_id,
+                subs,
+                turn,
+            } => self
+                .figures(&thread_id, subs, turn.as_ref(), &|_| true)
+                .map(|f| Response::Figures(Box::new(f))),
+            Request::GetEvents { thread_id, ask } => self
+                .events(&thread_id, &ask, &|_| true)
+                .map(Response::Events),
+            Request::GetEventDetail { thread_id, id } => self
+                .event_detail(&thread_id, &id)
+                .map(Response::EventDetail),
             Request::GetTurnTimes { thread_id, turn_id } => {
                 self.turn_times(&thread_id, turn_id.as_ref())
             }
@@ -3723,7 +3749,13 @@ impl Store {
         mut tail: Vec<Event>,
     ) -> Result<(), ProtoError> {
         self.shorten(&mut tail);
-        let times = self.clocks.take(thread_id, turn_id);
+        let watched = self.clocks.take(thread_id, turn_id);
+        let times = watched.as_ref().map(|w| w.0);
+        let secrets = self.shared_secrets();
+        let mut spans = watched.map(|w| w.1).unwrap_or_default();
+        for s in &mut spans {
+            clean_text(&mut s.text, &secrets);
+        }
         let early = self.suggested_early.remove(thread_id);
         let early = early.filter(|_| ok && status == Some(ThreadStatus::Idle));
         self.mutate(|tx, events| {
@@ -3752,6 +3784,14 @@ impl Store {
                 ],
             )
             .map_err(internal)?;
+            for s in &spans {
+                tx.execute(
+                    "INSERT INTO spans(thread_id, reply, at, ms, key, text)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![thread_id.0, s.reply, s.at, s.ms, s.key, s.text],
+                )
+                .map_err(internal)?;
+            }
             if changed > 0 {
                 // In the same transaction, so a restart cannot lose it (`claim_report`). NULL:
                 // a second end of the turn does not bring a settled report back.
@@ -5636,6 +5676,7 @@ impl Store {
                     "plans",
                     "turns",
                     "waits",
+                    "spans",
                     "prompt_queue",
                     "auto_turns",
                     "queue_hold",
@@ -7541,8 +7582,17 @@ pub(crate) fn record(
             )
             .map_err(internal)?;
             tx.execute(
-                "INSERT OR IGNORE INTO waits(approval_id, thread_id, started_at) VALUES (?1, ?2, ?3)",
-                params![approval_id.0, thread_id.0, now_ms()],
+                "INSERT OR IGNORE INTO waits(approval_id, thread_id, started_at, tool_name,
+                                             summary, input_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    approval_id.0,
+                    thread_id.0,
+                    now_ms(),
+                    tool_name,
+                    input_summary,
+                    input_json
+                ],
             )
             .map_err(internal)?;
         }
@@ -7557,6 +7607,12 @@ pub(crate) fn record(
                     approval_id.0,
                     postcard::to_stdvec(questions).map_err(internal)?
                 ],
+            )
+            .map_err(internal)?;
+            let first = questions.first().map_or("", |q| q.question.as_str());
+            tx.execute(
+                "UPDATE waits SET question = 1, summary = ?2 WHERE approval_id = ?1",
+                params![approval_id.0, truncate(first, SUMMARY_MAX)],
             )
             .map_err(internal)?;
         }
@@ -7601,7 +7657,7 @@ pub(crate) fn record(
         Event::ApprovalResolved {
             approval_id,
             thread_id,
-            ..
+            decision,
         } => {
             // The clients drop it with the card.
             let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
@@ -7612,9 +7668,16 @@ pub(crate) fn record(
                 [&approval_id.0],
             )
             .map_err(internal)?;
+            use bunshn_protocol::ApprovalDecision;
+            let decided = match decision {
+                ApprovalDecision::AllowOnce => 0,
+                ApprovalDecision::AllowAlways => 1,
+                ApprovalDecision::Deny => 2,
+            };
             tx.execute(
-                "UPDATE waits SET ended_at = ?2 WHERE approval_id = ?1 AND ended_at IS NULL",
-                params![approval_id.0, now_ms()],
+                "UPDATE waits SET ended_at = ?2, decision = ?3
+                 WHERE approval_id = ?1 AND ended_at IS NULL",
+                params![approval_id.0, now_ms(), decided],
             )
             .map_err(internal)?;
         }

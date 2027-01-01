@@ -4,7 +4,6 @@
 
 mod actions;
 mod active;
-mod activity;
 mod add_tool;
 mod allowed;
 mod aloud;
@@ -67,6 +66,7 @@ mod msgbox;
 mod net;
 mod notes;
 mod notify;
+mod observe;
 mod open_in;
 mod outbox;
 mod overview;
@@ -322,6 +322,7 @@ struct BunshnApp {
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
+    observe: observe::Observe,
     page: prefs::Page,
     /// The computer of Settings' computer page.
     computer: env::EnvId,
@@ -335,7 +336,6 @@ struct BunshnApp {
     /// Taken by a click in the timeline or the tool panel: Esc denies only from the chat.
     chat_focus: FocusHandle,
     panel_focus: FocusHandle,
-    activity_scroll: ScrollHandle,
     renaming: bool,
     focus_rename: bool,
     rename_input: Entity<InputState>,
@@ -367,10 +367,6 @@ struct BunshnApp {
     diff_base_sel: Entity<Choice>,
     /// Changed files of the last turn, for the details panel.
     latest: Option<diff::Latest>,
-    /// The turn the Activity tab is narrowed to; `None` covers the whole thread.
-    activity_turn: Option<usize>,
-    /// What the selected thread's sub-threads did, for the Activity tab's totals.
-    activity_subs: HashMap<ThreadId, activity::SubAct>,
     /// Git status by thread, from `GetGitStatus` and `GitStatusChanged`.
     git: HashMap<ThreadId, GitStatus>,
     /// The composer's workspace choice (new worktree and its base) for the thread to start.
@@ -658,6 +654,7 @@ impl BunshnApp {
             main_box,
             view: View::Chat,
             overview: Default::default(),
+            observe: Default::default(),
             page: prefs::Page::Appearance,
             computer: env::LOCAL.to_owned(),
             palette: None,
@@ -686,8 +683,6 @@ impl BunshnApp {
             turn_sel,
             diff_base_sel,
             latest: None,
-            activity_turn: None,
-            activity_subs: HashMap::new(),
             git: HashMap::new(),
             ws: git::WsDraft::default(),
             branches: Vec::new(),
@@ -722,7 +717,6 @@ impl BunshnApp {
             term_focus: cx.focus_handle(),
             chat_focus: cx.focus_handle(),
             panel_focus: cx.focus_handle(),
-            activity_scroll: ScrollHandle::new(),
             term_bounds: Default::default(),
             term_drag: None,
             term_drawn: std::time::Instant::now(),
@@ -1163,20 +1157,21 @@ impl BunshnApp {
         };
         self.leave_thread(Some(&id), cx);
         self.leave_find(cx);
+        // One thread's page in Observability goes where the sidebar goes.
+        if self.view == View::Overview && self.observe.thread.is_some() {
+            self.observe_thread(id.clone(), None, window, cx);
+        }
         self.selected = Some(id);
         self.draft = None;
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
-        self.activity_turn = None;
-        self.activity_subs.clear();
         self.latest = None;
         self.diff.reset();
         self.ws = git::WsDraft::default();
         self.put_setup(&typed, window, cx);
         self.load(cx);
         self.fetch_turns(window, cx);
-        self.activity_sync(cx);
         self.fetch_git(cx);
         self.files_sync(window, cx);
         self.code_sync(cx);
@@ -1661,6 +1656,7 @@ impl BunshnApp {
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
+                self.observe.servers.remove(&env_id);
                 self.widgets_lost(&env_id);
                 self.allow_servers.remove(&env_id);
                 self.forget_automations_server(&env_id);
@@ -1704,6 +1700,7 @@ impl BunshnApp {
                 if !self.env(&env_id).is_some_and(|e| e.connected()) {
                     self.helper_servers.remove(&env_id);
                     self.script_servers.remove(&env_id);
+                    self.observe.servers.remove(&env_id);
                     self.widgets_lost(&env_id);
                     self.allow_servers.remove(&env_id);
                     self.forget_automations_server(&env_id);
@@ -1831,6 +1828,11 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::TracksAutomations) => {
                 self.tracks_automations(env_id, cx);
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ShowsFigures) => {
+                self.observe.servers.insert(env_id);
+                self.observe_load(cx);
+                cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);
@@ -2018,6 +2020,7 @@ impl BunshnApp {
                 // The turn's after-snapshot is taken: its numbers are final.
                 if matches!(ev, Event::TurnCheckpointed { .. }) {
                     self.overview_queue(cx);
+                    self.observe_heard(thread_id, cx);
                 }
                 if self.selected.as_ref() == Some(thread_id) {
                     match &ev {
@@ -2105,7 +2108,6 @@ impl BunshnApp {
                     if self.selected.as_ref() == Some(&thread_id) {
                         self.fetch_tools(thread_id.clone(), false, cx);
                     }
-                    self.activity_refresh(&thread_id, cx);
                 }
                 if matches!(
                     ev,
@@ -2115,6 +2117,7 @@ impl BunshnApp {
                 ) {
                     self.overview_queue(cx);
                 }
+                self.observe_heard(&thread_id, cx);
                 if let Event::ApprovalResolved { approval_id, .. } = &ev {
                     let begun = MessageTo::Answer(thread_id.clone(), approval_id.clone());
                     self.unsent.texts.remove(&begun);

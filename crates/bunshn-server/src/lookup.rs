@@ -7,8 +7,8 @@
 use std::{collections::HashSet, fmt::Write as _, path::Path, sync::Mutex};
 
 use bunshn_protocol::{
-    DiffLineKind, DiffScope, FileDiff, Message, ProtoError, Provider, Response, Role, STEERED,
-    Thread, ThreadId, ThreadOrigin, split_attachments,
+    DiffLineKind, DiffScope, EventAsk, EventCursor, EventFilter, FileDiff, Message, ProtoError,
+    Provider, Response, Role, STEERED, Thread, ThreadId, ThreadOrigin, TurnId, split_attachments,
 };
 use serde_json::Value;
 
@@ -260,9 +260,133 @@ pub(crate) fn call(
     match name {
         "read_thread" => read(&lock(store), scope, t, args),
         "read_changes" => changes(store, scope, t, args),
+        "read_figures" => figures(&lock(store), scope, t, args),
+        "read_events" => events(&lock(store), scope, t, args),
         "get_attachment" => attachment(store, scope, t, args, attachments::bring),
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// The turn that `turn` names by its number.
+fn turn_of(store: &Store, t: &Thread, args: &Value) -> Result<Option<TurnId>, String> {
+    let Some(n) = number(args, "turn") else {
+        return Ok(None);
+    };
+    let turns = store.turns(&t.id).map_err(|e| e.message)?;
+    let found = usize::try_from(n - 1).ok().and_then(|i| turns.get(i));
+    let found = found.ok_or("that thread has no such turn")?;
+    Ok(Some(found.turn_id.clone()))
+}
+
+/// A thread's totals and figures, the turns and sub-threads with their titles.
+fn figures(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<String, String> {
+    let subs = args["sub_threads"].as_bool() == Some(true);
+    let turn = turn_of(store, t, args)?;
+    let mut f = store
+        .figures(&t.id, subs, turn.as_ref(), &|x| scope.reads(x))
+        .map_err(|e| e.message)?;
+    // The latest turns are enough for an agent, and keep the answer short.
+    let earlier = f.turns.len().saturating_sub(30);
+    f.turns.drain(..earlier);
+    f.tools.truncate(30);
+    f.sub_threads.truncate(30);
+    let mut earlier = earlier;
+    let mut body = loop {
+        let mut body = serde_json::to_value(&f).map_err(|e| e.to_string())?;
+        body["earlier_turns"] = earlier.into();
+        let body = body.to_string();
+        if body.len() <= ROOM || f.turns.len() <= 1 {
+            break body;
+        }
+        f.turns.remove(0);
+        earlier += 1;
+    };
+    let secrets = store.shared_secrets();
+    clean_text(&mut body, &secrets);
+    Ok(answer(scope, store, t, "its figures", &no_entry(&body), ""))
+}
+
+/// One page of a thread's events, or with `id` one event's input and output.
+fn events(store: &Store, scope: &Scope, t: &Thread, args: &Value) -> Result<String, String> {
+    if let Some(id) = args["id"].as_str() {
+        let d = store.event_detail(&t.id, id).map_err(|e| e.message)?;
+        let (input, next_in) = page(&d.input, 0, ROOM / 3);
+        let (output, next) = page(&d.output, offset(args), ROOM * 2 / 3);
+        let cut = next_in.map_or("", |_| " (cut)");
+        let body = format!("input{cut}: {input}\noutput: {output}");
+        let next = next.map_or_else(String::new, |n| format!("more of the output: offset {n}"));
+        return Ok(answer(scope, store, t, "1 event", &no_entry(&body), &next));
+    }
+    let turn = turn_of(store, t, args)?;
+    let filter = match args["kind"].as_str().unwrap_or("all") {
+        "all" => EventFilter::All,
+        "tools" => EventFilter::Tools,
+        "model" => EventFilter::Model,
+        "thinking" => EventFilter::Thinking,
+        "questions" => EventFilter::Questions,
+        "sub_threads" => EventFilter::SubThreads,
+        "errors" => EventFilter::Errors,
+        other => return Err(format!("unknown kind {other}")),
+    };
+    // "<key> <id>", as `next` gave it.
+    let after = match args["after"].as_str() {
+        None => None,
+        Some(a) => {
+            let (key, id) = a.split_once(' ').ok_or("`after` is what `next` said")?;
+            let key = key.parse().map_err(|_| "`after` is what `next` said")?;
+            Some(EventCursor {
+                key,
+                id: id.to_owned(),
+            })
+        }
+    };
+    let ask = EventAsk {
+        subs: args["sub_threads"].as_bool() == Some(true),
+        turn,
+        filter,
+        slowest: args["slowest"].as_bool() == Some(true),
+        after,
+        limit: number(args, "limit").unwrap_or(50).clamp(1, 100) as u32,
+    };
+    let found = store
+        .events(&t.id, &ask, &|x| scope.reads(x))
+        .map_err(|e| e.message)?;
+    // As many as an answer holds; the next page goes on from the last of them.
+    let (mut shown, mut len) = (Vec::new(), 0);
+    for e in &found.events {
+        let one = serde_json::to_string(e).map_err(|e| e.to_string())?;
+        len += one.len() + 1;
+        if len > ROOM && !shown.is_empty() {
+            break;
+        }
+        shown.push(one);
+    }
+    let cursor = match shown.len() < found.events.len() {
+        true => found.events[..shown.len()].last().map(|e| EventCursor {
+            key: match ask.slowest {
+                true => e.ms.unwrap_or(0) as i64,
+                false => e.at,
+            },
+            id: e.id.clone(),
+        }),
+        false => found.next,
+    };
+    let secrets = store.shared_secrets();
+    let mut body = format!("[{}]", shown.join(","));
+    clean_text(&mut body, &secrets);
+    let next = cursor.map_or_else(String::new, |c| {
+        format!("next: after \"{} {}\"", c.key, c.id)
+    });
+    let what = count(found.total as usize, "event");
+    let body = no_entry(&body);
+    // A sub-thread's words are another agent's, also under the caller's own thread.
+    let others = found.events.iter().any(|e| e.thread_id != scope.me.id);
+    if t.id == scope.me.id && others {
+        let web = used_web(store, &scope.threads, t);
+        let text = from_other(t, web, &format!("{what}, sub-threads' too"), &body);
+        return Ok(format!("{text}\n{next}"));
+    }
+    Ok(answer(scope, store, t, &what, &body, &next))
 }
 
 /// What `wait_thread` gives of the last reply of `thread`.
