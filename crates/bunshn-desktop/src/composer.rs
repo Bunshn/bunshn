@@ -779,9 +779,7 @@ impl BunshnApp {
         }
         self.view = crate::View::Chat;
         // A maximised tool panel would hide what opens.
-        if std::mem::take(&mut self.settings.panel_max) {
-            self.save_settings();
-        }
+        self.turn_to_chat();
         if let Some(t) = self
             .projects
             .iter()

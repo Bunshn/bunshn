@@ -2844,7 +2844,30 @@ pub enum Request {
         thread_id: ThreadId,
         id: String,
     },
+
+    // Where the tools of the computer's app are (appended together, v40). Send only to a server
+    // that announced `EphemeralEvent::TakesLayout`. `bunshn_client::layout` has the JSON.
+    /// What is where in this app, now and after each change. `shows` is for agents to read;
+    /// `keep` is the app's own and goes back to it or another one with `LastLayout`. Each at most
+    /// `LAYOUT_MAX` bytes. From here on the server may send `ArrangeLayout` on this connection.
+    /// Responds `Ok`.
+    TellLayout {
+        shows: String,
+        keep: String,
+    },
+    /// The `keep` that any app told last, for an app that has no arrangement yet. Responds
+    /// `LastLayout`.
+    LastLayout,
+    /// The answer to `EphemeralEvent::ArrangeLayout`: what the agent is told. `Err` says why
+    /// nothing was changed. Only from the connection that was asked. Responds `Ok`.
+    LayoutDone {
+        ask: u64,
+        result: Result<String, String>,
+    },
 }
+
+/// The most bytes of each part of `Request::TellLayout`.
+pub const LAYOUT_MAX: usize = 64 * 1024;
 
 /// The version of a widget's content (`Widget::content`) that this build knows. It rises only when
 /// a part that was there changes its meaning.
@@ -3950,6 +3973,9 @@ impl Request {
             | Request::GetAutomationLogs
             | Request::SetAutomationOptions { .. }
             | Request::DraftAutomation { .. }
+            | Request::TellLayout { .. }
+            | Request::LastLayout
+            | Request::LayoutDone { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
@@ -4204,6 +4230,8 @@ pub enum Response {
     Events(Events),
     /// Appended, v40. Only answers `Request::GetEventDetail`.
     EventDetail(EventDetail),
+    /// Appended, v40. Only answers `Request::LastLayout`. `None`: no app told one yet.
+    LastLayout(Option<String>),
 }
 
 /// What one file of a project offers as actions.
@@ -4768,6 +4796,19 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetFigures`, `GetEvents` and
     /// `GetEventDetail`. Older clients skip it (appended, v40).
     ShowsFigures,
+    /// Sent once on each connection: this server answers `Request::TellLayout`, `LastLayout` and
+    /// `LayoutDone`. Older clients skip it (appended, v40).
+    TakesLayout,
+    /// An agent of `thread_id` changes what is where in this app: `change` is the JSON of
+    /// `bunshn_client::layout::Change`. The app does it at once, all or nothing, and answers with
+    /// `Request::LayoutDone`. Only on the connection that the user's last message to the thread,
+    /// or to one above it, came from, and only if it sent `TellLayout`. Never dropped
+    /// (appended, v40).
+    ArrangeLayout {
+        ask: u64,
+        thread_id: ThreadId,
+        change: String,
+    },
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

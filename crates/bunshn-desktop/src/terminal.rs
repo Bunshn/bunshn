@@ -1,4 +1,4 @@
-//! The terminal drawer: the server runs the shell, and the commands of agents (`runs.rs`), on
+//! The terminal, one of the tools: the server runs the shell, and the commands of agents (`runs.rs`), on
 //! pseudo-terminals; here `alacritty_terminal` parses their output into a grid, drawn as styled
 //! text runs.
 
@@ -24,6 +24,7 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::env::EnvId;
+use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
 
@@ -476,24 +477,44 @@ const FONT_SIZE: f32 = 13.;
 const LINE_H: f32 = 18.;
 /// The shortest gap between redraws caused by terminal output (about 30 per second).
 const TERM_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
-const DRAWER_MIN: f32 = 120.;
 
 impl BunshnApp {
+    /// Ctrl+`: to the terminal, or away with it when it is before the user.
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((_, front)) = self.term_at().filter(|_| self.draft.is_none()) else {
             return;
         };
-        if !self.in_main_window(window) {
-            return self.show_in_main(window, cx, |app, window, cx| {
-                app.toggle_terminal(window, cx)
-            });
+        let tool = PanelTab::Terminal;
+        if !(self.in_sight(tool) && self.at_home(tool, window, cx)) {
+            let now = |app: &Self| (app.settings.places.clone(), app.boards.turned);
+            let before = now(self);
+            self.pick_terminal(front, window, cx);
+            self.boards.term_came = Some([before, now(self)]);
+            return;
         }
-        if !self.term_open {
-            return self.pick_terminal(front, window, cx);
+        self.put_terminal_away(window, cx);
+        if self.in_main_window(window) {
+            window.focus(&self.focus, cx);
         }
-        self.term_open = false;
-        window.focus(&self.focus, cx);
-        cx.notify();
+    }
+
+    /// The Terminal goes. If its shortcut brought it and nothing was moved since, all is as it was
+    /// before.
+    pub(crate) fn put_terminal_away(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some([(before, turned), after]) = self.boards.term_came.take()
+            && after == (self.settings.places.clone(), self.boards.turned)
+            && (&before, turned) != (&after.0, after.1)
+        {
+            let mut places = after.0.clone();
+            places.back(&before, &after.0);
+            self.put_places(places, window, cx);
+            self.boards.turned = turned;
+            self.save_settings();
+            if !self.in_sight(PanelTab::Terminal) {
+                return cx.notify();
+            }
+        }
+        self.close_panel_tab(PanelTab::Terminal, window, cx);
     }
 
     /// The terminal that is in front in the open thread.
@@ -510,7 +531,9 @@ impl BunshnApp {
             return;
         };
         self.term_front.insert(id, front);
-        self.term_open = true;
+        self.settings.places.open(PanelTab::Terminal);
+        self.turn_to(PanelTab::Terminal);
+        self.save_settings();
         self.offers.run.take_if(|run| *run == front);
         let ix = self.runs_here().iter().position(|r| r.id == front);
         // The user's own is the first tab.
@@ -525,16 +548,17 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.in_main_window(window) {
-            return self.show_in_main(window, cx, move |app, window, cx| {
-                app.pick_terminal(front, window, cx)
-            });
-        }
         self.show_terminal(front, cx);
         if let Some(id) = self.selected.clone().filter(|_| front == 0) {
             self.open_terminal(id, cx);
         }
-        window.focus(&self.term_focus, cx);
+        let tool = PanelTab::Terminal;
+        self.in_tool(tool, window, cx, |app, window, cx| {
+            window.focus(&app.term_focus, cx)
+        });
+        if !self.at_home(tool, window, cx) {
+            self.raise_tool(tool, cx);
+        }
     }
 
     /// Whether the program in the terminal in front has ended, and with which code.
@@ -546,7 +570,7 @@ impl BunshnApp {
         }
     }
 
-    /// Size in cells for the drawer as last laid out (a guess before the first layout).
+    /// Size in cells for the terminal as last laid out (a guess before the first layout).
     fn term_grid(&self, window: &Window) -> (u16, u16) {
         let cw = cell_width(window);
         // The recorded box includes the body's padding (12px each side, 4px top and bottom).
@@ -577,7 +601,8 @@ impl BunshnApp {
     pub(crate) fn terminals_back(&mut self, env: &EnvId, cx: &mut Context<Self>) {
         let its = |t: &&Thread| self.project_env.get(&t.project_id) == Some(env);
         let its: HashSet<_> = self.threads.iter().filter(its).map(|t| &t.id).collect();
-        let shown = self.term_at().filter(|at| self.term_open && at.1 == 0);
+        let open = self.settings.places.on_show(PanelTab::Terminal);
+        let shown = self.term_at().filter(|at| open && at.1 == 0);
         self.terms.retain(|at, v| {
             let ended = v.exited.is_some();
             ended || !its.contains(&at.0) || shown.as_ref() == Some(at)
@@ -683,7 +708,7 @@ impl BunshnApp {
         let wait = TERM_FRAME.saturating_sub(self.term_drawn.elapsed());
         if wait.is_zero() {
             self.term_drawn = std::time::Instant::now();
-            return self.draw_chat(cx);
+            return self.draw_tool(PanelTab::Terminal, cx);
         }
         self.term_redraw_pending = true;
         cx.spawn(async move |this, cx| {
@@ -691,7 +716,7 @@ impl BunshnApp {
             this.update(cx, |app, cx| {
                 app.term_redraw_pending = false;
                 app.term_drawn = std::time::Instant::now();
-                app.draw_chat(cx);
+                app.draw_tool(PanelTab::Terminal, cx);
             })
             .ok();
         })
@@ -712,7 +737,7 @@ impl BunshnApp {
         if at.1 == 0 {
             self.term_send(at.clone(), answer, cx);
         }
-        if self.term_open && self.term_at() == Some(at) {
+        if self.in_sight(PanelTab::Terminal) && self.term_at() == Some(at) {
             self.term_redraw(cx);
         }
     }
@@ -756,6 +781,8 @@ impl BunshnApp {
             | EphemeralEvent::ShowsFigures
             | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
+            | EphemeralEvent::TakesLayout
+            | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts
             | EphemeralEvent::AllowedChanged
@@ -859,7 +886,7 @@ impl BunshnApp {
         ))
     }
 
-    /// Match the terminal in front to the drawer, once its layout is known. A command that is not
+    /// Match the terminal in front to its place, once its layout is known. A command that is not
     /// open here yet is asked for.
     fn sync_term_size(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(at) = self.term_at() else {
@@ -1043,7 +1070,7 @@ impl BunshnApp {
             })
             .collect();
         let none = view.is_none() && front == 0;
-        let bounds = self.term_bounds.clone();
+        let (bounds, its) = (self.term_bounds.clone(), cx.entity().downgrade());
         // What this terminal is: where the shell runs, or the tabs once there is a choice.
         let what = if self.runs_here().is_empty() && self.actions_here().is_empty() {
             let path = crate::palette::short_path(&cwd);
@@ -1087,15 +1114,7 @@ impl BunshnApp {
             .text_size(px(crate::theme::text::SM))
             .text_color(pal.muted_fg)
             .child(what)
-            .children(act)
-            .child(
-                Button::new("term-hide")
-                    .icon(icon("chevron-down"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Hide terminal")
-                    .on_click(cx.listener(|app, _, window, cx| app.toggle_terminal(window, cx))),
-            );
+            .children(act);
         let body = div()
             .id("term-body")
             .key_context("Terminal")
@@ -1145,9 +1164,21 @@ impl BunshnApp {
             }))
             .child(
                 // Records the body's size so the shell can follow it.
-                canvas(move |b, _, _| bounds.set(Some(b)), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
+                canvas(
+                    move |b, window, cx| {
+                        if bounds.replace(Some(b)) != Some(b) {
+                            window.defer(cx, move |_, cx| {
+                                let draw = |app: &mut Self, cx: &mut Context<Self>| {
+                                    app.draw_tool(PanelTab::Terminal, cx)
+                                };
+                                _ = its.update(cx, draw);
+                            });
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
             )
             .children(lines)
             .when(none, |d| {
@@ -1164,68 +1195,14 @@ impl BunshnApp {
                     _ => "[ended]".to_owned(),
                 }))
             });
-        let max_h = (window.viewport_size().height.as_f32() * 0.6).max(DRAWER_MIN);
-        let height = self.settings.terminal_height.clamp(DRAWER_MIN, max_h);
-        // The top edge drags the height; moves are followed window-wide while dragging.
-        let dragging = self.term_drag.is_some();
-        let app = cx.entity().downgrade();
-        let grip = div()
-            .id("term-grip")
-            .absolute()
-            .top(px(-3.))
-            .left_0()
-            .right_0()
-            .h(px(6.))
-            .cursor_row_resize()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |app, ev: &MouseDownEvent, _, cx| {
-                    app.term_drag = Some((ev.position.y.as_f32(), height));
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            )
-            .child(canvas(
-                |_, _, _| {},
-                move |_, _, window, _| {
-                    if !dragging {
-                        return;
-                    }
-                    let a = app.clone();
-                    window.on_mouse_event(move |ev: &MouseMoveEvent, _, _, cx| {
-                        a.update(cx, |app, cx| {
-                            if let Some((y0, h0)) = app.term_drag {
-                                let h = (h0 + y0 - ev.position.y.as_f32()).clamp(DRAWER_MIN, max_h);
-                                app.settings.terminal_height = h;
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                    });
-                    let a = app.clone();
-                    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
-                        a.update(cx, |app, cx| {
-                            if app.term_drag.take().is_some() {
-                                app.save_settings();
-                                cx.notify();
-                            }
-                        })
-                        .ok();
-                    });
-                },
-            ));
         div()
             .relative()
             .flex()
             .flex_col()
-            .flex_none()
-            .h(px(height))
-            .border_t_1()
-            .border_color(pal.border)
+            .size_full()
             .bg(pal.background)
             .child(header)
             .child(body)
-            .child(grip)
             .into_any_element()
     }
 }

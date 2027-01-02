@@ -669,7 +669,7 @@ impl BunshnApp {
         let Some(env) = self.pads.all.get(&top).map(|p| p.env.clone()) else {
             return;
         };
-        window.focus(&self.panel_focus, cx);
+        window.focus(&self.boards.focus(PanelTab::Scratch).clone(), cx);
         let req = Request::SetScratch {
             thread_id: top.clone(),
             id: None,
@@ -699,7 +699,7 @@ impl BunshnApp {
                 .and_then(Pad::sheet)
                 .and_then(|s| s.editor.clone());
             // The user has not gone on elsewhere.
-            let waits = app.pad_on_show() && app.panel_focus.is_focused(window);
+            let waits = app.pad_on_show() && app.boards.focus(PanelTab::Scratch).is_focused(window);
             if let Some(editor) = editor.filter(|_| waits) {
                 editor.update(cx, |e, cx| e.focus(window, cx));
             }

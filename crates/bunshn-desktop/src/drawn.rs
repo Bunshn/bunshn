@@ -497,10 +497,10 @@ fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppC
     drop(sent.try_recv().unwrap());
     cx.run_until_parked();
     app.update(cx, |app, cx| {
-        app.term_open = true;
+        app.settings.places.open(PanelTab::Terminal);
         let env = app.envs[0].cfg.id.clone();
         app.terminals_back(&env, cx);
-        app.term_open = false;
+        app.settings.places.close(PanelTab::Terminal);
     });
     let again = sent.try_recv().expect("attached again").req;
     assert!(matches!(

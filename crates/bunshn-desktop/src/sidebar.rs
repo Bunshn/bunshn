@@ -30,6 +30,7 @@ use crate::join::{Joined, Offer};
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
+use crate::sections::Section;
 use crate::settings::{Density, Group, InboxMode, SubThreads};
 use crate::theme::{Palette, palette};
 
@@ -853,6 +854,16 @@ impl BunshnApp {
         }
     }
 
+    /// The threads listed, each with its row, for the arrow keys.
+    pub(crate) fn nav_threads(&self, cx: &App) -> Vec<(usize, ThreadId)> {
+        let rows = self.sidebar_rows(cx).into_iter().enumerate();
+        rows.filter_map(|(ix, row)| match row {
+            Row::Thread(t) => Some((ix, t.id)),
+            _ => None,
+        })
+        .collect()
+    }
+
     fn render_row(&self, ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         match row {
@@ -1334,6 +1345,14 @@ impl BunshnApp {
             .flex()
             .flex_col()
             .size_full()
+            .relative()
+            .track_focus(&self.boards.nav)
+            .on_key_down(
+                cx.listener(|app, ev: &KeyDownEvent, window, cx| app.nav_key(ev, window, cx)),
+            )
+            .when(self.ring_on(Some(Section::Nav)), |d| {
+                d.child(crate::sections::ring(&pal))
+            })
             .bg(pal.sidebar)
             .text_size(px(crate::theme::text::MD))
             .child(top)
@@ -1343,8 +1362,15 @@ impl BunshnApp {
                     self.side_list.clone(),
                     // In a block, so a row is as wide as the list and not as its text.
                     cx.processor(move |app: &mut Self, ix: usize, _, cx| {
+                        let ring = app.ring_on(Some(Section::Nav));
+                        let at = app.boards.nav_at.as_ref().filter(|_| ring);
+                        let at = at.is_some_and(
+                            |id| matches!(rows.get(ix), Some(Row::Thread(t)) if t.id == *id),
+                        );
                         let row = rows.get(ix).map(|row| app.render_row(ix, row, cx));
-                        div().children(row).into_any_element()
+                        let row = div().relative().children(row);
+                        row.when(at, |d| d.child(crate::sections::ring(&palette(cx))))
+                            .into_any_element()
                     }),
                 )
                 .flex_1()

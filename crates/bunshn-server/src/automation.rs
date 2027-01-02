@@ -405,6 +405,7 @@ impl Core {
         // Idle with prompts held after a failure: this one goes now, like `SendPrompt`, and
         // the held ones wait for its turn to end well.
         if idle && held {
+            self.apps.sent_here(thread);
             match self.send_prompt(thread.clone(), text.clone()).await {
                 Ok(()) => {
                     // No turn will end to send the held ones.
@@ -420,6 +421,9 @@ impl Core {
         let idle = {
             let mut st = lock(&self.store);
             st.queue_prompt(thread, &text, true)?;
+            if let Some(id) = st.last_queued(thread) {
+                self.apps.queued_here(id);
+            }
             // A turn that ended before the insert left the queue to us.
             st.free(&st.ctx(thread)?.thread)
         };
@@ -523,6 +527,7 @@ impl Core {
                 Ok(None) => return,
                 Err(e) => return eprintln!("automation: reading the queue: {}", e.message),
             };
+            self.apps.queued_goes(next.id, thread_id);
             let keep = IfRestarting::PutBack(next.clone(), queued);
             match self
                 .start_prompt(thread_id.clone(), next.text.clone(), keep)

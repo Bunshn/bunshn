@@ -247,7 +247,7 @@ impl BunshnApp {
         let places = &self.settings.places;
         let chat = self.view == View::Chat && self.draft.is_none();
         let in_front = window.is_window_active() || windows::front(cx).is_some();
-        let docks = !places.dock_open() && places.goes_to(tab) == Strip::Dock;
+        let docks = !self.side_seen(Strip::Dock) && places.goes_to(tab) == Strip::Dock;
         // The sidebar may have the keyboard, in its search.
         let room = !docks || self.dock_leaves_sidebar(window, cx);
         if !chat || !room || !places.may_bring(tab, in_front) {

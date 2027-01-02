@@ -1879,6 +1879,9 @@ impl Store {
             | Request::GetAutomationLogs
             | Request::SetAutomationOptions { .. }
             | Request::DraftAutomation { .. }
+            | Request::TellLayout { .. }
+            | Request::LastLayout
+            | Request::LayoutDone { .. }
             | Request::DeleteThread { .. }
             | Request::DeleteThreadStashed { .. }
             | Request::RemoveProjectStashed { .. }
@@ -6874,6 +6877,11 @@ impl Store {
     pub fn first_queued(&self, thread: &ThreadId) -> Option<i64> {
         let queue = queue_of(&self.db, Some(thread)).ok()?;
         queue.first().map(|p| p.id)
+    }
+
+    pub fn last_queued(&self, thread: &ThreadId) -> Option<i64> {
+        let queue = queue_of(&self.db, Some(thread)).ok()?;
+        queue.last().map(|p| p.id)
     }
 
     /// Take the queued prompt `id` of `thread` out, wherever it stands.

@@ -496,9 +496,13 @@ impl BunshnApp {
     // ---- the tab --------------------------------------------------------------------------
 
     pub(crate) fn toggle_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let docked = self.settings.places.place(PanelTab::Diff) == Some(Strip::Dock);
-        if docked && self.diff_open() {
-            self.settings.places.show_dock(false);
+        let places = &self.settings.places;
+        let strip = places.place(PanelTab::Diff).filter(|s| s.is_main());
+        if let Some(strip) = strip.filter(|_| self.in_sight(PanelTab::Diff)) {
+            match self.boards.narrow && strip == Strip::Dock {
+                true => self.boards.turned = false,
+                false => self.settings.places.show(strip, false),
+            }
             self.save_settings();
             cx.notify();
         } else {

@@ -56,12 +56,13 @@ impl BunshnApp {
             })
             .overflow_hidden()
             .text_size(px(text::MD));
-        let terminal = if self.term_open {
-            self.settings.terminal_height
+        let window_h = window.viewport_size().height.as_f32();
+        let below = if self.side_seen(crate::place::Strip::Below) {
+            crate::layout::below_height(self.settings.terminal_height, window_h)
         } else {
             0.
         };
-        let height = window.viewport_size().height.as_f32() - terminal;
+        let height = window_h - below;
         if let Some(open) = self.render_ask_open(height * 0.5, cx) {
             // The lines are gone, and with them the word that the pointer has left them.
             self.work_held = None;

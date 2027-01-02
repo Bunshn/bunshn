@@ -11,20 +11,21 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::keymap::{self, Cmd, with_hint};
-use crate::place::{Left, Opens, Places, Strip};
+use crate::place::{Opens, Places, Spot, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{glyph, layout, palette, text};
-use crate::{BunshnApp, PANEL_LABELS, View, chrome, windows};
+use crate::{BunshnApp, PANEL_LABELS, chrome, windows};
 
 /// Those of the tools that can have one, and the one with tabs.
-const WINDOWS: [Strip; 6] = [
+const WINDOWS: [Strip; 7] = [
     Strip::Tabs,
     Strip::Own(PanelTab::Context),
     Strip::Own(PanelTab::Scratch),
     Strip::Own(PanelTab::Diff),
     Strip::Own(PanelTab::Files),
     Strip::Own(PanelTab::Code),
+    Strip::Own(PanelTab::Terminal),
 ];
 
 /// Its place is saved under this: never rename one.
@@ -36,7 +37,8 @@ fn name(strip: Strip) -> Option<windows::Name> {
         Strip::Own(PanelTab::Diff) => "diff",
         Strip::Own(PanelTab::Files) => "files",
         Strip::Own(PanelTab::Code) => "code",
-        Strip::Dock | Strip::Own(_) => return None,
+        Strip::Own(PanelTab::Terminal) => "terminal",
+        Strip::Dock | Strip::Below | Strip::Own(_) => return None,
     })
 }
 
@@ -140,7 +142,7 @@ impl BunshnApp {
     /// about to open.
     pub(crate) fn window_of(&self, tool: PanelTab, cx: &App) -> Option<AnyWindowHandle> {
         let place = self.settings.places.place(tool);
-        match place.filter(|s| *s != Strip::Dock && windows::ready(cx)) {
+        match place.filter(|s| !s.is_main() && windows::ready(cx)) {
             Some(strip) => windows::find(name(strip)?, cx),
             None => Some(self.main),
         }
@@ -203,10 +205,9 @@ impl BunshnApp {
         }
     }
 
-    /// Before the front tool of `strip` is drawn in `window`: what it needs belongs to this
-    /// window, and is not older than what the server said.
-    pub(crate) fn ready(&mut self, strip: Strip, window: &mut Window, cx: &mut Context<Self>) {
-        let tool = self.front_tool(strip);
+    /// Before `tool` is drawn in `window`: what it needs belongs to this window, and is not older
+    /// than what the server said.
+    pub(crate) fn ready(&mut self, tool: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
         self.house(tool, window, cx);
         self.comment_house(tool, window, cx);
         match tool {
@@ -227,39 +228,49 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn strip_of(&self, window: &Window, cx: &App) -> Strip {
+    fn strip_of(&self, window: &Window, cx: &App) -> Option<Strip> {
         let here = Some(window.window_handle());
         let its = |s: &Strip| name(*s).and_then(|n| windows::find(n, cx)) == here;
-        WINDOWS.into_iter().find(its).unwrap_or(Strip::Dock)
+        WINDOWS.into_iter().find(its)
     }
 
-    /// The front tool of this window goes to a window, or back beside the chat.
-    pub(crate) fn move_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let from = self.strip_of(window, cx);
-        let dock = self.settings.places.dock_open() && self.view == View::Chat;
-        if from == Strip::Dock && !(dock && self.in_main_window(window)) {
+    /// The tool that the user is at goes to a window, or back to the chat: the one with the
+    /// keyboard, or else the front one.
+    pub(crate) fn move_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let front = |strip| self.side_seen(strip).then(|| self.front_tools(strip));
+        let seen = || {
+            let last = self.settings.places.front(Strip::Dock);
+            let beside = front(Strip::Dock).unwrap_or_default();
+            let last = beside.contains(&last).then_some(last);
+            let below = || front(Strip::Below).unwrap_or_default();
+            last.or(beside.first().copied())
+                .or_else(|| below().first().copied())
+        };
+        let tool = match self.strip_of(window, cx) {
+            Some(strip) => Some(self.settings.places.front(strip)),
+            None if !self.in_main_window(window) => None,
+            None => self.keyboard_tool(window, cx).or_else(seen),
+        };
+        if let Some(tool) = tool {
+            self.move_tool(tool, window, cx);
+        }
+    }
+
+    /// `tool` goes to a window, or back to the chat.
+    pub(crate) fn move_tool(
+        &mut self,
+        tool: PanelTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !Places::can_leave(tool) {
             return;
         }
-        let tool = self.front_tool(from);
-        if !Places::can_leave(tool) || self.settings.places.place(tool) != Some(from) {
-            return;
-        }
-        // Before `tool` goes, as when a tab closes.
-        if let Some(next) = self.settings.places.next_after(tool) {
-            self.pick_tab(next, window, cx);
-        }
-        if from == Strip::Dock {
-            let left = self.settings.places.take_out(tool);
-            if left.is_some_and(|(_, left)| left == Left::Nothing) {
-                self.settings.panel_max = false;
-            }
-        } else {
-            self.settings.places.take_back(tool);
-            self.view = View::Chat;
-        }
-        self.save_settings();
-        self.raise_tool(tool, cx);
-        cx.notify();
+        let to = match self.settings.places.is_docked(tool) {
+            true => Spot::Window,
+            false => self.settings.places.home(tool),
+        };
+        self.send_tool(tool, to, window, cx);
     }
 
     /// The setting: every open tool moves at once. No window takes the keyboard.
@@ -281,17 +292,19 @@ impl BunshnApp {
             .on_click(cx.listener(|app, ix: &usize, _, cx| app.set_opens(Opens::ALL[*ix], cx)))
     }
 
-    /// The button that moves the front tool of a strip, there and back.
-    pub(crate) fn render_move_button(&self, strip: Strip, cx: &mut Context<Self>) -> Button {
-        let (glyph, tip) = match strip {
-            Strip::Dock => ("picture-in-picture-2", "Own window"),
-            _ => ("panel-right", "Beside the chat"),
+    /// The button that moves a tool, there and back.
+    pub(crate) fn render_move_button(&self, tool: PanelTab, cx: &mut Context<Self>) -> Button {
+        let places = &self.settings.places;
+        let (glyph, tip) = match (places.is_docked(tool), places.home(tool)) {
+            (true, _) => ("picture-in-picture-2", "Own window"),
+            (false, Spot::Below) => ("panel-right", "Below the chat"),
+            (false, _) => ("panel-right", "Beside the chat"),
         };
         Button::new("move-tool")
             .icon(icon(glyph))
             .ghost()
             .tooltip(with_hint(tip, Cmd::MoveTool, cx))
-            .on_click(cx.listener(|app, _, window, cx| app.move_tool(window, cx)))
+            .on_click(cx.listener(move |app, _, window, cx| app.move_tool(tool, window, cx)))
     }
 
     fn render_tool_window(
@@ -301,11 +314,11 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.ready(strip, window, cx);
+        let tab = self.settings.places.front(strip);
+        self.ready(tab, window, cx);
         let pal = palette(cx);
         let width = window.viewport_size().width.as_f32();
         let thread = self.selected_thread().cloned();
-        let tab = self.front_tool(strip);
         if tab == PanelTab::Context {
             // Drawn with it, this window draws again each second.
             self.clock.read(cx);
@@ -336,7 +349,8 @@ impl BunshnApp {
                 })
         });
         let tabs = (!own).then(|| {
-            let tabs = self.render_tabs(strip, tab, width < PANEL_LABELS, cx);
+            let all = self.settings.places.tabs(strip);
+            let tabs = self.render_tabs(strip, &all, tab, width < PANEL_LABELS, cx);
             let clip = div().flex().h_full().min_w_0().flex_shrink_0();
             clip.max_w(relative(0.8)).overflow_hidden().child(tabs)
         });
@@ -361,6 +375,7 @@ impl BunshnApp {
             .border_color(pal.border)
             .text_size(px(text::MD))
             .children(tabs)
+            .when(!own, |d| d.child(self.render_tools_menu(Some(tab), cx)))
             .children(dotted)
             .child(
                 chrome::drag_region(div())
@@ -380,10 +395,9 @@ impl BunshnApp {
                     .flex_none()
                     .items_center()
                     .gap_1()
-                    .when(!own, |d| d.child(self.render_tools_menu(cx)))
-                    .child(self.render_move_button(strip, cx)),
+                    .child(self.render_move_button(tab, cx)),
             );
-        let body = self.render_tab_body(tab, thread.as_ref(), width, cx);
+        let body = self.render_tab_body(tab, thread.as_ref(), width, window, cx);
         let viewer = self.render_viewer(window, cx);
         let root = div()
             .relative()
@@ -408,10 +422,10 @@ impl BunshnApp {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .track_focus(&self.panel_focus)
+                    .track_focus(self.boards.focus(tab))
                     .on_mouse_down(
                         MouseButton::Left,
-                        crate::click_focus(|app| &app.panel_focus, cx),
+                        cx.listener(move |app, _, window, cx| app.click_tool(tab, window, cx)),
                     )
                     .child(body),
             )
@@ -1119,7 +1133,8 @@ pub(crate) mod tests {
             app.loading = false;
             let view = crate::terminal::TermView::new(80, 24);
             app.terms.insert((id(1), 0), view);
-            app.term_open = true;
+            let places = &mut app.settings.places;
+            places.arrange(PanelTab::Terminal, Spot::Below).unwrap();
         });
         for _ in 0..4 {
             b.serve();

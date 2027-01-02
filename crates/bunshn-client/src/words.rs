@@ -707,6 +707,27 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Removing widget",
             s("id"),
         ),
+        "layout_read" => (
+            "layout-list",
+            "Look at the layout?",
+            "Looked at the layout",
+            "Looking at the layout",
+            String::new(),
+        ),
+        "layout_change" => (
+            "layout-list",
+            "Change the layout?",
+            "Changed the layout",
+            "Changing the layout",
+            String::new(),
+        ),
+        "layout_undo" => (
+            "layout-list",
+            "Undo the change of the layout?",
+            "Undid a change of the layout",
+            "Undoing a change of the layout",
+            String::new(),
+        ),
         "memory_delete" => (
             "trash",
             "Delete a note?",

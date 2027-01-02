@@ -853,7 +853,7 @@ impl BunshnApp {
         self.set_panel_tab(PanelTab::Files, window, cx);
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
             if !app.review.writing() {
-                window.focus(&app.panel_focus, cx);
+                window.focus(app.boards.focus(PanelTab::Files), cx);
             }
             if app.files.thread != app.selected {
                 app.files_sync(window, cx);
@@ -952,7 +952,8 @@ impl BunshnApp {
             .clone();
         let wrap = self.settings.wrap_code;
         // `open_file_at` put it there: the user has not gone on elsewhere.
-        let waits = self.panel_focus.is_focused(window) && window.is_window_active();
+        let waits =
+            self.boards.focus(PanelTab::Files).is_focused(window) && window.is_window_active();
         let Some(v) = self.viewing(id, path) else {
             return;
         };
@@ -1227,7 +1228,7 @@ impl BunshnApp {
         self.in_tool(PanelTab::Files, window, cx, move |app, window, cx| {
             // The user may be typing a comment on a file.
             if !app.review.writing() {
-                window.focus(&app.panel_focus, cx);
+                window.focus(app.boards.focus(PanelTab::Files), cx);
             }
             app.show_file_at(path, line, column, window, cx)
         });
@@ -1397,7 +1398,10 @@ impl BunshnApp {
 
     /// Wrap long lines in the Files and Diff tabs, or not.
     pub(crate) fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let on = !self.settings.wrap_code;
+        self.set_wrap(!self.settings.wrap_code, window, cx);
+    }
+
+    pub(crate) fn set_wrap(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.wrap_code = on;
         for e in self.files.views.iter().filter_map(|v| v.editor.as_ref()) {
             e.update(cx, |s, cx| s.set_soft_wrap(on, window, cx));

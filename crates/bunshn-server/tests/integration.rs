@@ -29698,3 +29698,327 @@ async fn a_host_is_looked_at_for_a_widget_on_show() {
     assert_eq!(asked(&m), first);
     m.server.shutdown().await;
 }
+
+// ---- Where the tools of the computer's app are (`layout.rs`) ----
+
+impl Rig {
+    async fn tell_layout(&mut self, shows: &str) {
+        let told = Request::TellLayout {
+            shows: shows.into(),
+            keep: shows.into(),
+        };
+        assert_eq!(self.call(told).await, Response::Ok);
+    }
+
+    /// Read until an agent asks this app to change its layout.
+    async fn arranged(&mut self) -> (u64, ThreadId, serde_json::Value) {
+        loop {
+            match self.next_msg().await {
+                ServerMsg::Ephemeral(EphemeralEvent::ArrangeLayout {
+                    ask,
+                    thread_id,
+                    change,
+                }) => return (ask, thread_id, serde_json::from_str(&change).unwrap()),
+                other => self.absorb(other),
+            }
+        }
+    }
+
+    /// Nothing asks this app for a change, up to the answer to a request.
+    async fn not_asked(&mut self) {
+        let (id, req) = (u64::MAX, Request::ListHarnesses);
+        self.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+        loop {
+            match self.next_msg().await {
+                ServerMsg::Response { id: of, .. } if of == id => return,
+                ServerMsg::Ephemeral(e @ EphemeralEvent::ArrangeLayout { .. }) => {
+                    panic!("asked: {e:?}")
+                }
+                other => self.absorb(other),
+            }
+        }
+    }
+}
+
+impl Mcp {
+    /// What a tool answers in words, and whether it failed.
+    async fn words(&mut self, name: &str, args: serde_json::Value) -> Result<String, String> {
+        let call = serde_json::json!({"name": name, "arguments": args});
+        let v = self.rpc("tools/call", call).await;
+        let text = v["result"]["content"][0]["text"].as_str();
+        let text = text.unwrap_or_default().to_owned();
+        match v["result"]["isError"] == true {
+            true => Err(text),
+            false => Ok(text),
+        }
+    }
+}
+
+/// `app` does what is asked of it, and answers `result`.
+async fn arrange(
+    mcp: &mut Mcp,
+    app: &mut Rig,
+    name: &str,
+    args: serde_json::Value,
+    result: Result<&str, &str>,
+) -> (ThreadId, serde_json::Value, Result<String, String>) {
+    let does = async {
+        let (ask, thread, change) = app.arranged().await;
+        let result = result.map(str::to_owned).map_err(str::to_owned);
+        let done = Request::LayoutDone { ask, result };
+        assert_eq!(app.call(done).await, Response::Ok);
+        (thread, change)
+    };
+    let (told, (thread, change)) = tokio::join!(mcp.words(name, args), does);
+    (thread, change, told)
+}
+
+/// What `layout_read` said names `tool` alone beside the chat. All tools are named further down.
+fn has_beside(read: &str, tool: &str) -> bool {
+    let read: serde_json::Value = serde_json::from_str(read).unwrap();
+    read["layout"]["beside"] == serde_json::json!([tool])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_changes_the_layout_of_the_app_that_sent_the_message() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut app = Rig::new(server.pairing(), &dir).await;
+    let thread = app.thread.clone();
+    let mut other = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    let (_tx, mut rx, _w) = connect(server.pairing(), None).await.unwrap();
+    let announced = async {
+        while !matches!(
+            rx.recv().await.unwrap(),
+            ServerMsg::Ephemeral(EphemeralEvent::TakesLayout)
+        ) {}
+    };
+    let announced = tokio::time::timeout(Duration::from_secs(10), announced).await;
+    announced.expect("TakesLayout is announced");
+    app.tell_layout(r#"{"beside":["terminal"]}"#).await;
+    other.tell_layout(r#"{"beside":["files"]}"#).await;
+    for bad in ["not json".to_owned(), format!("\"{}\"", "a".repeat(65536))] {
+        let told = Request::TellLayout {
+            shows: "{}".into(),
+            keep: bad,
+        };
+        assert!(app.try_call(told).await.is_err());
+    }
+    app.prompt("hello [text]").await;
+    app.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &thread));
+
+    let read = mcp.tool("layout_read", json!({})).await.unwrap();
+    assert_eq!(read["layout"], json!({"beside": ["terminal"]}), "{read}");
+    assert!(
+        read["tools"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("terminal"))
+    );
+    assert_eq!(read["settings"]["changes.wrap_lines"], "true or false");
+
+    // Only this one hears of it; nobody else may answer for it.
+    let steps = json!({"steps": [{"do": "move", "tool": "terminal", "to": "below"}]});
+    let does = async {
+        let (ask, of, change) = app.arranged().await;
+        assert_eq!((of, change), (thread.clone(), steps.clone()));
+        let done = |text: &str| Request::LayoutDone {
+            ask,
+            result: Ok(text.into()),
+        };
+        assert!(other.try_call(done("not mine")).await.is_err());
+        let long = format!("moved{}", "é".repeat(8000));
+        assert_eq!(app.call(done(&long)).await, Response::Ok);
+        assert!(app.try_call(done("again")).await.is_err());
+    };
+    let (told, ()) = tokio::join!(mcp.words("layout_change", steps.clone()), does);
+    let told = told.unwrap();
+    assert!(
+        told.starts_with("moved") && told.len() <= 8192,
+        "{}",
+        told.len()
+    );
+    other.not_asked().await;
+
+    // What only the user sets is refused before anything is sent.
+    let forbidden =
+        json!({"steps": [{"do": "set", "setting": "permission_mode", "value": "bypass"}]});
+    let refused = mcp.words("layout_change", forbidden).await.unwrap_err();
+    assert!(refused.contains("by the user alone"), "{refused}");
+    app.not_asked().await;
+
+    // A sub-thread has the app of the thread above it.
+    let child = mcp
+        .tool("spawn_thread", json!({"prompt": "hi [text]"}))
+        .await
+        .unwrap();
+    let child = ThreadId(child["thread_id"].as_str().unwrap().to_owned());
+    mcp.tool("wait_thread", json!({"thread_id": child.0}))
+        .await
+        .unwrap();
+    let mut below = Mcp::start(&data, &mcp_token(&data, &child));
+    let undo = arrange(
+        &mut below,
+        &mut app,
+        "layout_undo",
+        json!({}),
+        Err("nothing to undo"),
+    );
+    let (of, change, told) = undo.await;
+    assert_eq!((of, change), (child, json!({"undo": true})));
+    assert_eq!(told, Err("nothing to undo".into()));
+    other.not_asked().await;
+
+    // The thread that a message starts has its sender before its agent runs.
+    let mut setup = setup();
+    setup.provider = Provider::ClaudeCode;
+    (setup.worktree, setup.permission_mode) = (false, PermissionMode::Default);
+    (setup.model, setup.effort) = (None, None);
+    let start = Unsent {
+        to: MessageTo::New(other.project.id.clone()),
+        text: "hello [text]".into(),
+        setup: Some(setup),
+        files: Vec::new(),
+    };
+    let Response::Thread(new) = other.call(Request::StartThread(start)).await else {
+        panic!("no thread")
+    };
+    other.thread = new.id.clone();
+    other.wait_idle_after_turn().await;
+    let mut fresh = Mcp::start(&data, &mcp_token(&data, &new.id));
+    let read = fresh.tool("layout_read", json!({})).await.unwrap();
+    assert_eq!(read["layout"], json!({"beside": ["files"]}));
+
+    // What somebody queues does not count while the agent works for another message.
+    other.prompt("[hang]").await;
+    let queue = Request::QueuePrompt {
+        thread_id: new.id.clone(),
+        text: "hello [text]".into(),
+    };
+    assert_eq!(app.call(queue).await, Response::Ok);
+    let read = fresh.tool("layout_read", json!({})).await.unwrap();
+    assert_eq!(read["layout"], json!({"beside": ["files"]}), "{read}");
+    let stop = Request::Interrupt {
+        thread_id: new.id.clone(),
+    };
+    other.call(stop).await;
+    let reads = async |mcp: &mut Mcp, what: Result<&str, &str>| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = mcp.words("layout_read", json!({})).await;
+            if match (&now, what) {
+                (Ok(now), Ok(what)) => has_beside(now, what),
+                (Err(now), Err(what)) => now.contains(what),
+                _ => false,
+            } {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{now:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    reads(&mut fresh, Ok("terminal")).await;
+
+    // That connection is over: the same device has another.
+    let again = Request::SendPrompt {
+        thread_id: new.id.clone(),
+        text: "hello [text]".into(),
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    // Once the queued one is done.
+    while let Err(e) = other.try_call(again.clone()).await {
+        assert!(tokio::time::Instant::now() < deadline, "{e:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    reads(&mut fresh, Ok("files")).await;
+    drop(other);
+    reads(&mut fresh, Ok("terminal")).await;
+
+    // A phone sends the next message: it has no layout.
+    let mut phone = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    phone.prompt("hello [text]").await;
+    phone.wait_idle_after_turn().await;
+    let why = mcp.words("layout_change", steps.clone()).await.unwrap_err();
+    assert!(why.contains("no layout"), "{why}");
+    app.not_asked().await;
+
+    // After a restart nobody has sent a message, and what was told last is still there.
+    app.tell_layout(r#"{"beside":["code"]}"#).await;
+    drop((app, phone, mcp));
+    reads(&mut fresh, Err("not connected any more")).await;
+    server.shutdown().await;
+    let server = start_fake(&data).await;
+    let mut app = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    let last = app.call(Request::LastLayout).await;
+    assert_eq!(
+        last,
+        Response::LastLayout(Some(r#"{"beside":["code"]}"#.into()))
+    );
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &thread));
+    let why = mcp.words("layout_read", json!({})).await.unwrap_err();
+    assert!(why.contains("no message from a device"), "{why}");
+    server.shutdown().await;
+}
+
+/// The same for messages that their device keeps (`Request::SendMessage`), which the apps send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_its_device_keeps_says_whose_layout_an_agent_changes() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut app = Rig::new(server.pairing(), &dir).await;
+    let thread = app.thread.clone();
+    let mut other = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    app.tell_layout(r#"{"beside":["terminal"]}"#).await;
+    other.tell_layout(r#"{"beside":["files"]}"#).await;
+    let beside = async |mcp: &mut Mcp, tool: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = mcp.words("layout_read", json!({})).await;
+            if now.as_ref().is_ok_and(|now| has_beside(now, tool)) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{tool}: {now:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+
+    // To an idle thread.
+    let send = |n, text| Request::SendMessage(outgoing(n, to_thread(&thread, text)));
+    assert_eq!(app.call(send(1, "hello [text]")).await, Response::Ok);
+    app.wait_idle_after_turn().await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &thread));
+    beside(&mut mcp, "terminal").await;
+
+    // To one that works: queued, it counts once it goes.
+    assert_eq!(app.call(send(2, "[hang]")).await, Response::Ok);
+    assert_eq!(other.call(send(3, "hello [text]")).await, Response::Ok);
+    let read = mcp.words("layout_read", json!({})).await.unwrap();
+    assert!(has_beside(&read, "terminal"), "{read}");
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    app.call(stop).await;
+    beside(&mut mcp, "files").await;
+
+    // The first one of a new thread.
+    let mut setup = setup();
+    setup.provider = Provider::ClaudeCode;
+    (setup.worktree, setup.permission_mode) = (false, PermissionMode::Default);
+    (setup.model, setup.effort) = (None, None);
+    let start = Unsent {
+        to: MessageTo::New(app.project.id.clone()),
+        text: "hello [text]".into(),
+        setup: Some(setup),
+        files: Vec::new(),
+    };
+    let start = Request::SendMessage(outgoing(4, start));
+    let Response::Thread(new) = app.call(start).await else {
+        panic!("no thread")
+    };
+    let mut fresh = Mcp::start(&data, &mcp_token(&data, &new.id));
+    beside(&mut fresh, "terminal").await;
+    server.shutdown().await;
+}

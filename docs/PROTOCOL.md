@@ -475,6 +475,16 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `FindSharedTools` | `FoundTools`: those in the user's Claude Code and Codex settings that are not shared | none |
 | `Mcp{token, message}` | `Mcp` (JSON-RPC reply; empty for a notification) | whatever the tool does. Sent by the `bunshn-server mcp` shim; `token` names the calling thread |
 
+### Layout
+
+Where the tools of the computer's app are, so that an agent can change it ([agent-tools.md](agent-tools.md#layout)). The JSON is `bunshn_client::layout`'s. Send these only after `TakesLayout` (v40).
+
+| Request | Response | Events |
+|---|---|---|
+| `TellLayout{shows, keep}` | `Ok` | none. Now and after each change. Each text is JSON of at most `LAYOUT_MAX` (64 KiB). `shows` is what is where, for agents, kept for this connection while it lasts; `keep` is the app's own and is stored as the one told last; the first on a connection only if none is stored, since nobody used that app just now. From then on the server may send `ArrangeLayout` on this connection. A phone does not send it |
+| `LastLayout` | `LastLayout(Option<String>)`: the `keep` that any app told last | none. For an app that has no arrangement yet |
+| `LayoutDone{ask, result}` | `Ok` | none. The answer to `ArrangeLayout`: `Ok` text is what the agent is told, `Err` why nothing changed; of either the first 8 KiB. Only from the connection that was asked, within 10 s |
+
 ### Harnesses and misc
 
 | Request | Response | Events |
@@ -594,6 +604,8 @@ A `Run` is a command that the thread's agent runs on a terminal of its own ([age
 | `RunDefaults(RunDefaults{projects, children, extra})` | Sent once on each connection, directly after `Welcome` and before the replayed events, and again after each change: each project's `RunsWith`, the `ChildEffort` setting and the threads whose extra mode is on. Only a server that sent it takes `HarnessModels`, `SetProjectRuns`, `SetChildEffort`, `GoOnWith`, `SetThreadExtra` and `NotTyped`; an older client skips it. Never dropped: a connection too slow for it is closed (v40). |
 | `TracksAutomations` | Sent once on each connection: the server answers `GetAutomationLogs`, `SetAutomationOptions` and `DraftAutomation`, and a client's `SettleThread` deletes the automations that work in the thread. An older client skips it. |
 | `RunsScripts` | Sent once on each connection: the server answers `RunScript`. An older client skips it. |
+| `TakesLayout` | Sent once on each connection: the server answers `TellLayout`, `LastLayout` and `LayoutDone`. An older client skips it. |
+| `ArrangeLayout{ask, thread_id, change}` | An agent of `thread_id` changes what is where in this app: `change` is `{"steps": [..]}` or `{"undo": true}`. The app does it at once, all or nothing, and answers with `LayoutDone`. Only on the connection that the user's last message to the thread, or to one above it, came from, or the same device's newer one, and only after its `TellLayout`. Never dropped. |
 | `AllowedChanged` | Sent once on each connection, and after each change of the list: the server answers `AllowFor`, `ListAllowed` and `TakeBackAllowed`. An older client skips it. |
 | `TakesMessages{days}` | Sent once on each connection, before any response: the server takes `SendMessage`, and knows a message's number for so many days (30). A client that gets a response without it has an older server, and sends as before. An older client skips it. |
 | `ProjectLinks(Vec<ProjectLink{project_id, linked, rev, carried}>)` | Sent on each connection and to every client after a change: the records of `SetProjectLink`. Never dropped: a connection too slow for it is closed. An older client skips it. |

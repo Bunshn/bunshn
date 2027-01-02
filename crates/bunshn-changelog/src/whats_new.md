@@ -5,6 +5,7 @@
 - In a question such as "Delete?", Enter now presses the button you moved to with Tab, so on Cancel it cancels; and on a page such as Automations only that page is highlighted in the thread list. (computer)
 - The pull request beside the chat is now a card like Plan, so your phone has it too: you can read its checks there, push, update and merge.
 - Overview is now Observability: open a thread, a turn or a single step to see what took the time and what it cost, also on your phone; it replaces the Activity tab.
+- Tools can stand in groups beside or below the chat: drag their tabs, or ask an agent, which you can undo; the Terminal is now one of them, and a narrow window switches between chat and tools. (computer)
 - Settling a thread while it or a sub-thread still works now asks first and then stops them; forks of a main thread are left alone.
 - In a narrow thread list the buttons of a row no longer cover its title, a plain list chosen again stays after going back to an older version, and each group's number counts its own threads only. (computer)
 - Agents can now put small cards beside the chat, such as open bugs or the state of a release; they fold like Plan, and you can hide or remove them.

@@ -37,6 +37,7 @@ mod helpers;
 mod http;
 mod identity;
 mod job;
+mod layout;
 mod limited;
 mod limits;
 mod lookup;
@@ -264,6 +265,8 @@ struct Core {
     /// The connections past their hello, in connect order. Open pull requests are polled only
     /// while there is one.
     clients: Mutex<std::collections::BTreeMap<u64, (ClientInfo, quinn::Connection)>>,
+    /// What an agent may ask each of them about its layout.
+    apps: layout::Apps,
 }
 
 impl Core {
@@ -2557,6 +2560,7 @@ impl Server {
             commands: Default::default(),
             updates: Default::default(),
             clients: Default::default(),
+            apps: Default::default(),
             store,
         });
         let _ = core.me.set(Arc::downgrade(&core));
@@ -2709,6 +2713,7 @@ impl Listed {
 
 impl Drop for Listed {
     fn drop(&mut self) {
+        self.0.apps.gone(self.1);
         let client = lock(&self.0.clients).remove(&self.1);
         if let Some((info, _)) = client {
             note_seen(&lock(&self.0.store), &info);
@@ -2825,10 +2830,16 @@ async fn serve_connection(
         };
         who.map(|who| (Listed::new(&core, &store, &conn, &who), who))
     };
-    let Some((_listed, who)) = known else {
+    let Some((listed, who)) = known else {
         conn.close(close::UNAUTHORIZED.into(), b"bad token");
         return Ok(());
     };
+    let n = listed.1;
+    let device = match &who {
+        Who::Local => None,
+        Who::Device(d) => Some(d.id),
+    };
+    let mut directed = core.apps.connected(n, device);
     drop(stranger);
     // From here on its one stream has the usual window.
     conn.set_receive_window(quinn::VarInt::MAX);
@@ -2887,6 +2898,8 @@ async fn serve_connection(
     write_frame(&mut send, &allowed).await?;
     let tracks = ServerMsg::Ephemeral(EphemeralEvent::TracksAutomations);
     write_frame(&mut send, &tracks).await?;
+    let layout = ServerMsg::Ephemeral(EphemeralEvent::TakesLayout);
+    write_frame(&mut send, &layout).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -2927,6 +2940,12 @@ async fn serve_connection(
                     write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
                     continue;
                 }
+                // Before it is done: the agent that it starts may ask for the app at once.
+                if let Some(thread) = layout::message_for(&req)
+                    && lock(&core.store).ctx(thread).is_ok()
+                {
+                    core.apps.sent(thread, n);
+                }
                 let lane = lane(&req);
                 if lane != Lane::Line {
                     let key = (lane, req.thread_id().cloned());
@@ -2939,7 +2958,9 @@ async fn serve_connection(
                         }
                         let mut result = match req {
                             // Not through `handle`, which is deep as it is and comes again below.
-                            Request::SendMessage(m) => Box::pin(core.take_message(m)).await,
+                            Request::SendMessage(m) => {
+                                layout::FROM.scope(n, Box::pin(core.take_message(m))).await
+                            }
                             Request::PressWidget {
                                 id,
                                 part,
@@ -2957,9 +2978,9 @@ async fn serve_connection(
                                     thread,
                                 };
                                 let may = |req: &Request| may_not(&core, own, req);
-                                core.press(&watch, press, may).await
+                                layout::FROM.scope(n, core.press(&watch, press, may)).await
                             }
-                            req => core.client_asks(req).await,
+                            req => layout::FROM.scope(n, core.client_asks(req)).await,
                         };
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
@@ -2984,11 +3005,18 @@ async fn serve_connection(
                         lock(&core.store).get_widgets(&watch, scopes, have)
                     }
                     Request::PairToken => pair_token(&core, &who, &client_token),
-                    req => core.client_asks(req).await,
+                    req @ (Request::TellLayout { .. }
+                    | Request::LastLayout
+                    | Request::LayoutDone { .. }) => layout::request(&core, n, req),
+                    req => layout::FROM.scope(n, core.client_asks(req)).await,
                 };
                 (id, result)
             }
             Some(done) = done_rx.recv() => done,
+            Some(event) = directed.recv() => {
+                write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
+                continue;
+            }
             ev = ephemeral.recv() => {
                 match ev {
                     Ok(event) if !wants(&follows, &event) => {}
@@ -3137,6 +3165,9 @@ impl Follows {
             | EphemeralEvent::AllowedChanged
             | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
+            | EphemeralEvent::TakesLayout
+            // Sent by the connection it is for (`layout.rs`).
+            | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }

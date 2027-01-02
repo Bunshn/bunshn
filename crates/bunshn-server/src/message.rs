@@ -311,6 +311,10 @@ impl Core {
         extra: Option<bool>,
     ) -> Result<Response, ProtoError> {
         use bunshn_protocol::Request;
+        // As for a request that comes by itself.
+        if let Some(thread) = crate::layout::message_for(&req) {
+            self.apps.sent_here(thread);
+        }
         match req {
             Request::StartThread(start) => self.start_thread(start, Vec::new(), extra).await,
             Request::StartWithFiles { files, start } => {

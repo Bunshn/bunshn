@@ -14,6 +14,7 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::chrome;
 use crate::net::Status;
+use crate::place::Strip;
 use crate::sidebar::icon;
 use crate::theme::{layout, palette};
 
@@ -79,7 +80,7 @@ impl BunshnApp {
                 .child(text)
         };
         // The rightmost header leaves room for the caption buttons.
-        let rightmost = !self.settings.places.dock_open();
+        let rightmost = !self.side_seen(Strip::Dock);
         // The title, the chips and the space after them all drag the window: with the space alone,
         // a long title left nothing to drag by.
         let named =
@@ -194,7 +195,7 @@ impl BunshnApp {
             })
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {
-                d.child(self.render_tools_menu(cx))
+                d.child(self.render_tools_menu(None, cx))
                     .child(self.render_panel_toggle(cx))
             })
             .into_any_element()

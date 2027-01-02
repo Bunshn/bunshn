@@ -46,6 +46,9 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"` or `"pull-request"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state` |
 | `widget_configure` | Folds a widget of the caller's, or unfolds it |
 | `widget_remove` | Removes a widget of the caller's |
+| `layout_read` | Where the tools are in the computer's app that the user's last message to the thread, or to one above it, came from (`layout`), with the `tools` and `settings` that can be changed ([Layout](#layout)) |
+| `layout_change` | 1 to 20 `steps`: open, move or close a tool, or set `changes.side_by_side`, `changes.wrap_lines` or `threads.group`. Done at once, all or none; the user sees one line with Undo. Nothing that only the user may set can be named |
+| `layout_undo` | Takes back the last change that an agent made, except what somebody has changed since |
 | `memory_read` | The notes from earlier work ([Memory](#memory)): one, a search, or all titles. Listed only while memory is on, as are the next two |
 | `memory_write` | Saves a note, or replaces one: that needs the `version` the agent read |
 | `memory_delete` | Deletes a note; the user can undo it |
@@ -69,7 +72,11 @@ Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScrip
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 
-Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `ask_user`, `read_command`, `stop_command` and `list_mcp_servers` never ask.
+Approvals follow the thread's permission mode. The read-only tools, the scratchpad tools, the memory tools (also in Plan: the card is where the user decides), `show`, `ask_user`, `read_command`, `stop_command`, `list_mcp_servers` and the layout tools never ask.
+
+### Layout
+
+`layout.rs`. The app does a change, not the server: it sends `ArrangeLayout` on one connection, the one that the user's last message to the thread came from, else that to the nearest thread above it, and waits at most 10 s for `LayoutDone`. If that connection is over, the same device's newest one is asked. A queued message counts once it goes. All of this is in memory: after a restart of the server the tools say so until the user sends a message again. The app refuses what would open a window, hide a question or put out of sight what the user types in, and keeps the chat in sight. A phone has no layout. Side chats may only read. `bunshn_client::layout` is the one reader of the steps.
 
 ### How the user reads
 

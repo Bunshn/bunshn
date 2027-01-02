@@ -4,6 +4,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bunshn_client::workers::{State, Turn, Worker, is_worker, sub_thread};
@@ -12,8 +13,8 @@ use gpui_kit::component::{
     Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dock::{
-        BasePanel, DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, InsertTarget, NodeId,
-        PaneNode, PaneRef, Panel, PanelControl, PanelEvent, PanelId, panel_handle,
+        BasePanel, BasePanelView, DockArea, DockEvent, DockSkin, InsertTarget, NodeId, Panel,
+        PanelControl, PanelEvent, PanelId, panel_handle,
     },
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
@@ -28,7 +29,7 @@ use crate::settings::PanelTab;
 use crate::sidebar::{Filter, icon};
 use crate::theme::{palette, text};
 use crate::windows::KeepWindow as _;
-use crate::{BunshnApp, helpers};
+use crate::{BunshnApp, board, helpers};
 
 /// The shortest gap between draws for streamed text, all panels and the chat together.
 const TEXT_FRAME: Duration = Duration::from_millis(66);
@@ -120,6 +121,8 @@ pub(crate) struct Panes {
     crammed: bool,
     /// The panel to enlarge, or none, once this update is over (`set_large`).
     large: Option<Option<Key>>,
+    /// Nothing can be dropped here (`lock_panes`).
+    locked: bool,
     /// The panels in sight when last looked.
     seen: Vec<Key>,
     text: TextDraw,
@@ -220,37 +223,6 @@ impl Render for ThreadPane {
         let (key, focus) = (self.key.clone(), self.focus.clone());
         self.app
             .update(cx, |app, cx| app.render_pane(&key, &focus, window, cx))
-    }
-}
-
-fn read(node: &PaneNode, key: &dyn Fn(PanelId) -> Option<Key>) -> Option<Node<Key>> {
-    match node.kind() {
-        PaneRef::Split {
-            axis,
-            children,
-            sizes,
-        } => {
-            let mut parts: Vec<_> = children
-                .iter()
-                .zip(sizes)
-                .filter_map(|(child, size)| Some((size.map(|s| s.as_f32()), read(child, key)?)))
-                .collect();
-            match parts.len() {
-                0 => None,
-                1 => Some(parts.remove(0).1),
-                _ => Some(Node::Split {
-                    across: axis == Axis::Horizontal,
-                    parts,
-                }),
-            }
-        }
-        PaneRef::Tabs { panels, active_ix } => {
-            let panes: Vec<Key> = panels.iter().filter_map(|p| key(*p)).collect();
-            (!panes.is_empty()).then(|| Node::Tabs {
-                front: active_ix.min(panes.len() - 1),
-                panes,
-            })
-        }
     }
 }
 
@@ -447,7 +419,7 @@ impl BunshnApp {
         let mut tree = grid(&keys, w, h, &|k| self.over(k))?;
         if let Some(old) = &self.kids.panes.tree {
             for (panes, front) in old.groups() {
-                show_in(&mut tree, &panes[front]);
+                tree.bring(&panes[front]);
             }
         }
         Some(tree)
@@ -462,14 +434,12 @@ impl BunshnApp {
             let mut keys = open.map(|p| &p.key);
             keys.find(|k| self.group_of(k, cx) == Some(node)).cloned()
         });
-        let layout = match &tree {
-            // The root of the dock is a split.
-            Some(tree @ Node::Tabs { .. }) => {
-                DockLayout::v_split().child(self.dock_layout(tree, cx), None)
-            }
-            Some(tree) => self.dock_layout(tree, cx),
-            None => DockLayout::v_split(),
+        let view = |key: &Key| {
+            let p = self.kids.panes.get(key)?;
+            let view: Arc<dyn BasePanelView> = panel_handle(p.view.clone());
+            Some(view)
         };
+        let layout = board::layout_of(tree.as_ref(), &view, cx);
         dock.update(cx, |area, cx| {
             area.set_zoomed_out(window, cx);
             area.set_center(layout, window, cx);
@@ -481,39 +451,16 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn dock_layout(&self, tree: &Node<Key>, cx: &App) -> DockLayout {
-        match tree {
-            Node::Split { across, parts } => {
-                let split = match across {
-                    true => DockLayout::h_split(),
-                    false => DockLayout::v_split(),
-                };
-                parts.iter().fold(split, |split, (size, part)| {
-                    split.child(self.dock_layout(part, cx), size.map(px))
-                })
-            }
-            Node::Tabs { panes, front } => {
-                let views = panes.iter().filter_map(|k| self.kids.panes.get(k));
-                let tabs = views.fold(DockLayout::tabs(), |tabs, p| {
-                    tabs.panel_view(panel_handle(p.view.clone()), cx)
-                });
-                tabs.active_index(*front)
-            }
-        }
-    }
-
     /// The dock's group of `key`.
     fn group_of(&self, key: &Key, cx: &App) -> Option<NodeId> {
         let view = &self.kids.panes.get(key)?.view;
         let area = self.kids.panes.dock.as_ref()?.read(cx);
-        let layout = area.layout(DockPlacement::Center)?;
-        layout.find_panel_node(PanelId::from(view.entity_id()))
+        board::group_of(area, view.entity_id())
     }
 
     fn read_dock(&self, cx: &App) -> Option<Node<Key>> {
         let area = self.kids.panes.dock.as_ref()?.read(cx);
-        let layout = area.layout(DockPlacement::Center)?;
-        read(layout.root(), &|id| {
+        board::read(area, &|id| {
             let mut open = self.kids.panes.open.iter();
             open.find(|p| PanelId::from(p.view.entity_id()) == id)
                 .map(|p| p.key.clone())
@@ -646,7 +593,7 @@ impl BunshnApp {
             area.select_panel(PanelId::from(view), window, cx)
         });
         if let Some(tree) = &mut self.kids.panes.tree {
-            show_in(tree, key);
+            tree.bring(key);
         }
         let zoomed = self.zoomed(cx);
         if zoomed.is_some() && zoomed != self.group_of(key, cx) {
@@ -812,30 +759,45 @@ impl BunshnApp {
         self.save_panes();
     }
 
-    /// F6 and Shift+F6: the next panel's box, and after the last one the chat's.
-    pub(crate) fn step_pane(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tree) = &self.kids.panes.tree else {
-            return;
-        };
-        if !self.in_sight(PanelTab::Thread) {
-            return;
+    /// While `locked`, nothing that is dragged can be dropped among the panels.
+    pub(crate) fn lock_panes(&mut self, locked: bool, window: &mut Window, cx: &mut App) {
+        let panes = &mut self.kids.panes;
+        if panes.locked != locked
+            && let Some(dock) = &panes.dock
+        {
+            panes.locked = locked;
+            dock.update(cx, |area, cx| area.set_locked(locked, window, cx));
         }
+    }
+
+    /// F6 and Shift+F6 inside the tool: the next panel's box. False after the last one.
+    pub(crate) fn step_pane(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tree) =
+            (self.kids.panes.tree.as_ref()).filter(|_| self.in_sight(PanelTab::Thread))
+        else {
+            return false;
+        };
         let all = tree.panes();
         let now = self.keyboard_pane(window, cx);
         let at = now.and_then(|k| all.iter().position(|p| *p == k));
         let next = match (at, forward) {
             (None, true) => Some(0),
             (None, false) => all.len().checked_sub(1),
-            (Some(i), true) => Some(i + 1).filter(|i| *i < all.len()),
+            (Some(i), true) => Some(i + 1),
             (Some(i), false) => i.checked_sub(1),
         };
-        let Some(key) = next.map(|i| all[i].clone()) else {
-            let input = self.input.clone();
-            return input.update(cx, |i, cx| i.focus(window, cx));
+        let Some(key) = next.and_then(|i| all.get(i)).cloned() else {
+            return false;
         };
         self.front_pane(&key, window, cx);
         self.focus_pane(&key, window, cx);
         cx.notify();
+        true
     }
 
     fn focus_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
@@ -987,12 +949,13 @@ impl BunshnApp {
             return;
         };
         let size = self.kids.panes.size;
-        let dock = self.kids.panes.dock.take();
+        let (dock, locked) = (self.kids.panes.dock.take(), self.kids.panes.locked);
         let text = std::mem::take(&mut self.kids.panes.text);
         self.kids.panes = Panes {
             dock,
             size,
             text,
+            locked,
             chat: Some(chat.clone()),
             ..Panes::default()
         };
@@ -1440,18 +1403,6 @@ impl BunshnApp {
                 )
             })
             .into_any_element()
-    }
-}
-
-/// `pane` is the one its group shows.
-fn show_in(tree: &mut Node<Key>, pane: &Key) {
-    match tree {
-        Node::Tabs { panes, front } => {
-            if let Some(ix) = panes.iter().position(|p| p == pane) {
-                *front = ix;
-            }
-        }
-        Node::Split { parts, .. } => parts.iter_mut().for_each(|(_, p)| show_in(p, pane)),
     }
 }
 

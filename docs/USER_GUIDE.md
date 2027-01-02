@@ -11,7 +11,7 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 - [The composer](#the-composer)
 - [Approvals and questions](#approvals-and-questions)
 - [The chat](#the-chat)
-- [Tool panel](#tool-panel)
+- [Tools](#tools)
 - [Diff, revert and rewind](#diff-revert-and-rewind)
 - [Git: worktrees, commit, push, pull requests](#git-worktrees-commit-push-pull-requests)
 - [Terminal](#terminal)
@@ -76,15 +76,15 @@ is not signed with an Apple certificate:
 
 ```
 ┌───────────────┬──────────────────────────────────┬─────────────────────────┐
-│ Sidebar       │ Header: title · project · branch │ Tool panel tabs + ⤢ hide│
+│ Sidebar       │ Header: title · project · branch │ Tool tabs +       ⤢ hide│
 │  search, +    ├──────────────────────────────────┼─────────────────────────┤
-│  filter chips │                                  │ Session | Activity |    │
-│  projects     │  Chat timeline                   │ Diff | Files | Code |   │
-│   threads     │                                  │ Preview                 │
-│    sub-threads├──────────────────────────────────┤                         │
+│  filter chips │                                  │ Changes | Files |       │
+│  projects     │  Chat timeline                   │ Terminal | Sub-threads |│
+│   threads     │                                  │ Scratchpad | Preview    │
+│    sub-threads├──────────────────────────────────┤ or another group below  │
 │               │  Composer                        │                         │
 │               ├──────────────────────────────────┤                         │
-│               │  Terminal drawer (Ctrl+J)        │                         │
+│               │  Tools below the chat, if any    │                         │
 ├───────────────┴──────────────────────────────────┴─────────────────────────┤
 │ Status bar (only while something is wrong)                                 │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -93,7 +93,10 @@ is not signed with an Apple certificate:
 - **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): threads, grouped by Inbox, Projects, Computer or None. Filter chips:
   All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
   project and settings.
-- **Tool panel** (Ctrl+Shift+D): one tabbed panel on the right. Drag its edge to resize.
+- **Tools** (Ctrl+Shift+D): in groups with tabs beside the chat, or below it ([more](#tools)). Drag
+  an edge to resize.
+- **In a narrow window** the sidebar goes first. Then you see the chat or the tools, and the switch
+  at the top right changes between them; a dot says that there is something new on the other side.
 - **Command palette** (Ctrl+K or Ctrl+P): threads, commands and projects, with fuzzy search.
 - **Search in messages**: the palette and the sidebar's search also find what was said in any
   thread, its branch, PR and project, on every connected computer, archived threads too. Choose
@@ -451,7 +454,7 @@ git answer.
 - Replies stream in. Tool calls in a row are one line that says what was done ("Changed 3 files,
   ran 2 commands"); click it for the steps, and a step for its
   input and output. What a card beside them shows, such as the plan or a sub-thread, is not listed
-  again; the Activity tab lists every step.
+  again; Observability lists every step.
 - **Turns:** while the agent works, a "Working for" line below it names the current step; click it for
   the steps. When the turn ends, the work folds under "Worked for", at the top of the turn;
   click it to open. A stopped turn stays open until the next one.
@@ -477,27 +480,38 @@ git answer.
   Preview tab (Windows) with scripts on and network off.
 - **Images** linked in a message show inline, several as a gallery.
 
-## Tool panel
+## Tools
 
-Open tabs from the "+" menu in the panel header. The selected tab has a ×; middle-click closes
-any tab. The maximise button lets the panel take the chat's place.
+Open one from the "+" menu at the end of the tabs. The selected tab has a ×; middle-click closes
+any tab. The maximise button lets the tools take the chat's place.
 
-The button beside it (Ctrl+Shift+P) gives the tool a window of its own, and in that window brings it
+**Arrange them** by dragging a tab: into another group, to an edge of a group for a new one, below
+the chat, or out of the window for a window of its own. Ctrl+K has the same moves: type "move" and
+the tool's name. Each computer keeps its own arrangement, and a new one starts with the one used
+last.
+
+**An agent can arrange them too**, in the app that you wrote your message in: ask for "the terminal
+below the chat". It happens at once. One line above the message box says what changed, and **Undo**
+takes it back, except what you have changed yourself since. An agent opens no windows, moves no tool
+that you are typing in, and changes only these settings: changes side by side, wrapped lines and how
+the thread list is grouped.
+
+The button at the right of the tabs (Ctrl+Shift+P) gives the tool a window of its own, and in that window brings it
 back. To have tools always open in windows, set **Settings > Appearance > Tools open in**. Closing a
-window closes its tools; "+" opens them again. Threads and Preview stay in the panel.
+window closes its tools; "+" opens them again. Sub-threads and Preview stay beside the chat or below it.
 
 | Tab | Shows |
 |---|---|
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
-| Threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
-| Activity | the turn list; pick a turn to drill into its steps, time split and receipt, or leave none picked for the whole thread |
-| Diff | changes per turn or for the whole thread (Ctrl+Shift+G) |
+| Sub-threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
+| Changes | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Terminal | your shell and the commands of agents ([more](#terminal)) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Code | the most important files and their definitions, plus symbol search |
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
-The "+" menu also toggles the terminal and has a Git submenu.
+The "+" menu also has a Git submenu.
 
 ### Automations
 
@@ -509,7 +523,7 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
 ### Thread panels
 
 - A sub-thread that the open chat starts opens its panel by itself. That never switches tabs, opens
-  a hidden tool panel or takes the keyboard. Helpers and sub-threads of sub-threads open when you
+  hidden tools or takes the keyboard. Helpers and sub-threads of sub-threads open when you
   click them.
 - **Threads** lists the sub-threads below the chat: those that need you first, then the working ones,
   then the last 5 that finished and those with a panel. Settled and older ones are under **Finished**.
@@ -517,7 +531,7 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
   the even grid back.
 - Drag a panel's title to another edge to split, or to the middle to make tabs; drag the dividers to
   resize. No panel gets smaller than 360 by 280: where there is no room it becomes a tab, and in a
-  narrower tool panel only the one you used last shows.
+  narrower group only the one you used last shows.
 - The message box is full in the panel you type in, and one line in the others.
 - A panel stays when its thread ends, until you close it. Closing does not stop the thread.
   Archiving or deleting the thread removes its panel.
@@ -710,13 +724,14 @@ sidebar badge follows their state.
 
 ## Terminal
 
-Ctrl+J or Ctrl+` opens a shell drawer under the chat, one shell per thread, started in the
-thread's workspace. With the drawer open, another thread's shell starts on a click or Enter.
+Ctrl+J or Ctrl+` opens the Terminal, one shell per thread, started in the thread's workspace. It
+opens with the other tools; drag its tab below the chat and from then on it opens there. With it
+open, another thread's shell starts on a click or Enter.
 
 - Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 - Drag to select (Shift+drag when a program uses the mouse). Ctrl+Shift+C, or Ctrl+C with a
   selection, copies. Ctrl+Shift+V pastes.
-- Drag the drawer's top edge to resize; the height is remembered. "Restart shell" starts a new
+- "Restart shell" starts a new
   one.
 
 ### Commands an agent runs
@@ -728,7 +743,7 @@ on a terminal that you both see.
 - **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
   its folder, until you take it back. In the Bypass mode it runs at once, in Plan not at all.
 - **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
-  has a tab in the terminal drawer, beside your own shell. You can type in it too, for example to
+  has a tab in the Terminal, beside your own shell. You can type in it too, for example to
   answer a question.
 - **Stop it** with the Stop button. That ends everything it started as well.
 
@@ -739,7 +754,7 @@ the server stops.
 
 A finished reply's code block labelled `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`,
 `cmd`, `bat` or `console` has a play button beside Copy. A press runs the block in a tab of the
-terminal drawer, in the thread's folder, on the computer the thread runs on. You can type in it and
+Terminal, in the thread's folder, on the computer the thread runs on. You can type in it and
 stop it; the button says running, done or failed with the exit code.
 
 - It runs in the shell the label names: on Windows `bash`, `sh`, `shell` and `zsh` in Git Bash. A
@@ -866,10 +881,10 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+, | Settings |
 | Ctrl+Shift+L | Toggle light/dark theme |
 | Ctrl+B | Toggle sidebar |
-| Ctrl+Shift+D | Toggle tool panel |
-| Ctrl+Shift+G | Toggle Diff tab |
+| Ctrl+Shift+D | Show or hide the tools; in a narrow window, chat or tools |
+| Ctrl+Shift+G | Show or hide Changes |
 | Ctrl+Shift+P | Move the tool in front to its own window, or back |
-| Ctrl+J, Ctrl+` | Toggle terminal |
+| Ctrl+J, Ctrl+` | Show or hide the Terminal |
 | Ctrl+Shift+Space | Dictate (Windows and Linux) |
 | Ctrl+Shift+R | Read the last reply aloud, or stop (Windows and Linux) |
 | Ctrl+=, Ctrl++ | Zoom in |
@@ -882,9 +897,9 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
 | Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
-| F6 / Shift+F6 | Next / previous thread panel, then the chat's message box |
+| F6 / Shift+F6 | Next / previous part of the window: chat, each group of tools (in Sub-threads each panel), thread list. A ring shows where you are; in the thread list the arrows and Enter open a thread |
 | Shift+Escape | Enlarge the thread panel with the keyboard, or back |
-| Ctrl+W | Close the thread panel with the keyboard |
+| Ctrl+W | Close the thread panel or the tool with the keyboard |
 
 Ctrl+N, Ctrl+P, Ctrl+B, Ctrl+K and Ctrl+F go to the shell while the terminal has focus.
 
@@ -903,7 +918,7 @@ In context:
 | Header | double-click title | rename |
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
 | Overview, diagram viewer | Ctrl+wheel | zoom |
-| Tool panel | middle-click a tab | close it |
+| Tools | middle-click a tab | close it |
 | Thread panels | middle-click a title | close it |
 
 ## Platform support

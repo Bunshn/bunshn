@@ -32,6 +32,7 @@ impl BunshnApp {
     /// Before a press moves the keyboard: where it is, for a viewer that the press opens.
     pub(crate) fn note_press(&mut self, window: &Window, cx: &App) {
         self.pressed_from = window.focused(cx);
+        self.boards.ring = None;
     }
 
     pub(crate) fn open_large(&mut self, shows: Shows, window: &mut Window, cx: &mut Context<Self>) {
@@ -506,7 +507,7 @@ mod tests {
         });
         // The keyboard comes back to it in this window too.
         tool.update(cx, |_, window, cx| {
-            let behind = app.read(cx).panel_focus.clone();
+            let behind = app.read(cx).boards.focus(PanelTab::Files).clone();
             window.focus(&behind, cx);
         })
         .unwrap();

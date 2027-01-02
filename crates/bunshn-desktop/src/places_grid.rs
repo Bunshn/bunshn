@@ -1,5 +1,6 @@
-//! Where the panels of the Threads tab go: pure rules on a tree of splits and tab groups. The dock
-//! (`panes.rs`) draws the tree and tells what the user did to it.
+//! Groups with tabs, beside and above each other: pure rules on a tree of splits and tab groups.
+//! The tools (`place.rs`) and the panels of the sub-threads (`panes.rs`) both stand in one, and
+//! `board.rs` draws it and tells what the user did to it.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +38,14 @@ impl<K: Clone + PartialEq> Node<K> {
         }
     }
 
+    /// No group and no split is empty, as a file written by hand may have it.
+    pub fn sound(&self) -> bool {
+        match self {
+            Self::Tabs { panes, .. } => !panes.is_empty(),
+            Self::Split { parts, .. } => !parts.is_empty() && parts.iter().all(|(_, p)| p.sound()),
+        }
+    }
+
     /// The groups, in reading order.
     pub fn groups(&self) -> Vec<(&[K], usize)> {
         match self {
@@ -69,6 +78,74 @@ impl<K: Clone + PartialEq> Node<K> {
         self.keep(&|p| p != pane)
     }
 
+    /// `pane` is the one its group shows.
+    pub fn bring(&mut self, pane: &K) {
+        match self {
+            Self::Tabs { panes, front } => {
+                if let Some(ix) = panes.iter().position(|p| p == pane) {
+                    *front = ix;
+                }
+            }
+            Self::Split { parts, .. } => parts.iter_mut().for_each(|(_, p)| p.bring(pane)),
+        }
+    }
+
+    /// The group of `pane`, and which of it is in front.
+    pub fn group(&self, pane: &K) -> Option<(&[K], usize)> {
+        self.groups().into_iter().find(|(p, _)| p.contains(pane))
+    }
+
+    /// The group at the top right.
+    pub fn corner(&self) -> &[K] {
+        match self {
+            Self::Tabs { panes, .. } => panes,
+            Self::Split { across, parts } => {
+                let part = if *across { parts.last() } else { parts.first() };
+                part.expect("a part").1.corner()
+            }
+        }
+    }
+
+    /// The groups that no other stands above.
+    pub fn top(&self) -> Vec<&[K]> {
+        match self {
+            Self::Tabs { panes, .. } => vec![panes],
+            Self::Split {
+                across: true,
+                parts,
+            } => parts.iter().flat_map(|(_, p)| p.top()).collect(),
+            Self::Split { parts, .. } => parts.first().expect("a part").1.top(),
+        }
+    }
+
+    /// How many groups stand beside each other at most.
+    pub fn columns(&self) -> usize {
+        let Self::Split { across, parts } = self else {
+            return 1;
+        };
+        let all = parts.iter().map(|(_, p)| p.columns());
+        if *across {
+            all.sum()
+        } else {
+            all.max().unwrap_or(1)
+        }
+    }
+
+    /// Take the sizes that `drawn` has: the same tree, or one without the panels that are hidden.
+    pub fn take_sizes(&mut self, drawn: &Self) {
+        let (Self::Split { parts, .. }, Self::Split { parts: new, .. }) = (self, drawn) else {
+            return;
+        };
+        for (size, part) in parts {
+            let its = part.panes();
+            let same = |p: &Self| p.panes().iter().any(|k| its.contains(k));
+            if let Some((s, p)) = new.iter().find(|(_, p)| same(p)) {
+                *size = *s;
+                part.take_sizes(p);
+            }
+        }
+    }
+
     /// Only the panels that `keeps` says.
     pub fn keep(&self, keeps: &dyn Fn(&K) -> bool) -> Option<Self> {
         match self {
@@ -95,6 +172,20 @@ impl<K: Clone + PartialEq> Node<K> {
                     }),
                 }
             }
+        }
+    }
+
+    /// The same without which tab is in front.
+    pub fn frontless(&self) -> Self {
+        match self {
+            Self::Tabs { panes, .. } => Self::Tabs {
+                panes: panes.clone(),
+                front: 0,
+            },
+            Self::Split { across, parts } => Self::Split {
+                across: *across,
+                parts: parts.iter().map(|(s, p)| (*s, p.frontless())).collect(),
+            },
         }
     }
 
@@ -231,13 +322,17 @@ impl<K: Clone + PartialEq> Node<K> {
         }
     }
 
-    /// The group that holds `with` shares its room with a new one, right of it or below it.
-    fn halve(&mut self, with: &K, across: bool, pane: &K) -> bool {
+    /// The group that holds `with` shares its room with a new one, right of it or below it; with
+    /// `first`, left of it or above it.
+    pub fn halve(&mut self, with: &K, across: bool, first: bool, pane: &K) -> bool {
         match self {
             Self::Tabs { panes, .. } => {
                 let here = panes.contains(with);
                 if here {
-                    let parts = vec![self.clone(), Self::one(pane.clone())];
+                    let mut parts = vec![self.clone(), Self::one(pane.clone())];
+                    if first {
+                        parts.reverse();
+                    }
                     *self = Self::split(across, parts);
                 }
                 here
@@ -251,10 +346,11 @@ impl<K: Clone + PartialEq> Node<K> {
                     Some(ix) if *its == across => {
                         let half = parts[ix].0.map(|s| s / 2.);
                         parts[ix].0 = half;
-                        parts.insert(ix + 1, (half, Self::one(pane.clone())));
+                        let at = if first { ix } else { ix + 1 };
+                        parts.insert(at, (half, Self::one(pane.clone())));
                         true
                     }
-                    _ => parts.iter_mut().any(|(_, p)| p.halve(with, across, pane)),
+                    _ => (parts.iter_mut()).any(|(_, p)| p.halve(with, across, first, pane)),
                 }
             }
         }
@@ -283,7 +379,7 @@ impl<K: Clone + PartialEq> Node<K> {
         };
         match side {
             Some(across) => {
-                self.halve(&with, across, &pane);
+                self.halve(&with, across, false, &pane);
             }
             None => {
                 let with = tab_group(&self.groups(), over);
@@ -458,6 +554,27 @@ mod tests {
         let mut fixed = now.without(&1).unwrap();
         fixed.join(&0, 1, true);
         assert_eq!(drawn(&fixed), "0+1");
+    }
+
+    #[core::prelude::v1::test]
+    fn a_new_group_stands_on_the_side_asked_for() {
+        for (across, first, want) in [
+            (true, false, "0+1 9"),
+            (true, true, "9 0+1"),
+            (false, false, "0+1 / 9"),
+            (false, true, "9 / 0+1"),
+        ] {
+            let mut tree = Node::one(0);
+            tree.join(&0, 1, false);
+            assert!(tree.halve(&1, across, first, &9));
+            assert_eq!(drawn(&tree), want);
+        }
+        let row = |a, b| Node::split(true, vec![Node::one(a), Node::one(b)]);
+        let mut tree = Node::split(false, vec![row(0, 1), Node::one(2)]);
+        tree.halve(&1, true, true, &9);
+        assert_eq!(drawn(&tree), "(0 9 1) / 2");
+        assert_eq!((tree.corner(), tree.columns()), (&[1][..], 3));
+        assert_eq!(tree.top(), [&[0][..], &[9], &[1]]);
     }
 
     #[test]
