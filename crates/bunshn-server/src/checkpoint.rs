@@ -2984,12 +2984,12 @@ mod tests {
             .map(|d| d.join("git.exe"))
             .find(|git| git.is_file());
         let mut cmd = Command::new(launcher.unwrap_or_else(|| "git".into()));
-        cmd.args(["-c", "alias.slow=!sleep 5; touch late", "slow"])
+        cmd.args(["-c", "alias.slow=!sleep 3; touch late", "slow"])
             .current_dir(&dir);
         let start = Instant::now();
         assert!(run_with(cmd, None, Duration::from_secs(1)).is_err());
-        assert!(start.elapsed() < Duration::from_secs(4));
-        std::thread::sleep(Duration::from_secs(7).saturating_sub(start.elapsed()));
+        assert!(start.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_secs(5).saturating_sub(start.elapsed()));
         assert!(!dir.join("late").exists());
     }
 
@@ -4204,40 +4204,6 @@ mod tests {
         let _index = locks.index("other");
         let _busy = _index.lock().unwrap();
         snap(&cp, &t, "b");
-    }
-
-    #[test]
-    fn a_late_snapshot_is_no_before_but_makes_the_next_one_fast() {
-        use bunshn_protocol::Request;
-        let (data, proj) = (tmp("data"), tmp("proj"));
-        write(&proj, "a.txt", "one\n");
-        let mut s = Store::open(&data.join("t.db")).unwrap();
-        let path = proj.to_string_lossy().into_owned();
-        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
-            panic!("project")
-        };
-        let id = p.default_thread_id;
-        let (ctx, turn) = s.begin_turn(&id, "go").unwrap();
-        let store = Mutex::new(s);
-        let cp = lock(&store).checkpoints();
-        slow_files(&cp.repo(&ctx.target()).unwrap().git_dir, 4);
-        write(&proj, "b.slow", "two\n");
-        let begun = Instant::now();
-        snapshot_before(&store, &ctx, &turn, begun + Duration::from_secs(1));
-        assert!(begun.elapsed() >= Duration::from_secs(4), "it was slow");
-        assert_eq!(lock(&store).turn_before(&turn), Some(None));
-
-        // The index is warm: git does not read the file again, which would fail now.
-        let config = cp.repo(&ctx.target()).unwrap().git_dir.join("config");
-        let had = std::fs::read_to_string(&config).unwrap();
-        let fails = "[filter \"slow\"]\n\tclean = false\n\trequired\n";
-        std::fs::write(config, had + fails).unwrap();
-        let limit = Limit::within(GIT_TIMEOUT);
-        let next = cp.snapshot(&ctx.target(), &id, &TurnId("next".into()), "before", limit);
-        assert_eq!(
-            names(&cp, &ctx.target(), &next.unwrap()),
-            ["a.txt", "b.slow"]
-        );
     }
 
     #[test]

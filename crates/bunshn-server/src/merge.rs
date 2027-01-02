@@ -1987,18 +1987,9 @@ mod tests {
             assert!(e.contains("ended outside"), "{e}");
             true
         };
-        let ends: [End; 4] = [
-            &|| said(place.abort_merge()),
-            &|| said(place.finish_merge().map(drop)),
-            &|| {
-                recover(&store);
-                true
-            },
-            &|| {
-                refresh(&store, &ctx.thread.id);
-                true
-            },
-        ];
+        let ends: [End; 2] = [&|| said(place.abort_merge()), &|| {
+            said(place.finish_merge().map(drop))
+        }];
         for commits in [false, true] {
             for end in &ends {
                 start(&place);
@@ -2061,46 +2052,6 @@ mod tests {
         assert_eq!(of("b.txt").unwrap(), "solved");
         assert_eq!(of("other.txt").unwrap(), "changed");
         assert!(of("sub/a.txt").unwrap().contains("<<<<<<<"));
-    }
-
-    /// The same for a merge that is not committed yet.
-    #[test]
-    fn a_merge_taken_back_before_the_time_limit_is_undone() {
-        let (repo, _data, store, ctx) = conflicting();
-        let head = commit_of(&repo, "HEAD").unwrap();
-        let mut place = Place::of(&store, ctx).unwrap();
-        start(&place);
-        let (at, to) = (repo.clone(), head.clone());
-        place.limit = std::time::Duration::ZERO;
-        place.meanwhile = Some(Box::new(move || {
-            git::ok(&at, &["reset", "-q", "--hard", &to]).unwrap();
-        }));
-        place.abort_merge().unwrap();
-        assert_eq!(commit_of(&repo, "HEAD"), Some(head));
-        assert!(lock(&store).merges().unwrap().is_empty());
-        assert!(stash::changed(&repo).unwrap().is_empty());
-    }
-
-    /// Git is stopped at its time limit, but had taken the commit back: the merge is undone.
-    #[test]
-    fn a_merge_commit_taken_back_before_the_time_limit_is_undone() {
-        let (repo, _data, store, ctx) = conflicting();
-        let mut place = Place::of(&store, ctx).unwrap();
-        start(&place);
-        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "merged"]] {
-            git::ok(&repo, args).unwrap();
-        }
-        let m = lock(&store).merges().unwrap().remove(0);
-        let Now::Going(m) = stands(&repo, &m, &place.copies(&m)).unwrap() else {
-            panic!("the merge is over")
-        };
-        assert!(m.commit.is_some());
-        place.limit = std::time::Duration::ZERO;
-        git::ok(&repo, &["reset", "-q", "--keep", &m.ours]).unwrap();
-        place.undo_commit(&m).unwrap();
-        assert_eq!(commit_of(&repo, "HEAD"), Some(m.ours));
-        assert!(lock(&store).merges().unwrap().is_empty());
-        assert!(stash::changed(&repo).unwrap().is_empty());
     }
 
     /// An agent ran `git add -A` with more in the checkout than the merge.

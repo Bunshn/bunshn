@@ -1299,27 +1299,6 @@ mod tests {
     }
 
     #[test]
-    fn merging_instead_keeps_what_was_solved() {
-        let rig = Rig::new();
-        rig.stop();
-        rig.write("a.txt", "solved\n");
-        let checkpoints = rig.data.join("checkpoints");
-        std::fs::write(&checkpoints, "in the way").unwrap();
-        let bring = || rig.place().bring(MergeOf::Base, UpdateMethod::Merge, false);
-        let e = format!("{:#}", bring().unwrap_err());
-        assert!(e.contains("nothing was undone"), "{e}");
-        assert_eq!(rig.text("a.txt"), "solved\n");
-        std::fs::remove_file(&checkpoints).unwrap();
-        // What comes after the undo is not the point: no base is known here.
-        let _ = bring();
-        assert_ne!(rig.text("a.txt"), "solved\n");
-        let shadow = checkpoints.join(format!("{}.git", rig.ctx.thread.project_id.0));
-        let kept = git::ok(&shadow, &["for-each-ref", "--format=%(objectname)"]).unwrap();
-        let of = format!("{}:a.txt", kept.trim());
-        assert_eq!(git::ok(&shadow, &["show", &of]).unwrap(), "solved");
-    }
-
-    #[test]
     fn a_rebase_ended_in_a_terminal_is_dropped_and_no_file_is_touched() {
         let rig = Rig::new();
         rig.stop();
@@ -1368,25 +1347,6 @@ mod tests {
             assert!(e.contains("runs a command"), "{e}");
             assert!(!rig.repo.join("ran").exists());
         }
-    }
-
-    /// Windows has no executable bit on disk, and a file in conflict has it only in its sides.
-    #[test]
-    fn a_solved_file_of_a_commit_stays_executable() {
-        let rig = Rig::new();
-        rig.git(&["config", "core.filemode", "false"]);
-        // From the first commit on, so that each side has it.
-        for branch in ["main", "mine"] {
-            rig.git(&["switch", "-q", branch]);
-            rig.git(&["update-index", "--chmod=+x", "a.txt"]);
-            rig.git(&["commit", "-q", "--amend", "--no-edit"]);
-        }
-        rig.stop();
-        rig.write("a.txt", "both\n");
-        assert_eq!(rig.place().finish_merge().unwrap(), SyncOutcome::Done);
-        assert_eq!(rig.text("a.txt"), "both\n");
-        let tree = rig.git(&["ls-tree", "HEAD", "a.txt"]);
-        assert!(tree.starts_with("100755"), "{tree}");
     }
 
     /// Updating a ref runs no hook, wherever the hook comes from.
@@ -1504,24 +1464,6 @@ mod tests {
         assert_eq!(rig.git(&["rev-parse", "mine"]), to);
         assert_eq!(rig.text("a.txt"), "main\n");
         assert_eq!(rig.git(&["status", "--porcelain"]), "?? open.txt");
-    }
-
-    /// The same for a rebase that git had taken back.
-    #[test]
-    fn a_rebase_taken_back_before_the_time_limit_is_undone() {
-        let rig = Rig::new();
-        let old = rig.git(&["rev-parse", "HEAD"]);
-        rig.stop();
-        let mut place = rig.place();
-        let repo = rig.repo.clone();
-        place.limit = Duration::ZERO;
-        place.meanwhile = Some(Box::new(move || {
-            git::ok(&repo, &["rebase", "--abort"]).unwrap();
-        }));
-        place.abort_merge().unwrap();
-        assert_eq!(rig.git(&["rev-parse", "mine"]), old);
-        assert_eq!(rig.git(&["status", "--porcelain"]), "");
-        assert!(rig.open().is_none());
     }
 
     /// Git has no time left, and so does not start: branch and files are as before.

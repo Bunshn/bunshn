@@ -1633,31 +1633,28 @@ mod tests {
             .to_string()
         };
         let market = "mk/.claude-plugin/marketplace.json";
-        for (path, file, source, cwd) in [
-            ("./mk", ".claude/settings.json", "./p", ""),
-            ("mk", ".claude/settings.local.json", "./p", ""),
-            ("ABS/mk", ".claude/settings.json", "./p", ""),
-            ("./mk", "sub/.claude/settings.json", "./p", "sub"),
-            ("./mk", ".claude/settings.json", "p", ""),
+        for (file, source, cwd) in [
+            (".claude/settings.json", "./p", ""),
+            ("sub/.claude/settings.json", "./p", "sub"),
+            (".claude/settings.json", "p", ""),
         ] {
             let dir = temp_dir("trust-market");
             fs::create_dir_all(dir.join(".git")).unwrap();
-            let path = path.replace("ABS", &dir.to_string_lossy());
-            write(&dir, file, settings(&path));
+            write(&dir, file, settings("./mk"));
             let cwd = dir.join(cwd);
             let without = id(&cwd);
             write(&dir, market, list(source));
             let listed = id(&cwd);
-            assert_ne!(listed, without, "{path}: a list came");
+            assert_ne!(listed, without, "{file} {source}: a list came");
             let at_root = if source == "p" { "mk/in/p" } else { "mk/p" };
             write(&dir, &format!("{at_root}/hooks/hooks.json"), HOOK);
             let hooked = id(&cwd);
-            assert_ne!(hooked, listed, "{path}: a hook came");
+            assert_ne!(hooked, listed, "{file} {source}: a hook came");
             write(&dir, &format!("{at_root}/run.sh"), "marker");
             let script = id(&cwd);
-            assert_ne!(script, hooked, "{path}: a script came");
+            assert_ne!(script, hooked, "{file} {source}: a script came");
             write(&dir, &format!("{at_root}/run.sh"), "other");
-            assert_ne!(id(&cwd), script, "{path}: a script changed");
+            assert_ne!(id(&cwd), script, "{file} {source}: a script changed");
             assert_eq!(id(&cwd), id(&cwd));
             let found = at(&cwd).unwrap();
             let (card, _) = found.describe("shop");

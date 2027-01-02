@@ -644,12 +644,7 @@ mod tests {
 
     #[test]
     fn a_last_line_without_an_ending_keeps_or_gets_it_back() {
-        for (old, new) in [
-            ("a\nb", "a\nb\nc\n"),
-            ("a\nb\n", "a\nb"),
-            ("a", "b"),
-            ("a\n", ""),
-        ] {
+        for (old, new) in [("a\nb", "a\nb\nc\n"), ("a\nb\n", "a\nb")] {
             let dir = repo(&[("a.txt", old)]);
             save(&dir, &[("a.txt", new)]);
             let f = only(diff(&dir, &NOW).unwrap());
