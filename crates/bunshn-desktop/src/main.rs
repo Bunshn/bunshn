@@ -113,6 +113,7 @@ mod sidebar;
 mod skills;
 mod subthread;
 mod suggest;
+mod tabs;
 mod takeover;
 mod terminal;
 mod theme;

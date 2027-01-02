@@ -11,8 +11,7 @@ use std::sync::Arc;
 use bunshn_client::layout::Edge;
 use bunshn_protocol::ThreadId;
 use gpui_kit::component::{
-    Placement, Selectable as _, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    Placement, Sizable as _,
     dock::{
         AnyDrag, BasePanel, BasePanelView, DockArea, DockAreaRenderer, DockEvent, DockLayout,
         DockPlacement, DropIndicator, DropTarget, NodeId, PaneNode, PaneRef, PanelEvent, PanelId,
@@ -30,7 +29,7 @@ use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{glyph, layout, palette, text};
 use crate::windows::KeepWindow as _;
-use crate::{BunshnApp, PANEL_LABELS, View, chrome};
+use crate::{BunshnApp, PANEL_LABELS, View, chrome, tabs};
 
 // ---- a tree and a dock ----------------------------------------------------------------------
 
@@ -112,6 +111,16 @@ pub(crate) fn read<K: Clone + PartialEq>(
 pub(crate) fn group_of(area: &DockArea, panel: EntityId) -> Option<NodeId> {
     let layout = area.layout(DockPlacement::Center)?;
     layout.find_panel_node(PanelId::from(panel))
+}
+
+/// The panel in front of a group, under its row of tabs.
+pub(crate) fn fill(panel: AnyView) -> AnyElement {
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .child(panel.cached(StyleRefinement::default().absolute().size_full()))
+        .into_any_element()
 }
 
 // ---- the tools ------------------------------------------------------------------------------
@@ -299,14 +308,20 @@ impl TabGroupRenderer for ToolSkin {
             .when(ring, |d| d.child(crate::sections::ring(&pal)))
     }
 
-    fn render_tab_bar(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> AnyElement {
+    fn render_tab_bar(
+        &self,
+        group: &TabGroupContext,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
         let (tools, front) = Self::tools(group, cx);
         let Some(front) = front else {
             return Empty.into_any_element();
         };
         let strip = self.strip;
-        self.app
-            .update(cx, |app, cx| app.render_group_bar(strip, &tools, front, cx))
+        self.app.update(cx, |app, cx| {
+            app.render_group_bar(strip, &tools, front, window, cx)
+        })
     }
 
     fn render_active_panel(
@@ -316,12 +331,7 @@ impl TabGroupRenderer for ToolSkin {
         _: &mut Window,
         _: &mut App,
     ) -> AnyElement {
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .child(panel.cached(StyleRefinement::default().absolute().size_full()))
-            .into_any_element()
+        fill(panel)
     }
 
     fn render_drop_indicator(
@@ -332,42 +342,7 @@ impl TabGroupRenderer for ToolSkin {
     ) -> Option<AnyElement> {
         // A sub-thread's panel stays in its own tool.
         self.app.read(cx).boards.dragged?;
-        let (pal, to) = (palette(cx), indicator.to());
-        Some(
-            div()
-                .absolute()
-                .left(to.origin().x)
-                .top(to.origin().y)
-                .w(to.size().width)
-                .h(to.size().height)
-                .bg(pal.primary.opacity(0.15))
-                .border_2()
-                .border_color(pal.primary)
-                .into_any_element(),
-        )
-    }
-}
-
-/// What follows the pointer while a tab is dragged.
-struct Ghost(PanelTab);
-
-impl Render for Ghost {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let pal = palette(cx);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .h(px(28.))
-            .px_2()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(pal.border)
-            .bg(pal.card)
-            .text_color(pal.foreground)
-            .text_size(px(text::MD))
-            .child(icon(self.0.glyph()).with_size(component::Size::Size(px(glyph::MD))))
-            .child(self.0.label())
+        Some(tabs::drop_place(indicator, &palette(cx)))
     }
 }
 
@@ -679,7 +654,14 @@ impl BunshnApp {
                 app.boards.dragged = Some(tool);
                 cx.notify();
             });
-            cx.new(|_| Ghost(tool))
+            let mark = icon(tool.glyph());
+            cx.new(|_| tabs::Ghost {
+                name: tool.label().into(),
+                mark: Box::new(move |_| {
+                    let mark = mark.clone().with_size(component::Size::Size(px(glyph::MD)));
+                    Some(mark.into_any_element())
+                }),
+            })
         })
     }
 
@@ -749,6 +731,7 @@ impl BunshnApp {
         strip: Strip,
         tools: &[PanelTab],
         front: PanelTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
@@ -767,7 +750,7 @@ impl BunshnApp {
             .get(&front)
             .map_or(0., |p| p.read(cx).width);
         let compact = width < PANEL_LABELS;
-        let tabs = self.render_tabs(strip, tools, front, compact, cx);
+        let strip_of_tabs = self.render_tabs(strip, tools, front, compact, window, cx);
         let right = match corner {
             true => chrome::reserved_right() + 8.,
             false => 8.,
@@ -779,19 +762,12 @@ impl BunshnApp {
         } else {
             div()
         };
-        div()
-            .id("group-bar")
-            .flex()
-            .items_center()
-            .flex_none()
+        tabs::row("group-bar", &pal)
             // Same height as the chat header; the caption buttons keep their corner.
-            .h(px(if top { layout::TOPBAR } else { 36. }))
-            .pl_2()
+            .when(top, |d| d.h(px(layout::TOPBAR)))
             .pr(px(right))
-            .border_b_1()
-            .border_color(pal.border)
             .when(strip == Strip::Below, |d| d.border_t_1())
-            .drag_over::<AnyDrag>(move |s, _, _, _| s.bg(pal.primary.opacity(0.15)))
+            .drag_over::<AnyDrag>(move |s, _, _, _| s.bg(tabs::taking(&pal)))
             .on_drop(cx.listener(move |app, item: &AnyDrag, window, cx| {
                 if let Some(tool) = item.value().downcast_ref::<PanelTab>() {
                     app.send_tool(*tool, Spot::With(of), window, cx);
@@ -801,43 +777,22 @@ impl BunshnApp {
             .when(first && alone && !self.sidebar_shown, |d| {
                 d.child(self.render_sidebar_toggle(cx))
             })
-            // Clip the tabs before they reach the buttons.
-            .child(
-                div()
-                    .flex()
-                    .h_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(tabs),
-            )
+            .child(strip_of_tabs)
             .child(self.render_tools_menu(Some(front), cx))
             .child(fill.flex_1().h_full())
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .h_full()
+                tabs::right()
                     .when(Places::can_leave(front), |d| {
                         d.child(self.render_move_button(front, cx))
                     })
                     .when(corner && !narrow, |d| {
-                        d.child(
-                            Button::new("max-panel")
-                                .icon(icon(if max { "minimize-2" } else { "maximize-2" }))
-                                .ghost()
-                                .selected(max)
-                                .tooltip(if max {
-                                    "Restore panel"
-                                } else {
-                                    "Maximise panel"
-                                })
-                                .on_click(cx.listener(|app, _, _, cx| {
-                                    app.settings.panel_max = !app.settings.panel_max;
-                                    app.save_settings();
-                                    cx.notify();
-                                })),
-                        )
+                        d.child(tabs::enlarge("max-panel", max).on_click(cx.listener(
+                            |app, _, _, cx| {
+                                app.settings.panel_max = !app.settings.panel_max;
+                                app.save_settings();
+                                cx.notify();
+                            },
+                        )))
                     })
                     .when(corner, |d| d.child(self.render_panel_toggle(cx))),
             )

@@ -359,9 +359,8 @@ impl BunshnApp {
         });
         let tabs = (!own).then(|| {
             let all = self.settings.places.tabs(strip);
-            let tabs = self.render_tabs(strip, &all, tab, width < PANEL_LABELS, cx);
-            let clip = div().flex().h_full().min_w_0().flex_shrink_0();
-            clip.max_w(relative(0.8)).overflow_hidden().child(tabs)
+            let tabs = self.render_tabs(strip, &all, tab, width < PANEL_LABELS, window, cx);
+            tabs.flex_shrink_0().max_w(relative(0.8))
         });
         // No drag area holds what can be clicked.
         let (dotted, name) = match self.has_dot(tab) {

@@ -1169,9 +1169,16 @@ mod tests {
         let dot = |cx: &mut VisualTestContext| cx.debug_bounds("switch-chat-dot").is_some();
         assert!(cx.debug_bounds("switch-chat").is_some(), "the tools show");
         assert!(dot(cx));
-        // Each of the two has its panel, and both are in sight.
+        // One is in sight, the other behind its tab.
         rig.app
             .update_in(cx, |app, window, cx| app.open_kid_panel(id(3), window, cx));
+        rig.serve(cx);
+        rig.draw(cx);
+        assert!(dot(cx), "one is covered");
+        // Side by side both are.
+        rig.app.update_in(cx, |app, window, cx| {
+            app.arrange_panes(true, window, cx);
+        });
         rig.serve(cx);
         rig.draw(cx);
         assert!(!dot(cx), "they are in sight");

@@ -41,7 +41,7 @@ pub(crate) enum Renamed {
 }
 
 /// A menu entry that acts on the app.
-fn entry(
+pub(crate) fn entry(
     app: &Entity<BunshnApp>,
     label: impl Into<SharedString>,
     glyph: &str,
