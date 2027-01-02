@@ -1,8 +1,9 @@
 //   node --test scripts/affected.test.mjs
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { affected, dependencies, named, outputs, ranWindows } from "./affected.mjs";
+import { affected, dependencies, jobName, named, outputs, ranWindows } from "./affected.mjs";
 
 const deps = dependencies(fileURLToPath(new URL("..", import.meta.url)));
 const crates = (...n) => n.map((c) => `bunshn-${c}`).sort();
@@ -55,6 +56,8 @@ test("what decides the build, and what is not known, runs everything", () => {
   }
 });
 
+const everything = ["unit 1/2", "unit 2/2", "integration 1/3", "integration 2/3", "integration 3/3", "all 1/2", "all 2/2"];
+
 test("the jobs that follow", () => {
   const of = (files, event = "pull_request") => outputs(affected(files, deps), event);
   const parts = (o) => JSON.parse(o.tests).include.map((j) => j.part);
@@ -62,7 +65,7 @@ test("the jobs that follow", () => {
   assert.equal(of(["README.md"]).packages, "none");
   assert.equal(of(["crates/bunshn-desktop/src/main.rs"]).packages, "-p bunshn-desktop");
   assert.deepEqual(parts(push(["crates/bunshn-desktop/src/main.rs"])), ["all", "all"]);
-  assert.deepEqual(parts(push(["crates/bunshn-server/src/lib.rs"])), ["unit", "integration", "all"]);
+  assert.deepEqual(parts(push(["crates/bunshn-server/src/lib.rs"])), everything);
   assert.equal(of(["Cargo.lock"]).packages, "--workspace");
   assert.equal(of(["Cargo.lock"]).mobile, "true");
   assert.equal(of(["Cargo.lock"], "push").mobile, "false");
@@ -71,22 +74,47 @@ test("the jobs that follow", () => {
 test("a pull request runs no Windows job unless it asks for everything", () => {
   for (const files of [["crates/bunshn-server/src/lib.rs"], ["Cargo.lock"]]) {
     const o = outputs(affected(files, deps), "pull_request");
-    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.os), ["ubuntu-22.04"]);
+    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.os), ["ubuntu-22.04", "ubuntu-22.04"]);
     assert.equal(o.systems, '["ubuntu-22.04"]');
   }
   for (const o of [outputs("all", "pull_request", true), outputs("all", "push"), outputs("all", "schedule")]) {
-    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.part), ["unit", "integration", "all"]);
+    assert.deepEqual(JSON.parse(o.tests).include.map((j) => j.part), everything);
     assert.equal(o.systems, '["windows-latest","ubuntu-22.04"]');
+  }
+});
+
+test("the jobs of a system share out every test, each once", () => {
+  for (const files of [["crates/bunshn-desktop/src/main.rs"], ["crates/bunshn-server/src/lib.rs"], ["Cargo.lock"]]) {
+    const jobs = JSON.parse(outputs(affected(files, deps), "push").tests).include;
+    const shares = new Map();
+    for (const { os, args } of jobs) {
+      const [, rest, n = "1", of = "1"] = /^(.*?) ?(?:--partition slice:(\d+)\/(\d+))?$/.exec(args);
+      const key = `${os} ${rest}`.trim();
+      shares.set(key, [...(shares.get(key) ?? []), `${n}/${of}`]);
+    }
+    // All parts of each share, and the shares are everything: all at once, or these two kinds.
+    for (const [key, parts] of shares) assert.deepEqual(parts, parts.map((_, i) => `${i + 1}/${parts.length}`), key);
+    const kinds = (os) => [...shares.keys()].filter((k) => k.startsWith(os)).map((k) => k.slice(os.length + 1));
+    assert.deepEqual(kinds("ubuntu-22.04"), [""]);
+    assert.deepEqual(kinds("windows-latest"), files[0].includes("desktop") ? [""] : ["--lib --bins --examples", '--test "*"']);
+    // The doc tests, once on each system.
+    assert.deepEqual(jobs.filter((j) => j.first).map((j) => j.os), ["windows-latest", "ubuntu-22.04"]);
+    assert.equal(new Set(jobs.map(jobName)).size, jobs.length);
   }
 });
 
 test("a pull request run stands for a push only if its Windows tests passed", () => {
   const job = (name, conclusion = "success") => ({ name, conclusion });
-  const unit = job("test (windows-latest, unit, --lib --bins --examples)");
-  const integration = job('test (windows-latest, integration, --test "*")');
-  const linux = job("test (ubuntu-22.04, all, )");
-  assert.equal(ranWindows([unit, integration, linux]), true);
-  assert.equal(ranWindows([linux]), false);
-  assert.equal(ranWindows([unit, linux]), false);
-  assert.equal(ranWindows([unit, { ...integration, conclusion: "skipped" }]), false);
+  const jobs = JSON.parse(outputs("all", "push").tests).include.map((j) => job(jobName(j)));
+  const windows = jobs.filter((j) => j.name.includes("windows"));
+  assert.equal(windows.length, 5);
+  assert.equal(ranWindows(jobs), true);
+  assert.equal(ranWindows(jobs.filter((j) => !windows.includes(j))), false);
+  for (const missed of windows) {
+    assert.equal(ranWindows(jobs.filter((j) => j !== missed)), false, missed.name);
+    assert.equal(ranWindows(jobs.map((j) => (j === missed ? { ...j, conclusion: "skipped" } : j))), false, missed.name);
+  }
+  // The names are ci.yml's.
+  const yml = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8").split(/\r?\n/);
+  assert.ok(yml.includes(`    name: ${jobName({ os: "${{ matrix.os }}", part: "${{ matrix.part }}" })}`));
 });

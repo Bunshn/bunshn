@@ -51,7 +51,7 @@ No staging branch. A red PR is not merged.
 | push to `dev` | Linux + Windows for what changed since the last green commit (`scripts/affected.mjs`; everything for lock file, toolchain, workflows, `vendor/`), release path; macOS apart, blocks nothing |
 | label `full-ci`, `gh workflow run ci.yml --ref dev`, `weekly.yml` | everything |
 
-A tree that passed a PR with `full-ci` is not tested again. Weekly run red → every push runs everything; mended → run it again.
+With the server's tests, `test` is several jobs per system (nextest `--partition`, `affected.mjs` `split`): together every test, each once. A tree that passed a PR with `full-ci` is not tested again. Weekly run red → every push runs everything; mended → run it again.
 
 Workflows: pin actions by commit hash; fewest permissions per job; no cache (`target/`, `~/.cargo`, sccache) in any job whose output is signed or published, on `main` or `dev`. Test jobs may cache.
 
@@ -77,4 +77,4 @@ pwsh -File scripts/new-worktree.ps1 NAME -Branch feat/NAME   # beside the main c
 pwsh -File scripts/target-cap.ps1 -DryRun                    # then without: drops targets of gone worktrees and, over the cap, the longest unused
 ```
 
-About 10 GB per checkout. It once filled the disk. `target-ui/` exists because Windows locks a running exe. Dev builds are incremental; release scripts and CI are not.
+About 10 GB per checkout. It once filled the disk. `target-ui/` exists because Windows locks a running exe. Dev builds are incremental; release scripts and CI are not. On Windows `new-worktree.ps1` also sets the linker `rust-lld.exe` (a changed line in the server: 8 s, not 16). A worktree without it: copy `.cargo/config.toml` from one that has it; the next build is a full one. Never set a linker for a single command: cargo builds everything again, each way.

@@ -12,6 +12,22 @@ const ALL = "all";
 const WINDOWS = "windows-latest";
 const LINUX = "ubuntu-22.04";
 
+/** `count` jobs that together run what `args` chooses, each test in one of them (nextest `--partition`).
+ * `first`: of the jobs of a system, the one that also runs the doc tests and saves the cache. */
+const split = (os, part, args, count, first) =>
+  Array.from({ length: count }, (_, i) => ({
+    os,
+    part: count > 1 ? `${part} ${i + 1}/${count}` : part,
+    args: [args, count > 1 ? `--partition slice:${i + 1}/${count}` : ""].filter(Boolean).join(" "),
+    first: first && i === 0,
+  }));
+// With the server's tests: what takes longest is shared among several computers. On Windows they also
+// build less, as one kind of job builds only what the integration tests need.
+const ON_WINDOWS = [...split(WINDOWS, "unit", "--lib --bins --examples", 2, true), ...split(WINDOWS, "integration", '--test "*"', 3, false)];
+const ON_LINUX = split(LINUX, "all", "", 2, true);
+/** What ci.yml calls a job of `tests`. */
+export const jobName = ({ os, part }) => `test (${os}, ${part})`;
+
 /** The crates of this repo that a Cargo.toml depends on, however it says so. */
 export const named = (toml) =>
   [...toml.matchAll(/^[ \t]*(?:\[[^\]\n]*dependencies\.)?(bunshn-[a-z0-9-]+)[ \t]*[=.\]]|package[ \t]*=[ \t]*["'](bunshn-[a-z0-9-]+)["']/gm)].map((m) => m[1] ?? m[2]);
@@ -69,19 +85,13 @@ export function outputs(result, event, full = event !== "pull_request") {
   const all = result === ALL;
   const crates = all ? [] : result.crates;
   const run = all || crates.length > 0;
-  const linux = { os: LINUX, part: "all", args: "" };
-  // Windows is slow: with the server's tests, its run is split in two jobs.
-  const onWindows =
-    all || crates.includes("bunshn-server")
-      ? [
-          { os: WINDOWS, part: "unit", args: "--lib --bins --examples" },
-          { os: WINDOWS, part: "integration", args: '--test "*"' },
-        ]
-      : [{ os: WINDOWS, part: "all", args: "" }];
+  const many = all || crates.includes("bunshn-server");
+  const onLinux = many ? ON_LINUX : split(LINUX, "all", "", 1, true);
+  const onWindows = many ? ON_WINDOWS : split(WINDOWS, "all", "", 1, true);
   return {
     // Never empty: GitHub drops an empty output, which would look like a lost one.
     packages: !run ? "none" : all ? "--workspace" : crates.map((c) => `-p ${c}`).join(" "),
-    tests: JSON.stringify({ include: full ? [...onWindows, linux] : [linux] }),
+    tests: JSON.stringify({ include: full ? [...onWindows, ...onLinux] : onLinux }),
     // For `lint` and `install`.
     systems: JSON.stringify(full ? [WINDOWS, LINUX] : [LINUX]),
     install: String(all || result.install),
@@ -108,8 +118,7 @@ const passed = (run) =>
 
 /** Whether the jobs of a pull request's run tested everything on Windows: only a full run does. */
 export const ranWindows = (jobs) =>
-  ["unit", "integration"].every((part) =>
-    jobs.some((j) => j.conclusion === "success" && j.name.startsWith(`test (${WINDOWS}, ${part},`)));
+  ON_WINDOWS.every((part) => jobs.some((j) => j.conclusion === "success" && j.name === jobName(part)));
 
 /** Whether the last weekly run found what the runs of pushes let through. */
 function weeklyRed() {
