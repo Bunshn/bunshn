@@ -43,7 +43,7 @@ A message is made of:
 | From a tool or widget | A Preview picture or error; a widget button's text, marked as the widget's |
 
 - All of it stands above the text until sent, and can be taken out.
-- A widget's button only fills the box; you send. **Why:** nothing may speak as you.
+- A widget's button only fills the box; you send. **Why:** anyone can write a widget, so you see what is sent.
 - **Model and permission are each shown by name.** Turned down: one button with the permission as an icon. The permission stays in reach.
 - One picker for harness, model and effort everywhere (message box, settings, limit card). It shows only the levels the model has; a harness's own extra mode (many agents) is a separate switch, as it changes how the agent works. A new thread starts with the project's default, else yours, else the harness's.
 - Switching harness takes the conversation along and clears the effort.

@@ -22,11 +22,10 @@ phone: the same three, side by side, one at a time, mic first
 4. Needs the user → stays in sight. Unsettled threads never leave the list. Trouble shows in place, with its button.
 5. Hand, agent, script: same commands, same checks. Built-in widgets use the public API.
 6. Only the user sets: permission mode, access, model, shell, allow list, trust, widget rights.
-7. Nothing speaks as the user: text goes into the message box; they send.
-8. Nothing lost silently: text, files, messages, context. Undoable → do it, offer Undo. Not undoable → ask.
-9. Unknown → say so. Never 0, never empty.
-10. Voice first on the phone; voice never allows anything.
-11. Idle → no polling, no redraw.
+7. Nothing lost silently: text, files, messages, context. Undoable → do it, offer Undo. Not undoable → ask.
+8. Unknown → say so. Never 0, never empty.
+9. Voice first on the phone; voice never allows anything.
+10. Idle → no polling, no redraw.
 
 ## Thread states
 
