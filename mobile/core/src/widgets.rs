@@ -199,7 +199,7 @@ impl From<&Press> for WidgetPress {
             label: p.label.clone(),
             warning: p.warning.clone(),
             disabled: p.disabled.clone(),
-            asks: if p.command { &*p.label } else { "Open" }.to_owned(),
+            asks: p.asks().to_owned(),
         }
     }
 }

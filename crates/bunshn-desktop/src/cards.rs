@@ -5,8 +5,9 @@ use bunshn_client::questions::{Page, page};
 use bunshn_client::unsent;
 use bunshn_client::words::{
     BEING_WRITTEN, Described, LookedUp, PROJECT_ANSWERS, PROJECT_ASK, Permit, Quoted, Text,
-    TextKind, bunshn_call, describe, ended_verb, looked_up, may_always, may_load, offers, own_tool,
-    permit, scratch_page, shorten, shown_place, step_run, visible,
+    TextKind, WIDGET_SCRIPT, allow_word, bunshn_call, describe, ended_verb, keys_note, looked_up,
+    may_always, may_load, offers, own_tool, permit, scratch_page, shorten, shown_place, step_run,
+    visible,
 };
 use bunshn_client::workers::asker;
 use bunshn_protocol::{
@@ -564,13 +565,16 @@ impl BunshnApp {
                         .gap_x(px(16.))
                         .gap_y(px(4.))
                         .children(p.short.iter().map(|(name, value)| {
+                            // A long one goes on below: its end is part of what is allowed.
                             div()
+                                .max_w_full()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(px(6.))
-                                .child(name_label(name, &pal))
+                                .child(name_label(name, &pal).pt(px(2.)))
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_size(px(crate::theme::text::SM))
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(value.clone()),
@@ -591,7 +595,7 @@ impl BunshnApp {
                     div()
                         .text_size(px(crate::theme::text::SM))
                         .text_color(pal.muted_fg)
-                        .child("Goes to this tool. The agent does not see it."),
+                        .child(keys_note(&a.tool_name)),
                 )
             })
             .when(p.glyph == "terminal" && !folder.is_empty(), |d| {
@@ -619,7 +623,7 @@ impl BunshnApp {
         };
         let [always, once, no] = match a.tool_name == PROJECT_ASK {
             true => PROJECT_ANSWERS,
-            false => ["Always allow", "Allow once", "Deny"],
+            false => ["Always allow", allow_word(&a.tool_name), "Deny"],
         };
         let id = a.id.clone();
         let (id2, id3) = (a.id.clone(), a.id.clone());
@@ -1150,7 +1154,7 @@ impl BunshnApp {
             if let Item::Approval(a) = i
                 && a.resolved.is_none()
                 && a.keys.is_empty()
-                && a.tool_name.ends_with("_mcp_server")
+                && (a.tool_name.ends_with("_mcp_server") || a.tool_name.ends_with(WIDGET_SCRIPT))
             {
                 let names = permit(&a.tool_name, "", &a.input_json, &str::to_owned).keys;
                 let id = a.id.clone();

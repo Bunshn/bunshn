@@ -825,8 +825,7 @@ impl BunshnApp {
             };
             let did = match did {
                 WidgetPressed::Ask { text, confirm } => {
-                    // Not a label that an agent wrote.
-                    let label = if press.command { &*press.label } else { "Open" }.to_owned();
+                    let label = press.asks().to_owned();
                     let ways = vec![WidgetWay { label, confirm }];
                     WidgetPressed::Choose { text, ways }
                 }
@@ -899,7 +898,17 @@ impl BunshnApp {
                     .flex_col()
                     .gap(px(16.))
                     .text_size(px(theme::text::MD))
-                    .child(div().flex().flex_col().gap(px(4.)).children(lines))
+                    .child(
+                        // All of it can be read, however much a script may do.
+                        div()
+                            .id("way-text")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(lines),
+                    )
                     .child(
                         div()
                             .flex()

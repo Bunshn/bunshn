@@ -14,8 +14,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -157,7 +159,7 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
         AlertDialog(
             onDismissRequest = { asks = null },
             title = { Text(its.asks) },
-            text = { Text(ask.text) },
+            text = { Text(ask.text, Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 TextButton({
                     asks = null
@@ -171,7 +173,7 @@ fun WidgetCards(app: App, thread: String, list: List<Widget>, online: Boolean, o
         AlertDialog(
             onDismissRequest = { ways = null },
             title = { Text(its.asks) },
-            text = { Text(choose.text) },
+            text = { Text(choose.text, Modifier.verticalScroll(rememberScrollState())) },
             confirmButton = {
                 Column(horizontalAlignment = Alignment.End) {
                     for (way in choose.ways) TextButton({

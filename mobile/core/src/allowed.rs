@@ -77,7 +77,7 @@ fn groups(state: &State, lines: &[AllowedLine]) -> Vec<AllowedGroup> {
                     Some(folder) => format!("{folder} \u{b7} {}", l.by),
                     None => l.by.clone(),
                 },
-                command: l.kind == "command",
+                command: matches!(&*l.kind, "command" | "run"),
             };
             match out.iter_mut().find(|(its, _)| *its == of(l)) {
                 Some((_, group)) => group.rows.push(row),

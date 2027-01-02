@@ -753,7 +753,7 @@ fun Answers(app: App, ask: Ask, online: Boolean, over: Boolean = false, sheet: B
                     Quiet("Go on without", live) { app.core.answer(ask.id, Answer.NO) }
                 }
             } else Instead(app, ask, live, over) {
-                Primary("Allow once", live) { app.core.answer(ask.id, Answer.ONCE) }
+                Primary(ask.allow, live) { app.core.answer(ask.id, Answer.ONCE) }
                 if (ask.always) Box {
                     var choose by remember(ask.id) { mutableStateOf(false) }
                     Secondary("Always allow", live, after = if (ask.lasts.isEmpty()) null else R.drawable.chevron_down) {
@@ -835,11 +835,11 @@ private fun Keys(app: App, ask: Ask, online: Boolean, over: Boolean) {
         )
     }
     Text(
-        "Goes to this tool. The agent does not see it.", color = MaterialTheme.colorScheme.onSurfaceVariant,
+        ask.keysNote, color = MaterialTheme.colorScheme.onSurfaceVariant,
         style = MaterialTheme.typography.bodyMedium,
     )
     Actions {
-        Primary("Allow once", online) {
+        Primary(ask.allow, online) {
             app.answering -= ask.id
             app.core.allowWithKeys(ask.id, typed)
         }

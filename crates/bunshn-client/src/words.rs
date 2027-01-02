@@ -750,6 +750,30 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             "Adding tool",
             s("name"),
         ),
+        // What the script of a widget may reach: nothing else that it does is asked about.
+        WIDGET_SCRIPT => {
+            for (name, field) in [
+                ("Fetch from", "fetch"),
+                ("Run", "run"),
+                ("In the folder", "folder"),
+                ("Use the key", "uses"),
+                ("The key goes to", "goes_to"),
+                ("Watch out", "also"),
+                ("It sees", "sees"),
+                ("It may already", "already"),
+                ("When", "when"),
+                ("Until", "until"),
+            ] {
+                fields.push((name.into(), s(field)));
+            }
+            (
+                "layers",
+                "Allow the script of a widget to do this?",
+                "Gave a script to",
+                "Giving a script to",
+                s("widget"),
+            )
+        }
         "set_mcp_server" if flag("on") == Some(false) => (
             "wrench",
             "Switch a tool off for all agents?",
@@ -1099,6 +1123,9 @@ fn take(rest: &mut Map<String, Value>, keys: &[&str]) -> Option<String> {
 /// like that about one of Bunshn's tools.
 pub const LANGUAGE_SERVER: &str = "language_server";
 
+/// The question what the script of a widget may reach. Asked like that about one of Bunshn's tools.
+pub const WIDGET_SCRIPT: &str = "widget_script";
+
 /// How the tool name of the question about a project's skill or command begins; its name follows.
 pub const SKILL_ASK: &str = "the project's /";
 
@@ -1124,8 +1151,26 @@ pub fn may_always(name: &str, input_json: &str, own: bool) -> bool {
         true => own && input_json.contains(r#""always_allow":"#),
         // The server takes this one only from there.
         false if own_tool(name) == Some(LANGUAGE_SERVER) => own,
+        // Its rights last already, and are for this script only.
+        false if own_tool(name) == Some(WIDGET_SCRIPT) => false,
         // Claude starts one by itself, and each plan is another: each is asked about.
         false => name != "Skill" && name != "ExitPlanMode",
+    }
+}
+
+/// What the yes to an approval is called: one to the script of a widget lasts.
+pub fn allow_word(name: &str) -> &'static str {
+    match own_tool(name) == Some(WIDGET_SCRIPT) {
+        true => "Allow",
+        false => "Allow once",
+    }
+}
+
+/// Under the fields for the keys that an approval asks for.
+pub fn keys_note(name: &str) -> &'static str {
+    match own_tool(name) == Some(WIDGET_SCRIPT) {
+        true => "Neither the agent nor the script sees it.",
+        false => "Goes to this tool. The agent does not see it.",
     }
 }
 
@@ -1180,7 +1225,10 @@ pub fn permit(
     let tool = name.to_ascii_lowercase();
     match own_tool(&tool).unwrap_or(&tool) {
         _ if own.is_some() => {
-            if matches!(own, Some("add_mcp_server" | "set_mcp_server")) {
+            if matches!(
+                own,
+                Some("add_mcp_server" | "set_mcp_server" | WIDGET_SCRIPT)
+            ) {
                 let keys = v["keys"].as_array().into_iter().flatten();
                 p.keys = keys.filter_map(|k| k.as_str().map(visible)).collect();
             }
