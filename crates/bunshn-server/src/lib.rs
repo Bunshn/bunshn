@@ -1702,6 +1702,13 @@ impl Core {
                 job::set_priority(store.agent_limits().priority);
                 res
             }
+            req @ Request::SetCodeMode { on } => {
+                let res = lock(&self.store).handle(req);
+                if !on {
+                    self.scripts.stop_all();
+                }
+                res
+            }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
             Request::MergeIntoParent { thread_id } => self
                 .merge_into_parent(thread_id, None)
@@ -2653,6 +2660,7 @@ impl Server {
 
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
+        self.core.scripts.close();
         self.core.auto.stop();
         let voices = self.core.voices.clone();
         let _ = tokio::task::spawn_blocking(move || voices.cancel()).await;

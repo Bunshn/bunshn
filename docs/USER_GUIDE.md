@@ -397,6 +397,11 @@ runs without asking you, and for what. Press the x and it asks again. A command 
 word and in the same folder, so a worktree asks again. "Everywhere" is offered only where a project's
 files cannot change what runs: never for `git` or a build. Plan mode asks all the same.
 
+**Many calls in one script.** Claude can write one small script for a job with many steps. The chat
+shows one line for it, which opens to every step. You are asked about each step as you would be
+without the script, and it waits for you; Deny refuses that step only, and Stop ends the script.
+Settings > Computers > your computer has the switch.
+
 **Widgets that keep themselves up to date.** An agent can give a widget a small script, which then
 runs without the agent and with the app closed: when a turn ends, or every few minutes. On its own it
 can only compute. Before it may fetch from a website, run a command or use a key, Bunshn asks you

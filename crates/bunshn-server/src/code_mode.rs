@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -19,7 +19,7 @@ use std::{
 };
 
 use bunshn_client::words::{SCRIPT_CALL, visible};
-use bunshn_protocol::{AgentAccess, Event, PermissionMode, Provider, ThreadId, TurnId};
+use bunshn_protocol::{AgentAccess, Event, PermissionMode, Provider, ThreadId, ToolCall, TurnId};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
@@ -69,6 +69,14 @@ const KEPT: i64 = 10;
 /// Ended scripts of a thread that the agent can still look at.
 const ENDED: usize = 10;
 const PRINT_MAX: usize = 4 << 20;
+/// Characters of a command, as of the input of any other call.
+const COMMAND_MAX: usize = crate::acp_adapter::INPUT_JSON_MAX;
+/// Bytes that the scripts of one turn may put in the chat with their calls.
+const TOLD_MAX: usize = 4 << 20;
+/// What a call takes there beside its input and its output.
+const TOLD_CALL: usize = 500;
+/// Bytes of scripts' calls in one page of a chat. A page must fit in a frame.
+const PAGE_MAX: usize = 8 << 20;
 /// A command of a script ends with its turn. This is only so that there is an end.
 const COMMAND_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 const WAIT_DEFAULT: u64 = 50;
@@ -92,7 +100,16 @@ struct Call {
 pub struct Asking {
     pub from: String,
     pub call_id: String,
+    stop: watch::Receiver<bool>,
     _waits: Waits,
+}
+
+impl Asking {
+    /// The script is stopped: nobody waits for the answer.
+    pub async fn stopped(&mut self) {
+        // Its sender is in the script, which `_waits` holds.
+        let _ = self.stop.wait_for(|s| *s).await;
+    }
 }
 
 /// While it is there the script waits for the user, which is not its own time.
@@ -116,6 +133,7 @@ pub fn asking() -> Option<Asking> {
     Some(Asking {
         from: format!("Call {} of the script “{}”", call.n, call.script.name),
         call_id: call.id.clone(),
+        stop: call.script.stop.subscribe(),
         _waits: Waits(call.script.clone(), Instant::now()),
     })
 }
@@ -212,6 +230,10 @@ struct Scripts {
     of: HashMap<ThreadId, Vec<Arc<Script>>>,
     /// The turn in which the user pressed Stop last: nothing starts in it any more.
     stopped: HashMap<ThreadId, TurnId>,
+    /// What the scripts of its latest turn with one have put in the chat, in bytes.
+    told: HashMap<ThreadId, (TurnId, usize)>,
+    /// The server ends.
+    closed: bool,
 }
 
 impl Default for Desk {
@@ -236,6 +258,31 @@ impl Desk {
         }
     }
 
+    /// All of them end now: the user switched scripts off.
+    pub fn stop_all(&self) {
+        for s in lock(&self.all).of.values().flatten() {
+            s.stop.send_replace(true);
+        }
+    }
+
+    /// The same for good, as the server ends.
+    pub fn close(&self) {
+        lock(&self.all).closed = true;
+        self.stop_all();
+    }
+
+    /// Count `bytes` more in the chat. `false`: that is too much for the turn of `script`.
+    fn tell(&self, script: &Script, bytes: usize) -> bool {
+        let mut all = lock(&self.all);
+        let none = || (script.turn.clone(), 0);
+        let told = all.told.entry(script.thread.clone()).or_insert_with(none);
+        if told.0 != script.turn {
+            *told = none();
+        }
+        told.1 += bytes;
+        told.1 <= TOLD_MAX
+    }
+
     pub fn turn_ended(&self, thread: &ThreadId, turn: &TurnId) {
         let all = lock(&self.all);
         let its = all.of.get(thread).into_iter().flatten();
@@ -250,6 +297,7 @@ impl Desk {
         let mut all = lock(&self.all);
         all.of.remove(thread);
         all.stopped.remove(thread);
+        all.told.remove(thread);
     }
 
     fn find(&self, thread: &ThreadId, number: u64) -> Result<Arc<Script>, String> {
@@ -263,6 +311,9 @@ impl Desk {
 
     fn add(&self, thread: &ThreadId, turn: TurnId, name: String) -> Result<Arc<Script>, String> {
         let mut all = lock(&self.all);
+        if all.closed {
+            return Err("Bunshn is closing".into());
+        }
         if all.stopped.get(thread) == Some(&turn) {
             return Err("the user stopped this turn".into());
         }
@@ -343,7 +394,9 @@ pub fn tools() -> [Value; 2] {
 
 /// `tool_search` and `run_script`.
 pub async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolResult {
-    if !is_on(&lock(&core.store), caller) {
+    // The agent can still look at a script that ends with the switch.
+    let looks = name == RUN && !args["id"].is_null();
+    if !looks && !is_on(&lock(&core.store), caller) {
         return Err("scripts are switched off in the settings".into());
     }
     if name == SEARCH {
@@ -502,6 +555,12 @@ fn began(
     summary: &str,
     input_json: String,
 ) -> Result<(), String> {
+    let bytes = TOLD_CALL + summary.len().min(TOLD_CALL) + input_json.len();
+    if !core.scripts.tell(script, bytes) {
+        return Err(
+            "the calls of scripts have put too much in this turn; go on without one".into(),
+        );
+    }
     let event = Event::ToolCallStarted {
         thread_id: script.thread.clone(),
         call_id: id,
@@ -544,6 +603,8 @@ impl Told {
             Ok(v) => v.to_string(),
         };
         let thread = &self.call.script.thread;
+        let kept = text.len().min(crate::store::OUTPUT_EXCERPT_MAX);
+        self.core.scripts.tell(&self.call.script, kept);
         ended(&self.core, thread, self.call.id.clone(), done.is_ok(), text);
         lock(&self.call.script.state).doing = None;
     }
@@ -628,13 +689,15 @@ async fn one(
     };
     let done = CALL.scope(call, async {
         match how {
-            "run" => command(&core, &script, &args).await,
-            _ => own(core.clone(), &script, &tool, args).await,
+            "run" => {
+                let done = command(&core, &script, &args).await;
+                told.end(&done);
+                done
+            }
+            _ => own(core.clone(), &script, &tool, args, told).await,
         }
     });
-    let done = done.await;
-    told.end(&done);
-    done
+    done.await
 }
 
 /// Nothing is done any more for a turn that is over, or that the user stopped.
@@ -648,6 +711,9 @@ fn alive(core: &Core, script: &Script) -> Result<(), String> {
 
 fn command_of(args: Vec<Value>) -> Result<Value, String> {
     match args.as_slice() {
+        [Value::String(c)] if c.len() > COMMAND_MAX => Err(format!(
+            "the command is too long: at most {COMMAND_MAX} characters"
+        )),
         [Value::String(c)] if !c.trim().is_empty() && !c.contains('\0') => {
             Ok(json!({"command": c}))
         }
@@ -695,38 +761,169 @@ async fn tool_of(
             ));
         }
     };
-    Ok((name, given))
+    // The card of a question would not show these.
+    let hidden = crate::allowed::ONLY_OURS
+        .iter()
+        .find(|k| !given[**k].is_null());
+    match hidden {
+        Some(k) => Err(format!(
+            "an argument of a script's call cannot be called {k}"
+        )),
+        None => Ok((name, given)),
+    }
 }
 
 /// A tool of Bunshn's or of a shared server.
-async fn own(core: Arc<Core>, script: &Script, tool: &str, args: Value) -> Result<Value, String> {
+async fn own(
+    core: Arc<Core>,
+    script: &Script,
+    tool: &str,
+    args: Value,
+    mut told: Told,
+) -> Result<Value, String> {
     let thread = &script.thread;
-    // About these the harness asks, or refuses them in plan mode, when they are called directly.
-    if !mcp::is_free_tool(tool) {
-        allowed(&core, script, tool, &args).await?;
+    let may = async {
+        let rule = rule_of(&core, thread, tool).await?;
+        // About these the harness asks, or refuses them in plan mode, when they are called directly.
+        if !mcp::is_free_tool(tool) || rule.is_some() {
+            allowed(&core, script, tool, &args, rule).await?;
+        }
+        alive(&core, script)
+    };
+    if let Err(e) = may.await {
+        told.end(&Err(e.clone()));
+        return Err(e);
     }
-    alive(&core, script)?;
     let call = CALL.with(Arc::clone);
     let id = call.id.clone();
-    if tool.contains("__") {
-        let done = mcp::invoke(&core, thread, id, tool, &args).await?;
-        return plain(done.1);
+    // What only waits ends with the script, and a tool server is told that nobody waits.
+    if tool.contains("__") || tool == "wait_thread" {
+        let done = mcp::invoke(&core, thread, id, tool, &args).await;
+        let done = done.and_then(result);
+        told.end(&done);
+        return done;
     }
     // To its end also when the script is stopped, as a direct call: half of a thread is no thread.
     let (thread, tool) = (thread.clone(), tool.to_owned());
     let done = tokio::spawn(CALL.scope(call, async move {
-        mcp::invoke(&core, &thread, id, &tool, &args).await
+        let done = mcp::invoke(&core, &thread, id, &tool, &args).await;
+        let done = done.and_then(result);
+        // Here, so that the chat says what came of it also when nobody waits any more.
+        told.end(&done);
+        done
     }));
-    done.await
-        .map_err(|e| e.to_string())?
-        .and_then(|(shared, v)| match shared {
-            true => plain(v),
-            false => Ok(v),
-        })
+    done.await.map_err(|e| e.to_string())?
+}
+
+/// What a script gets of a tool's result, which is that of a shared one or Bunshn's own.
+fn result((shared, v): (bool, Value)) -> Result<Value, String> {
+    match shared {
+        true => plain(v),
+        false => Ok(v),
+    }
+}
+
+/// The user's settings for Claude Code say that it asks before this tool.
+struct AskFirst;
+
+/// What those settings say of `tool`, which Claude heeds before a direct call, in bypass too. `Err`
+/// if they deny it.
+async fn rule_of(core: &Core, thread: &ThreadId, tool: &str) -> Result<Option<AskFirst>, String> {
+    let cwd = lock(&core.store).ctx(thread).map_err(|e| e.message)?.cwd;
+    let user = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
+    let user = user.map_or_else(|| crate::shared::home().join(".claude"), PathBuf::from);
+    let project = Path::new(&cwd).join(".claude");
+    let managed = if cfg!(windows) {
+        r"C:\Program Files\ClaudeCode"
+    } else if cfg!(target_os = "macos") {
+        "/Library/Application Support/ClaudeCode"
+    } else {
+        "/etc/claude-code"
+    };
+    let files = [
+        user.join("settings.json"),
+        project.join("settings.json"),
+        project.join("settings.local.json"),
+        Path::new(managed).join("managed-settings.json"),
+    ];
+    let tool = tool.to_owned();
+    let read = tokio::task::spawn_blocking(move || rule_in(&files, &tool));
+    read.await.map_err(|e| e.to_string())?
+}
+
+fn rule_in(files: &[PathBuf], tool: &str) -> Result<Option<AskFirst>, String> {
+    let mut ask = None;
+    for file in files {
+        let Ok(text) = std::fs::read(file) else {
+            continue;
+        };
+        let Ok(all) = serde_json::from_slice::<Value>(&text) else {
+            continue;
+        };
+        let has = |kind: &str| {
+            let rules = all["permissions"][kind].as_array().into_iter().flatten();
+            rules.filter_map(Value::as_str).any(|r| names(r, tool))
+        };
+        if has("deny") {
+            return Err(format!("the settings of Claude Code deny {tool}"));
+        }
+        if has("ask") {
+            ask = Some(AskFirst);
+        }
+    }
+    Ok(ask)
+}
+
+/// Whether a rule of Claude Code's settings is about `tool` of Bunshn: by its name, by that of the
+/// server, or with `*` for any part.
+fn names(rule: &str, tool: &str) -> bool {
+    let full = format!("mcp__{}__{tool}", mcp::NAME);
+    let rule = rule.trim();
+    if rule == format!("mcp__{}", mcp::NAME) {
+        return true;
+    }
+    let Some((start, rest)) = rule.split_once('*') else {
+        return rule == full;
+    };
+    let Some(mut left) = full.strip_prefix(start) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = rest.split('*').collect();
+    let end = parts.pop().unwrap_or_default();
+    for part in parts {
+        match left.find(part) {
+            Some(at) => left = &left[at + part.len()..],
+            None => return false,
+        }
+    }
+    left.ends_with(end)
+}
+
+/// Keep a page of a chat with the calls of many scripts small enough for a frame: the oldest of
+/// them lose their input and output there. Observability still has those.
+pub fn lighten(calls: &mut [ToolCall]) {
+    let mut bytes = 0;
+    let scripts = calls
+        .iter_mut()
+        .rev()
+        .filter(|c| c.call_id.starts_with(SCRIPT_CALL));
+    for c in scripts {
+        bytes += TOLD_CALL + c.input_json.len() + c.output_excerpt.as_ref().map_or(0, String::len);
+        if bytes > PAGE_MAX {
+            c.input_json.clear();
+            c.output_excerpt = None;
+        }
+    }
 }
 
 /// What the harness would have asked before it called `tool`.
-async fn allowed(core: &Core, script: &Script, tool: &str, args: &Value) -> Result<(), String> {
+async fn allowed(
+    core: &Core,
+    script: &Script,
+    tool: &str,
+    args: &Value,
+    rule: Option<AskFirst>,
+) -> Result<(), String> {
     let mode = || {
         let ctx = lock(&core.store).ctx(&script.thread);
         ctx.map(|c| c.thread.permission_mode).map_err(|e| e.message)
@@ -739,7 +936,7 @@ async fn allowed(core: &Core, script: &Script, tool: &str, args: &Value) -> Resu
     let before = mode()?;
     match before {
         PermissionMode::Plan => return plan(),
-        PermissionMode::BypassPermissions => return Ok(()),
+        PermissionMode::BypassPermissions if rule.is_none() => return Ok(()),
         _ => {}
     }
     core.shared
@@ -778,7 +975,8 @@ async fn command(core: &Core, script: &Script, args: &Value) -> Result<Value, St
         return Err("this thread was started without run_command".into());
     }
     let (ctx, call, free) = crate::runs::may(&core.store, thread, command)?;
-    if !free {
+    let rule = rule_of(core, thread, "run_command").await?;
+    if !free || rule.is_some() {
         let asked = core.shared.confirm_command(thread, args, call);
         asked.await?;
         let (now, ..) = crate::runs::may(&core.store, thread, command)?;
@@ -885,5 +1083,51 @@ impl Store {
         let its = its.optional().map_err(|e| e.to_string())?;
         let text = its.ok_or_else(|| format!("this thread has no answer {id} any more"))?;
         serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_rule_of_claude_names_its_tools() {
+        for (rule, is) in [
+            ("mcp__bunshn__send_message", true),
+            ("mcp__bunshn", true),
+            ("mcp__bunshn__*", true),
+            ("mcp__*__send_*", true),
+            ("*", true),
+            ("mcp__bunshn__send", false),
+            ("mcp__bunshn__*_thread", false),
+            ("mcp__other__*", false),
+            ("Bash(git push *)", false),
+        ] {
+            assert_eq!(names(rule, "send_message"), is, "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_page_with_many_calls_fits_in_a_frame() {
+        let call = |id: String| ToolCall {
+            thread_id: ThreadId("t".into()),
+            call_id: id,
+            name: "x".into(),
+            input_summary: String::new(),
+            input_json: "x".repeat(30_000),
+            ok: Some(true),
+            output_excerpt: Some("x".repeat(4_000)),
+            after_message_id: 0,
+            started_at: 0,
+            finished_at: None,
+        };
+        let mut calls = vec![call("direct".into())];
+        calls.extend((0..1000).map(|n| call(format!("{SCRIPT_CALL}a/{n}"))));
+        lighten(&mut calls);
+        let bytes: usize = calls.iter().map(|c| c.input_json.len()).sum();
+        assert!(bytes < bunshn_protocol::MAX_FRAME as usize / 2);
+        // The newest, and what is not a script's, stay whole.
+        assert!(!calls[0].input_json.is_empty() && !calls[1000].input_json.is_empty());
+        assert!(calls[1].input_json.is_empty());
     }
 }

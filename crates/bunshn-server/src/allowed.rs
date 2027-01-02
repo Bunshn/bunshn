@@ -161,10 +161,13 @@ pub fn without(input: &Value, names: &[&str]) -> Value {
     rest
 }
 
+/// What only Bunshn says on a card.
+pub const ONLY_OURS: [&str; 3] = [ALWAYS, OFFERS, FROM_SCRIPT];
+
 /// Take out of a card what only Bunshn says there: an agent writes the rest of it.
 pub fn clean(card: &mut Value) {
     if let Some(card) = card.as_object_mut() {
-        card.retain(|name, _| ![ALWAYS, OFFERS, FROM_SCRIPT].contains(&name.as_str()));
+        card.retain(|name, _| !ONLY_OURS.contains(&name.as_str()));
     }
 }
 

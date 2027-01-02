@@ -535,6 +535,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `GoOn{thread_id, provider}` | `Ok` | As `SetThreadProvider` when `provider` is set, then `LimitStopChanged` and the events of `SendPrompt`. The thread goes on now, with its own harness or with another one, which gets the conversation (v20). Only this and the planned continuation take a goal that the limit stopped along, never a prompt's text |
 | `GoOnWith{thread_id, provider, model?, effort?, extra}` | `Ok` | As `GoOn`, on the harness, model, effort and extra switch picked, in one step: if it cannot begin, the thread is as it was. Send it only after `RunDefaults` (v40) |
 | `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now whose plan was not taken back, goes on after the reset if that is less than a day away (v20) |
+| `SetCodeMode{on}` | `Ok` | `CodeMode`. Whether agents get `tool_search` and `run_script` (`docs/agent-tools.md` "Scripts of agents"). A server setting, on until the user switches it off; for agents that start from then on |
 | `SetGoal{thread_id, text, cap, anyway}` | `Ok`, or `GoalWouldEnd(names)` when it would end what Claude runs in the background (send it again with `anyway`) | `GoalChanged`, then those of `SendPrompt`. Without `cap`: a new goal for an idle thread, with the machine's caps, which starts at once. With `cap`: the one it has gets this text and these caps; the counts go on, and a round that runs starts again. Not in Plan mode or a side chat (v31) |
 | `PauseGoal{thread_id}` | `Ok` | `GoalChanged` and the end of the turn. The goal stays, also one that waits for a usage limit: it no longer goes on with its thread (v31) |
 | `ResumeGoal{thread_id, cap}` | `Ok`; an error when it is at its cap and `cap` is no higher | `GoalChanged` and those of `SendPrompt`. `cap` is the new total, not extra (v31) |
@@ -618,6 +619,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `ShowsWidgets{schema}` | Sent once on each connection: the server answers `GetWidgets`, `SetWidget` and `PressWidget`, and writes contents of this schema. An older client skips it. |
 | `WidgetChanged{scope, id, rev}` | A widget of a watched scope is new or changed: ask with `GetWidgets`. At most one each half second for a widget, and never dropped: the last one always comes. |
 | `WidgetGone{scope, id}` | It was removed. |
+| `CodeMode{on}` | Sent once on each connection, and after each change: the server answers `SetCodeMode`, and this is what it is set to. An older client skips it. |
 
 ### Widgets
 

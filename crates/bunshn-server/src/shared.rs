@@ -814,7 +814,6 @@ const DRAFT: i64 = 3_600_000;
 #[derive(Clone)]
 pub struct Shared(Arc<Inner>);
 
-/// The question of a call. It goes with the call.
 /// A call that can be cancelled. A script that is stopped drops its call.
 struct Listed<'a>(&'a Shared, (ThreadId, String));
 
@@ -824,6 +823,7 @@ impl Drop for Listed<'_> {
     }
 }
 
+/// The question of a call. It goes with the call.
 struct Question<'a>(&'a Shared, ApprovalId);
 
 impl Drop for Question<'_> {
@@ -1708,7 +1708,7 @@ impl Shared {
         if name != LANGUAGE_SERVER {
             lock(&self.0.store).offer(thread, &question.1, call, &mut card);
         }
-        let script = crate::code_mode::asking();
+        let mut script = crate::code_mode::asking();
         if let Some(fields) = card.as_object_mut() {
             fields.extend(covers.map(|c| (ALWAYS.to_owned(), json!(c))));
             let from = script.as_ref().map(|s| json!(s.from));
@@ -1717,9 +1717,13 @@ impl Shared {
         let id = script.as_ref().map(|s| s.call_id.clone());
         runs::ask_user(&self.0.store, thread, &question.1, name, &card, id)
             .map_err(|e| e.message)?;
-        // A script waits as long as its turn goes on.
-        let answered = match script {
-            Some(_) => Ok(rx.await),
+        // A script waits as long as its turn goes on, and its question ends with it.
+        let answered = match &mut script {
+            Some(s) => tokio::select! {
+                biased;
+                () = s.stopped() => return Err("the script was stopped".into()),
+                answer = rx => Ok(answer),
+            },
             None => timeout(CALL, rx).await,
         };
         match answered {

@@ -60,6 +60,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `list_mcp_servers`, `add_mcp_server`, `set_mcp_server`, `remove_mcp_server` | See to the MCP servers that all agents share ([Agents set them up too](#agents-set-them-up-too)) |
 | `lsp_diagnostics` | Language-server errors and warnings for a file in the caller's own workspace, re-read from disk; waits for the server to settle (default 30 s, `still_checking` if not). No path: everything reported so far |
 | `lsp_hover`, `lsp_definition`, `lsp_references` | Type/docs, definition, references at a 1-based line and column |
+| `tool_search`, `run_script` | Finds tools with how to call them; runs a script that calls them ([Scripts of agents](#scripts-of-agents)) |
 | `lsp_symbols` | A file's outline (`path`) or project-wide symbol search (`query`) |
 
 Language servers (`lsp.rs`): one per (workspace, language), started on first use, shut down after 10 min idle, at most 4 at once. rust-analyzer, typescript-language-server, pyright-langserver, gopls, clangd from `PATH`; `BUNSHN_LSP_<LANG>` overrides one (`BUNSHN_LSP_RUST`), `Config.lsp_bin` all (tests use `fake-lsp`). The MCP instructions tell agents to check changed files with `lsp_diagnostics`. Real smoke: `-- --ignored real_gopls`.
@@ -258,6 +259,25 @@ Who may do what (`notes::Scopes`, `Store::must_wait`):
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).
+
+## Scripts of agents
+
+An agent writes one Luau script instead of many calls (`code_mode.rs`; the engine is `luau.rs`), and only what it returns enters its context.
+
+| | |
+|---|---|
+| Who gets it | Claude. OpenCode and Codex have a code mode of their own; Grok and Antigravity were not checked. Settings > the computer has a switch (`SetCodeMode`, on by default), for agents that start from then on |
+| What a script has | `call(tool, args)` for the tools of Bunshn and of the connected tool servers, `run(command)` with `{ok, code, out, err}`, `kept(number)`, `json`, and Luau's `string`, `table`, `math`. Not the harness's own tools, so files are changed by direct calls |
+| What it may not call | `NOT_IN_A_SCRIPT`: itself, `tool_search`, `run_command`, `ask_user`, and the tools that change tool servers |
+| Limits | 64 MB, 10 s of computing (waiting does not count), 500 calls, 32 KB of code and for a command, 4 scripts for a thread, 32 for a server; 4 MB of calls in the chat for a turn |
+| A long one | after `wait_seconds` (50, at most 600) the agent gets its id and what it did, and looks again with it |
+| A long answer | cut at 10,000 characters; the whole is kept (the newest 10 of a thread, table `script_answers`) for `kept(number)` in a later script of the same thread |
+
+- **Each call is checked like a direct one.** Access level, tool limits, side chats and plan mode are checked in the place direct calls use (`mcp.rs` `invoke`). For a direct call the harness asks the user; for one in a script the server does (`shared.rs` `confirm_in_script`), by permission mode, allow list and the web mark. Deny refuses that call only: it throws in the script, which can catch it. "Always" counts for that tool, in this thread and permission mode, until the server restarts.
+- **It ends with its turn,** and Stop ends it with what it started, and with the question it waits for; so does switching scripts off. A call to Bunshn's own tools that has begun is finished first, never half done.
+- **In the chat** a script is one line with its calls inside (`bunshn-client` `turn.rs`): its event is `mcp__bunshn__script`, and the number of each call in it begins with `bunshn-script-`. In Observability each call is an event.
+- **Claude Code** hides the tools of servers until it searches for them, and cuts a server's instructions after about 2 KB. So both tools carry `_meta` `anthropic/alwaysLoad`, and their sentence comes first.
+- **Claude Code's own rules:** `permissions.deny` and `ask` in its settings (the user's, the project's, managed) that name one of these tools count in a script too (`rule_of`). Its hooks do not: they hear only of `run_script`.
 
 ## Scripts of widgets
 

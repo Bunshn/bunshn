@@ -706,6 +706,7 @@ fn of_script(mut script: Row, mut rows: Vec<Row>, detail: Detail) -> Line {
     let n = rows.iter().filter(|r| r.kind != Kind::Thought).count();
     let calls = if n == 1 { "call" } else { "calls" };
     let more = match (script.how, script.time.as_str()) {
+        (How::Unfinished, _) if n == 0 => String::new(),
         (How::Unfinished, _) => format!("{n} {calls} so far"),
         (_, "") => format!("{n} {calls}"),
         (_, time) => format!("{n} {calls} in {time}"),
@@ -1195,6 +1196,9 @@ mod tests {
                 allowed: None,
             },
         ];
+        let first = [whole(None, 0), part(TWO, None), events[6].clone()];
+        let first = draw(&turn(&first, State::Working), Detail::Summarised);
+        assert_eq!(first, ["- code Count the fixes", "card 2"]);
         // While it works, its line is there, and what it waits for is a card.
         let t = turn(&events, State::Working);
         let now = [

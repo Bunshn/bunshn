@@ -13523,7 +13523,7 @@ async fn a_script_may_do_what_its_agent_may() {
             .retain(|(_, e)| !matches!(e, Event::ApprovalRequested { .. }));
         asked
     };
-    let spawn = r#"local ok, why = pcall(call, "spawn_thread", { prompt = "[text]", from_script = "x" })
+    let spawn = r#"local ok, why = pcall(call, "spawn_thread", { prompt = "[text]" })
                    return ok, why"#;
     let (said, asked) = tokio::join!(
         mcp.say("run_script", code(spawn)),
@@ -13679,6 +13679,115 @@ async fn a_script_ends_with_its_turn() {
     assert!(!has(&mut mcp).await);
     let said = mcp.say("run_script", json!({"code": "return 1"})).await;
     assert!(said.contains("switched off"), "{said}");
+    server.shutdown().await;
+}
+
+/// What a script may not get past, also where the user is asked about nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_gets_around_nothing() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    for req in [
+        Request::SetThreadOptions {
+            thread_id: me.clone(),
+            model: None,
+            permission_mode: PermissionMode::BypassPermissions,
+        },
+        Request::SetAgentAccess {
+            thread_id: me.clone(),
+            access: Some(bunshn_protocol::AgentAccess::All),
+        },
+    ] {
+        rig.call(req).await;
+    }
+    rig.prompt("[slow]").await;
+    let code = |code: &str| json!({"name": "Try", "code": code, "wait_seconds": 30});
+
+    // What its calls put in the chat has an end, also when none of them is done.
+    let long = r##"return pcall(run, "#" .. string.rep("x", 40000))"##;
+    let said = mcp.say("run_script", code(long)).await;
+    assert!(said.contains("too long"), "{said}");
+    let many = r#"for i = 1, 400 do
+                      local ok, why = pcall(call, "list_threads", { x = string.rep("x", 30000) })
+                      if not ok then return why end
+                  end"#;
+    let said = mcp.say("run_script", code(many)).await;
+    assert!(said.contains("too much in this turn"), "{said}");
+    rig.call(Request::Interrupt {
+        thread_id: me.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    rig.prompt("[slow]").await;
+
+    // What only Bunshn says on a card.
+    let false_card = r#"return pcall(call, "send_message", { from_script = "x" })"#;
+    let said = mcp.say("run_script", code(false_card)).await;
+    assert!(said.contains("cannot be called from_script"), "{said}");
+
+    // The user's own rules for Claude.
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    std::fs::write(
+        dir.join(".claude/settings.json"),
+        r#"{"permissions": {"deny": ["mcp__bunshn__send_*"], "ask": ["mcp__bunshn__run_command"]}}"#,
+    )
+    .unwrap();
+    let send = r#"return pcall(call, "send_message", { thread_id = "gone", text = "x" })"#;
+    let said = mcp.say("run_script", code(send)).await;
+    assert!(said.contains("settings of Claude Code"), "{said}");
+    let asks = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+    let (said, _) = tokio::join!(
+        mcp.say("run_script", code(r#"return pcall(run, "echo one")"#)),
+        async {
+            let asked = rig.wait_event(asks).await;
+            rig.answer(&approval_id(&asked), ApprovalDecision::Deny, None)
+                .await;
+            rig.events.retain(|(_, e)| !asks(e));
+        }
+    );
+    assert!(said.contains("the user said no"), "{said}");
+
+    // A question goes with its script.
+    let Response::Project(other) = rig
+        .call(Request::AddProject {
+            path: temp_dir("other").to_string_lossy().into_owned(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    let remove = format!(
+        r#"return call("remove_project", {{ project = "{}" }})"#,
+        other.id.0
+    );
+    let mut remove = code(&remove);
+    remove["wait_seconds"] = json!(0);
+    let said = mcp.say("run_script", remove).await;
+    let id = run_id(&said);
+    let asked = rig.wait_event(asks).await;
+    mcp.say("run_script", json!({"id": id, "stop": true})).await;
+    let asked = approval_id(&asked);
+    rig.wait_event(
+        |e| matches!(e, Event::ApprovalResolved { approval_id, .. } if *approval_id == asked),
+    )
+    .await;
+
+    // The switch ends what runs, and its agent still hears of it.
+    let long = json!({"code": r#"run("sleep 30") return 1"#, "wait_seconds": 0});
+    rig.events.retain(|(_, e)| !asks(e));
+    std::fs::remove_file(dir.join(".claude/settings.json")).unwrap();
+    let said = mcp.say("run_script", long).await;
+    let id = run_id(&said);
+    rig.call(Request::SetCodeMode { on: false }).await;
+    let said = mcp
+        .say("run_script", json!({"id": id, "wait_seconds": 15}))
+        .await;
+    assert!(said.contains("was stopped"), "{said}");
     server.shutdown().await;
 }
 

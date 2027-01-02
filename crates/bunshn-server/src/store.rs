@@ -2549,7 +2549,7 @@ impl Store {
         } else {
             0
         };
-        let tool_calls = self
+        let mut tool_calls: Vec<ToolCall> = self
             .db
             .prepare(
                 "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id,
@@ -2576,6 +2576,7 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
+        crate::code_mode::lighten(&mut tool_calls);
         // Pending approvals belong to the newest page only.
         let approvals = if before.is_some() {
             Vec::new()
