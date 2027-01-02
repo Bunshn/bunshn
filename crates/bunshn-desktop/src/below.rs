@@ -1693,6 +1693,8 @@ mod tests {
         rig.app.update_in(cx, |app, window, cx| {
             app.select(id(2), window, cx);
             app.go_to_ask(&id(4), window, cx);
+            // Asked at once: the buttons come on by the clock, and drawing can take that long.
+            assert!(!app.may_answer(&ask(2)));
         });
         rig.serve(cx);
         rig.draw(cx);
@@ -1703,7 +1705,6 @@ mod tests {
                 app.may_answer(&ask(2))
             })
         };
-        assert!(!may(&rig, cx));
         std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
         assert!(may(&rig, cx));
         rig.end(cx);
