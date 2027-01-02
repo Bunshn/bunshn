@@ -225,11 +225,23 @@ fn listed(mut list: impl FnMut(&[&str]) -> Result<Output>) -> Result<(Output, bo
     Ok((out, scoped))
 }
 
-/// [`settings`] as a git with `env` reads them: which of them hold can depend on it.
-pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
+/// The value that holds for `key`, as `git config --get` gives it.
+pub fn value<'a>(settings: &'a [Setting], key: &str) -> Option<&'a str> {
+    let found = settings.iter().rev().find(|s| s.key == key);
+    found.map(|s| s.value.trim())
+}
+
+/// An error where git would go to another computer ([`leads_away`]).
+pub(crate) fn stays_here(cwd: &Path) -> Result<()> {
     if near::opened([cwd.to_path_buf()], || leads_away(cwd)) {
         bail!("git does not run here: {}", near::WHY);
     }
+    Ok(())
+}
+
+/// [`settings`] as a git with `env` reads them: which of them hold can depend on it.
+pub fn settings_in(cwd: &Path, env: &[(&str, &Path)]) -> Result<Vec<Setting>> {
+    stays_here(cwd)?;
     let list = |args: &[&str]| {
         let mut cmd = git::command(cwd, args);
         // Byte for byte: in the user's locale git on Linux leaves out a name that is not text there.

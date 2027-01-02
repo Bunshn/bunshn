@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Git steps such as updating a branch, rebasing and pushing now take less time, above all on Windows.
 - The "+" of the Sub-threads tab in a project's only main thread, and in the orchestrator, now lists the threads that it started, instead of saying that nothing works. (computer)
 - The chat's side panel now stands beside the chat in much narrower windows, moving the chat left when needed, and "Full + session" under Chat width lets the chat fill all the room beside it. (computer)
 - Every thread in the list now has an icon for what it is, a main thread or an ordinary one, and its computer's icon in that computer's colour, which you can change in Settings; the open chat says at the top which computer it is on. (computer)

@@ -29,6 +29,7 @@ use crate::{
     },
     checkpoint::Output,
     git::{self, LOCAL, NETWORK},
+    git_trust,
     merge::{self, Copies, Merging, Phase, Stop},
     stash::Back,
     store::{Store, ThreadCtx, bad, lock, now_ms},
@@ -209,23 +210,35 @@ fn touched(root: &Path, ours: &str, onto: &str, only: &str) -> Result<BTreeSet<S
 
 /// The remote-tracking ref a branch follows, and its commit.
 fn upstream(root: &Path, branch: &str) -> Option<(String, String)> {
-    let args = [
-        "rev-parse",
-        "--symbolic-full-name",
-        &format!("{branch}@{{upstream}}"),
-    ];
-    let full = git::ok(root, &args).ok()?;
-    let full = Some(full).filter(|f| f.starts_with("refs/remotes/"))?;
-    let commit = commit_of(root, &full)?;
-    Some((full, commit))
+    upstream_under(root, branch, &git_trust::settings(root).ok()?)
 }
 
 /// [`upstream`], if it is the same branch on the remote. Another one, such as the base a branch was
 /// started from, is never replaced with this branch, and is not where its commits are.
 fn own_upstream(root: &Path, branch: &str) -> Option<(String, String)> {
-    let key = format!("branch.{branch}.merge");
-    let theirs = git::ok(root, &["config", "--get", &key]).ok()?;
-    upstream(root, branch).filter(|_| theirs == format!("refs/heads/{branch}"))
+    let settings = git_trust::settings(root).ok()?;
+    let theirs = git_trust::value(&settings, &format!("branch.{branch}.merge"))?;
+    if theirs != format!("refs/heads/{branch}") {
+        return None;
+    }
+    upstream_under(root, branch, &settings)
+}
+
+/// `settings` are those read right before this ([`git::run_git_under`]).
+fn upstream_under(
+    root: &Path,
+    branch: &str,
+    settings: &[git_trust::Setting],
+) -> Option<(String, String)> {
+    let args = [
+        "rev-parse",
+        "--symbolic-full-name",
+        &format!("{branch}@{{upstream}}"),
+    ];
+    let out = git::run_git_under(root, &args, None, LOCAL, settings).ok()?;
+    let full = Some(out.text()).filter(|f| out.ok && f.starts_with("refs/remotes/"))?;
+    let commit = commit_of(root, &full)?;
+    Some((full, commit))
 }
 
 fn remote_name(full: &str) -> String {
@@ -974,7 +987,11 @@ fn force_push(p: &Place<'_>, expect: &str) -> Result<()> {
     let root = &p.root;
     lock(p.store).no_merge(p.id()).map_err(plain)?;
     let here = git::current_branch(root).context("check out a branch first")?;
-    let get = |key: &str| git::ok(root, &["config", "--get", &format!("branch.{here}.{key}")]);
+    let settings = git_trust::settings(root)?;
+    let get = |key: &str| {
+        let found = git_trust::value(&settings, &format!("branch.{here}.{key}"));
+        found.with_context(|| format!("{here} follows no remote"))
+    };
     let (remote, theirs) = (get("remote")?, get("merge")?);
     let name = theirs.trim_start_matches("refs/heads/");
     if name != here {
@@ -993,12 +1010,12 @@ fn force_push(p: &Place<'_>, expect: &str) -> Result<()> {
         bail!("{here} follows no remote");
     }
     let head = commit_of(root, "HEAD").context("there is no commit here")?;
-    let out = git::push_over(root, &remote, &theirs, &head, expect, NETWORK)?;
+    let out = git::push_over(root, remote, theirs, &head, expect, NETWORK)?;
     if out.ok {
         return Ok(());
     }
     if out.stderr.contains("stale info") {
-        fetch_from(root, &remote)?;
+        fetch_from(root, remote)?;
         bail!("someone pushed to {here} meanwhile; pull first");
     }
     bail!("git push: {}", out.stderr.trim())
