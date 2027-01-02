@@ -27,6 +27,7 @@ use crate::BunshnApp;
 use crate::facts::{Dot, dot_mark};
 use crate::join::{Joined, Offer};
 use crate::keymap::{Cmd, hint, with_hint};
+use crate::looks::{Host, host_icon, look_icon};
 use crate::menus::{ThreadActs, project_menu, thread_menu};
 use crate::search::{Place, marked, near};
 use crate::sections::Section;
@@ -85,8 +86,15 @@ enum Chip {
     None,
     /// Project name.
     Name,
-    /// Project name with the environment glyph.
-    Env,
+}
+
+/// What a thread is for, as its row's first icon says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Orchestrator,
+    /// A project's main thread.
+    Main,
+    Plain,
 }
 
 struct ThreadRow {
@@ -114,13 +122,21 @@ struct ThreadRow {
     orchestrator: bool,
     /// A sub-thread whose latest reply nobody has read.
     news: bool,
-    /// Its computer, and whether that is there: only in a project on several computers.
-    host: Option<(SharedString, bool)>,
+    /// Its computer.
+    host: Host,
     /// A message is written but not sent: here, while another thread is open, or below it.
     unsent: bool,
 }
 
 impl ThreadRow {
+    fn kind(&self) -> Kind {
+        match (self.orchestrator, self.is_default) {
+            (true, _) => Kind::Orchestrator,
+            (_, true) => Kind::Main,
+            _ => Kind::Plain,
+        }
+    }
+
     fn acts(&self) -> ThreadActs {
         // A project's main thread and the orchestrator are never settled, archived or deleted.
         let free = !self.is_default && !self.orchestrator;
@@ -185,8 +201,8 @@ pub fn rel_time(ms: i64) -> String {
 
 /// A button of a row and the space beside it.
 const ACT_W: f32 = 22.;
-/// What the buttons of a row always leave of its title.
-const TITLE_LEFT: f32 = 40.;
+/// What the buttons of a row always leave of its icon and title.
+const TITLE_LEFT: f32 = 60.;
 
 /// Which of `there` are shown when only `fit` find a place: the first ones.
 fn acts_kept<const N: usize>(there: [bool; N], mut fit: usize) -> [bool; N] {
@@ -197,8 +213,8 @@ fn acts_kept<const N: usize>(there: [bool; N], mut fit: usize) -> [bool; N] {
     })
 }
 
-/// The computer of a project's thread, and whether it is there, for those in a joined entry.
-type HostOf<'a> = dyn Fn(&ProjectId) -> Option<(SharedString, bool)> + 'a;
+/// The computer of a project's threads.
+type HostOf<'a> = dyn Fn(&ProjectId) -> Host + 'a;
 
 /// A thread of the list and how it stands with all below it.
 type Entry<'a> = (&'a Thread, Stand);
@@ -259,7 +275,6 @@ struct Emit<'a> {
 impl Emit<'_> {
     fn row(&self, (t, stand): Entry) -> Row {
         let host = (self.host)(&t.project_id);
-        let away = host.as_ref().is_some_and(|(_, there)| !there);
         let works = t.status == ThreadStatus::Idle && stand.status == ThreadStatus::Working;
         Row::Thread(Box::new(ThreadRow {
             id: t.id.clone(),
@@ -273,7 +288,7 @@ impl Emit<'_> {
             updated_at: t.updated_at,
             base_lp: self.base_lp,
             lit: self.lit == Some(&t.id),
-            muted: t.archived || away,
+            muted: t.archived || !host.there,
             chip: self.chip,
             project: self
                 .projects
@@ -390,10 +405,8 @@ impl BunshnApp {
             let e = &self.env_of_project(p).cfg.id;
             self.envs.iter().position(|x| &x.cfg.id == e).unwrap_or(0)
         };
-        let host = |p: &ProjectId| {
-            let found = self.host_of(p);
-            found.map(|(name, there)| (SharedString::from(name.to_owned()), there))
-        };
+        let hosts = self.hosts();
+        let host = |p: &ProjectId| hosts[env_ix(p)].clone();
         let mut unsent: Vec<_> = self
             .boxes()
             .into_iter()
@@ -479,8 +492,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
     let alone_here = Joined::default();
     let apart = i.group == Group::Environment;
     let joined = if apart { &alone_here } else { i.joined };
-    let no_host = |_: &ProjectId| None;
-    let host: &HostOf = if apart { &no_host } else { i.host };
+    let host = i.host;
     let defaults: HashSet<ThreadId> = i
         .projects
         .iter()
@@ -687,7 +699,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                 }
             }
         }
-        Group::None => with_unsent(None, Chip::Env, 8., &listed, &mut out),
+        Group::None => with_unsent(None, Chip::Name, 8., &listed, &mut out),
     }
     // Without headings, the projects of a computer that is off and of which no thread is known
     // (the app started while it was) are listed at the end: they do not vanish.
@@ -754,7 +766,10 @@ impl BunshnApp {
         let pal = palette(cx);
         match row {
             Row::Label { text, dot, count } => label_row(&pal, text, *dot, *count),
-            Row::Env { ix, count } => env_row(&pal, &self.envs[*ix], *count),
+            Row::Env { ix, count } => {
+                let look = self.hosts()[*ix].look;
+                env_row(&pal, &self.envs[*ix], look, *count, cx)
+            }
             Row::Project {
                 ix,
                 project,
@@ -918,7 +933,14 @@ impl BunshnApp {
         let Some(t) = self.threads.iter().find(|t| &t.id == id) else {
             return div().into_any_element();
         };
-        let (project, env) = self.home_of(t);
+        let (project, _) = self.home_of(t);
+        let host = self.host_of_project(&t.project_id);
+        let main = |p: &Project| p.main_thread() == Some(&t.id);
+        let kind = match crate::threads::orchestrates(t) {
+            true => Kind::Orchestrator,
+            false if self.projects.iter().any(main) => Kind::Main,
+            false => Kind::Plain,
+        };
         let hover = pal.accent.opacity(0.5);
         let id = id.clone();
         div()
@@ -934,6 +956,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.open_thread(id.clone(), window, cx);
             }))
+            .child(kind_mark(("found-kind", ix), kind, pal))
             .child(
                 div()
                     .min_w_0()
@@ -959,9 +982,9 @@ impl BunshnApp {
             .children(
                 project
                     .filter(|p| *p != t.title)
-                    .map(|p| tag_icon(pal, p, None)),
+                    .map(|p| project_chip(pal, p)),
             )
-            .children(env.map(|e| tag(pal, e)))
+            .children(host.map(|h| host_icon(("found-host", ix), &h, cx)))
             .into_any_element()
     }
 
@@ -1181,8 +1204,7 @@ impl BunshnApp {
                             })),
                     ),
             );
-        // One quiet line: connection state, then the two rare actions.
-        let (dot, state) = self.conn_state(&pal);
+        // One quiet line for the rare actions.
         let footer = div()
             .flex()
             .flex_none()
@@ -1191,18 +1213,7 @@ impl BunshnApp {
             .pl_4()
             .pr_2()
             .py_2()
-            .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
-            .child(
-                div()
-                    .id("conn")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(crate::theme::text::SM))
-                    .text_color(pal.muted_fg)
-                    .tooltip(crate::panel::tip(state))
-                    .child(self.current_env().cfg.name.clone()),
-            )
+            .child(div().flex_1())
             .children(self.update_button(cx))
             .child(
                 Button::new("add-project")
@@ -1383,7 +1394,8 @@ impl BunshnApp {
                     .child(project.name.clone()),
             )
             .when(env_chip && !off, |d| {
-                d.child(tag(pal, &self.env_of_project(&project.id).cfg.name))
+                let host = self.host_of_project(&project.id);
+                d.children(host.map(|h| host_icon(("project-host", pix), &h, cx)))
             })
             .child(div().flex_1())
             .child(
@@ -1551,9 +1563,12 @@ impl BunshnApp {
                 let digits = pr.number.map_or(0, |n| n.to_string().len() + 1);
                 28. + 7.5 * digits as f32
             }
+            (ThreadStatus::Idle, _) if self.reading_of() == Some(&t.id) => 38.,
             (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 10.,
             _ => 38.,
         };
+        // The computer stands before it, and is not covered either.
+        let trailing_w = trailing_w + crate::theme::glyph::MD + 6.;
         // In a narrow list the buttons leave part of the title: those that find no place are in
         // the menu of the row. The first kept: settle, pin, archive, delete.
         let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
@@ -1659,13 +1674,7 @@ impl BunshnApp {
             .gap(px(6.))
             .h(px(18.))
             .w_full()
-            .when(t.orchestrator, |d| {
-                d.child(
-                    icon("network")
-                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                        .text_color(pal.primary),
-                )
-            })
+            .child(kind_mark(("kind", ix), t.kind(), pal))
             .child(
                 div()
                     .min_w_0()
@@ -1700,7 +1709,7 @@ impl BunshnApp {
                 )
             })
             .child(div().flex_1())
-            .children(t.host.as_ref().map(|(name, _)| tag(pal, name)))
+            .child(host_icon(("host", ix), &t.host, cx))
             .when_some(trailing, |d, s| {
                 d.child(
                     div()
@@ -1744,11 +1753,7 @@ impl BunshnApp {
             .text_size(px(crate::theme::text::XS))
             .text_color(pal.muted_fg)
             .when(show_project_chip(t), |d| {
-                d.child(tag_icon(
-                    pal,
-                    &t.project,
-                    (t.chip == Chip::Env).then_some("laptop"),
-                ))
+                d.child(project_chip(pal, &t.project))
             })
             .when_some(t.branch.clone(), |d, b| {
                 // Only cap the branch when the line is short of room; the estimate runs a little
@@ -1823,9 +1828,7 @@ impl BunshnApp {
         let line = u.text.lines().map(str::trim).find(|l| !l.is_empty());
         let title = line.map_or_else(|| crate::attach::names(&u.files), str::to_owned);
         let title: String = title.chars().take(200).collect();
-        let host = (self.settings.group != Group::Environment)
-            .then(|| self.project_of(&u.to).and_then(|p| self.host_of(p)))
-            .flatten();
+        let host = (self.project_of(&u.to)).and_then(|p| self.host_of_project(p));
         let what = match &u.to {
             MessageTo::Child(ChildOf::Spawn(_)) => "sub-thread",
             MessageTo::Child(ChildOf::Fork(..)) => "fork",
@@ -1855,8 +1858,9 @@ impl BunshnApp {
                         d.bg(pal.accent).font_weight(FontWeight::MEDIUM)
                     })
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
+                    .child(kind_mark(("unsent-kind", ix), Kind::Plain, pal))
                     .child(div().flex_1().min_w_0().truncate().child(title))
-                    .children(host.map(|(name, _)| tag(pal, name)))
+                    .children(host.map(|h| host_icon(("unsent-host", ix), &h, cx)))
                     .child(
                         icon("pencil")
                             .with_size(Size::Size(px(crate::theme::glyph::SM)))
@@ -1974,13 +1978,12 @@ pub(crate) fn tag(pal: &Palette, text: &str) -> Div {
         .child(text.to_owned())
 }
 
-/// Project chip on a thread's second line, with an optional leading glyph.
-fn tag_icon(pal: &Palette, text: &str, glyph: Option<&str>) -> Div {
-    let mut d = div()
+/// Project chip on a thread's second line.
+fn project_chip(pal: &Palette, text: &str) -> Div {
+    div()
         .flex_none()
         .flex()
         .items_center()
-        .gap(px(3.))
         .h(px(15.))
         .px(px(4.))
         .max_w(px(110.))
@@ -1990,15 +1993,34 @@ fn tag_icon(pal: &Palette, text: &str, glyph: Option<&str>) -> Div {
         .bg(pal.muted)
         .text_size(px(crate::theme::text::XS))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(pal.muted_fg);
-    if let Some(g) = glyph {
-        d = d.child(
-            icon(g)
-                .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                .text_color(pal.muted_fg),
-        );
-    }
-    d.child(div().truncate().child(text.to_owned()))
+        .text_color(pal.muted_fg)
+        .child(div().truncate().child(text.to_owned()))
+}
+
+/// What leads a row: the orchestrator and the main thread of each project, which start and lead
+/// others, have the same icon; every other thread has the one of a chat.
+fn kind_icon(leads: bool, pal: &Palette) -> Icon {
+    let (glyph, tone) = match leads {
+        true => ("network", pal.primary),
+        false => ("message-square", pal.muted_fg),
+    };
+    icon(glyph)
+        .with_size(Size::Size(px(crate::theme::glyph::MD)))
+        .text_color(tone)
+}
+
+/// The same, named for a screen reader.
+fn kind_mark(id: impl Into<ElementId>, kind: Kind, pal: &Palette) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .role(Role::Image)
+        .aria_label(match kind {
+            Kind::Orchestrator => "Orchestrator",
+            Kind::Main => "Main thread",
+            Kind::Plain => "Thread",
+        })
+        .child(kind_icon(kind != Kind::Plain, pal))
 }
 
 fn label_row(pal: &Palette, text: &str, dot: Option<Hsla>, count: usize) -> AnyElement {
@@ -2039,7 +2061,13 @@ fn show_project_chip(t: &ThreadRow) -> bool {
     t.chip != Chip::None && !names_project(t) && !t.project.is_empty()
 }
 
-fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
+fn env_row(
+    pal: &Palette,
+    env: &crate::env::Env,
+    look: bunshn_client::look::Look,
+    count: usize,
+    cx: &App,
+) -> AnyElement {
     let dot = match env.status {
         crate::net::Status::Connected => pal.success,
         crate::net::Status::Connecting => pal.warning_fg,
@@ -2059,11 +2087,7 @@ fn env_row(pal: &Palette, env: &crate::env::Env, count: usize) -> AnyElement {
                 .child(env.cfg.name.clone()),
         )
         .child(div().flex_1())
-        .child(
-            icon(env.cfg.icon())
-                .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                .text_color(pal.muted_fg),
-        )
+        .child(look_icon(look, crate::theme::glyph::MD, cx))
         .child(
             div()
                 .text_size(px(crate::theme::text::XS))
@@ -2204,9 +2228,12 @@ mod tests {
             let env_ix = |p: &ProjectId| usize::from(p.0 == "p2");
             // Its computer is switched off.
             let host = |p: &ProjectId| {
-                let name = if p.0 == "p2" { "devbox" } else { "Local" };
-                let found = (SharedString::from(name), p.0 != "p2");
-                self.joined.is_joined(p).then_some(found)
+                let far = p.0 == "p2";
+                Host {
+                    name: if far { "devbox" } else { "Local" }.into(),
+                    there: !(far && (self.second_off || self.joined.is_joined(p))),
+                    look: bunshn_client::look::looks(&[(&Default::default(), "x")])[0],
+                }
             };
             rows(&RowsIn {
                 threads: &self.threads,
@@ -2386,8 +2413,8 @@ mod tests {
             .iter()
             .filter_map(|r| match r {
                 Row::Thread(t) => {
-                    let (name, _) = t.host.clone()?;
-                    Some((t.id.0.clone(), name.to_string(), t.is_default, t.muted))
+                    let name = t.host.name.to_string();
+                    Some((t.id.0.clone(), name, t.is_default, t.muted))
                 }
                 _ => None,
             })
@@ -2408,11 +2435,6 @@ mod tests {
         let apart = c.rows();
         let heads = apart.iter().filter(|r| matches!(r, Row::Project { .. }));
         assert_eq!(heads.count(), 2);
-        assert!(
-            apart
-                .iter()
-                .all(|r| !matches!(r, Row::Thread(t) if t.host.is_some()))
-        );
     }
 
     #[core::prelude::v1::test]
@@ -2747,6 +2769,27 @@ mod tests {
             let lines = c.lines();
             assert!(!lines.contains(&"o".to_owned()), "{group:?}");
             assert!(lines.contains(&"o1".to_owned()), "{group:?}");
+        }
+    }
+
+    /// The orchestrator and the projects' main threads lead others; the rest do not.
+    #[core::prelude::v1::test]
+    fn a_row_says_what_kind_of_thread_it_is() {
+        for group in Group::ALL {
+            let mut c = projects_case(group);
+            c.threads.push(th("o", ORCHESTRATOR_PROJECT, None, Idle, 1));
+            c.orchestrator = Some(ThreadId("o".into()));
+            let rows = c.rows();
+            let kind = |id: &str| {
+                let of = |r: &Row| match r {
+                    Row::Thread(t) if t.id.0 == id => Some(t.kind()),
+                    _ => None,
+                };
+                rows.iter().find_map(of).unwrap()
+            };
+            assert_eq!(kind("o"), Kind::Orchestrator, "{group:?}");
+            assert_eq!([kind("d1"), kind("d2")], [Kind::Main; 2], "{group:?}");
+            assert_eq!([kind("x"), kind("y")], [Kind::Plain; 2], "{group:?}");
         }
     }
 

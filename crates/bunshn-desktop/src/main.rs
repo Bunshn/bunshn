@@ -63,6 +63,7 @@ mod links;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live;
+mod looks;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
 mod math;
@@ -470,6 +471,8 @@ struct BunshnApp {
     agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
     /// Whether agents get scripts, of each connected computer whose server has them.
     code_mode: std::collections::HashMap<env::EnvId, (bool, Option<String>)>,
+    /// The computers whose server keeps how they are shown (`looks.rs`).
+    look_servers: std::collections::HashSet<env::EnvId>,
     /// Computers whose server answers `ListSkills`.
     pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
@@ -759,6 +762,7 @@ impl BunshnApp {
             server_updates: Default::default(),
             agent_limits: Default::default(),
             code_mode: Default::default(),
+            look_servers: Default::default(),
             skill_servers: Default::default(),
             widgets: Default::default(),
             side: Default::default(),
@@ -1725,6 +1729,7 @@ impl BunshnApp {
                 // A server that has them says so again.
                 self.agent_limits.remove(&env_id);
                 self.code_mode.remove(&env_id);
+                self.look_servers.remove(&env_id);
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
@@ -1879,6 +1884,9 @@ impl BunshnApp {
             NetEvent::Ephemeral(EphemeralEvent::CodeMode { on, barred }) => {
                 self.code_mode.insert(env_id, (on, barred));
                 cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::ComputerLook { look, seed }) => {
+                self.hear_look(env_id, looks::Told { look, seed }, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::TakesMessages { days }) => {
                 self.outbox.list.takes_for(&env_id, days);

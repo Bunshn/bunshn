@@ -139,6 +139,7 @@ impl BunshnApp {
         self.forget_asked(id);
         self.forget_facts_server(id);
         self.settings.seen.retain(|s| s.env != id);
+        self.settings.looks.remove(id);
         self.settings.waiting.retain(|w| w.env != id);
         let of = &self.project_env;
         self.links
@@ -288,7 +289,8 @@ impl BunshnApp {
     pub(crate) fn render_onboarding(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let any_up = self.envs.iter().any(|e| e.connected());
-        let rows = self.envs.iter().map(|e| {
+        let hosts = self.hosts();
+        let rows = self.envs.iter().zip(&hosts).map(|(e, host)| {
             let (dot, state) = match &e.status {
                 crate::net::Status::Connected => (
                     pal.success,
@@ -321,11 +323,11 @@ impl BunshnApp {
                         .justify_center()
                         .rounded(px(6.))
                         .bg(pal.muted)
-                        .child(
-                            icon(e.cfg.icon())
-                                .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                                .text_color(pal.foreground),
-                        ),
+                        .child(crate::looks::look_icon(
+                            host.look,
+                            crate::theme::glyph::MD,
+                            cx,
+                        )),
                 )
                 .child(
                     div()

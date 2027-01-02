@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     AccountLimits, AllowScope, AllowedLine, ApprovalDecision, ApprovalId, BranchHolder, BranchList,
-    ChildEffort, ChildOf, ChildReport, ClientInfo, ClientMsg, ConflictFile, ConflictPart,
-    DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event, FailedTurn,
-    FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep, LimitState,
-    LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo,
-    OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
+    ChildEffort, ChildOf, ChildReport, ClientInfo, ClientMsg, ComputerLook, ConflictFile,
+    ConflictPart, DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event,
+    FailedTurn, FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep,
+    LimitState, LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview,
+    MoveTo, OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
     Provider, Rebased, Request, Response, Role, RunDefaults, STEERED, ScratchPage, ServerMsg,
     ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin,
     ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace, Written,
@@ -12556,6 +12556,73 @@ async fn every_client_hears_of_the_run_defaults() {
     for rx in [&mut rx, &mut other] {
         assert_eq!(next_run_defaults(rx).await.children, ChildEffort::Parent);
     }
+    server.shutdown().await;
+}
+
+/// Every client hears how the computer is shown, at connect and after a change, also after a
+/// restart; the default has the same seed for all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_client_hears_how_the_computer_is_shown() {
+    async fn next(rx: &mut ClientRx) -> (ComputerLook, String) {
+        let read = async {
+            loop {
+                let msg = rx.recv().await.unwrap();
+                if let ServerMsg::Ephemeral(EphemeralEvent::ComputerLook { look, seed }) = msg {
+                    return (look, seed);
+                }
+            }
+        };
+        let told = tokio::time::timeout(Duration::from_secs(10), read).await;
+        told.expect("not told how it is shown")
+    }
+    let data = temp_dir("data");
+    let server = start(&data).await;
+    let seed = server.pairing().cert_sha256.clone();
+    let (mut tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let (_other_tx, mut other, _) = welcome(server.pairing(), None).await;
+    let none = (ComputerLook::default(), seed.clone());
+    assert_eq!(next(&mut rx).await, none);
+    assert_eq!(next(&mut other).await, none);
+
+    let named = |icon: &str| ComputerLook {
+        icon: Some(icon.into()),
+        colour: None,
+    };
+    // Only names: a client builds a path of them.
+    for (id, wrong) in ["", "../laptop", "Laptop", &"a".repeat(33)]
+        .into_iter()
+        .enumerate()
+    {
+        let (id, req) = (id as u64 + 1, Request::SetComputerLook(named(wrong)));
+        tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+        loop {
+            if let ServerMsg::Response { id: of, result } = rx.recv().await.unwrap() {
+                assert!(of == id && result.is_err(), "{wrong}");
+                break;
+            }
+        }
+    }
+    let req = Request::SetComputerLook(named("server"));
+    tx.send(&ClientMsg::Request { id: 9, req }).await.unwrap();
+    for rx in [&mut rx, &mut other] {
+        assert_eq!(next(rx).await, (named("server"), seed.clone()));
+    }
+    // One of the two leaves the other as it is.
+    let mut look = ComputerLook {
+        icon: None,
+        colour: Some("teal".into()),
+    };
+    let req = Request::SetComputerLook(look.clone());
+    tx.send(&ClientMsg::Request { id: 10, req }).await.unwrap();
+    look.icon = Some("server".into());
+    let set = (look, seed);
+    for rx in [&mut rx, &mut other] {
+        assert_eq!(next(rx).await, set);
+    }
+    server.shutdown().await;
+    let server = start(&data).await;
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    assert_eq!(next(&mut rx).await, set);
     server.shutdown().await;
 }
 

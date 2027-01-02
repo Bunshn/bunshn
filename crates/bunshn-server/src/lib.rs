@@ -2529,6 +2529,7 @@ impl Server {
         })?;
 
         let pairing = identity::write_pairing(&config.data_dir, &id, endpoint.local_addr()?)?;
+        lock(&store).cert_sha256.clone_from(&pairing.cert_sha256);
         let token = Arc::<str>::from(id.token);
         let claude_bin = config
             .claude_bin
@@ -2955,6 +2956,8 @@ async fn serve_connection(
     let barred = lock(&core.scripts.barred).clone();
     let code_mode = ServerMsg::Ephemeral(EphemeralEvent::CodeMode { on, barred });
     write_frame(&mut send, &code_mode).await?;
+    let look = ServerMsg::Ephemeral(lock(&core.store).computer_look());
+    write_frame(&mut send, &look).await?;
     // Tells it if that has changed. It reads files, which nobody waits for here.
     let look = core.clone();
     tokio::spawn(async move { code_mode::barred(&look, None).await });
@@ -3249,6 +3252,7 @@ impl Follows {
             | EphemeralEvent::TakesLayout
             | EphemeralEvent::FindsAddresses
             | EphemeralEvent::CodeMode { .. }
+            | EphemeralEvent::ComputerLook { .. }
             // Sent by the connection it is for (`layout.rs`).
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)

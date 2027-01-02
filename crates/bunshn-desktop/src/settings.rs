@@ -405,6 +405,9 @@ pub struct Settings {
     pub no_offer: HashSet<ProjectId>,
     /// What each other computer had, to list its projects while it is off.
     pub seen: Vec<crate::facts::SeenComputer>,
+    /// How each computer last said it is shown, for while it is off.
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub looks: HashMap<String, crate::looks::Told>,
     /// Links the user made or took apart that no computer has confirmed yet.
     pub waiting: Vec<crate::links::Waiting>,
     /// In each joined entry, the project something was last sent to.
@@ -547,6 +550,7 @@ impl Default for Settings {
             apart: HashSet::new(),
             no_offer: HashSet::new(),
             seen: Vec::new(),
+            looks: HashMap::new(),
             waiting: Vec::new(),
             last_used: Vec::new(),
             disabled_harnesses: Vec::new(),
@@ -635,6 +639,7 @@ impl Settings {
             apart: old.apart,
             no_offer: old.no_offer,
             seen: old.seen,
+            looks: old.looks,
             waiting: old.waiting,
             last_used: old.last_used,
             keys: old.keys,
@@ -918,7 +923,7 @@ mod tests {
     #[core::prelude::v1::test]
     fn a_reset_clears_or_keeps_every_field() {
         const KEPT: &str = "environments project_order collapsed_projects new_opens \
-            quiet_projects joined apart no_offer seen waiting last_used keys listen_public \
+            quiet_projects joined apart no_offer seen looks waiting last_used keys listen_public \
             windows version";
         const CLEARED: &str = "theme group global_thread details_open panel_tab panel_tabs tools_open_in \
             tools_window own_windows sidebar_open \
@@ -951,6 +956,7 @@ mod tests {
             apart: [ProjectId("c".into())].into(),
             no_offer: [ProjectId("d".into())].into(),
             last_used: vec![ProjectId("a".into())],
+            looks: [("a".into(), Default::default())].into(),
             listen_public: true,
             zoom: 1.5,
             theme: ThemeChoice::Mocha,
