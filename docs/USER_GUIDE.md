@@ -589,7 +589,9 @@ address, a button that makes the page as large as on a phone, a camera, and a bu
 The speech bubble at the top right of a chat (Ctrl+Shift+S) shows and hides its panel. It stays
 hidden until you open it; a dot on the button says that something in it wants a look.
 
-In a wide window it uses the empty margin beside the text, which does not move. Without that room it
+It stands beside the chat when the chat's set width and the panel both fit, and the chat moves left
+only as far as the panel needs. With **Chat width** "Full + session" (Settings > Chats) the chat takes
+all the width the panel leaves; with "Full" the panel never stands beside it. Without that room it
 stands among the tools, and you can drag its tab like any other. After **As before** it always stands
 there, until you close its tab.
 

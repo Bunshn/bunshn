@@ -23,8 +23,8 @@ use crate::{BunshnApp, View, layout, sections};
 
 #[derive(Default)]
 pub(crate) struct Side {
-    /// How wide it is in the chat's margin. None: it is a tool, or hidden.
-    pub margin: Option<f32>,
+    /// Where it is beside the chat's text. None: it is a tool, or hidden.
+    pub margin: Option<layout::Beside>,
     /// The tools beside the chat were hidden when it opened there, and hide with it again.
     pub brought: bool,
     /// What wanted a look and has been on show.
@@ -59,8 +59,8 @@ fn wants(w: &Held) -> Vec<String> {
 }
 
 impl BunshnApp {
-    /// The room for the panel in the chat's margin, beside the tools that stand there without it.
-    fn side_room(&self, win_w: f32, cx: &App) -> Option<f32> {
+    /// The room for the panel beside the chat's text, and beside the tools that stand there without it.
+    fn side_room(&self, win_w: f32) -> Option<layout::Beside> {
         let places = &self.settings.places;
         let out = places.place(PanelTab::Side).is_some_and(|s| !s.is_main());
         if out || places.side_stays || self.selected.is_none() {
@@ -69,21 +69,21 @@ impl BunshnApp {
         let others = places.tree(Strip::Dock).filter(|_| places.dock_open());
         let others = others.and_then(|t| t.keep(&|t| *t != PanelTab::Side && self.fills(*t)));
         let dock = others.as_ref().map(crate::dock_of);
-        let sidebar_w = self.sidebar_width(cx);
+        let sidebar_w = self.sidebar_width();
         let plan = layout::plan(win_w, sidebar_w, self.settings.sidebar_open, dock);
         if plan.narrow {
             return None;
         }
         let dock_w = dock.map_or(0., |d| plan.dock_w(d, self.settings.panel_width));
         let sidebar_w = if plan.sidebar { sidebar_w } else { 0. };
-        layout::side_width(win_w - sidebar_w - dock_w, self.settings.chat_width.max())
+        layout::side_beside(win_w - sidebar_w - dock_w, self.settings.chat_width)
     }
 
     /// Before the window is drawn: where the panel is now. Tools that open can take its margin; it
     /// stands among them then.
-    pub(crate) fn sync_side(&mut self, win_w: f32, cx: &mut Context<Self>) {
+    pub(crate) fn sync_side(&mut self, win_w: f32) {
         let open = self.settings.side_open;
-        self.side.margin = self.side_room(win_w, cx).filter(|_| open);
+        self.side.margin = self.side_room(win_w).filter(|_| open);
         let places = &self.settings.places;
         if open
             && self.side.margin.is_none()
@@ -122,7 +122,7 @@ impl BunshnApp {
     pub(crate) fn show_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.side_open = true;
         self.view = View::Chat;
-        self.side.margin = self.side_room(self.boards.win_w, cx);
+        self.side.margin = self.side_room(self.boards.win_w);
         if self.side.margin.is_some() {
             self.turn_to_chat();
         } else {
@@ -199,7 +199,7 @@ impl BunshnApp {
 
     /// The panel in the chat's margin: a view of its own, so its news draws nothing else.
     pub(crate) fn render_side(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let width = self.side.margin?;
+        let width = self.side.margin?.panel;
         let pane = self.pane(PanelTab::Side, cx);
         let ring = self.ring_on(Some(sections::Section::Tool(PanelTab::Side)));
         let fill = StyleRefinement::default().absolute().size_full();
@@ -295,6 +295,27 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_widened_sidebar_does_not_send_it_to_and_fro(cx: &mut TestAppContext) {
+        let (app, cx) = rig(cx, Places::default());
+        wide(cx, 1350.);
+        let from = gpui_kit::point(px(crate::theme::layout::SIDEBAR), px(450.));
+        let to = gpui_kit::point(px(400.), px(450.));
+        let none = Modifiers::default();
+        cx.simulate_mouse_down(from, gpui_kit::MouseButton::Left, none);
+        cx.simulate_mouse_move(to, gpui_kit::MouseButton::Left, none);
+        wide(cx, 1350.);
+        cx.simulate_mouse_move(to, gpui_kit::MouseButton::Left, none);
+        cx.simulate_mouse_up(to, gpui_kit::MouseButton::Left, none);
+        wide(cx, 1350.);
+        app.read_with(cx, |app, _| assert!(app.sidebar_width() > 380.));
+        click(cx, "toggle-side");
+        for _ in 0..4 {
+            wide(cx, 1350.);
+            assert_eq!(at(&app, cx), (false, true));
+        }
+    }
+
+    #[gpui_kit::test]
     fn tools_that_open_take_its_margin_and_give_it_back(cx: &mut TestAppContext) {
         let (app, cx) = rig(cx, Places::default());
         wide(cx, 1700.);
@@ -337,6 +358,12 @@ mod tests {
         let side = cx.debug_bounds("side-margin").unwrap();
         let line = cx.debug_bounds("notice-line").unwrap();
         assert!(line.right() <= side.left(), "{line:?} {side:?}");
+        // With less margin than the panel needs, the column moves left out of its way.
+        wide(cx, 1350.);
+        let beside = cx.debug_bounds("side-margin").unwrap();
+        let moved = cx.debug_bounds("notice-line").unwrap();
+        assert!(moved.right() <= beside.left(), "{moved:?} {beside:?}");
+        wide(cx, 1700.);
         click(cx, "as-before");
         wide(cx, 1700.);
         assert_eq!(at(&app, cx), (false, true));

@@ -1021,7 +1021,7 @@ impl BunshnApp {
             at.map_or(0, |at| counts[at])
         };
         // Too narrow for the labels on one line: a chip with an icon shows only it and its count.
-        let compact = self.sidebar_width(cx) < 320.;
+        let compact = self.sidebar_width() < 320.;
         let chip = |id: &'static str, label: &'static str, f: Filter, lead: Option<AnyElement>| {
             let active = self.filter == f;
             let short = compact && lead.is_some();
@@ -1571,7 +1571,7 @@ impl BunshnApp {
         let trailing_w = trailing_w + crate::theme::glyph::MD + 6.;
         // In a narrow list the buttons leave part of the title: those that find no place are in
         // the menu of the row. The first kept: settle, pin, archive, delete.
-        let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
+        let room = self.sidebar_width() - lp - 9. - trailing_w - TITLE_LEFT;
         let fit = ((room + 2.) / ACT_W).floor().max(0.) as usize;
         let there = [
             settle.is_some(),
@@ -1732,7 +1732,7 @@ impl BunshnApp {
             } else {
                 0.
             };
-        let row_w = self.sidebar_width(cx) - lp - 8. - 1.;
+        let row_w = self.sidebar_width() - lp - 8. - 1.;
         let l2 = t.branch.as_deref().map(|b| {
             crate::layout::line2(
                 row_w - fixed - 5.,

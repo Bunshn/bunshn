@@ -409,6 +409,8 @@ struct BunshnApp {
     /// holds the panels it shows.
     shells: HashMap<String, Entity<ResizableState>>,
     shell_key: String,
+    /// The sidebar's width, one for every shell.
+    sidebar_px: f32,
     /// Estimated width of the chat column from the last render.
     chat_w: f32,
     /// Width of the tool panel in the last render.
@@ -723,6 +725,7 @@ impl BunshnApp {
             base_sel,
             shells: HashMap::new(),
             shell_key: String::new(),
+            sidebar_px: theme::layout::SIDEBAR,
             sidebar_shown: true,
             chat_w: layout::MIN_CHAT,
             panel_w: PANEL_MIN,
@@ -2422,11 +2425,12 @@ impl Render for BunshnApp {
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
         let win_w = window.viewport_size().width.as_f32();
-        let sidebar_w = self.sidebar_width(cx);
+        self.remember_sidebar_width(cx);
+        let sidebar_w = self.sidebar_width();
         // A page of its own: neither chat nor tool panel.
         let on_page = self.view == View::Automations;
         let in_overview = self.view == View::Overview;
-        self.sync_side(win_w, cx);
+        self.sync_side(win_w);
         self.sync_narrow(win_w);
         self.sync_ring(window, cx);
         // The Overview has its own inspector instead of the tools.
@@ -2446,8 +2450,10 @@ impl Render for BunshnApp {
         } else {
             dock_w
         };
+        // Kept free right of the chat's text for the side panel.
+        let shift = self.side.margin.map_or(0., |b| b.shift);
         self.chat_w = layout::chat_width(
-            win_w,
+            win_w - shift,
             if plan.sidebar { sidebar_w } else { 0. },
             dock_w,
             self.settings.chat_width.max(),
@@ -2514,6 +2520,7 @@ impl Render for BunshnApp {
                                 .flex_1()
                                 .min_h_0()
                                 .justify_center()
+                                .pr(px(shift))
                                 .child(
                                     div()
                                         .flex()
@@ -2532,23 +2539,30 @@ impl Render for BunshnApp {
                                 ),
                         )
                         .child(
-                            div().flex().justify_center().px_3().pb_3().child(
-                                div()
-                                    .w_full()
-                                    .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
-                                    .children(self.render_active(window, cx))
-                                    .children(self.render_arranged(cx))
-                                    .children(self.render_signed_out(&Seat::Main, cx))
-                                    .children(
-                                        self.render_failed(cx).or_else(|| self.render_notice(cx)),
-                                    )
-                                    .child(self.render_composer(
-                                        &view,
-                                        &Seat::Main,
-                                        self.chat_w,
-                                        cx,
-                                    )),
-                            ),
+                            div()
+                                .flex()
+                                .justify_center()
+                                .pl_3()
+                                .pr(px(12. + shift))
+                                .pb_3()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                                        .children(self.render_active(window, cx))
+                                        .children(self.render_arranged(cx))
+                                        .children(self.render_signed_out(&Seat::Main, cx))
+                                        .children(
+                                            self.render_failed(cx)
+                                                .or_else(|| self.render_notice(cx)),
+                                        )
+                                        .child(self.render_composer(
+                                            &view,
+                                            &Seat::Main,
+                                            self.chat_w,
+                                            cx,
+                                        )),
+                                ),
                         )
                         .children(self.render_side(cx)),
                 )
@@ -2607,7 +2621,7 @@ impl Render for BunshnApp {
             if let Some(sidebar) = sidebar {
                 group = group.child(
                     resizable_panel()
-                        .size(px(theme::layout::SIDEBAR))
+                        .size(px(self.sidebar_px))
                         .size_range(px(200.)..px(420.))
                         .fixed()
                         .child(sidebar),
@@ -2749,24 +2763,35 @@ impl BunshnApp {
     }
 
     /// With the dock beside the chat, the sidebar stays if it is there.
-    fn dock_leaves_sidebar(&self, window: &Window, cx: &App) -> bool {
+    fn dock_leaves_sidebar(&self, window: &Window) -> bool {
         let dock = self.tools_dock().unwrap_or(layout::Dock {
             min: PANEL_MIN,
             max: PANEL_MAX,
         });
         let (win_w, open) = (window.viewport_size().width, self.settings.sidebar_open);
-        let plan = layout::plan(win_w.as_f32(), self.sidebar_width(cx), open, Some(dock));
+        let plan = layout::plan(win_w.as_f32(), self.sidebar_width(), open, Some(dock));
         plan.sidebar == open && !plan.narrow
     }
 
-    /// Current sidebar width (the user can drag it); the default until it has been measured.
-    fn sidebar_width(&self, cx: &App) -> f32 {
-        self.shells
-            .get(&self.shell_key)
+    /// Current sidebar width (the user can drag it).
+    fn sidebar_width(&self) -> f32 {
+        self.sidebar_px
+    }
+
+    /// Keep the width the user dragged the sidebar to. The other shells are made anew with it:
+    /// each with a width of its own, the side panel's place would pick the shell, and the shell's
+    /// sidebar the place, over and over.
+    fn remember_sidebar_width(&mut self, cx: &App) {
+        let shell = self.shells.get(&self.shell_key);
+        let width = shell
             .filter(|_| self.shell_key.starts_with("shell-1"))
             .and_then(|s| s.read(cx).sizes().first().map(|s| s.as_f32()))
-            .filter(|w| (200.0..=420.0).contains(w))
-            .unwrap_or(theme::layout::SIDEBAR)
+            .filter(|w| (200.0..=420.0).contains(w));
+        if let Some(width) = width.filter(|w| *w != self.sidebar_px) {
+            self.sidebar_px = width;
+            let key = &self.shell_key;
+            self.shells.retain(|k, _| k == key);
+        }
     }
 
     /// Keep the width the user dragged the tool panel to (not one the window squeezed it to).
@@ -2858,7 +2883,7 @@ impl BunshnApp {
                 // By what is on screen: beside a wide tool panel an open sidebar may be hidden.
                 self.settings.sidebar_open = !self.sidebar_shown;
                 let win_w = window.viewport_size().width.as_f32();
-                let (side_w, dock) = (self.sidebar_width(cx), self.dock_kind());
+                let (side_w, dock) = (self.sidebar_width(), self.dock_kind());
                 if self.settings.sidebar_open && !layout::plan(win_w, side_w, true, dock).sidebar {
                     self.hide_panel();
                 }

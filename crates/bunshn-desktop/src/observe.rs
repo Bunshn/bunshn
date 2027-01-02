@@ -621,7 +621,7 @@ impl BunshnApp {
             return Empty.into_any_element();
         };
         let side = if self.sidebar_shown {
-            self.sidebar_width(cx)
+            self.sidebar_width()
         } else {
             0.
         };

@@ -210,6 +210,8 @@ pub enum ChatWidth {
     Fixed,
     Wider,
     Full,
+    /// Full width beside the side panel.
+    Session,
 }
 
 impl ChatWidth {
@@ -218,7 +220,7 @@ impl ChatWidth {
         match self {
             ChatWidth::Fixed => crate::theme::layout::CHAT_MAX,
             ChatWidth::Wider => crate::theme::layout::CHAT_WIDE,
-            ChatWidth::Full => f32::INFINITY,
+            ChatWidth::Full | ChatWidth::Session => f32::INFINITY,
         }
     }
 }
