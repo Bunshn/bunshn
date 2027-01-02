@@ -502,7 +502,6 @@ window closes its tools; "+" opens them again. Sub-threads and Preview stay besi
 
 | Tab | Shows |
 |---|---|
-| Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
 | Sub-threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Changes | changes per turn or for the whole thread (Ctrl+Shift+G) |
 | Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
@@ -512,6 +511,30 @@ window closes its tools; "+" opens them again. Sub-threads and Preview stay besi
 | Preview | a live HTML page opened from a chat card (Windows only) |
 
 The "+" menu also has a Git submenu.
+
+### The chat's panel
+
+The speech bubble at the top right of a chat (Ctrl+Shift+S) shows and hides its panel. It stays
+hidden until you open it; a dot on the button says that something in it wants a look.
+
+In a wide window it uses the empty margin beside the text, which does not move. Without that room it
+stands among the tools, and you can drag its tab like any other.
+
+| Card | Shows |
+|---|---|
+| Threads | sub-threads, helpers and running commands; click one to open it |
+| Context | how full it is, the notes in use, Compact and Clear ([more](#compact-clear-and-refresh)) |
+| Plan | the agent's steps |
+| Automations | those of this thread |
+| Changes | files of the last turn, View diff |
+| Pull request | checks, push, update and merge |
+| Stashed | changes put aside: bring back, keep as a branch, delete |
+| Usage | cost of each turn, tokens, and the limits of your plan |
+| Tools | the agent's tool servers, Refresh |
+| Details | agent, model, folder, branch, which threads the agent can use |
+
+Agents can add cards of their own. Click a card's title to fold it; its menu hides it. What is folded
+is the same on all your computers.
 
 ### Automations
 
@@ -614,11 +637,11 @@ agent.
 - **One for all threads** runs one copy for all agents. Choose **One per thread** for a tool that
   works on the files of the thread, or that remembers things between calls.
 - Bunshn asks you before a shared tool runs, by the thread's permission mode.
-- A thread that is open already sees a change after **Refresh** in its Session tab.
+- A thread that is open already sees a change after **Refresh** on the Tools card in its [panel](#the-chats-panel).
 
 ### Compact, clear and refresh
 
-The Session tab has these buttons. The command palette has them too, and you can type them in
+The chat's [panel](#the-chats-panel) has these buttons. The command palette has them too, and you can type them in
 the message box. They work while the agent is idle.
 
 | Button | Type | Does |
@@ -716,7 +739,7 @@ On conflicts nothing is changed and the files are named.
 **Stash:** when uncommitted changes are in the way, commit them or choose **Stash and switch**.
 Bunshn keeps them, new files too, for that thread and branch, apart from `git stash`, and brings
 them back when the thread returns to the branch. If those files changed meanwhile, nothing is touched and a card
-offers to keep the stash as a branch. The Session tab lists a thread's stashes. Deleting a
+offers to keep the stash as a branch. The chat's [panel](#the-chats-panel) lists a thread's stashes. Deleting a
 thread or project with stashes asks whether to keep them as branches.
 
 Commits use your own git identity. Open pull requests are re-checked every 5 minutes, and the
@@ -742,7 +765,7 @@ on a terminal that you both see.
 - **Ask for it:** "start the dev server and keep it running".
 - **It asks you first** and shows the whole command. "Always allow" covers exactly this command in
   its folder, until you take it back. In the Bypass mode it runs at once, in Plan not at all.
-- **Watch it:** click its button in the chat, or its line under **Running** in the Session tab. It
+- **Watch it:** click its button in the chat, or its line under **Threads** in the chat's panel. It
   has a tab in the Terminal, beside your own shell. You can type in it too, for example to
   answer a question.
 - **Stop it** with the Stop button. That ends everything it started as well.
@@ -882,6 +905,7 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+Shift+L | Toggle light/dark theme |
 | Ctrl+B | Toggle sidebar |
 | Ctrl+Shift+D | Show or hide the tools; in a narrow window, chat or tools |
+| Ctrl+Shift+S | Show or hide the chat's panel |
 | Ctrl+Shift+G | Show or hide Changes |
 | Ctrl+Shift+P | Move the tool in front to its own window, or back |
 | Ctrl+J, Ctrl+` | Show or hide the Terminal |
