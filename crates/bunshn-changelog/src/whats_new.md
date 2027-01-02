@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Git steps such as updating a branch, rebasing and pushing now take less time, above all on Windows.
 - The chat's side panel now stands beside the chat in much narrower windows, moving the chat left when needed, and "Full + session" under Chat width lets the chat fill all the room beside it. (computer)
 - Every thread in the list now has an icon for what it is, a main thread or an ordinary one, and its computer's icon in that computer's colour, which you can change in Settings; the open chat says at the top which computer it is on. (computer)
 - The panel of a sub-thread now shows its chat as the main one does: "Agent's work" and timestamps hold there too, a failed turn has its button, and a pencil on a tab says that you have left a message there unsent. (computer)

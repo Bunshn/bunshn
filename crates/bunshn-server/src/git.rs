@@ -84,15 +84,24 @@ pub(crate) fn run_git_in(
     if inert || reads_symbolic_ref(args) {
         return run_with(command(cwd, args), stdin, timeout);
     }
-    // Where the repository is can always be told.
-    let quiet = match args {
-        [
-            "rev-parse",
-            "--show-toplevel" | "--path-format=absolute" | "--git-path" | "--is-inside-work-tree",
-            ..,
-        ] => Quiet::unasked(cwd)?,
-        _ => Quiet::of(cwd)?,
-    };
+    if says_where(args) {
+        git_trust::stays_here(cwd)?;
+        return run_with(command(cwd, args), stdin, timeout);
+    }
+    run_git_under(cwd, args, stdin, timeout, &git_trust::settings(cwd)?)
+}
+
+/// [`run_git_in`] for a caller that also wants a value of the settings. They are the guard: read
+/// them right before this, with no other command in between, as an agent can change them any time.
+pub(crate) fn run_git_under(
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+    settings: &[git_trust::Setting],
+) -> Result<Output> {
+    git_trust::check(cwd, settings)?;
+    let quiet = Quiet::with(settings)?;
     let mut cmd = command(cwd, &[&quiet.args()[..], args].concat());
     quiet.env(&mut cmd, std::env::var("GIT_CONFIG_COUNT").ok());
     run_with(cmd, stdin, timeout)
@@ -124,6 +133,19 @@ pub(crate) fn ignored(root: &Path, paths: &[Vec<u8>]) -> Result<Vec<String>> {
     let found = ask_ignored(cmd, paths)?;
     let text = |p: Vec<u8>| String::from_utf8_lossy(&p).into_owned();
     Ok(found.into_iter().map(text).collect())
+}
+
+/// Whether `args` only ask where the repository is, which can always be told. Git then reads no
+/// object, index or ref, so it runs no hook or program whatever the settings say. Only these exact
+/// forms: with a revision behind them git could fetch what a partial clone lacks.
+fn says_where(args: &[&str]) -> bool {
+    matches!(
+        args,
+        ["rev-parse", "--show-toplevel" | "--is-inside-work-tree"]
+            | ["rev-parse", "--path-format=absolute", "--git-common-dir"]
+            | ["rev-parse", "--git-path", _]
+            | ["rev-parse", "--path-format=absolute", "--git-path", _]
+    )
 }
 
 /// `symbolic-ref` with one name and no option that writes: it reads.
@@ -449,23 +471,23 @@ pub fn current_branch(cwd: &Path) -> Option<String> {
 
 /// `git status --porcelain=v2 -b` plus the remote facts the UI wants.
 pub fn status(cwd: &Path, is_worktree: bool) -> Result<GitStatus> {
-    let out = run_git(
-        cwd,
-        &[
-            "status",
-            "--porcelain=v2",
-            "-b",
-            "-z",
-            "--untracked-files=all",
-        ],
-        LOCAL,
-    )?;
+    let settings = git_trust::settings(cwd)?;
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "-b",
+        "-z",
+        "--untracked-files=all",
+    ];
+    let out = run_git_under(cwd, &args, None, LOCAL, &settings)?;
     if !out.ok {
         bail!("git status: {}", out.stderr.trim());
     }
     let mut st = parse_status(&out.stdout);
     st.is_worktree = is_worktree;
-    st.remote_url = remote_url(cwd).map(|u| sanitize_url(&u));
+    st.remote_url = git_trust::value(&settings, "remote.origin.url")
+        .filter(|u| !u.is_empty())
+        .map(sanitize_url);
     st.default_branch = default_branch(cwd);
     Ok(st)
 }
@@ -2512,12 +2534,55 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         text.extend_from_slice(b"[hook \"a\xffb\"]\n\tevent = post-merge\n");
         std::fs::write(&config, text).unwrap();
         assert!(Quiet::of(&repo).is_err());
+        // Where the repository is, git says without a look at the settings.
+        assert!(is_repo(&repo) && ok(&repo, &["rev-parse", "HEAD"]).is_err());
         // Another one does no harm.
         let text = String::from_utf8_lossy(&std::fs::read(&config).unwrap()).into_owned();
         let mut text = text.as_bytes()[..text.find("[hook").unwrap()].to_vec();
         text.extend_from_slice(b"[branch \"a\xffb\"]\n\tremote = origin\n");
         std::fs::write(&config, text).unwrap();
         Quiet::of(&repo).unwrap();
+    }
+
+    /// An agent can change the settings between any two commands, also in a file they include.
+    #[test]
+    fn settings_changed_between_two_commands_hold_for_the_second() {
+        let (dir, repo) = repo();
+        let (hooked, filtered) = (dir.join("hooked"), dir.join("filtered"));
+        ok(&repo, &["config", "include.path", "more"]).unwrap();
+        let update = ["update-ref", "refs/bunshn/test", "HEAD"];
+        ok(&repo, &update).unwrap();
+        assert_eq!(status(&repo, false).unwrap().remote_url, None);
+
+        let hook = format!(
+            "[hook \"n\"]\n\tevent = reference-transaction\n\tcommand = echo ran > '{}'\n\
+             [remote \"origin\"]\n\turl = https://example.com/o/r\n",
+            crate::files::slashed(&hooked.to_string_lossy())
+        );
+        std::fs::write(repo.join(".git/more"), hook).unwrap();
+        let url = status(&repo, false).unwrap().remote_url;
+        assert_eq!(url.as_deref(), Some("https://example.com/o/r"));
+        ok(&repo, &["update-ref", "-d", "refs/bunshn/test"]).unwrap();
+        assert!(!hooked.exists());
+        // It does run when nothing turns it off: otherwise this proves nothing.
+        assert!(run_hooked(&repo, &update, LOCAL).unwrap().ok);
+        if std::fs::remove_file(&hooked).is_err() {
+            eprintln!("skipped: git before 2.54 has no named hooks");
+        }
+
+        filter(&repo, &filtered);
+        std::fs::write(repo.join("a.txt"), "x").unwrap();
+        assert!(is_repo_root(&repo) && !git_path_exists(&repo, "MERGE_HEAD").unwrap());
+        assert!(common_dir(&repo).is_some());
+        for refused in [
+            status(&repo, false).map(drop),
+            ok(&repo, &["add", "-A"]).map(drop),
+            ok(&repo, &["rev-parse", "--show-toplevel", "HEAD"]).map(drop),
+        ] {
+            let e = refused.unwrap_err().to_string();
+            assert!(e.contains("(filter.x.clean)"), "{e}");
+        }
+        assert!(!hooked.exists() && !filtered.exists());
     }
 
     /// Git that is killed leaves its lock on the index, which then stops the user's own commands.
