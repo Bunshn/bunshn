@@ -2,7 +2,7 @@
 //! the message box, where it covers nothing. Until there is a thread, the empty chat says which
 //! agents are ready and which need the user to sign in.
 
-use bunshn_client::choices::{program, sign_in_command, sign_in_words};
+use bunshn_client::choices::{program, sign_in_command};
 use bunshn_protocol::{LimitState, Provider};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -318,7 +318,6 @@ impl BunshnApp {
     }
 
     pub(crate) fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
-        let words = sign_in_words(p);
         #[cfg(windows)]
         {
             let project = match &self.draft {
@@ -329,7 +328,7 @@ impl BunshnApp {
                 && env.cfg.kind == Kind::Local
                 && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
                 && std::path::Path::new(&h.path).is_absolute()
-                && in_console(&h.path, words).is_ok()
+                && in_console(&h.path, bunshn_client::choices::sign_in_words(p)).is_ok()
             {
                 return;
             }
