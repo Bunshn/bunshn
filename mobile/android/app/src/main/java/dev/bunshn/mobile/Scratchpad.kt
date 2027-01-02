@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -94,7 +95,14 @@ fun ScratchpadTool(app: App, chat: Chat, start: Long, online: Boolean, version: 
     var editing by rememberSaveable { mutableStateOf(false) }
     // What is typed for the agent, while that has its field.
     var draft by rememberSaveable { mutableStateOf<String?>(null) }
-    remember { if (app.given.remove(id)) draft = null }
+    // An old state may come back more than once, with words that the message box has by now.
+    var number by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
+    remember {
+        if (number in app.given) {
+            draft = null
+            number = UUID.randomUUID().toString()
+        }
+    }
     val here = pad.pages.find { it.id == pick } ?: pad.pages.firstOrNull()
     val said by rememberUpdatedState(draft to here?.id)
     // What was not sent is not lost: it goes on in the message box.
@@ -103,7 +111,7 @@ fun ScratchpadTool(app: App, chat: Chat, start: Long, online: Boolean, version: 
             val (words, page) = said
             if (!activity.isChangingConfigurations && !words.isNullOrBlank() && page != null) {
                 core.sayAboutPage(id, page, words, false)
-                app.given += id
+                app.given += number
             }
             app.padding = false
         }

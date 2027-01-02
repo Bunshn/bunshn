@@ -257,7 +257,8 @@ class App : Application(), Listener {
     /** Words for the agent wait in the scratchpad, for a thread of this computer. */
     var padding = false
 
-    /** Such words that went into the message box as the scratchpad was left: it must not have them again. */
+    /** The numbers of such words that went into the message box as the scratchpad was left: it must not have
+     * them again. */
     val given = mutableSetOf<String>()
 
     /** Another computer must not get what is being dictated or noted: no switch or unpair until it is
