@@ -16,3 +16,12 @@ jobs:
     uses: Bunshn/bunshn/.github/workflows/ci.yml@dev
     with:
       ref: dev
+
+  # Apart: whether it passes decides what macos.yml tests, and nothing else (scripts/affected.mjs).
+  mac:
+    permissions:
+      contents: read
+      actions: read
+    uses: Bunshn/bunshn/.github/workflows/macos.yml@dev
+    with:
+      ref: dev

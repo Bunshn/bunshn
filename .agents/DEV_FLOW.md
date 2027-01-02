@@ -48,7 +48,7 @@ No staging branch. A red PR is not merged.
 | Trigger | Runs |
 |---|---|
 | PR | Linux (lint, tests, installers), phone checks, `deps`. No Windows tests: run `test-all.ps1` yourself |
-| push to `dev` | Linux + Windows for what changed since the last green commit (`scripts/affected.mjs`; everything for lock file, toolchain, workflows, `vendor/`), release path; macOS apart, blocks nothing |
+| push to `dev` | Linux + Windows for what changed since the last green commit (`scripts/affected.mjs`; everything for lock file, toolchain, workflows, `vendor/`), release path; macOS apart: the same choice, counted from its own last pass; blocks nothing |
 | label `full-ci`, `gh workflow run ci.yml --ref dev`, `weekly.yml` | everything |
 
 With the server's tests, `test` is several jobs per system (nextest `--partition`, `affected.mjs` `split`): together every test, each once. A tree that passed a PR with `full-ci` is not tested again. Weekly run red → every push runs everything; mended → run it again.

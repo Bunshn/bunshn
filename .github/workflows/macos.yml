@@ -7,13 +7,20 @@ on:
     branches: [dev, 'parity/p2-macos-*']
     # The phone app is a workspace of its own.
     paths-ignore: ['mobile/**', 'docs/**', '**/*.md']
+  # Everything, from weekly.yml.
+  workflow_call:
+    inputs:
+      ref:
+        description: What to check out.
+        type: string
 
 permissions:
   contents: read
 
 jobs:
-  # Whether anything since the last commit whose `update` passed could break an update or the start of
-  # the app. When in doubt, yes.
+  # What `macos` tests: what changed since the last commit that passed it, as in ci.yml. And whether
+  # anything since the last commit whose `update` passed could break an update or the start of the app.
+  # When in doubt, everything and yes.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -22,12 +29,20 @@ jobs:
       # To read how the earlier runs of this workflow went.
       actions: read
     outputs:
+      packages: ${{ steps.affected.outputs.packages }}
+      install: ${{ steps.affected.outputs.install }}
       update: ${{ steps.paths.outputs.update }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - id: affected
+        shell: bash # with pipefail
+        run: node scripts/affected.mjs mac | tee -a "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
       - id: paths
         # Not against the push before: its `update` may have failed, or got no Mac. If none of the last
         # runs passed, GitHub does not answer or the commit is gone: yes.
@@ -64,6 +79,8 @@ jobs:
 
   # Not named `check`: the "main" ruleset goes by that name (ci.yml).
   macos:
+    needs: changes
+    if: needs.changes.outputs.packages != 'none' || needs.changes.outputs.install == 'true'
     # A push that comes meanwhile waits, and a further one takes its place: Macs are few.
     concurrency:
       group: macos-${{ github.ref }}
@@ -79,17 +96,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
       # This job ships nothing. `update` has no cache: it builds as a release does.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
-      - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
+      - if: needs.changes.outputs.packages != 'none'
+        run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets --locked --keep-going -- -D warnings
       # Each step runs even if one before it failed, so that one run shows all there is to mend.
       # As ci.yml `test`; this Mac has no ~/.cargo/bin.
       - name: Install cargo-nextest
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && needs.changes.outputs.packages != 'none' }}
         timeout-minutes: 5
         env:
           VERSION: 0.9.154
@@ -101,18 +120,18 @@ jobs:
           tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       # On one Mac: a second one is often not to be had, and then the run is red after 15 minutes.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && needs.changes.outputs.packages != 'none' }}
         timeout-minutes: 35
-        run: cargo nextest run --workspace --profile ci --locked --no-fail-fast
+        run: cargo nextest run ${{ needs.changes.outputs.packages }} --profile ci --locked --no-fail-fast
         env:
           # It has 3 CPUs, and the tests mostly wait: more of them run at once.
           NEXTEST_TEST_THREADS: 9
-      # nextest runs no doc tests.
-      - if: ${{ !cancelled() }}
+      # nextest runs no doc tests. With one crate that is a library, as cargo refuses to run none.
+      - if: ${{ !cancelled() && needs.changes.outputs.packages != 'none' }}
         timeout-minutes: 10
-        run: cargo test --workspace --locked --no-fail-fast --doc
+        run: cargo test ${{ needs.changes.outputs.packages }} -p bunshn-protocol --locked --no-fail-fast --doc
       # The install lines, as install.yml runs them elsewhere. Last, as they put programs in place.
-      - if: ${{ !cancelled() }}
+      - if: ${{ !cancelled() && needs.changes.outputs.install == 'true' }}
         timeout-minutes: 10
         run: node --test --test-reporter=spec packaging/release/sign.test.mjs scripts/install.test.mjs packaging/macos/release-test.test.mjs
 
@@ -138,6 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref }}
           persist-credentials: false
       - name: Throwaway key
         run: node packaging/release/sign.mjs new-key "$RUNNER_TEMP/key.pem" > crates/bunshn-update/update-keys.txt

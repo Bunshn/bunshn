@@ -265,9 +265,10 @@ It is not a workflow file of its own because GitHub starts one by hand, or after
 only if the default branch, `main`, has it, and because the update test and the line under "Who can publish"
 accept what `release.yml` built.
 
-`macos.yml` is apart from all this: it lints and tests on every push to `dev`, and tries the app and its
-update when the updater, the start, packaging or the build has changed since that last passed (the list is
-in its job `changes`).
+`macos.yml` is apart from all this: on a push to `dev` it lints and tests what has changed since that last
+passed on a Mac (`scripts/affected.mjs`; once a week everything), and tries the app and its update when the
+updater, the start, packaging or the build has changed since that last passed (the list is in its job
+`changes`).
 
 ### The install scripts
 
