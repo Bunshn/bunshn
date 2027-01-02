@@ -1351,9 +1351,9 @@ mod tests {
         pads.act(|app, window, cx| app.pick_tab(scratch, window, cx));
         assert_eq!(here(&mut pads), (2, vec![]));
         // Another tab that the user opened stays, and so does a panel that was closed here.
-        pads.act(|app, window, cx| app.set_panel_tab(PanelTab::Context, window, cx));
+        pads.act(|app, window, cx| app.set_panel_tab(PanelTab::Diff, window, cx));
         pads.agent(1, "# Plan");
-        assert_eq!(pads.panel(), (Some(PanelTab::Context), vec![scratch]));
+        assert_eq!(pads.panel(), (Some(PanelTab::Diff), vec![scratch]));
         pads.act(|app, window, cx| app.run(crate::keymap::Cmd::ToggleDetails, window, cx));
         pads.agent(1, "# Plan B");
         assert_eq!(pads.panel(), (None, vec![scratch]));

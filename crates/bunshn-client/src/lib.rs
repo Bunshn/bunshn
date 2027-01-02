@@ -6,6 +6,7 @@
 
 pub mod aloud;
 pub mod asks;
+pub mod automations;
 pub mod choices;
 pub mod complete;
 pub mod edit;

@@ -1,4 +1,4 @@
-//! What the open thread has used, in the words of the desktop's Session tab (`bunshn-desktop`
+//! What the open thread has used, in the words of the computer's Usage card (`bunshn-desktop`
 //! `context.rs`).
 
 use bunshn_client::words::{cost, tokens};

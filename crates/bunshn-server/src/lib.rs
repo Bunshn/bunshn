@@ -77,6 +77,7 @@ mod scripts;
 mod search;
 mod setup;
 mod shared;
+mod side_widgets;
 mod skill_ask;
 mod skill_check;
 mod skills;
@@ -945,6 +946,9 @@ impl Core {
                     return Err(bad("the agent already starts fresh"));
                 }
                 self.clear_context(&thread_id, "").await?;
+                lock(&self.store).sides_after(&Request::ClearContext {
+                    thread_id: thread_id.clone(),
+                });
                 self.send_queued(&thread_id).await;
                 Ok(Response::Ok)
             }
@@ -956,6 +960,7 @@ impl Core {
             }
             Request::RestartAgent { thread_id } => {
                 self.restart_agent(&thread_id).await?;
+                lock(&self.store).sides_after(&Request::RestartAgent { thread_id });
                 Ok(Response::Ok)
             }
             Request::ListToolServers { thread_id, start } => {
@@ -1289,6 +1294,7 @@ impl Core {
                 }
                 .map_err(internal_err)?;
                 self.defaults.store(provider, m.clone());
+                lock(&self.store).side_default(provider, m.0.clone());
                 Ok(reply(m))
             }
             Request::PlanLimits {
@@ -2611,6 +2617,7 @@ impl Server {
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());
         tokio::spawn(core.clone().follow_pulls());
+        tokio::spawn(core.clone().follow_sides());
         let ep = endpoint.clone();
         let accept_core = core.clone();
         let strangers = Arc::new(Semaphore::new(MAX_STRANGERS));

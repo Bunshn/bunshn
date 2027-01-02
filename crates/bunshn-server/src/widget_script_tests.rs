@@ -90,7 +90,11 @@ impl Rig {
     fn view(&self, scope: WidgetScope) -> form::View {
         let all = self.st().get_widgets(&self.watch, vec![scope], vec![]);
         match all.unwrap() {
-            Response::Widgets(w) => form::read(&w.list[0].content),
+            Response::Widgets(w) => {
+                let of_agent =
+                    |w: &&bunshn_protocol::Widget| !form::about(&w.about).maker.is_empty();
+                form::read(&w.list.iter().find(of_agent).unwrap().content)
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -499,8 +503,8 @@ fn what_an_agent_gives_is_checked_and_shown() {
     ));
 }
 
-/// The pull request and a script beside each other: one way of asking, and no yes of the one is a
-/// yes to the other, or to anything else than what was shown.
+/// The pull request, another card of Bunshn's own and a script beside each other: one way of
+/// asking, and no yes of the one is a yes to another, or to anything else than what was shown.
 #[tokio::test]
 async fn a_yes_is_to_one_button_as_it_was_shown() {
     let dir = temp_dir("script-yes");
@@ -519,6 +523,9 @@ async fn a_yes_is_to_one_button_as_it_was_shown() {
             .unwrap();
         let look = s.pull_look();
         s.pull_seen(&thread, look, &mergeable(&[], |_| {}), 0);
+        let sql = "INSERT INTO stashes(id, project_id, thread_id, branch, created_at, files, state)
+                   VALUES ('s', ?1, ?2, 'main', 1, 2, 0)";
+        s.db.execute(sql, [&p.id.0, &thread.0]).unwrap();
         Rig {
             watch: s.watch_widgets(),
             store: core.store.clone(),
@@ -548,8 +555,9 @@ async fn a_yes_is_to_one_button_as_it_was_shown() {
         let Ok(Response::Widgets(all)) = all else {
             panic!("{all:?}")
         };
-        let its = all.list.iter().find(|w| w.id == id || id.is_empty());
-        let its = its.unwrap();
+        let mut its = all.list.iter();
+        let its = its.find(|w| w.id == id || form::about(&w.about).source == id);
+        let its = its.unwrap_or_else(|| panic!("no {id}: {:?}", all.list));
         (its.id.clone(), form::read(&its.content))
     };
     let titled = async |title: &str| {
@@ -562,8 +570,7 @@ async fn a_yes_is_to_one_button_as_it_was_shown() {
         panic!("it stays at {:?}", view(&id).1)
     };
     titled("idle").await;
-    // Bunshn's own stands first.
-    let pull = view("").0;
+    let (pull, stash) = (view("pull-request").0, view("stashed").0);
     let button = |id: &str, part: &str| {
         let lines = view(id).1.lines;
         let all = lines.into_iter().filter_map(|l| l.press);
@@ -613,6 +620,35 @@ async fn a_yes_is_to_one_button_as_it_was_shown() {
     // Both are used up by that.
     asks(press(&id, "run", "", Some(&run)).await);
     asks(press(&pull, "next", "", Some(&merge)).await);
+    let (_, run) = asks(press(&id, "run", "", None).await);
+    let (text, drop) = asks(press(&stash, "drop-s", "", Some(&run)).await);
+    assert!(
+        text.starts_with("Delete 2 files stashed on main?"),
+        "{text}"
+    );
+    asks(press(&id, "run", "", Some(&drop)).await);
+    asks(press(&stash, "drop-s", "", Some(&drop)).await);
+
+    // What needs no question acts while the script is there, with the right of its request.
+    let details = view("details").0;
+    let on = || Pressing {
+        id: details.clone(),
+        part: "continue".into(),
+        act: button(&details, "continue").act,
+        values: json!({"continue": true}).to_string(),
+        confirm: None,
+        thread: Some(rig.thread.clone()),
+    };
+    let refuses = |req: &Request| {
+        assert!(matches!(req, Request::SetAutoContinue { on: true, .. }));
+        Some("not from this phone")
+    };
+    let said = core.press(&rig.watch, on(), refuses).await;
+    assert_eq!(said.unwrap_err().message, "not from this phone");
+    let on_now = || rig.st().ctx(&rig.thread).unwrap().thread.auto_continue;
+    assert!(!on_now());
+    core.press(&rig.watch, on(), may).await.unwrap();
+    assert!(on_now());
 
     // The script gets what was picked, and only that which was in the question.
     let (text, yes) = asks(press(&id, "go", "new", None).await);

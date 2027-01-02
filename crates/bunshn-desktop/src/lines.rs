@@ -114,6 +114,10 @@ impl BunshnApp {
         let mut places = self.settings.places.clone();
         self.lines.back = Some(places.as_before());
         self.put_places(places, window, cx);
+        // Open in the margin, it moves at once.
+        if self.settings.side_open {
+            self.show_side(window, cx);
+        }
         self.settings.say_moved = false;
         self.save_settings();
         cx.notify();
@@ -125,6 +129,11 @@ impl BunshnApp {
         };
         let mut places = self.settings.places.clone();
         places.back_from(before);
+        // The tools that came up with the chat's panel go again.
+        if self.side.brought && !places.side_stays {
+            self.side.brought = false;
+            places.show_dock(false);
+        }
         self.put_places(places, window, cx);
         self.save_settings();
         cx.notify();
@@ -168,12 +177,12 @@ impl BunshnApp {
                 "Things have moved in this version.".to_owned(),
                 Some(
                     act("as-before", "As before")
-                        .tooltip("The Terminal under the chat again")
+                        .tooltip("The Terminal under the chat again, and the chat's panel among the tools")
                         .on_click(cx.listener(|app, _, window, cx| app.as_before(window, cx))),
                 ),
             ),
             Line::MovedBack => (
-                "The Terminal opens under the chat again.".to_owned(),
+                "The Terminal is under the chat again, the chat's panel among the tools.".to_owned(),
                 Some(
                     act("undo-as-before", "Undo")
                         .on_click(cx.listener(|app, _, window, cx| app.undo_as_before(window, cx))),

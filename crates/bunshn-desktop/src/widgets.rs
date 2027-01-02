@@ -1,4 +1,4 @@
-//! Widgets in the Session tab (`bunshn_client::widgets` reads them). The server says what they
+//! Widgets in the chat's side panel (`bunshn_client::widgets` reads them). The server says what they
 //! hold; Plan and the pull request are among them. A server without them leaves the cards of
 //! `context.rs` and `pull.rs`.
 
@@ -9,8 +9,8 @@ use bunshn_client::widgets::{
     self as form, Board, Held, Kind, Line, Picks, Press, State, made_by, shown, took,
 };
 use bunshn_protocol::{
-    EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, ThreadStatus, WidgetPressed,
-    WidgetWay,
+    EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, ThreadStatus, TurnId,
+    WidgetPressed, WidgetWay,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -56,19 +56,32 @@ pub(crate) struct Widgets {
     folds: HashMap<At, (u64, bool)>,
     /// By widget, what the user picked in it.
     picks: HashMap<At, Picks>,
+    /// What the user picked in an input that acts at once: the revision, its id and the value. It
+    /// shows until the server sends the next one, or the press fails.
+    acted: HashMap<At, (u64, String, String)>,
     /// The press under way: widget and part.
     pressed: Option<(At, String)>,
     /// A time on show will be counted again.
     counts: Cell<bool>,
 }
 
-/// The setting with the fold of the card that was there before its widget.
-fn card_before(w: &Held) -> Option<&'static str> {
-    match () {
-        _ if w.is_plan() => Some("progress"),
-        _ if w.is_pull() => Some("pull"),
-        _ => None,
-    }
+/// Each of Bunshn's own sources, the card that was there before it, and whether that was folded
+/// until the user unfolded it.
+const CARDS: [(&str, &str, bool); 9] = [
+    ("plan", "progress", false),
+    ("pull-request", "pull", false),
+    ("threads", "subs", false),
+    ("context", "context", false),
+    ("changes", "changes", false),
+    ("stashed", "stashed", false),
+    ("usage", "usage", true),
+    ("tools", "tools", false),
+    ("details", "details", true),
+];
+
+fn card_before(w: &Held) -> Option<(&'static str, bool)> {
+    let card = CARDS.iter().find(|(source, ..)| w.is_own(source));
+    card.map(|(_, card, folded)| (*card, *folded))
 }
 
 /// What an agent said is at work does not turn for ever: only while the open thread works.
@@ -94,6 +107,23 @@ fn state_mark(state: State, step: bool, pal: &Palette) -> Option<AnyElement> {
         State::None => return None,
     };
     Some(glyph(name, theme::glyph::MD, colour).into_any_element())
+}
+
+/// The buttons gathered so far, in a row.
+fn button_row(buttons: &mut Vec<AnyElement>) -> Option<Div> {
+    let all = std::mem::take(buttons);
+    let row = || div().flex().flex_wrap().items_center().gap_x(px(8.));
+    (!all.is_empty()).then(|| row().children(all))
+}
+
+/// What a pick in a choice or a switch is for.
+#[derive(Clone)]
+struct Pick {
+    widget: At,
+    id: String,
+    /// It acts at once.
+    press: Option<Press>,
+    thread: ThreadId,
 }
 
 impl BunshnApp {
@@ -167,11 +197,58 @@ impl BunshnApp {
         .detach();
     }
 
-    /// Only the Session tab shows them.
-    fn widgets_news(&self, news: bool, cx: &mut Context<Self>) {
-        if news && self.in_sight(PanelTab::Context) {
-            cx.notify();
+    /// Only the chat's panel shows them, and its button whether one wants a look.
+    fn widgets_news(&mut self, news: bool, cx: &mut Context<Self>) {
+        if !news {
+            return;
         }
+        if self.side_look() {
+            cx.notify();
+        } else if self.in_sight(PanelTab::Side) {
+            self.draw_tool(PanelTab::Side, cx);
+        }
+    }
+
+    /// The server of `t` has not all that the chat's panel shows: the cards from before take its
+    /// place. Not while the widgets are on their way.
+    pub(crate) fn old_cards(&self, t: &Thread) -> bool {
+        let env = self.env_of_project(&t.project_id);
+        let waits = self
+            .widgets
+            .boards
+            .get(&env.cfg.id)
+            .is_some_and(Board::waits);
+        match self.widgets_of(t) {
+            Some((_, all)) => !waits && !all.iter().any(|w| w.is_own("details")),
+            None => true,
+        }
+    }
+
+    /// The widget that took the place of `card` is on show and unfolded, as the user asks for it.
+    pub(crate) fn unfold_widget(&mut self, card: &str, cx: &mut Context<Self>) {
+        let all = self.selected_thread().and_then(|t| self.widgets_of(t));
+        let Some((env, all)) = all else {
+            return;
+        };
+        let its = |w: &&&Held| card_before(w).is_some_and(|(c, _)| c == card);
+        let Some(w) = all.iter().find(its) else {
+            return;
+        };
+        let (id, rev, hidden) = (w.id.clone(), w.rev, w.about.hidden);
+        let folded = self.folded(&env, w);
+        if hidden {
+            self.set_widget(&env, &id, json!({"hide": false}), cx);
+        }
+        if folded {
+            self.fold_widget(&env, &id, rev, false, cx);
+        }
+    }
+
+    /// As the user left it, also while the server has not said so yet.
+    fn folded(&self, env: &str, w: &Held) -> bool {
+        let fold = self.widgets.folds.get(&at(env, &w.id));
+        let fold = fold.filter(|(rev, _)| *rev == w.rev);
+        fold.map_or(w.about.folded.0, |(_, fold)| *fold)
     }
 
     /// Whether the card was folded was kept here, before its server kept it. Each server is told
@@ -182,25 +259,33 @@ impl BunshnApp {
         let own: Vec<_> = all
             .filter_map(|w| Some((card_before(w)?, w.id.clone(), w.rev)))
             .collect();
-        for (card, id, rev) in own {
-            self.move_fold(env, card, id, rev, cx);
+        for ((card, was), id, rev) in own {
+            self.move_fold(env, card, !was, id, rev, cx);
         }
     }
 
-    fn move_fold(&mut self, env: &str, card: &str, id: String, rev: u64, cx: &mut Context<Self>) {
+    /// `fold`: what a flip of `card` from its default made it.
+    fn move_fold(
+        &mut self,
+        env: &str,
+        card: &str,
+        fold: bool,
+        id: String,
+        rev: u64,
+        cx: &mut Context<Self>,
+    ) {
         let told = format!("{card}:{env}");
         let flipped = &self.settings.cards_flipped;
         if flipped.contains(&told) {
             return;
         }
-        let folded = flipped.iter().any(|k| k == card);
-        if !folded {
+        if !flipped.iter().any(|k| k == card) {
             self.settings.cards_flipped.push(told);
             return self.save_settings();
         }
         // Under way already.
-        if self.widgets.folds.get(&at(env, &id)) != Some(&(rev, true)) {
-            self.fold_widget(env, &id, rev, true, cx);
+        if self.widgets.folds.get(&at(env, &id)) != Some(&(rev, fold)) {
+            self.fold_widget(env, &id, rev, fold, cx);
         }
     }
 
@@ -242,7 +327,8 @@ impl BunshnApp {
     }
 
     fn card_of(&self, (env, id): &At) -> Option<&'static str> {
-        self.held(env, id).and_then(card_before)
+        let card = self.held(env, id).and_then(card_before);
+        card.map(|(card, _)| card)
     }
 
     /// Whether the server of `t` shows its pull request, and asks the host about it: also while that
@@ -304,9 +390,7 @@ impl BunshnApp {
     ) -> AnyElement {
         let pal = palette(cx);
         let own = w.about.maker.is_empty();
-        let fold = self.widgets.folds.get(&at(env, &w.id));
-        let fold = fold.filter(|(rev, _)| *rev == w.rev);
-        let open = !fold.map_or(w.about.folded.0, |(_, fold)| *fold);
+        let open = !self.folded(env, w);
         let small = px(theme::text::SM);
         let key = |what: &str| SharedString::from(format!("widget-{}-{what}", w.id));
         let title = div()
@@ -323,7 +407,7 @@ impl BunshnApp {
                         .hover(|s| s.underline())
                         .on_click(cx.listener(move |app, _, window, cx| {
                             cx.stop_propagation();
-                            app.press_widget(&env, &id, &press, None, &thread, window, cx)
+                            app.press_widget(&env, &id, &press, None, &thread, window, cx);
                         }))
                         .when(!web.is_empty(), |d| d.tooltip(tip(web)))
                 },
@@ -355,10 +439,7 @@ impl BunshnApp {
                     .items_center()
                     .gap(px(8.))
                     .min_w_0()
-                    // The plan looks as Bunshn's other cards do.
-                    .when(!w.is_plan(), |d| {
-                        d.child(glyph(&w.view.icon, theme::glyph::MD, pal.muted_fg))
-                    })
+                    .child(glyph(&w.view.icon, theme::glyph::MD, pal.muted_fg))
                     .child(title)
                     .children(state_mark(seen(w, w.view.state, t), false, &pal)),
             )
@@ -367,10 +448,12 @@ impl BunshnApp {
         let head = CardHead {
             id: key("head"),
             title: name.into_any_element(),
-            cut: !w.is_plan(),
+            // A heading of Bunshn's stays whole beside a long summary.
+            cut: !own || w.is_pull(),
             summary: (!open || w.view.fact_always).then(|| w.view.fact.clone()),
             menu: Some(self.widget_menu(env, w, cx)),
-            reveal: None,
+            reveal: (card_before(w).and_then(|(card, _)| self.card_reveal(card)))
+                .map(IntoElement::into_any_element),
         };
         let body = open.then(|| {
             let none = HashSet::new();
@@ -383,9 +466,21 @@ impl BunshnApp {
             let rest = lines.len() - first;
             let pressed = lines.iter().any(|(l, _)| l.press.is_some());
             let mut rows = div().flex().flex_col();
+            // Buttons after each other, with nothing to say beside them, share a row.
+            let lone = |l: &Line| {
+                let says = |p: &Press| !p.disabled.is_empty() || !p.warning.is_empty();
+                l.kind == Kind::Button && !l.press.as_ref().is_some_and(says)
+            };
+            let mut buttons = Vec::new();
             for (line, open) in &lines[..first] {
-                rows = rows.child(self.widget_line(t, env, w, line, *open, counts, cx));
+                let row = self.widget_line(t, env, w, line, *open, counts, cx);
+                if lone(line) {
+                    buttons.push(row);
+                    continue;
+                }
+                rows = rows.children(button_row(&mut buttons)).child(row);
             }
+            let rows = rows.children(button_row(&mut buttons));
             let widget = at(env, &w.id);
             rows.when(rest > 0, |d| {
                 d.child(
@@ -515,7 +610,8 @@ impl BunshnApp {
                 true => format!("{}\u{2026}", press.label),
                 false => press.label.clone(),
             };
-            let main = press.command && line.kind == Kind::Button;
+            // The next step of a pull request stands out; the others wait to be wanted.
+            let main = press.command && w.is_pull() && line.kind == Kind::Button;
             let off = busy || !w.about.off.is_empty() || !press.disabled.is_empty();
             let does = press.clone();
             let name = format!("{id}-press");
@@ -527,9 +623,12 @@ impl BunshnApp {
                 .xsmall()
                 .disabled(off)
                 .when(!press.web.is_empty(), |b| b.tooltip(press.web.clone()))
+                .when(line.kind == Kind::Button && !line.note.is_empty(), |b| {
+                    b.tooltip(line.note.clone())
+                })
                 .on_click(cx.listener(move |app, _, window, cx| {
                     cx.stop_propagation();
-                    app.press_widget(&env, &widget, &does, None, &thread, window, cx)
+                    app.press_widget(&env, &widget, &does, None, &thread, window, cx);
                 }))
         };
         // Why it cannot be pressed, else what it brings.
@@ -615,7 +714,105 @@ impl BunshnApp {
                 )
                 .into_any_element()
             }
-            Kind::Choice | Kind::Switch => self.widget_input(at(env, &w.id), line, base, &pal, cx),
+            Kind::Choice | Kind::Switch => self.widget_input(t, env, w, line, base, &pal, cx),
+            Kind::Progress => {
+                *counts |= line.until.is_some_and(|until| until > now_ms());
+                let says = [
+                    Some(line.note.clone()).filter(|n| !n.is_empty()),
+                    took(None, line.until, now_ms()),
+                ];
+                let says: Vec<String> = says.into_iter().flatten().collect();
+                let colour = match line.state {
+                    State::Warning => pal.warning_fg,
+                    State::Failed => pal.error_fg,
+                    State::Skipped => pal.muted_fg,
+                    _ => pal.primary,
+                };
+                let tick = line.mark.map(|mark| {
+                    let tick = div().absolute().top_0().bottom_0().left(relative(mark));
+                    tick.w(px(2.)).bg(pal.foreground)
+                });
+                let fill = div().h_full().rounded_full().bg(colour);
+                base.flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .py(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(line.title.clone()),
+                            )
+                            .child(muted(says.join(" \u{b7} ")).flex_none()),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .h(px(6.))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .bg(pal.input)
+                            .child(fill.w(relative(line.share)))
+                            .children(tick),
+                    )
+                    .into_any_element()
+            }
+            Kind::Columns => {
+                let bars = line.bars.iter().enumerate().map(|(n, bar)| {
+                    let colour = match bar.state {
+                        State::Failed => pal.error,
+                        State::Warning => pal.warning_fg,
+                        _ => pal.primary,
+                    };
+                    // A full-height slot for each, so that a low one still has a target to hover.
+                    div()
+                        .id(("bar", n))
+                        .flex_1()
+                        .max_w(px(16.))
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .rounded_t(px(3.))
+                        .hover(|s| s.bg(pal.muted))
+                        .tooltip(tip(bar.title.clone()))
+                        .child(
+                            div()
+                                .w_full()
+                                .h(relative(bar.share.max(0.04)))
+                                .rounded_t(px(3.))
+                                .bg(colour),
+                        )
+                });
+                base.flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .py(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(4.))
+                            .h(px(56.))
+                            .border_b_1()
+                            .border_color(pal.border)
+                            .children(bars),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(px(theme::text::XS))
+                            .text_color(pal.muted_fg)
+                            .child(line.note.clone())
+                            .child(line.value.clone()),
+                    )
+                    .into_any_element()
+            }
             Kind::Row | Kind::Step => {
                 let step = line.kind == Kind::Step;
                 let runs = line.until.is_none_or(|until| until > now_ms());
@@ -662,7 +859,7 @@ impl BunshnApp {
                             .hover(|s| s.bg(pal.accent.opacity(0.5)))
                             .when(!press.web.is_empty(), |d| d.tooltip(tip(press.web.clone())))
                             .on_click(cx.listener(move |app, _, window, cx| {
-                                app.press_widget(&env, &widget, &press, None, &thread, window, cx)
+                                app.press_widget(&env, &widget, &press, None, &thread, window, cx);
                             }))
                     })
                     .into_any_element()
@@ -670,24 +867,46 @@ impl BunshnApp {
         }
     }
 
-    /// A choice or a switch. What is picked stays here until a press takes it.
+    /// A choice or a switch. What is picked stays here until a press takes it, or is pressed at
+    /// once.
+    #[allow(clippy::too_many_arguments)]
     fn widget_input(
         &self,
-        widget: At,
+        t: &Thread,
+        env: &EnvId,
+        w: &Held,
         line: &Line,
         base: Stateful<Div>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let none = Picks::new();
-        let picked = line.picked(self.widgets.picks.get(&widget).unwrap_or(&none));
-        let note = match &*line.locked {
-            "" => line.note.clone(),
-            why => why.to_owned(),
+        let widget = at(env, &w.id);
+        let mut picks = match line.press {
+            Some(_) => Picks::new(),
+            None => self.widgets.picks.get(&widget).cloned().unwrap_or_default(),
+        };
+        let acted = self.widgets.acted.get(&widget);
+        if let Some((_, id, value)) = acted.filter(|(rev, ..)| *rev == w.rev) {
+            picks.insert(id.clone(), value.clone());
+        }
+        let picked = line.picked(&picks);
+        let off = line.press.as_ref().map_or("", |p| match &*p.disabled {
+            "" => &*w.about.off,
+            why => why,
+        });
+        let note = match (&*line.locked, off) {
+            ("", "") => line.note.clone(),
+            ("", why) | (why, _) => why.to_owned(),
+        };
+        let locked = !line.locked.is_empty() || !off.is_empty();
+        let pick = Pick {
+            widget: widget.clone(),
+            id: line.id.clone(),
+            press: line.press.clone(),
+            thread: t.id.clone(),
         };
         let name = format!("widget-{}-{}-pick", widget.1, line.key);
         let app = cx.entity();
-        let id = line.id.clone();
         let input = match line.kind {
             Kind::Choice => {
                 let now = line.options.iter().find(|o| o.value == picked);
@@ -698,10 +917,10 @@ impl BunshnApp {
                     .xsmall()
                     .dropdown_caret(true)
                     .accessibility_label(line.title.clone())
-                    .disabled(!line.locked.is_empty())
+                    .disabled(locked)
                     .dropdown_menu(move |menu, _, _| {
                         options.iter().fold(menu, |menu, o| {
-                            let (app, widget, id) = (app.clone(), widget.clone(), id.clone());
+                            let (app, pick) = (app.clone(), pick.clone());
                             let (value, label) = (o.value.clone(), o.label.clone());
                             let (says, note) = (label.clone(), o.note.clone());
                             let item = PopupMenuItem::element(move |_, cx| {
@@ -721,10 +940,10 @@ impl BunshnApp {
                             menu.item(
                                 item.accessibility_label(label)
                                     .checked(o.value == picked)
-                                    .on_click(move |_, _, cx| {
+                                    .on_click(move |_, window, cx| {
                                         let value = value.clone();
                                         app.update(cx, |app, cx| {
-                                            app.pick_in_widget(&widget, &id, value, cx)
+                                            app.pick_in_widget(&pick, value, window, cx)
                                         })
                                     }),
                             )
@@ -735,11 +954,11 @@ impl BunshnApp {
             _ => Switch::new(SharedString::from(name.clone()))
                 .small()
                 .checked(picked == "true")
-                .disabled(!line.locked.is_empty())
+                .disabled(locked)
                 .accessibility_label(line.title.clone())
-                .on_click(move |on, _, cx| {
+                .on_click(move |on, window, cx| {
                     let value = on.to_string();
-                    app.update(cx, |app, cx| app.pick_in_widget(&widget, &id, value, cx))
+                    app.update(cx, |app, cx| app.pick_in_widget(&pick, value, window, cx))
                 })
                 .into_any_element(),
         };
@@ -764,31 +983,59 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn pick_in_widget(&mut self, widget: &At, id: &str, value: String, cx: &mut Context<Self>) {
+    fn pick_in_widget(
+        &mut self,
+        pick: &Pick,
+        value: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Pick { widget, id, .. } = pick;
+        if let Some(press) = &pick.press {
+            let now = Picks::from([(id.clone(), value.clone())]);
+            let Some(w) = self.held(&widget.0, &widget.1) else {
+                return;
+            };
+            let (rev, values) = (w.rev, w.view.values(press, &now));
+            if self.press_widget(
+                &widget.0,
+                &widget.1,
+                press,
+                Some((None, values)),
+                &pick.thread,
+                window,
+                cx,
+            ) {
+                let acted = (rev, id.clone(), value);
+                self.widgets.acted.insert(widget.clone(), acted);
+            }
+            return;
+        }
         let picks = self.widgets.picks.entry(widget.clone()).or_default();
-        picks.insert(id.to_owned(), value);
+        picks.insert(id.clone(), value);
         cx.notify();
     }
 
-    /// The server knows what the press does, and says what is left to do here. `again`: the user's
-    /// answer to its question, with what stood in the widget then.
+    /// The server knows what the press does, and says what is left to do here. `with`: the user's
+    /// answer to its question, if there was one, and what goes with the press. Gives whether it was
+    /// asked for.
     #[allow(clippy::too_many_arguments)]
     fn press_widget(
         &mut self,
         env: &str,
         id: &str,
         press: &Press,
-        again: Option<(String, String)>,
+        with: Option<(Option<String>, String)>,
         thread: &ThreadId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.widgets.pressed.is_some() || !self.env(env).is_some_and(|e| e.connected()) {
-            return;
+            return false;
         }
         let none = Picks::new();
-        let (confirm, values) = match again {
-            Some((confirm, values)) => (Some(confirm), values),
+        let (confirm, values) = match with {
+            Some(with) => with,
             None => {
                 let picks = self.widgets.picks.get(&at(env, id)).unwrap_or(&none);
                 let held = self.held(env, id);
@@ -817,6 +1064,12 @@ impl BunshnApp {
                 // It can have changed the branch and the files, also where it failed.
                 app.fetch_branch_list(false, cx);
                 app.checkout_moved(&thread, window, cx);
+            }
+            if !matches!(
+                reply,
+                Some(Ok(Response::WidgetPressed(WidgetPressed::Done)))
+            ) {
+                app.widgets.acted.remove(&at(&here, &id));
             }
             let did = match reply {
                 Some(Ok(Response::WidgetPressed(did))) => did,
@@ -854,15 +1107,16 @@ impl BunshnApp {
                 WidgetPressed::Choose { text, ways } => {
                     let view = cx.entity();
                     let go = move |way: &WidgetWay, window: &mut Window, cx: &mut App| {
-                        let yes = Some((way.confirm.clone(), values.clone()));
+                        let yes = Some((Some(way.confirm.clone()), values.clone()));
                         view.update(cx, |app, cx| {
-                            app.press_widget(&here, &id, &press, yes, &thread, window, cx)
+                            app.press_widget(&here, &id, &press, yes, &thread, window, cx);
                         });
                     };
                     app.ask_ways(text, ways, go, window, cx);
                 }
             }
         });
+        true
     }
 
     /// A question with one way to go on or more; the first is the nearest to hand. Enter presses the
@@ -936,7 +1190,32 @@ impl BunshnApp {
             return cx.open_url(&url);
         }
         if let Some(id) = text("thread") {
-            return self.open_thread(ThreadId(id), window, cx);
+            let id = ThreadId(id);
+            // What works for this chat shows beside it.
+            return match self.threads_below().iter().any(|(_, t)| t.id == id) {
+                true => self.open_kid_panel(id, window, cx),
+                false => self.open_thread(id, window, cx),
+            };
+        }
+        if let Some(turn) = text("turn") {
+            self.pick_diff_turn(Some(TurnId(turn)));
+            return self.show_tab(PanelTab::Diff, window, cx);
+        }
+        if let Some(stash) = text("stash") {
+            self.pick_stash(stash);
+            self.show_tab(PanelTab::Diff, window, cx);
+            return self.refresh_diff(cx);
+        }
+        if let Some(run) = text("run").and_then(|n| n.parse().ok()) {
+            return self.show_terminal(run, cx);
+        }
+        if let (Some(call), Some(id)) = (text("helper"), self.selected.clone()) {
+            return self.open_helper(id, call, window, cx);
+        }
+        if let Some(id) = text("note").and_then(|n| n.parse::<i64>().ok()) {
+            let notes = &self.prefs.memory.of_thread;
+            let note = notes.iter().find(|n| n.id == id);
+            return self.open_memory(note.map(|n| (n.scope.clone(), id)), cx);
         }
         if let Some(path) = text("file") {
             let line = to["line"].as_u64().unwrap_or(1).saturating_sub(1);
@@ -958,6 +1237,9 @@ impl BunshnApp {
                 self.show_in_main(window, cx, |app, _, cx| app.open_computer(env, cx))
             }
             Some("changes") => self.show_tab(PanelTab::Diff, window, cx),
+            Some("memory") => self.open_memory(None, cx),
+            Some("automations") => self.open_automations(window, cx),
+            Some("limits") => self.open_limit_lens(cx),
             Some("files") => self.show_tab(PanelTab::Files, window, cx),
             Some("scratchpad") => self.show_tab(PanelTab::Scratch, window, cx),
             Some("terminal") => {
@@ -1043,7 +1325,8 @@ mod tests {
             app.threads = vec![working(1)];
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(t1());
-            app.settings.places.open(PanelTab::Context);
+            app.settings.places.open(PanelTab::Side);
+            app.settings.side_open = true;
             before(app);
             app.apply(env, NetEvent::Status(Status::Connected), window, cx);
         });
@@ -1316,6 +1599,16 @@ mod tests {
         assert!(!drawn(cx, "pull") && !drawn(cx, "widget-w3-head"));
     }
 
+    /// A pick in "w3" that waits for its button.
+    fn plain(env: &str, id: &str) -> super::Pick {
+        super::Pick {
+            widget: super::at(env, "w3"),
+            id: id.into(),
+            press: None,
+            thread: t1(),
+        }
+    }
+
     fn pressed_with(cmd: &Cmd) -> Value {
         let Request::PressWidget { values, .. } = &cmd.req else {
             panic!("a press")
@@ -1348,7 +1641,7 @@ mod tests {
         rig.app.update_in(cx, |app, window, cx| {
             assert!(window.has_active_dialog(cx));
             let env = app.envs[0].cfg.id.clone();
-            app.pick_in_widget(&super::at(&env, "w3"), "how", "Merge".into(), cx);
+            app.pick_in_widget(&plain(&env, "how"), "Merge".into(), window, cx);
         });
         // Nothing is merged by a key that was meant for something else.
         cx.simulate_keystrokes("enter");
@@ -1366,9 +1659,9 @@ mod tests {
             confirm: "y".into(),
         };
         rig.answer(cx, &cmd, ask);
-        rig.app.update(cx, |app, cx| {
+        rig.app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
-            app.pick_in_widget(&super::at(&env, "w3"), "branch", "true".into(), cx);
+            app.pick_in_widget(&plain(&env, "branch"), "true".into(), window, cx);
         });
         rig.click(cx, "way-0");
         let (_, yes, cmd) = rig.press();
@@ -1488,5 +1781,102 @@ mod tests {
             )
         };
         assert!(!rig.asked.iter().any(|c| sends(&c.req)));
+    }
+
+    fn own(id: &str, source: &str, folded: bool, parts: Value) -> Widget {
+        let content = json!({"schema": 1, "title": {"text": source}, "parts": parts});
+        let mut w = widget(id, json!({"kind": "bunshn"}), &content.to_string());
+        w.about = json!({"maker": {"kind": "bunshn"}, "source": source, "order": 1, "put": 0,
+            "folded": {"computer": folded, "phone": true}})
+        .to_string();
+        w
+    }
+
+    #[gpui_kit::test]
+    fn a_dot_says_what_wants_a_look_until_it_was_on_show(cx: &mut TestAppContext) {
+        let failed =
+            |title: &str| json!([{"part": "list", "rows": [{"title": title, "state": "failed"}]}]);
+        let full = json!([{"part": "progress", "title": "Full", "value": 90, "state": "failed"}]);
+        let list = vec![own("w5", "context", false, full)];
+        let hidden = |app: &mut BunshnApp| app.settings.side_open = false;
+        let (mut rig, cx) = rig(cx, list, hidden);
+        rig.shows(cx);
+        assert!(!drawn(cx, "side-dot"), "the message box shows that");
+        let news = |rig: &mut Rig, cx: &mut VisualTestContext, rev, title: &str| {
+            let mut w = own("w6", "threads", false, failed(title));
+            w.rev = rev;
+            rig.list.truncate(1);
+            rig.list.push(w);
+            let (scope, id) = (of_thread(&t1()), "w6".into());
+            rig.hear(cx, EphemeralEvent::WidgetChanged { scope, id, rev });
+        };
+        news(&mut rig, cx, 1, "Docs");
+        assert!(drawn(cx, "side-dot") && !drawn(cx, "widget-w6-head"));
+        rig.click(cx, "toggle-side");
+        assert!(!drawn(cx, "side-dot") && drawn(cx, "widget-w6-head"));
+        rig.click(cx, "toggle-side");
+        // The same in a new content is no news, another one is.
+        news(&mut rig, cx, 2, "Docs");
+        assert!(!drawn(cx, "side-dot"));
+        news(&mut rig, cx, 3, "Tests");
+        assert!(drawn(cx, "side-dot"));
+    }
+
+    /// The cards from before had their folds here, also the two that began folded; and the marks
+    /// beside the message box unfold theirs.
+    #[gpui_kit::test]
+    fn all_cards_are_widgets_and_keep_their_folds(cx: &mut TestAppContext) {
+        let list = || {
+            let text = json!([{"part": "text", "text": "a"}]);
+            vec![
+                own("w5", "context", false, text.clone()),
+                own("w6", "usage", true, text.clone()),
+                own("w7", "details", true, text),
+            ]
+        };
+        let flipped = |app: &mut BunshnApp| {
+            app.settings.cards_flipped = vec!["context".into(), "usage".into()];
+        };
+        let (mut rig, cx) = rig(cx, list(), flipped);
+        assert!(drawn(cx, "details"), "an older server");
+        rig.shows(cx);
+        assert!(!drawn(cx, "details") && drawn(cx, "widget-w7-head"));
+        let folds = |rig: &mut Rig| -> Vec<(String, Value)> {
+            let all = rig.set().into_iter();
+            all.map(|(id, change, _)| (id, change["fold"].clone()))
+                .collect()
+        };
+        let want = [
+            ("w5".to_owned(), json!(true)),
+            ("w6".to_owned(), json!(false)),
+        ];
+        assert_eq!(folds(&mut rig), want);
+        assert!(drawn(cx, "widget-w6-parts.0") && !drawn(cx, "widget-w5-parts.0"));
+        rig.app
+            .update_in(cx, |app, window, cx| app.open_card("context", window, cx));
+        rig.serve(cx);
+        assert!(drawn(cx, "widget-w5-parts.0"));
+    }
+
+    #[gpui_kit::test]
+    fn a_switch_that_acts_shows_at_once_and_goes_back_if_refused(cx: &mut TestAppContext) {
+        let parts = json!([{"part": "switch", "id": "auto", "label": "Go on", "value": false,
+            "act": 3, "must": ["do"], "do": {"action": "command", "name": "auto-continue"}}]);
+        let (mut rig, cx) = rig(cx, vec![own("w5", "details", false, parts)], |_| {});
+        rig.shows(cx);
+        let on = |rig: &Rig, cx: &mut VisualTestContext| {
+            rig.app
+                .read_with(cx, |app, _| !app.widgets.acted.is_empty())
+        };
+        rig.click(cx, "widget-w5-parts.0-pick");
+        let (part, _, cmd) = rig.press();
+        assert_eq!(
+            (&*part, pressed_with(&cmd)),
+            ("auto", json!({"auto": true}))
+        );
+        assert!(on(&rig, cx));
+        cmd.reply.try_send(Err("no".into())).unwrap();
+        rig.serve(cx);
+        assert!(!on(&rig, cx));
     }
 }

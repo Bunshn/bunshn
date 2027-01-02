@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::unsent::{all, both};
-use bunshn_client::widgets::{self as form, Board, Held, Kind, Line, Picks, Press, View};
+use bunshn_client::widgets::{self as form, Bar, Board, Held, Kind, Line, Picks, Press, View};
 use bunshn_protocol::{
     EphemeralEvent, MessageTo, PlanEntry, PlanStatus, Request, ThreadId, ThreadStatus, Unsent,
     WidgetPressed,
@@ -34,6 +34,9 @@ pub struct Widgets {
     /// The values that the computer asked about, by the `confirm` of its question: a yes goes with
     /// these, whatever is picked by then.
     asked: HashMap<String, String>,
+    /// By widget and part, what a choice or a switch was pressed with at once, and the revision
+    /// that it was pressed on: it is drawn until the computer sends another one.
+    at_once: HashMap<(String, String), (u64, String)>,
 }
 
 /// A widget, ready to be drawn.
@@ -57,6 +60,8 @@ pub struct Widget {
     pub hidden: bool,
     /// Why its buttons do nothing now.
     pub off: String,
+    /// Bunshn's own of all that works below the chat: it takes the place of the app's own list.
+    pub work: bool,
     /// None while it is folded.
     pub lines: Vec<WidgetLine>,
     /// Lines that `turn_widget` with "*" shows too.
@@ -88,6 +93,10 @@ pub enum LineIs {
     Choice,
     /// `value` is "true" or "false", for `pick_widget`.
     Switch,
+    /// A bar: `share` of it, with a tick at `mark`. `note` says it in words.
+    Progress,
+    /// `bars` beside each other. `note` stands below the first, `value` below the last.
+    Columns,
     /// Something this app cannot do; `title` says so.
     Update,
 }
@@ -111,6 +120,18 @@ pub struct WidgetLine {
     pub options: Vec<WidgetOption>,
     /// Why it cannot be changed.
     pub locked: String,
+    /// Of a bar, from 0 to 1.
+    pub share: f32,
+    pub mark: Option<f32>,
+    pub bars: Vec<WidgetBar>,
+}
+
+/// A column: `share` of the height that there is.
+#[derive(uniffi::Record, Debug, Clone, PartialEq)]
+pub struct WidgetBar {
+    pub title: String,
+    pub share: f32,
+    pub state: WidgetMark,
 }
 
 #[derive(uniffi::Record, Debug, Clone, PartialEq)]
@@ -175,6 +196,17 @@ pub enum WidgetDid {
     Web {
         url: String,
     },
+    /// A helper of this chat, by its call. `opens`: there are steps of it to open.
+    Helper {
+        id: String,
+        opens: bool,
+    },
+    /// The notes of a project, at one of them if `note` says so.
+    Memory {
+        project: String,
+        note: Option<i64>,
+    },
+    Automations,
 }
 
 impl From<form::State> for WidgetMark {
@@ -219,6 +251,8 @@ fn line(l: &Line, open: bool, picks: &Picks, now: i64) -> WidgetLine {
             Kind::Button => LineIs::Button,
             Kind::Choice => LineIs::Choice,
             Kind::Switch => LineIs::Switch,
+            Kind::Progress => LineIs::Progress,
+            Kind::Columns => LineIs::Columns,
             Kind::Update => LineIs::Update,
         },
         depth: l.depth.into(),
@@ -232,6 +266,19 @@ fn line(l: &Line, open: bool, picks: &Picks, now: i64) -> WidgetLine {
         value: l.picked(picks).to_owned(),
         options: l.options.iter().map(WidgetOption::from).collect(),
         locked: l.locked.clone(),
+        share: l.share,
+        mark: l.mark,
+        bars: l.bars.iter().map(WidgetBar::from).collect(),
+    }
+}
+
+impl From<&Bar> for WidgetBar {
+    fn from(b: &Bar) -> Self {
+        Self {
+            title: b.title.clone(),
+            share: b.share,
+            state: b.state.into(),
+        }
     }
 }
 
@@ -276,6 +323,7 @@ fn widget(
         open,
         hidden: false,
         off: String::new(),
+        work: false,
         lines: lines
             .iter()
             .map(|(l, o)| line(l, *o, picks, now_ms()))
@@ -315,8 +363,8 @@ impl State {
         let of = &self.widgets;
         let fold = of.folds.get(&w.id).filter(|(rev, _)| *rev == w.rev);
         let open = !fold.map_or(w.about.folded.1, |(_, fold)| *fold);
-        let (turned, picks) = (of.turned.get(&w.id), of.picks.get(&w.id));
-        let mut drawn = widget(&w.id, &w.view, open, turned, picks);
+        let (turned, picks) = (of.turned.get(&w.id), of.shown_picks(&w.id));
+        let mut drawn = widget(&w.id, &w.view, open, turned, Some(&picks));
         // What an agent said is at work does not turn for ever: only while the open chat works.
         let works = self
             .open_thread()
@@ -333,6 +381,7 @@ impl State {
             by: form::made_by(&w.about, now_ms()).unwrap_or_default(),
             hidden: w.about.hidden,
             off: w.about.off.clone(),
+            work: w.about.maker.is_empty() && w.about.source == "threads",
             ..drawn
         }
     }
@@ -434,48 +483,49 @@ impl Inner {
 impl Widgets {
     /// What goes with a press of this part.
     fn values(&self, id: &str, part: &str, act: u64) -> String {
-        let none = Picks::new();
-        let picks = self.picks.get(id).unwrap_or(&none);
+        let picks = self.shown_picks(id);
         let view = self.board.get(id).map(|w| &w.view);
         let its = view.and_then(|v| {
             let all = v.lines.iter().filter_map(|l| l.press.as_ref());
             let press = all
                 .chain(&v.press)
                 .find(|p| p.part == part && p.act == act)?;
-            Some(v.values(press, picks))
+            Some(v.values(press, &picks))
         });
         its.unwrap_or_else(|| "{}".into())
     }
 
+    /// What the choices and switches of a widget are drawn with, over its content.
+    fn shown_picks(&self, id: &str) -> Picks {
+        let rev = self.board.get(id).map(|w| w.rev);
+        let mut picks = self.picks.get(id).cloned().unwrap_or_default();
+        for ((widget, part), (on, value)) in &self.at_once {
+            if widget == id && Some(*on) == rev {
+                picks.insert(part.clone(), value.clone());
+            }
+        }
+        picks
+    }
+
+    /// A press of a choice or a switch that has a `do` takes what was just picked.
+    fn press_at_once(&mut self, id: &str, part: &str, act: u64) {
+        let Some(w) = self.board.get(id) else {
+            return;
+        };
+        let its = w.view.lines.iter().any(|l| {
+            matches!(l.kind, Kind::Choice | Kind::Switch)
+                && (l.press.as_ref()).is_some_and(|p| p.part == part && p.act == act)
+        });
+        let rev = w.rev;
+        let picked = its.then(|| self.picks.get_mut(id)?.remove(part));
+        if let Some(value) = picked.flatten() {
+            let key = (id.to_owned(), part.to_owned());
+            self.at_once.insert(key, (rev, value));
+        }
+    }
+
     pub fn offline(&mut self) {
         self.board.lost();
-    }
-}
-
-fn target(json: &str) -> Result<WidgetDid, CoreError> {
-    let to: Value = serde_json::from_str(json).unwrap_or_default();
-    let text = |name: &str| to[name].as_str().map(str::to_owned);
-    if let Some(url) = text("web") {
-        return Ok(WidgetDid::Web { url });
-    }
-    if let Some(id) = text("thread") {
-        return Ok(WidgetDid::Thread { id });
-    }
-    if let Some(path) = text("file") {
-        let line = to["line"].as_u64().and_then(|n| u32::try_from(n).ok());
-        let spot = Spot::File { path, line };
-        return Ok(WidgetDid::Place { spot });
-    }
-    match text("tool").as_deref() {
-        Some("changes") => Ok(WidgetDid::Changes),
-        Some("commit") => Ok(WidgetDid::Commit),
-        Some("git-settings") => Err(failed(
-            "These settings are on your computer only: open Settings there, and Git on its page",
-        )),
-        Some("terminal") => Ok(WidgetDid::Commands),
-        Some("scratchpad") => Ok(WidgetDid::Scratchpad),
-        Some("files") => Err(failed("The files open on your computer only")),
-        _ => Err(failed(form::UPDATE)),
     }
 }
 
@@ -547,6 +597,28 @@ impl Core {
         act: u64,
         confirm: Option<String>,
     ) -> Result<WidgetDid, CoreError> {
+        let key = (id.clone(), part.clone());
+        let did = self.send_press(thread_id, id, part, act, confirm).await;
+        // It did not go through: a choice or a switch is as its content has it again.
+        if !matches!(did, Ok(WidgetDid::Done)) {
+            let gone = lock(&self.inner).state.widgets.at_once.remove(&key);
+            if gone.is_some() {
+                self.listener.changed();
+            }
+        }
+        did
+    }
+}
+
+impl Core {
+    async fn send_press(
+        &self,
+        thread_id: String,
+        id: String,
+        part: String,
+        act: u64,
+        confirm: Option<String>,
+    ) -> Result<WidgetDid, CoreError> {
         let thread = ThreadId(thread_id);
         let (on, values) = {
             let mut me = lock(&self.inner);
@@ -554,6 +626,7 @@ impl Core {
             let said = confirm.as_ref().and_then(|c| of.asked.get(c).cloned());
             // One question at a time is on the screen.
             of.asked.clear();
+            of.press_at_once(&id, &part, act);
             let values = said.unwrap_or_else(|| of.values(&id, &part, act));
             (me.computer.clone(), values)
         };
@@ -592,7 +665,7 @@ impl Core {
                 if log["log"].is_string() {
                     return self.check_log(&on, thread, &log).await;
                 }
-                return target(&to);
+                return lock(&self.inner).target(&thread, &to);
             }
             WidgetPressed::Put { text, files } => (text, files),
         };
@@ -610,6 +683,71 @@ impl Core {
         drop(me);
         self.listener.changed();
         Ok(WidgetDid::Written)
+    }
+}
+
+impl Inner {
+    /// The screen of the phone that `json` names, as a press in the chat `thread` asks for it.
+    fn target(&self, thread: &ThreadId, json: &str) -> Result<WidgetDid, CoreError> {
+        let to: Value = serde_json::from_str(json).unwrap_or_default();
+        let text = |name: &str| to[name].as_str().map(str::to_owned);
+        let place = |spot| Ok(WidgetDid::Place { spot });
+        if let Some(url) = text("web") {
+            return Ok(WidgetDid::Web { url });
+        }
+        if let Some(id) = text("thread") {
+            return Ok(WidgetDid::Thread { id });
+        }
+        if let Some(path) = text("file") {
+            let line = to["line"].as_u64().and_then(|n| u32::try_from(n).ok());
+            return place(Spot::File { path, line });
+        }
+        if let Some(turn_id) = text("turn") {
+            let turns = self.state.logs.get(thread).map(|log| &log.turns[..]);
+            let at = turns.and_then(|t| t.iter().position(|t| t.turn_id.0 == turn_id));
+            let title = at.map_or_else(|| "Changes".into(), |i| format!("Turn {}", i + 1));
+            return place(Spot::Change {
+                turn_id,
+                title,
+                path: None,
+            });
+        }
+        if let Some(run) = text("run").and_then(|n| n.parse().ok()) {
+            return place(Spot::Command { run });
+        }
+        if let Some(id) = text("helper") {
+            let opens = self.state.helpers.opens(thread, &id);
+            return Ok(WidgetDid::Helper { id, opens });
+        }
+        let memory = |note| match self.state.thread(thread) {
+            Some(t) => Ok(WidgetDid::Memory {
+                project: t.project_id.0.clone(),
+                note,
+            }),
+            None => Err(failed("That thread is not there any more")),
+        };
+        if let Some(note) = text("note").and_then(|n| n.parse().ok()) {
+            return memory(Some(note));
+        }
+        if to["stash"].is_string() {
+            return Err(failed("What a stash holds is on your computer only"));
+        }
+        match text("tool").as_deref() {
+            Some("changes") => Ok(WidgetDid::Changes),
+            Some("commit") => Ok(WidgetDid::Commit),
+            Some("git-settings") => Err(failed(
+                "These settings are on your computer only: open Settings there, and Git on its page",
+            )),
+            Some("terminal") => Ok(WidgetDid::Commands),
+            Some("scratchpad") => Ok(WidgetDid::Scratchpad),
+            Some("memory") => memory(None),
+            Some("automations") => Ok(WidgetDid::Automations),
+            Some("limits") => Err(failed(
+                "The limits of all accounts are on your computer only",
+            )),
+            Some("files") => Err(failed("The files open on your computer only")),
+            _ => Err(failed(form::UPDATE)),
+        }
     }
 }
 

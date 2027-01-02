@@ -39,8 +39,10 @@ pub const ICONS: &[&str] = &[
     "clock",
     "download",
     "eye",
+    "file-diff",
     "file-text",
     "folder",
+    "gauge",
     "git-branch",
     "git-pull-request",
     "globe",
@@ -56,14 +58,16 @@ pub const ICONS: &[&str] = &[
     "search",
     "settings",
     "sparkles",
+    "split",
     "terminal",
     "wrench",
+    "zap",
 ];
 /// For a widget that names no icon, or one that the app does not know.
 pub const ICON: &str = "layers";
 
 /// The tools that `open` can name. `commit` is where the user commits, `git-settings` where the
-/// computer signs in to a git host.
+/// computer signs in to a git host, `limits` what is used of the plans of all accounts.
 pub const TOOLS: &[&str] = &[
     "changes",
     "files",
@@ -71,6 +75,16 @@ pub const TOOLS: &[&str] = &[
     "scratchpad",
     "commit",
     "git-settings",
+    "memory",
+    "automations",
+    "limits",
+];
+
+/// What else `open` can name, one at a time. `turn`: what that turn of the chat changed; `stash`:
+/// what it holds; `run`: the terminal of a command; `helper`: a sub-agent, by the call that began
+/// it; `note`: one of Memory. An app shows `thread` beside the chat if it works for that.
+const TARGETS: &[&str] = &[
+    "tool", "thread", "file", "web", "log", "turn", "stash", "run", "helper", "note",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,6 +123,10 @@ enum Is {
     Flag,
     /// Unix milliseconds.
     Time,
+    /// From 0 to 100.
+    Percent,
+    /// From 0 on.
+    Amount,
     Action,
     /// An object with these fields.
     Of(&'static [Field]),
@@ -154,9 +172,11 @@ const ROW: &[Field] = &[
     ("disabled", Is::Line(200), false),
     ("warning", Is::Line(200), false),
 ];
+/// `note`: what it does, where there is room or a pointer over it.
 const BUTTON: &[Field] = &[
     ("id", Is::Id, true),
     ("label", Is::Line(40), true),
+    ("note", Is::Line(120), false),
     ("do", Is::Action, true),
     ("takes", Is::Takes, false),
     ("disabled", Is::Line(200), false),
@@ -167,12 +187,14 @@ const OPTION: &[Field] = &[
     ("label", Is::Line(120), true),
     ("note", Is::Line(120), false),
 ];
-/// One of several. `value` is what is picked at first.
+/// One of several. `value` is what is picked at first. With a `do` a pick is a press, which takes
+/// what was picked; so for a switch.
 const CHOICE: &[Field] = &[
     ("id", Is::Id, true),
     ("label", Is::Line(120), true),
     ("options", Is::Options, true),
     ("value", Is::Line(64), true),
+    ("do", Is::Action, false),
     ("disabled", Is::Line(200), false),
 ];
 const SWITCH: &[Field] = &[
@@ -180,7 +202,31 @@ const SWITCH: &[Field] = &[
     ("label", Is::Line(120), true),
     ("note", Is::Line(300), false),
     ("value", Is::Flag, true),
+    ("do", Is::Action, false),
     ("disabled", Is::Line(200), false),
+];
+/// A bar that is full at 100. `note` says it in words, `mark` is a tick on it, `until` when it
+/// starts anew.
+const PROGRESS: &[Field] = &[
+    ("title", Is::Line(120), true),
+    ("value", Is::Percent, true),
+    ("note", Is::Line(120), false),
+    ("state", Is::State, false),
+    ("mark", Is::Percent, false),
+    ("until", Is::Time, false),
+];
+const COLUMN: &[Field] = &[
+    ("title", Is::Line(120), true),
+    ("value", Is::Amount, true),
+    ("state", Is::State, false),
+];
+/// Columns beside each other, the highest as high as there is room. `from` and `to` stand below
+/// the first and the last.
+const COLUMNS: &[Field] = &[
+    ("title", Is::Line(120), true),
+    ("from", Is::Line(40), false),
+    ("to", Is::Line(40), false),
+    ("rows", Is::Rows(COLUMN), true),
 ];
 /// The parts of schema 1. Names of Bunshn's own, never changed.
 const PARTS: &[(&str, &[Field])] = &[
@@ -204,11 +250,16 @@ const PARTS: &[(&str, &[Field])] = &[
     ("button", BUTTON),
     ("choice", CHOICE),
     ("switch", SWITCH),
+    ("progress", PROGRESS),
+    ("columns", COLUMNS),
 ];
 const MAX_OPTIONS: usize = 20;
 
 /// Fields that an app has to know before it lets the user press.
 const MUST: &[&str] = &["disabled", "warning", "takes"];
+/// The same for a choice or a switch: an app from before they had a `do` would show one that does
+/// nothing.
+const MUST_INPUT: &[&str] = &["disabled", "do"];
 /// The same in a `do`: an app from before `command` asked with the words for a web address.
 const MUST_DO: &[&str] = &["name"];
 
@@ -236,7 +287,13 @@ pub fn examples() -> Value {
                 {"value": "all", "label": "All"}]},
         {"part": "switch", "id": "tests", "label": "With tests", "value": true},
         {"part": "button", "id": "go", "label": "Start", "takes": ["which", "tests"],
-            "do": {"action": "message", "say": "Fix the bugs"}}
+            "do": {"action": "message", "say": "Fix the bugs"}},
+        {"part": "switch", "id": "nightly", "label": "Each night", "value": false,
+            "do": {"action": "message", "say": "Change when the tests run"}},
+        {"part": "progress", "title": "Upload", "value": 62, "note": "31 of 50 MB"},
+        {"part": "columns", "title": "Failures each day", "from": "Mon", "to": "Tue",
+            "rows": [{"title": "Mon: 2", "value": 2},
+                {"title": "Tue: 5", "value": 5, "state": "failed"}]}
     ])
 }
 
@@ -328,7 +385,9 @@ impl Check {
                 at(path, "id")
             ));
         }
-        let does = fields.iter().any(|f| f.0 == "do");
+        // A choice and a switch have these without one too.
+        let has = |name: &str| fields.iter().any(|f| f.0 == name);
+        let does = has("do") && !has("value");
         for name in ["label", "disabled", "warning"] {
             if does && out.contains_key(name) && !out.contains_key("do") {
                 return Err(format!("{}: only together with a do", at(path, name)));
@@ -371,6 +430,14 @@ impl Check {
             Is::Time => match v.as_i64() {
                 Some(ms) if is_time(ms) => Ok(ms.into()),
                 _ => wrong("a time in milliseconds since 1970"),
+            },
+            Is::Percent => match v.as_f64() {
+                Some(n) if (0. ..=100.).contains(&n) => Ok(v.clone()),
+                _ => wrong("a number from 0 to 100"),
+            },
+            Is::Amount => match v.as_f64() {
+                Some(n) if n >= 0. => Ok(v.clone()),
+                _ => wrong("a number from 0 on"),
             },
             Is::Action => self.action(v, path),
             Is::Of(fields) => match v {
@@ -486,15 +553,24 @@ impl Check {
         }
     }
 
+    /// What an `open` can have. `page` opens without being shown first, where the host has no log.
+    fn may_open(&self, name: &str) -> bool {
+        TARGETS.contains(&name) || name == "line" || (self.own && name == "page")
+    }
+
     fn action(&self, v: &Value, path: &str) -> Result<Value, String> {
         let Value::Object(given) = v else {
             return Err(format!("{path}: has to be an object with an action"));
         };
         let fields: &[&str] = match given.get("action").and_then(Value::as_str) {
             Some("message") => &["say"],
-            // `page` opens without being shown first, where the host has no log.
-            Some("open") if self.own => &["tool", "thread", "file", "line", "web", "log", "page"],
-            Some("open") => &["tool", "thread", "file", "line", "web", "log"],
+            Some("open") => match given.keys().find(|k| *k != "action" && !self.may_open(k)) {
+                None => &[],
+                Some(name) => {
+                    let shown: String = name.chars().filter(|c| !hides(*c)).take(40).collect();
+                    return Err(format!("{path}.{shown}: not known here"));
+                }
+            },
             // A title has no place for the label that says so.
             Some("run" | "script") if path == "title.do" => {
                 return Err(format!("{path}.action: not in a title; use a button"));
@@ -516,7 +592,7 @@ impl Check {
         };
         if let Some(name) = given
             .keys()
-            .find(|k| *k != "action" && !fields.contains(&k.as_str()))
+            .find(|k| *k != "action" && !fields.is_empty() && !fields.contains(&k.as_str()))
         {
             let shown: String = name.chars().filter(|c| !hides(*c)).take(40).collect();
             return Err(format!("{path}.{shown}: not known here"));
@@ -546,12 +622,10 @@ impl Check {
                 text("name", 64, false)?.ok_or_else(|| format!("{path}.name: is missing"))?;
             }
             _ => {
-                let to = ["tool", "thread", "file", "web", "log"];
-                let to: Vec<&str> = to.into_iter().filter(|t| given.contains_key(*t)).collect();
+                let to = TARGETS.iter().copied();
+                let to: Vec<&str> = to.filter(|t| given.contains_key(*t)).collect();
                 let [to] = to[..] else {
-                    return Err(format!(
-                        "{path}: open takes one of tool, thread, file, web and log"
-                    ));
+                    return Err(format!("{path}: open takes one of {}", TARGETS.join(", ")));
                 };
                 let it = text(to, 2000, false)?;
                 let it = it.as_ref().and_then(Value::as_str).unwrap_or_default();
@@ -711,14 +785,20 @@ pub fn pressed(content: &Value) -> Vec<(&str, &Value)> {
 /// The choice or switch `id` of a content.
 fn input<'a>(parts: &'a Value, id: &str) -> Option<&'a Value> {
     parts.as_array().into_iter().flatten().find_map(|p| {
-        let its = matches!(p["part"].as_str(), Some("choice" | "switch")) && p["id"] == *id;
+        let its = is_input(p) && p["id"] == *id;
         its.then_some(p).or_else(|| input(&p["parts"], id))
     })
 }
 
+fn is_input(part: &Value) -> bool {
+    matches!(part["part"].as_str(), Some("choice" | "switch"))
+}
+
+/// What goes with a press of `button`: a choice or a switch that is pressed takes itself.
 fn taken(button: &Value) -> impl Iterator<Item = &str> {
+    let own = button.get("id").filter(|_| is_input(button));
     let ids = button["takes"].as_array().into_iter().flatten();
-    ids.filter_map(Value::as_str)
+    ids.chain(own).filter_map(Value::as_str)
 }
 
 /// What the user entered for `button` of a checked content: a value for each choice and switch that
@@ -817,6 +897,7 @@ pub fn filled(content: &Value, acts: &Acts) -> Value {
             .iter()
             .copied()
             .filter(|m| o.get(m).is_some())
+            .chain((is_input(o) && o.get("do").is_some()).then_some("do"))
             .collect();
         let act = id
             .or(o["id"].as_str())
@@ -860,6 +941,14 @@ fn plain(part: &Value) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     match part["part"].as_str().unwrap_or_default() {
         "button" => out.extend(text(part, "label")),
+        "progress" => {
+            let note = text(part, "note").unwrap_or_else(|| format!("{}%", part["value"]));
+            out.push(format!(
+                "{}: {note}",
+                text(part, "title").unwrap_or_default()
+            ));
+        }
+        "columns" => out.extend(text(part, "title")),
         "choice" | "switch" => {
             let picked = match part["value"].as_bool() {
                 Some(true) => Some("yes".to_owned()),
@@ -929,8 +1018,20 @@ pub enum Kind {
     Choice,
     /// On or off; `value` is "true" or "false" at first.
     Switch,
+    /// A bar: `share` of it, with a tick at `mark`. `note` says it in words.
+    Progress,
+    /// `bars` beside each other. `note` stands below the first, `value` below the last.
+    Columns,
     /// Something that this app cannot do; `title` says so.
     Update,
+}
+
+/// A column: `share` of the height that there is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bar {
+    pub title: String,
+    pub share: f32,
+    pub state: State,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -947,12 +1048,17 @@ pub struct Line {
     pub press: Option<Press>,
     /// A group's first state.
     pub folded: bool,
-    /// The rest is of a choice or a switch: its id, for what the user picks.
+    /// The next four are of a choice or a switch: its id, for what the user picks. With a `press`
+    /// that is pressed at once when something else is picked.
     pub id: String,
     pub value: String,
     pub options: Vec<Opt>,
     /// Why it cannot be changed.
     pub locked: String,
+    /// Of a bar, from 0 to 1.
+    pub share: f32,
+    pub mark: Option<f32>,
+    pub bars: Vec<Bar>,
 }
 
 /// What a choice offers.
@@ -1102,9 +1208,7 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         Some("message" | "command" | "run" | "script") => true,
         Some("open") => match act["tool"].as_str() {
             Some(tool) => TOOLS.contains(&tool),
-            None => ["thread", "file", "web", "log"]
-                .iter()
-                .any(|t| act[t].is_string()),
+            None => TARGETS.iter().any(|t| act[t].is_string()),
         },
         _ => false,
     };
@@ -1138,6 +1242,9 @@ fn blank(kind: Kind, depth: u8, key: String, title: String) -> Line {
         value: String::new(),
         options: Vec::new(),
         locked: String::new(),
+        share: 0.,
+        mark: None,
+        bars: Vec::new(),
     }
 }
 
@@ -1156,7 +1263,7 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
         let text = words(part, "text");
         // A button's words are in its line already.
         let known: &[&str] = match name {
-            "choice" | "switch" => MUST,
+            "choice" | "switch" => MUST_INPUT,
             _ => &[],
         };
         if !newer && name != "button" && must(part, known) {
@@ -1221,6 +1328,7 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
                 let id = part["id"].as_str().unwrap_or_default();
                 out.push(match press(part, id, MUST) {
                     Ok(Some(press)) => Line {
+                        note: words(part, "note"),
                         press: Some(press.clone()),
                         ..blank(Kind::Button, depth, key, press.label)
                     },
@@ -1230,8 +1338,35 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
                     },
                 });
             }
+            "progress" => out.push(Line {
+                note: words(part, "note"),
+                state: state(part),
+                until: part["until"].as_i64(),
+                share: share(&part["value"], 100.).unwrap_or_default(),
+                mark: share(&part["mark"], 100.),
+                ..blank(Kind::Progress, depth, key, words(part, "title"))
+            }),
+            "columns" => {
+                let most = rows(part).filter_map(|(_, r)| r["value"].as_f64());
+                let most = most.fold(0., f64::max);
+                let bar = |(_, row): (usize, &Value)| Bar {
+                    title: words(row, "title"),
+                    share: share(&row["value"], most).unwrap_or_default(),
+                    state: state(row),
+                };
+                out.push(Line {
+                    note: words(part, "from"),
+                    value: words(part, "to"),
+                    bars: rows(part).take(MAX_ROWS).map(bar).collect(),
+                    ..blank(Kind::Columns, depth, key, words(part, "title"))
+                });
+            }
             "choice" | "switch" => {
                 let id = words(part, "id");
+                let Ok(press) = press(part, &id, MUST_INPUT) else {
+                    out.push(update(depth, key));
+                    continue;
+                };
                 let option = |o: &Value| Opt {
                     value: words(o, "value"),
                     label: words(o, "label"),
@@ -1250,6 +1385,7 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
                     },
                     options: options.map(option).collect(),
                     locked: words(part, "disabled"),
+                    press,
                     id,
                     ..blank(kind, depth, key, words(part, "label"))
                 });
@@ -1266,6 +1402,12 @@ fn lines(parts: &Value, path: &str, depth: u8, newer: bool, out: &mut Vec<Line>)
             }
         }
     }
+}
+
+/// How much of `most` it is, from 0 to 1.
+fn share(v: &Value, most: f64) -> Option<f32> {
+    let n = v.as_f64()?;
+    Some((n / most).clamp(0., 1.) as f32).filter(|n| !n.is_nan())
 }
 
 fn rows(part: &Value) -> impl Iterator<Item = (usize, &Value)> {
@@ -1380,12 +1522,17 @@ pub struct Held {
 impl Held {
     /// The agent's plan, made by Bunshn.
     pub fn is_plan(&self) -> bool {
-        self.about.maker.is_empty() && self.about.source == "plan"
+        self.is_own("plan")
     }
 
     /// The thread's pull request, made by Bunshn.
     pub fn is_pull(&self) -> bool {
-        self.about.maker.is_empty() && self.about.source == "pull-request"
+        self.is_own("pull-request")
+    }
+
+    /// Bunshn's own widget of this source.
+    pub fn is_own(&self, source: &str) -> bool {
+        self.about.maker.is_empty() && self.about.source == source
     }
 }
 
@@ -1752,6 +1899,27 @@ mod tests {
                 "icon: has to be one of",
             ),
             (
+                with(json!({"part": "progress", "title": "a", "value": 101})),
+                "parts[0].value: has to be a number from 0 to 100",
+            ),
+            (
+                with(
+                    json!({"part": "columns", "title": "a", "rows": [{"title": "b", "value": -1}]}),
+                ),
+                "parts[0].rows[0].value: has to be a number from 0 on",
+            ),
+            (
+                say(json!({"action": "open", "turn": "a", "stash": "b"})),
+                "open takes one of",
+            ),
+            (
+                with(
+                    json!({"part": "switch", "id": "s", "label": "S", "value": true,
+                    "do": {"action": "command", "name": "merge"}}),
+                ),
+                "parts[0].do.action: command is only for",
+            ),
+            (
                 with(json!({"part": "chart"})),
                 "parts[0].part: has to be one of",
             ),
@@ -1991,6 +2159,66 @@ mod tests {
             let said = content("new", more).unwrap_err();
             assert!(said.contains(why), "{said:?} does not say {why:?}");
         }
+    }
+
+    #[test]
+    fn a_bar_and_columns_say_how_far_they_go() {
+        let parts = json!([
+            {"part": "progress", "title": "Context", "value": 26.5, "note": "53k of 200k",
+                "state": "warning", "mark": 50, "until": 1_798_800_000_000_i64},
+            {"part": "progress", "title": "Upload", "value": 62},
+            {"part": "columns", "title": "Cost of each turn", "from": "Turn 1", "to": "Turn 2",
+                "rows": [{"title": "$1", "value": 1}, {"title": "$4", "value": 4, "state": "failed"}]},
+            {"part": "columns", "title": "None", "rows": [{"title": "$0", "value": 0}]}]);
+        let v = check(&json!({"title": {"text": "T"}, "parts": parts}), false).unwrap();
+        let sent = filled(&v, &Acts::new());
+        // For an app that does not know them.
+        let words = |i: usize| sent["parts"][i]["text"].as_str().unwrap();
+        assert_eq!(
+            [words(0), words(1), words(2)],
+            ["Context: 53k of 200k", "Upload: 62%", "Cost of each turn"]
+        );
+        let v = read(&sent.to_string());
+        let [bar, _, columns, none] = &v.lines[..] else {
+            panic!("{:?}", v.lines);
+        };
+        assert_eq!(
+            (bar.kind, bar.share, bar.mark),
+            (Kind::Progress, 0.265, Some(0.5))
+        );
+        assert_eq!((&*bar.note, bar.state), ("53k of 200k", State::Warning));
+        let shares: Vec<f32> = columns.bars.iter().map(|b| b.share).collect();
+        assert_eq!((columns.kind, shares), (Kind::Columns, vec![0.25, 1.]));
+        assert_eq!((&*columns.note, &*columns.value), ("Turn 1", "Turn 2"));
+        assert_eq!(none.bars[0].share, 0.);
+    }
+
+    /// One with a `do` is pressed when it is changed, and takes only itself.
+    #[test]
+    fn a_switch_can_act_at_once() {
+        let switch = json!({"part": "switch", "id": "s", "label": "S", "value": false,
+            "do": {"action": "command", "name": "auto"}});
+        let kept = check(&with(switch), true).unwrap();
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            Ok::<_, ()>(n)
+        };
+        let first = acts(&kept, &Acts::new(), &mut next).unwrap();
+        // Turned, it is the same button.
+        let mut on = kept.clone();
+        on["parts"][0]["value"] = true.into();
+        assert_eq!(acts(&on, &first, &mut next).unwrap(), first);
+        let sent = filled(&kept, &first);
+        assert_eq!(sent["parts"][0]["must"], json!(["do"]));
+        let v = read(&sent.to_string());
+        let press = v.lines[0].press.clone().unwrap();
+        assert_eq!(press.takes, ["s"]);
+        let values = v.values(&press, &Picks::from([("s".into(), "true".into())]));
+        let does = pressed(&kept)[0].1;
+        let took = entered(&kept, does, &values).unwrap();
+        assert_eq!(took["s"], json!(true));
+        assert!(entered(&kept, does, "{}").is_err());
     }
 
     #[test]

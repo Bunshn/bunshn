@@ -483,6 +483,8 @@ fun WorkSheet(
             value = app.core.work(more.toUInt())
         }
     }
+    // Bunshn's own widget of the work takes the place of the list, which an older computer leaves to the phone.
+    val own = widgets.none { it.work }
     Sheet(onClose) { close ->
         val muted = MaterialTheme.colorScheme.onSurfaceVariant
         val small = MaterialTheme.typography.bodySmall
@@ -496,7 +498,7 @@ fun WorkSheet(
                 close()
             }
             if (list.rows.isEmpty() && widgets.isEmpty()) Text("Nothing works below this chat.", color = muted, style = small)
-            list.rows.forEachIndexed { i, row ->
+            if (own) list.rows.forEachIndexed { i, row ->
                 key(row.worker.key) {
                     if (i == list.going.toInt()) {
                         if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
@@ -516,7 +518,7 @@ fun WorkSheet(
                 }
             }
             // Each row is drawn, on screen or not.
-            if (list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
+            if (own && list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
                 Text("${list.more} more finished", style = small)
             }
         }

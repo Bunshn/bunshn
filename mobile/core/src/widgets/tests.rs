@@ -358,3 +358,160 @@ fn a_pull_request_is_merged_as_it_was_asked() {
     let settings = vec![open(r#"{"tool":"git-settings"}"#)];
     assert!(press(&phone, ("web", 6), None, settings).0.is_err());
 }
+
+fn side(id: &str, rev: u64, source: &str, content: &Value) -> Wire {
+    let about = json!({"maker": {"kind": "bunshn"}, "source": source, "order": 1,
+        "folded": {"computer": false, "phone": false}});
+    wire(id, rev, about, &content.to_string())
+}
+
+#[test]
+fn a_bar_and_columns_are_drawn() {
+    let phone = phone();
+    shows(&phone);
+    let until = now_ms() + 3 * 3_600_000 + 30_000;
+    let content = json!({"schema": 1, "title": {"text": "Usage"}, "parts": [
+        {"part": "progress", "title": "Week", "value": 26, "note": "26%", "mark": 50,
+            "state": "warning", "until": until},
+        {"part": "columns", "title": "Cost of each turn", "from": "Turn 1", "to": "Turn 2",
+            "rows": [{"title": "$1", "value": 1}, {"title": "$4", "value": 4, "state": "failed"}]}]});
+    give(&phone, vec![side("w3", 1, "usage", &content)]);
+    let lines = phone.core.widgets().remove(0).lines;
+    let (bar, columns) = (&lines[0], &lines[1]);
+    assert_eq!(
+        (bar.kind, bar.share, bar.mark),
+        (LineIs::Progress, 0.26, Some(0.5))
+    );
+    assert_eq!(
+        (&*bar.note, bar.state),
+        ("26% \u{b7} in 3h", WidgetMark::Warning)
+    );
+    assert_eq!(
+        (columns.kind, &*columns.note, &*columns.value),
+        (LineIs::Columns, "Turn 1", "Turn 2")
+    );
+    let bars: Vec<_> = columns
+        .bars
+        .iter()
+        .map(|b| (&*b.title, b.share, b.state))
+        .collect();
+    assert_eq!(
+        bars,
+        [
+            ("$1", 0.25, WidgetMark::Nothing),
+            ("$4", 1., WidgetMark::Failed)
+        ]
+    );
+}
+
+#[test]
+fn a_switch_with_a_do_is_pressed_at_once() {
+    let content = |value: bool| {
+        json!({"schema": 1, "title": {"text": "Retry"}, "parts": [
+            {"part": "switch", "id": "s", "label": "Auto-merge", "value": value, "act": 9,
+                "must": ["do"], "do": {"action": "command", "name": "auto", "must": ["name"]}}]})
+    };
+    let phone = phone();
+    shows(&phone);
+    give(&phone, vec![side("w3", 1, "pull-request", &content(false))]);
+    let line = || phone.core.widgets().remove(0).lines.remove(0);
+    assert_eq!(line().press.map(|p| (p.act, p.part)), Some((9, "s".into())));
+    let turn = || {
+        phone
+            .core
+            .pick_widget("w3".into(), "s".into(), "true".into())
+    };
+    // Refused, it is as the content has it.
+    turn();
+    let no = ProtoError {
+        code: ErrorCode::Internal,
+        message: "no".into(),
+    };
+    let core = &phone.core;
+    let failing = core.press_widget("a".into(), "w3".into(), "s".into(), 9, None);
+    let answering = async {
+        let (id, req) = loop {
+            let (id, req) = phone.requests.recv().await.unwrap();
+            if matches!(req, Request::PressWidget { .. }) {
+                break (id, req);
+            }
+        };
+        assert_eq!(sent(&req).0, json!({"s": true}));
+        assert_eq!(line().value, "true", "while it is under way");
+        phone.hear(NetMsg::Response(id, Err(no)));
+        std::future::pending().await
+    };
+    assert!(smol::block_on(smol::future::or(failing, answering)).is_err());
+    assert_eq!(line().value, "false");
+    // Done, it stays until the computer says how it is now.
+    turn();
+    let done = vec![Response::WidgetPressed(WidgetPressed::Done)];
+    let (did, reqs) = press(&phone, ("s", 9), None, done);
+    assert_eq!(did.unwrap(), WidgetDid::Done);
+    assert_eq!(sent(&reqs[0]).0, json!({"s": true}));
+    assert_eq!(line().value, "true");
+    let ev = EphemeralEvent::WidgetChanged {
+        scope: of_thread(&tid("a")),
+        id: "w3".into(),
+        rev: 2,
+    };
+    phone.hear(NetMsg::Ephemeral(ev));
+    give(&phone, vec![side("w3", 2, "pull-request", &content(false))]);
+    assert_eq!(line().value, "false");
+}
+
+#[test]
+fn what_a_press_opens_is_a_screen_of_the_phone_or_is_said() {
+    let phone = phone();
+    let open = |target: &str| {
+        let opened = Response::WidgetPressed(WidgetPressed::Open {
+            target: target.into(),
+        });
+        press(&phone, ("b", 1), None, vec![opened]).0
+    };
+    let place = |spot| WidgetDid::Place { spot };
+    let turn = Spot::Change {
+        turn_id: "t9".into(),
+        title: "Changes".into(),
+        path: None,
+    };
+    assert_eq!(open(r#"{"turn":"t9"}"#).unwrap(), place(turn));
+    assert_eq!(
+        open(r#"{"run":"7"}"#).unwrap(),
+        place(Spot::Command { run: 7 })
+    );
+    let helper = WidgetDid::Helper {
+        id: "c1".into(),
+        opens: false,
+    };
+    assert_eq!(open(r#"{"helper":"c1"}"#).unwrap(), helper);
+    let project = {
+        let me = crate::lock(&phone.core.inner);
+        me.state.thread(&tid("a")).unwrap().project_id.0.clone()
+    };
+    let memory = |note| WidgetDid::Memory {
+        project: project.clone(),
+        note,
+    };
+    assert_eq!(open(r#"{"note":"4"}"#).unwrap(), memory(Some(4)));
+    assert_eq!(open(r#"{"tool":"memory"}"#).unwrap(), memory(None));
+    assert_eq!(
+        open(r#"{"tool":"automations"}"#).unwrap(),
+        WidgetDid::Automations
+    );
+    let said = |target: &str| open(target).unwrap_err().to_string();
+    assert!(said(r#"{"tool":"limits"}"#).contains("on your computer only"));
+    assert!(said(r#"{"stash":"abc"}"#).contains("on your computer only"));
+}
+
+#[test]
+fn the_widget_of_the_work_says_that_it_is() {
+    let phone = phone();
+    shows(&phone);
+    let content = json!({"schema": 1, "title": {"text": "Threads"},
+        "parts": [{"part": "text", "text": "Nothing"}]});
+    let named = of_agent("w5", &content.to_string());
+    give(&phone, vec![side("w4", 1, "threads", &content), named]);
+    let work: Vec<bool> = phone.core.widgets().iter().map(|w| w.work).collect();
+    assert_eq!(work, [true, false]);
+}

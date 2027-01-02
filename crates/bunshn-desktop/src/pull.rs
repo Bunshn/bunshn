@@ -1,4 +1,4 @@
-//! The open thread's pull request: its card in the Session tab with the checks, the tab with the
+//! The open thread's pull request: its card in the chat's panel with the checks, the tab with the
 //! end of a check's log, the line in a sub-thread's card, the message about failing checks, and
 //! merging it.
 
@@ -705,7 +705,7 @@ impl BunshnApp {
             }))
     }
 
-    /// The Session tab's card of the pull request.
+    /// The side panel's card of the pull request.
     pub(crate) fn render_pull(
         &self,
         t: &Thread,
@@ -1214,7 +1214,8 @@ mod tests {
                 let mut t = working(1);
                 t.pr = Some(info(&d));
                 app.selected = Some(t.id.clone());
-                app.settings.places.show_dock(true);
+                app.settings.side_open = true;
+                app.settings.places.open_side();
                 let status = bunshn_protocol::GitStatus {
                     branch: None,
                     upstream: None,

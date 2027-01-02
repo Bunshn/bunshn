@@ -1,4 +1,4 @@
-//! Session tab (`PanelTab::Context`): folding cards for the thread's tasks (the agent's plan), sub-threads, running commands, latest changes, how full
+//! What the chat's side panel holds (`side.rs`): the widgets, or for a server without widgets of its own folding cards for the thread's tasks (the agent's plan), sub-threads, running commands, latest changes, how full
 //! the model's context is, MCP servers, usage (cost per turn) and details (harness, workspace, branch, agent tools).
 
 use bunshn_client::choices::{mode_label, mode_note};
@@ -28,14 +28,28 @@ pub(crate) struct CardHead {
 }
 
 impl BunshnApp {
-    /// The Session tab: Tasks, Sub-threads, Running and Changes open; Usage and Details closed. A card
-    /// with nothing to show is left out.
+    /// The side panel: the thread's widgets. An older server has not all of them: then these cards,
+    /// with Tasks, Sub-threads, Running and Changes open and Usage and Details closed. A card with
+    /// nothing to show is left out.
     pub(crate) fn render_context(
         &self,
         t: &Thread,
         width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let widgets = self.widgets_of(t);
+        if let Some((env, all)) = widgets.as_ref().filter(|_| !self.old_cards(t)) {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(11.))
+                .p_3()
+                .children(self.render_widgets(t, env, all, cx))
+                .children(self.hidden_widgets(env, all, cx))
+                .into_any_element();
+        }
+        // The times of what works: drawn again each second.
+        self.clock.read(cx);
         let pal = palette(cx);
         let lead = |glyph: &str, text: String| {
             div()
@@ -168,7 +182,6 @@ impl BunshnApp {
                 .into_any_element()
         };
         let mut c = div().flex().flex_col().gap(px(8.)).p_3();
-        let widgets = self.widgets_of(t);
         if let Some((env, all)) = &widgets {
             let others = all.iter().filter(|w| !w.is_pull());
             let others: Vec<_> = others.copied().collect();
@@ -346,7 +359,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// One folding card of the Session tab: a header that toggles the body. The
+    /// One folding card for an older server: a header that toggles the body. The
     /// one-line summary stands in for a folded body, so an open card does not show it. A click flips the card from its default and saves the choice.
     pub(crate) fn card(
         &self,

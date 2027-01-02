@@ -286,7 +286,7 @@ mod tests {
     use super::Strip;
     use crate::net::NetEvent;
     use crate::place::{Opens, Places};
-    use crate::settings::PanelTab::{Context as Session, Diff, Files, Scratch};
+    use crate::settings::PanelTab::{Diff, Files, Scratch, Side};
     use crate::toolwin::tests::Bunshn;
 
     const PLAN: &str = r#"{"file":"docs/plan.md","writing":true}"#;
@@ -452,8 +452,8 @@ mod tests {
         b.act(|app, window, cx| app.pick_tab(Files, window, cx));
         b.serve();
         assert_eq!((b.shown(), b.dots()), (Some(key(1)), vec![]));
-        // The Session tab gives way. The maximised panel is not opened over the chat.
-        let mut b = Bunshn::with(Places::docked(&[Session]), cx);
+        // The chat's panel gives way. The maximised panel is not opened over the chat.
+        let mut b = Bunshn::with(Places::docked(&[Side]), cx);
         b.asks(1);
         b.shows(1, "a", PLAN);
         b.serve();
