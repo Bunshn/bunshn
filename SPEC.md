@@ -1,77 +1,95 @@
-# What Bunshn is meant to be
+# SPEC: what Bunshn is meant to be
 
-For agents and people who change Bunshn. Read this before you design or change what a user sees, then the one chapter in [docs/spec/](docs/spec/README.md) for your area. The user decided what is here: build to it, and ask before you go against it. If the code differs, the chapter says so; if it does not, tell the user.
+Decided by the user. Build to it; ask before going against it. Code differs and the chapter does not say so → tell the user.
+Goal: one light native app to run any coding agents side by side. Works at once; the user arranges it.
 
-**Goal:** one light, native app to run any coding agents side by side. It works at once, and the user arranges it as they like.
+```
+┌ navigation ─────┬ chat ─────────────────┬ tools (groups of tabs) ┐
+│ New, Search     │ conversation   ┌ side ┤ Changes  Files         │
+│ Observability   │                │panel │ Terminal Sub-threads   │
+│ Automations     │                │=cards│ Scratchpad Preview     │
+│ main threads    │ question from below   │                        │
+│ by state        │ message box           │ also below chat/window │
+└─────────────────┴───────────────────────┴────────────────────────┘
+phone: the same three, side by side, one at a time, mic first
+```
 
 ## Principles
 
-1. **A small journey, never a fixed one.** Nothing needs configuring, no step is required, everything can be arranged.
-2. **Three sections, each a stack of parts:** navigation, chat, tools. Nothing on top of them.
-3. **Nothing interferes with the chat.** No part covers it or opens by itself; empty parts are hidden.
-4. **What needs the user stays in sight.** An unsettled thread never leaves the list. Trouble shows where it belongs, with the button that helps.
-5. **One set of commands** for hand, agent and script, with the same checks. Bunshn's own widgets use the API that users get.
-6. **Only the user widens rights:** permission mode, access, model, shell, allow list, trust, a widget's rights. Nothing speaks as the user: text goes into the message box, and they send it.
-7. **Nothing is lost silently:** text, files, messages, context. Undo is better than a question, except where it cannot be undone.
-8. **Unknown is said,** never shown as 0 or as empty.
-9. **Voice is first class on the phone,** but never allows anything.
-10. **Light on the machine.** Nothing polls or redraws while idle.
+1. Small journey, never a fixed one: no setup needed, no step required, all arrangeable.
+2. Three sections, each a stack of parts. Nothing above them.
+3. Nothing covers the chat or opens by itself. Empty part → hidden.
+4. Needs the user → stays in sight. Unsettled threads never leave the list. Trouble shows in place, with its button.
+5. Hand, agent, script: same commands, same checks. Built-in widgets use the public API.
+6. Only the user sets: permission mode, access, model, shell, allow list, trust, widget rights.
+7. Nothing speaks as the user: text goes into the message box; they send.
+8. Nothing lost silently: text, files, messages, context. Undoable → do it, offer Undo. Not undoable → ask.
+9. Unknown → say so. Never 0, never empty.
+10. Voice first on the phone; voice never allows anything.
+11. Idle → no polling, no redraw.
 
-## Which chapter
+## Thread states
 
-| You change | Read |
+```
+needs you, finished, working, settled     order in the list; settled is one line
+main thread, fork of a main thread        in the list
+sub-thread, its fork, helper, side chat   in the Sub-threads tool
+sub-thread asks → one line in the main chat → opens the sub-thread
+user settles → thread's own automations deleted (Undo); new message → reopened
+```
+
+## Chapters (`docs/spec/`)
+
+| Touching | Read |
 |---|---|
-| Navigation, tools, groups, tabs, windows, where a setting lives | [layout](docs/spec/layout.md) |
-| Thread list, states, settling, sub-threads, questions from below | [threads](docs/spec/threads.md) |
-| Message box, side panel, what the chat shows, errors, first start | [chat](docs/spec/chat.md) |
-| Widgets, or an agent changing the layout | [widgets](docs/spec/widgets.md) |
-| "Always allow", Luau scripts, code mode | [scripts and rights](docs/spec/scripts-and-rights.md) |
-| Automations | [automations](docs/spec/automations.md) |
-| Time, cost, events | [observability](docs/spec/observability.md) |
-| Files, editing, project actions, Preview | [files and preview](docs/spec/files-and-preview.md) |
-| Branches, conflicts, pull requests, worktrees | [git](docs/spec/git.md) |
-| Harnesses, effort, limits, goals, memory, skills, trust | [agents](docs/spec/agents.md) |
-| Anything on the phone | [phone](docs/spec/phone.md) |
-| Notifications, tray, keys, install, update | [comfort](docs/spec/comfort.md) |
+| navigation, tools, tabs, windows, where a setting lives | `layout.md` |
+| thread list, states, settling, sub-threads | `threads.md` |
+| message box, side panel, output, errors, first start | `chat.md` |
+| widgets, agents changing the layout | `widgets.md` |
+| "Always allow", Luau, code mode | `scripts-and-rights.md` |
+| automations | `automations.md` |
+| time, cost, events | `observability.md` |
+| files, editing, project actions, Preview | `files-and-preview.md` |
+| branches, conflicts, PRs, worktrees | `git.md` |
+| harnesses, effort, limits, goals, memory, skills, trust | `agents.md` |
+| phone | `phone.md` |
+| notifications, tray, keys, install, update | `comfort.md` |
+| **agreed, not built** (never build unasked) | `README.md#not-built` |
 
-## Our words
+## Words (app, docs, reports)
 
-Use these in the app, the docs and reports.
-
-| Word | Means |
+| Say | For |
 |---|---|
-| Main thread | A thread the user started, or a fork of one. The list shows these |
-| Sub-thread | A thread below another. Read and answered in the Sub-threads tool |
-| Helper | A harness's own sub-agent. Read only |
-| Side chat | `/btw`: only reads; never listed |
-| Harness | The vendor's program (Claude Code, Codex, ...) |
-| Tool | A page beside or below the chat: Changes, Files, Terminal, Sub-threads, Scratchpad, Preview |
-| Side panel | The chat's own cards: threads, context, plan, usage |
-| Widget, part | A card in the side panel, and what it is made of |
-| Settle | The user says "done with this" |
-| Configuration | What a part lets you set (not "tuning", not "view") |
+| main thread / sub-thread | started by the user / below another |
+| helper | a harness's own sub-agent, read only |
+| side chat | `/btw`, only reads |
+| harness | the vendor's program (Claude Code, Codex, ...) |
+| tool | Changes, Files, Terminal, Sub-threads, Scratchpad, Preview |
+| side panel | the chat's own cards |
+| widget, part | a card; what it is made of |
+| settle | user: "done with this" |
+| configuration (not "tuning") | what a part lets you set |
 
-## Decided against
+## Turned down (don't propose without new facts)
 
-Do not build or propose these again without new facts.
-
-| Turned down | Because |
+| No | Because |
 |---|---|
-| Sub-threads in the thread list | The list is what the user started |
-| "Views" above the three sections | They solved nothing |
-| A set-up wizard | A new user can work before learning anything |
-| A script or agent drawing its own interface | Ready parts always look like Bunshn and work on the phone |
-| One yes for a whole script, or for every later edit | It covers more than was read |
-| A summary by a model when a conversation moves to another harness | It costs, can invent, and fails at a limit |
-| "Programs" to manage beside the allow list | A command is a command |
-| Asking before an agent moves a tool | Undo is cheap |
-| Rhai or JavaScript for scripts | Luau was chosen after measuring all three: fastest, and stoppable by time; see [scripts and rights](docs/spec/scripts-and-rights.md#luau) |
-| A Git screen, a commit graph | Git is a side of a thread |
-| Allow or Deny in a desktop notification; permission by voice | The user should read what they allow |
-| A relay server or push service for the phone | No third party |
+| sub-threads in the thread list | the list is what the user started |
+| "views" above the three sections | solve nothing |
+| setup wizard | work comes before learning |
+| widgets or tools with own drawing | parts look like Bunshn and work on the phone |
+| one yes for a whole script, or for all later edits | covers more than was read |
+| model-written summary when a harness takes over | costs, invents, fails at a limit |
+| managed "programs" | a command is a command: allow list |
+| asking before an agent moves a tool | Undo is cheap |
+| Rhai, JavaScript for scripts | Luau chosen after measuring all three |
+| Git screen, commit graph | git is a side of a thread |
+| Allow/Deny in a desktop notification | read what you allow |
+| relay or push service for the phone | no third party |
 
-What is agreed but not built: [the list](docs/spec/README.md#not-built). Do not build from it unasked.
+## Changing the design
 
-## When you change the design
-
-Show the user a picture first (SVG or a screenshot, not ASCII). After their yes, change the chapter in the same commit as the code: what it does, why, and what was turned down. Keep **Not built** and **Differs** true.
+```
+picture (SVG or screenshot, never ASCII) → user's yes → code + chapter in one commit
+chapter: what, why, what was turned down; keep **Not built** and **Differs** true
+```

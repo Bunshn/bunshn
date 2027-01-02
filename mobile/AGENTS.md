@@ -1,18 +1,13 @@
-# Bunshn mobile
+# mobile
 
-Phone companion for Bunshn: a shared Rust core (`core/`, UniFFI) under a native Android app
-(`android/`, Kotlin + Jetpack Compose). Layout, build and environment: `README.md`. Plan:
-`docs/PLAN.md`. The root `AGENTS.md`, "How to work" included, holds here too; only what differs is below.
+Android app: Kotlin + Compose (`android/`) over a shared Rust core (`core/`, UniFFI). Root `AGENTS.md` holds too. Build and environment: `README.md`. Plan: `docs/PLAN.md`. Design: `../docs/spec/phone.md`.
 
-- A Cargo workspace of its own, with its own `Cargo.lock` and `deny.toml`: run `cargo` from this
-  folder. It builds into the root `target/` of its own checkout.
-- A change to `crates/bunshn-protocol` or `crates/bunshn-client` also builds here: run the checks
-  below, and commit `Cargo.lock` if it changed.
-- Logic goes in the Rust core with a test; Kotlin only draws and calls the platform.
-- One exception to the licence rule: the `uniffi` crates (MPL-2.0), unmodified and with their
-  notice in the app. `deny.toml` holds the list; the exception is for the phone app only.
-- Releases are made by pushes (`../docs/RELEASING.md`). A commit that changes only this folder
-  releases the app; one that also touches the shared crates or the desktop takes `(mobile)` in its
-  scope if only phone users notice it. Never make a `mobile-v*` tag by hand.
-- Before a commit: `cargo fmt --all`, `cargo test --workspace`,
-  `cargo clippy --workspace --all-targets -- -D warnings`.
+- Logic → Rust core, with a test. Kotlin only draws and calls the platform.
+- Own workspace, `Cargo.lock`, `deny.toml`: run `cargo` from here. Builds into the checkout's root `target/`.
+- `crates/bunshn-protocol` or `bunshn-client` changed → run the checks here too; commit `Cargo.lock` if it changed.
+- Licence exception, phone only: `uniffi` crates (MPL-2.0), unmodified, notice in the app; listed in `deny.toml`.
+- Release: a commit only in this folder releases the app; with shared crates or desktop in it, scope `(mobile)` if only phone users notice. Never tag `mobile-v*`.
+
+```sh
+cargo fmt --all && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings   # before a commit
+```
