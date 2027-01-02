@@ -256,7 +256,8 @@ flowchart TD
 - **In the list** there are only main threads: those you start, and their forks. A row stands under the
   most urgent state of all that is below it, with the number of threads that need you. In a project
   with one main thread, and for the global orchestrator, the threads that it starts have rows of their
-  own; what those start is in the Sub-threads tool. Search and Ctrl+K find every thread.
+  own; the "+" of the main thread's Sub-threads tool lists them too, and what those start is under them
+  there. Search and Ctrl+K find every thread.
 - **In the chat** one line stands where sub-threads were started, with how many work, failed or need you; click
   it to open the Sub-threads tool. When all are done it opens to one line for each: the result in a
   sentence, and its document.
@@ -626,12 +627,15 @@ first. A widget can keep itself up to date with a
 - A panel shows its chat as the main chat does: "Agent's work", fonts, sizes, timestamps, and
   **Retry** or **Try again** after a turn that failed. Its text is as wide as the panel. A helper that
   gave no reply shows its steps whatever you chose. **View diff** opens the sub-thread in full.
-- A sub-thread that the open chat starts opens its tab by itself, last and behind the one in front.
+- A sub-thread that the open chat starts opens its tab by itself (unless it has a row of its own in
+  the list), last and behind the one in front.
   It never switches tabs, opens hidden tools or takes the keyboard. Helpers and sub-threads of
   sub-threads open when you click them.
 - "+" after the last tab lists the sub-threads below the chat that have no tab beside it: those that
   need you first, then the working ones, then the last 5 that finished. Settled and older ones are
-  under **Finished**. Beside "+" is how many need you or work. Pick a thread to open its panel, or
+  under **Finished**. Beside "+" is how many need you or work. In a project with one main thread, and
+  for the orchestrator, the threads that the chat started are listed as well; their tabs do not open
+  by themselves. Pick a thread to open its panel, or
   start one with **New sub-thread**.
 - With more tabs than fit, the list behind **3 more** has them all, each with its full name, how long
   it has worked or when it ended. A dot or a pencil beside the button is for a tab you do not see.

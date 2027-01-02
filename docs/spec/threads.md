@@ -4,14 +4,14 @@ Which threads the navigation lists, how they are put away, and how sub-threads r
 
 ## Navigation
 
-The navigation lists **main threads** only. Every thread has exactly one place.
+The navigation lists **main threads** only. Every thread has exactly one place in that list.
 
 | A main thread is | Also listed |
 |---|---|
 | A thread with nothing above it | In a project with one main thread, and for the orchestrator: the threads that it starts |
 | A fork of a main thread | Side chats are never listed |
 
-- **Why:** everything else belongs to one main thread and is read there. The exception: in those two cases all work is in threads below, which would otherwise be hidden. What those start is in the Sub-threads tool.
+- **Why:** everything else belongs to one main thread and is read there. The exception: in those two cases all work is in threads below, which would otherwise be hidden. What those start is in the Sub-threads tool. The tool's "+" also lists the threads that the chat started, though they have rows; they do not open a tab by themselves.
 - Turned down: showing sub-threads as rows under their parent; one rule without the exception.
 - A main thread stands under the **most urgent state of all that is below it**, with the number that need you.
 - Search and Ctrl+K find every thread.
