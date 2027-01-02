@@ -1,6 +1,6 @@
 # The design of Bunshn
 
-What Bunshn is meant to be, why, and how far it is built. Written from the designs agreed with the maintainer in December 2026 and January 2027, and checked against the code. How to use it: [user guide](../USER_GUIDE.md).
+What Bunshn is meant to be, why, and how far it is built. Written from the designs agreed with the maintainer in December 2026 and January 2027, and checked against the code. The principles, our words and what was turned down: [SPEC.md](../../SPEC.md). How to use it: [user guide](../USER_GUIDE.md).
 
 **When you change what a user sees, change the chapter in the same commit.** In the chapters, **Not built** and **Differs** mark what is not as designed, **Not checked** what nobody has tried.
 
@@ -22,23 +22,6 @@ The pictures are design drawings, not screenshots. Those of Git and Agents are o
 | [Agents](agents.md) | Harnesses, limits, goals, handover, memory, skills, trust |
 | [Phone](phone.md) | Three pages, voice first, offline, security |
 | [Comfort](comfort.md) | Notifications, tray, keys, install, update, long threads |
-
-## Principles
-
-| Principle | Which means |
-|---|---|
-| A small journey that works at once, and never restricts | Nothing needs configuring; everything can be arranged |
-| Three sections, each a stack of parts | Navigation, chat, tools. No "views" on top |
-| Nothing interferes with the chat | No part covers it; empty parts are hidden |
-| What needs you stays in sight | An unsettled thread never leaves the list; a question below shows in the main thread |
-| Main threads in the list, sub-threads in their tool | The list is what you started |
-| Bunshn's own widgets use the same API as yours | That proves the API |
-| By hand, by an agent, by a script: the same commands | And the same checks |
-| Only the user widens rights | No agent, script or widget can |
-| Nothing is lost silently | Text, files, messages and context |
-| Unknown is said | "Not reported", never 0 |
-| Voice is first class on the phone | But never allows anything |
-| Light on the machine | Nothing polls or redraws while idle |
 
 ## Not built
 

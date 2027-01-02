@@ -7,7 +7,7 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 ## Before you start
 
 - Start with [docs/DEVELOPING.md](docs/DEVELOPING.md) for the layout, build and test commands.
-  [CLAUDE.md](CLAUDE.md) holds the project rules; coding agents read it too, so it works as
+  [AGENTS.md](AGENTS.md) holds the project rules and [SPEC.md](SPEC.md) the design; coding agents read them too, so they work as
   your agent's instructions if you use one.
 - For anything bigger than a small fix, open an issue first so we can agree the approach.
   Issues labelled `good first issue` or `help wanted` are open for anyone to pick up; say so in
@@ -21,7 +21,7 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 - Low memory and CPU: say what a change costs if it adds a dependency, a background task or
   redraws.
 - The server owns all state and agent processes; the desktop stays a thin view.
-- Protocol changes are append-only (see CLAUDE.md, "Rules").
+- Protocol changes are append-only (see AGENTS.md, "Rules").
 - Dependencies and bundled assets must be permissively licensed (MIT, Apache-2.0, BSD, OFL for
   fonts); no GPL.
 

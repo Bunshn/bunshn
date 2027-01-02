@@ -1,7 +1,7 @@
 ; The Windows installer: per user, no admin. Built by package.ps1, which passes VERSION, SRC (the
 ; release folder), OUT, SIZE_KB and, to try it beside a real Bunshn, PRODUCT.
 Unicode True
-; The default zlib compression stays: NSIS's LZMA module is under the CPL (CLAUDE.md licence rule).
+; The default zlib compression stays: NSIS's LZMA module is under the CPL (AGENTS.md licence rule).
 !include MUI2.nsh
 
 !ifndef PRODUCT

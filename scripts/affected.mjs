@@ -36,7 +36,7 @@ export function affected(files, { crates, mobile }) {
     if (crate) {
       // A manifest can turn features of shared dependencies on or off for the other crates too.
       if (!(crate[1] in crates) || crate[2] === "Cargo.toml") return ALL;
-      if (/^(CLAUDE|README)\.md$/.test(crate[2])) continue;
+      if (/^(AGENTS|CLAUDE|README)\.md$/.test(crate[2])) continue;
       changed.add(crate[1]);
       // The installers' test reads the keys, and the packages take the icons.
       if (f === "crates/bunshn-update/update-keys.txt" || f.startsWith("crates/bunshn-desktop/assets/icon/")) install = true;

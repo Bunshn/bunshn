@@ -179,7 +179,7 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 
 - `docs/providers/foo.md`: the verified protocol, titled "Foo provider via <transport> (verified)". Sections like `grok-acp.md` or `codex.md`: Process, Handshake, Turns, Permissions or Approvals, Interrupt, Updates, Not used or Not exposed. Write only what you saw the real CLI do, with its version.
 - `docs/STATUS.md`: one line for the shipped harness.
-- `CLAUDE.md`: only if Foo adds a rule.
+- `AGENTS.md`: only if Foo adds a rule.
 
 ## Checklist
 
