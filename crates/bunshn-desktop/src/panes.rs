@@ -2,12 +2,14 @@
 //! dock. Where each goes is `places_grid.rs`; this keeps that tree and the dock alike, saves it per
 //! chat, and draws each panel as a view of its own.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bunshn_client::workers::{State, Turn, Worker, is_worker, sub_thread};
+use bunshn_client::workers::{Of, State, Turn, Worker, is_worker, sub_thread};
 use bunshn_protocol::{MessageTo, Thread, ThreadId};
 use gpui_kit::component::{
     Sizable as _, WindowExt as _,
@@ -23,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
+use crate::ask::Cards;
 use crate::msgbox::Seat;
 use crate::places_grid::{LEAST, Node, grid};
 use crate::settings::PanelTab;
@@ -66,6 +69,8 @@ pub(crate) struct Open {
     /// Its rows: the thread's items, its streaming reply, then the working spinner or why its
     /// turn failed. Of an agent, its steps.
     pub list: ListState,
+    /// The requests in it.
+    pub cards: Rc<RefCell<Cards>>,
     pub agent: Option<helpers::Pane>,
     /// An agent's steps changed while it was out of sight.
     pub stale: bool,
@@ -228,32 +233,21 @@ impl Render for ThreadPane {
 
 impl BunshnApp {
     /// The sub-threads below the open chat at any depth, each with how deep it is, a thread
-    /// before those under it.
+    /// before those under it. A thread with a row of its own in the navigation is none of them.
     pub(crate) fn threads_below(&self) -> Vec<(usize, &Thread)> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut next: Vec<(usize, &ThreadId)> = self.selected.iter().map(|id| (0, id)).collect();
-        while let Some((depth, up)) = next.pop() {
-            if let Some(t) = self.threads.iter().find(|t| t.id == *up)
-                && depth > 0
-            {
-                out.push((depth - 1, t));
+        let open = self.selected.as_ref();
+        open.map_or_else(Vec::new, |id| self.nav().below(id))
+    }
+
+    /// The helpers below the open chat that can be read: whose they are, their call and title.
+    pub(crate) fn helpers_here(&self) -> Vec<(ThreadId, String, String)> {
+        let of = |w: &Worker| match &w.of {
+            Of::Helper(call) if self.helpers.opens(&w.under, call) => {
+                Some((w.under.clone(), call.clone(), w.title.clone()))
             }
-            let mut under: Vec<&Thread> = self
-                .threads
-                .iter()
-                .filter(|t| t.parent_id.as_ref() == Some(up) && !t.archived)
-                .collect();
-            under.sort_by_key(|t| std::cmp::Reverse(t.created_at));
-            // A server may say anything, also a circle.
-            next.extend(
-                under
-                    .into_iter()
-                    .filter(|t| seen.insert(&t.id))
-                    .map(|t| (depth + 1, &t.id)),
-            );
-        }
-        out
+            _ => None,
+        };
+        self.work.rows.iter().filter_map(|(_, w)| of(w)).collect()
     }
 
     /// How a sub-thread stands.
@@ -389,6 +383,7 @@ impl BunshnApp {
             view,
             focus,
             list,
+            cards: Default::default(),
             agent,
             stale: false,
             width: 0.,
@@ -683,7 +678,8 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.kids.panes.chat != self.selected || self.kids.panes.has(&id) {
+        let its = self.threads_below().iter().any(|(_, t)| t.id == id);
+        if self.kids.panes.chat != self.selected || self.kids.panes.has(&id) || !its {
             return;
         }
         let key = Key::Thread(id.clone());
@@ -963,7 +959,7 @@ impl BunshnApp {
             .map(|(_, t)| t.id.clone())
             .collect();
         let mut direct: Vec<&Thread> = (self.kid_threads().into_iter())
-            .filter(|t| is_worker(t) && !t.archived)
+            .filter(|t| is_worker(t) && below.contains(&t.id))
             .collect();
         direct.sort_by_key(|t| t.created_at);
         let busy = |t: &&Thread| t.status != bunshn_protocol::ThreadStatus::Idle;
@@ -1171,6 +1167,7 @@ impl BunshnApp {
         let its = app.read(cx);
         let now = crate::timeline::now_ms();
         let rows = its.menu_rows();
+        let helpers = its.helpers_here();
         let mut menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
         if rows.shown.is_empty() {
             menu = menu.item(PopupMenuItem::label("Nothing working or recently finished"));
@@ -1186,6 +1183,22 @@ impl BunshnApp {
                 let its = app.read(cx);
                 for t in its.menu_rows().finished {
                     menu = menu.item(its.menu_row(&app, 0, t, now));
+                }
+                menu
+            });
+        }
+        if !helpers.is_empty() {
+            let (label, app) = (format!("Helpers ({})", helpers.len()), app.clone());
+            menu = menu.submenu(label, window, cx, move |mut menu, _, _| {
+                menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
+                for (under, call, title) in helpers.clone() {
+                    let app = app.clone();
+                    let item = PopupMenuItem::new(title).on_click(move |_, window, cx| {
+                        app.update(cx, |app, cx| {
+                            app.open_helper(under.clone(), call.clone(), window, cx)
+                        });
+                    });
+                    menu = menu.item(item);
                 }
                 menu
             });
@@ -1284,6 +1297,7 @@ impl BunshnApp {
             return div().into_any_element();
         };
         let (thread, list) = (p.thread.clone(), p.list.clone());
+        let cards = p.cards.clone();
         let width = match p.width {
             0. => self.panel_w,
             w => w,
@@ -1337,6 +1351,7 @@ impl BunshnApp {
         .absolute()
         .size_full();
         let rows = key.clone();
+        let watch = self.watch_cards(&cards, &list, cx);
         let composer = view.map(|v| self.render_composer(&v, &seat, width, cx));
         let editor = (!read_only)
             .then(|| self.render_comment_editor(&to, cx))
@@ -1364,15 +1379,26 @@ impl BunshnApp {
                 )
             })
             .child(
-                gpui_kit::list(
-                    list,
-                    cx.processor(move |app: &mut Self, ix: usize, _, cx| {
-                        app.render_kid_row(&rows, ix, cx)
-                    }),
-                )
-                .flex_1()
-                .min_h_0()
-                .pt_4(),
+                div()
+                    .id(("kid-chat", id))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    // What moves then moves as the user wants.
+                    .on_scroll(move |_, _, _| cards.borrow_mut().scrolled = true)
+                    .child(
+                        gpui_kit::list(
+                            list,
+                            cx.processor(move |app: &mut Self, ix: usize, _, cx| {
+                                app.render_kid_row(&rows, ix, cx)
+                            }),
+                        )
+                        .flex_1()
+                        .min_h_0()
+                        .pt_4(),
+                    )
+                    .child(watch),
             )
             // An agent takes no messages.
             .when(read_only, |d| {

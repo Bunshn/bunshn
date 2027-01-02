@@ -376,8 +376,11 @@ impl State {
 
     /// The automations that settling `id` deletes.
     fn ends_with(&self, id: &ThreadId) -> Vec<Automation> {
-        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
-        let all = bunshn_protocol::settled_with(&self.threads, default, id);
+        let all = bunshn_protocol::settled_with(
+            &self.threads,
+            bunshn_protocol::one_main(&self.projects),
+            id,
+        );
         let below = |id: &ThreadId| all.iter().any(|t| &t.id == id);
         let ends = |a: &&Automation| match &a.target {
             AutomationTarget::Thread(t) | AutomationTarget::NewChild(t) => below(t),

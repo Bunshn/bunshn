@@ -380,16 +380,6 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
-        let id = p.id.clone();
-        let on = !self.settings.quiet_projects.contains(&id);
-        let above = self.switch("asks-above", on, cx, move |app, on, _, cx| {
-            let quiet = &mut app.settings.quiet_projects;
-            match on {
-                true => quiet.remove(&id),
-                false => quiet.insert(id.clone()),
-            };
-            app.below_sync(cx);
-        });
         let (rename, folders, remove) = (p.id.clone(), p.id.clone(), p.id.clone());
         let link = self.link_of(&p.id).map(|link| {
             let button = Button::new("project-link").small();
@@ -469,14 +459,6 @@ impl BunshnApp {
                     "Merge adds a merge commit. Rebase makes the branch's commits again on top, with new ids",
                 ),
                 update,
-            ))
-            .child(row(
-                pal,
-                "Show requests in the threads above",
-                Some(
-                    "What a sub-thread asks can be answered in every thread above it. Set it on each device",
-                ),
-                above,
             ))
             .child(
                 div()

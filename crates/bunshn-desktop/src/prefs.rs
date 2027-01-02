@@ -20,8 +20,8 @@ use crate::keymap::{Cmd, OTHER_ENTER};
 use crate::modelpick::PickTarget;
 use crate::providers::HARNESSES;
 use crate::settings::{
-    ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, InboxMode, LineHeight,
-    PaletteChoice, Settings, SubThreads, TabLabels, ThemeChoice,
+    ChatDetail, ChatWidth, Density, DiagramFont, DictationMode, Group, LineHeight, PaletteChoice,
+    Settings, TabLabels, ThemeChoice,
 };
 use crate::settings_window::SETTINGS;
 use crate::sidebar::icon;
@@ -135,14 +135,8 @@ pub(crate) fn kbd(pal: &Palette, label: &str) -> Div {
         .child(label.to_owned())
 }
 
-const INBOX_LABELS: [&str; 2] = [
-    "Most urgent section only (default)",
-    "Every matching section",
-];
-
 /// Select entities of the settings screen.
 pub struct PrefSelects {
-    inbox: Entity<Choice>,
     group: Entity<Choice>,
     code_font: Entity<Choice>,
     syntax_theme: Entity<Choice>,
@@ -190,24 +184,6 @@ fn confirmed(
 
 impl PrefSelects {
     pub fn new(window: &mut Window, cx: &mut Context<BunshnApp>, app: &BunshnSettings) -> Self {
-        let inbox = choice(opts(INBOX_LABELS), window, cx);
-        inbox.update(cx, |s, cx| {
-            let ix = (app.inbox_mode == InboxMode::Every) as usize;
-            s.set_selected_value(&SharedString::from(INBOX_LABELS[ix]), window, cx)
-        });
-        cx.subscribe_at(&inbox, window, |this, _, ev: &SelectEvent<_>, _, cx| {
-            if let SelectEvent::Confirm(Some(v)) = ev {
-                this.settings.inbox_mode = if v.as_ref() == INBOX_LABELS[1] {
-                    InboxMode::Every
-                } else {
-                    InboxMode::Urgent
-                };
-                this.save_settings();
-                cx.notify();
-            }
-        })
-        .detach();
-
         let group = choice(opts(Group::ALL.map(Group::label)), window, cx);
         group.update(cx, |s, cx| {
             s.set_selected_value(&SharedString::from(app.group.label()), window, cx)
@@ -411,7 +387,6 @@ impl PrefSelects {
         })
         .detach();
         Self {
-            inbox,
             group,
             code_font,
             syntax_theme,
@@ -1308,22 +1283,6 @@ impl BunshnApp {
                 app.save_settings();
                 cx.notify();
             }));
-        let sub_threads = SubThreads::ALL
-            .iter()
-            .enumerate()
-            .fold(RadioGroup::horizontal("sub-threads"), |g, (i, m)| {
-                g.child(Radio::new(("sub-threads", i)).label(m.label()))
-            })
-            .selected_index(
-                SubThreads::ALL
-                    .iter()
-                    .position(|m| *m == self.settings.sub_threads),
-            )
-            .on_click(cx.listener(|app, ix: &usize, _, cx| {
-                app.settings.sub_threads = SubThreads::ALL[*ix];
-                app.save_settings();
-                cx.notify();
-            }));
         let density = RadioGroup::horizontal("density")
             .child(Radio::new("d-compact").label("Compact"))
             .child(Radio::new("d-comfy").label("Comfortable"))
@@ -1394,23 +1353,9 @@ impl BunshnApp {
             row(pal, "Group threads", None, pick(&self.prefs.group, 270.)),
             row(
                 pal,
-                "Sub-threads",
-                Some(
-                    "Folded lists them only under the open thread; Tabs moves them above the chat",
-                ),
-                sub_threads,
-            ),
-            row(
-                pal,
                 "Density",
                 Some("Comfortable adds project, branch and PR under each thread"),
                 density,
-            ),
-            row(
-                pal,
-                "Inbox: show a thread in",
-                Some("A thread whose sub-thread needs you appears once, under Needs you"),
-                pick(&self.prefs.inbox, 270.),
             ),
             row(
                 pal,

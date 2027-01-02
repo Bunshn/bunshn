@@ -81,7 +81,7 @@ is not signed with an Apple certificate:
 │  filter chips │                                  │ Changes | Files |       │
 │  projects     │  Chat timeline                   │ Terminal | Sub-threads |│
 │   threads     │                                  │ Scratchpad | Preview    │
-│    sub-threads├──────────────────────────────────┤ or another group below  │
+│               ├──────────────────────────────────┤ or another group below  │
 │               │  Composer                        │                         │
 │               ├──────────────────────────────────┤                         │
 │               │  Tools below the chat, if any    │                         │
@@ -90,7 +90,7 @@ is not signed with an Apple certificate:
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): threads, grouped by Inbox, Projects, Computer or None. Filter chips:
+- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): main threads, grouped by Inbox, Projects, Computer or None. Filter chips:
   All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
   project and settings.
 - **Tools** (Ctrl+Shift+D): in groups with tabs beside the chat, or below it ([more](#tools)). Drag
@@ -238,19 +238,20 @@ flowchart TD
   harness or model asks too, unless you typed yourself that you want it ("use Opus for the
   review", in English) in that thread or one above it, or it is the project's default. Bunshn
   decides that, not the agent. No answer in 10 minutes is a no.
-- **Cards:** each sub-thread has one card in the parent's chat, where its latest turn began. It
-  shows that turn: its number and time, what was asked, what was done, then the running step, the
-  reply or why it failed. When the sub-thread needs you, its card asks, and you answer there. A red
-  cross means its last turn did not finish.
-- **Requests from further down:** what any thread below the open one asks waits in the strip above
-  the message box, oldest first, and its card says who needs you. **Answer** opens it in full with
-  its buttons, without leaving the thread; Ctrl+Shift+N goes through them. The buttons are off for a
-  second after it comes up. In the sidebar a dot marks a thread that asks, and a ring with a number
-  the threads and projects above it. To see requests only in the thread that asks and on its
-  parent's card, turn off Settings > Projects > "Show requests in the threads above", on each device.
+- **In the list** there are only main threads: those you start, and their forks. A row stands under the
+  most urgent state of all that is below it, with the number of threads that need you. In a project
+  with one main thread, and for the global orchestrator, the threads that it starts have rows of their
+  own; what those start is in the Sub-threads tool. Search and Ctrl+K find every thread.
+- **In the chat** one line stands where sub-threads were started, with how many work or need you; click
+  it to open the Sub-threads tool. When all are done it opens to one line for each: the result in a
+  sentence, and its document.
+- **When a sub-thread asks** its main thread moves to Needs you, and you get a notification. A request
+  for permission shows above the main chat's message box with its buttons; the oldest comes first, and
+  once answered it is gone everywhere. The buttons are off for a second after it comes up. A question is
+  one line, or one line with a count; **Open** leads to it in the Sub-threads tool. Nothing opens by
+  itself. Ctrl+Shift+N goes through all that waits.
 - **Panels:** the **Threads** tab beside the chat shows several sub-threads at once, each in its
-  own panel ([more](#thread-panels)). Click a card to open one; the arrows on the card open the
-  sub-thread in full.
+  own panel ([more](#thread-panels)).
 - **Its message box** is the same as the open chat's: attach, `/`, `@`, `$`, harness, model,
   effort and mode, queue, steer, stop, voice and limits, all on the sub-thread; the open chat's
   box stays as it is. Where to run (machine, worktree and branch), the goal and the suggested
@@ -259,10 +260,6 @@ flowchart TD
   does now; click it to read its steps and messages in a panel of its own, also after it has ended. You
   cannot write to a helper, and its view says **Read only**. Of a long one, only the latest steps are kept. With the other agents, the
   row opens in place with what the helper was asked and what it answered.
-- **In the sidebar** a thread shows its sub-threads that work, need you, or have finished and are
-  neither read nor settled. **N finished** below them opens the list of all.
-- Settings > Chats > Sub-threads sets where else sub-threads are listed: in the sidebar, as
-  tabs above the chat, or nowhere (Chat only).
 
 ### Archive, settle, delete
 
@@ -270,9 +267,9 @@ flowchart TD
 |---|---|---|---|
 | Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, Bunshn asks first and stops it; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
-| Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
+| Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads (not forks of a main thread) from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
-| Delete thread… | hover trash, palette | Deletes the thread and its sub-threads, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
+| Delete thread… | hover trash, palette | Deletes the thread, its sub-threads and its forks, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
 | Remove project… | the project's menu, Settings > Projects, palette | Removes the project and its threads from Bunshn. Asks first. | busy projects |
 
 Delete never touches your project folder or your own branches. An agent keeps its own copy of a
@@ -419,9 +416,9 @@ an "Other" field where allowed. Several questions come one at a time: Next goes 
 Submit on the last one sends them all (Enter with an empty composer does the same as the button);
 Decline denies.
 
-**Sub-threads.** What a sub-thread reports is a card in the chat above it: its outcome, how long ago,
-and the document it made. Click it to read the whole reply there, or the document to open it beside
-the chat. A bold title is one you have not read. If it asks you something, answer on its card.
+**Sub-threads.** What a sub-thread reports is one line in the chat above it: the result in a
+sentence, and the document it made. Click the line to read the whole reply in the Sub-threads tool, or
+the document to open it beside the chat.
 
 **A project's own Claude settings.** Hooks, tool servers and other settings that come with a project
 would run as you, without asking. So before the first prompt a card shows what they do. No key
@@ -602,7 +599,7 @@ scratchpad page, or the terminal of [a command it runs](#commands-an-agent-runs)
   closed, leads to the place.
 - **A plan that an agent writes** opens beside the chat once, if no other tool is on show, and grows
   as it is written. Your typing goes on where it was. You can type in the plan once the agent's turn
-  is over. Closed, it stays closed: its button in the chat, or on the sub-thread's card, opens it.
+  is over. Closed, it stays closed: its button in the chat, or on the sub-thread's line, opens it.
 
 ### Scratchpad
 
@@ -842,8 +839,8 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 - **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
   finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
-  you only when they need you. Click a notification to open its thread; for a request, the top
-  thread with the request open.
+  you only when they need you. Click a notification to open its thread; for a request of a
+  sub-thread, the main thread with the Sub-threads tool at the request.
 - **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
 - **Sound** (Windows) and **Mark the taskbar button** (Windows, and Linux with X11) are on the same page.
   On Linux the desktop decides about the sound.
@@ -857,7 +854,7 @@ The list has four groups.
 | Group | Page | Contains |
 |---|---|---|
 | This app | Appearance | theme (Light, Dark, System; Ctrl+Shift+L toggles), palette (Ai, Sumi, Catppuccin), reduce motion; zoom, UI, chat, reply, code and diagram fonts, line height, code colours; sidebar, details panel, another editor, keep running in the tray, where tools open, tool panel tabs |
-| | Chats | how much of the agent's work the chat shows (Show all, Summarised, Minimal), chat width, timestamps, what Enter does while an agent works; group threads, sub-threads (Folded, Always nested, Tabs in the chat, Chat only), density, Inbox mode, archive settled threads, global orchestrator; whether removing a worktree deletes its branch |
+| | Chats | how much of the agent's work the chat shows (Show all, Summarised, Minimal), chat width, timestamps, what Enter does while an agent works; group threads, density, archive settled threads, global orchestrator; whether removing a worktree deletes its branch |
 | | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
 | | Voice | [reading aloud](#reading-replies-aloud): the English voice, its speed, every reply; dictation: its shortcut, Tidy dictation and custom instruction, the model that rewrites, the speech model |
 | | Shortcuts | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |

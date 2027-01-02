@@ -89,7 +89,7 @@ fn event<'a>(row: Row, tl: &'a TimelineState, did: Did<'a>) -> Event<'a> {
     match row {
         Row::Live => Event::Text,
         Row::Plan => Event::Plan,
-        Row::Worker(..) | Row::Asking(_) => Event::Worker { call: None },
+        Row::Worker(..) | Row::Subs(..) => Event::Worker { call: None },
         Row::Thinking(i) => Event::Thought {
             ms: (tl.thinking.get(i)).and_then(|t| between(t.started, t.ended)),
         },

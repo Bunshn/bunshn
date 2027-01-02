@@ -117,8 +117,6 @@ pub struct State {
     pub switches: HashMap<MessageTo, bool>,
     /// The harness whose models are looked at, for the open thread.
     pub looked_at: Option<Provider>,
-    /// The projects whose requests show in no thread above the one that asks.
-    pub off: HashSet<ProjectId>,
     /// The request of a thread further down that is read in a sheet.
     pub reading: Option<Open>,
     /// A notification was tapped: what to open once the threads are here.

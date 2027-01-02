@@ -289,8 +289,8 @@ pub enum Row {
     Settle,
     /// What works below this chat (`crate::workers::key`).
     Worker(u64, Edge),
-    /// A sub-thread that has asked the user, on a card of its own (`crate::reports`).
-    Asking(u64),
+    /// The sub-threads that were started together (`Kids::batches`), and whether each has its line.
+    Subs(u64, bool),
     /// The older finished rows of the block that begins with this one: how many, and whether they
     /// show.
     Older(u64, usize, bool),
@@ -349,7 +349,7 @@ fn moved_top(
     top: usize,
     hold: bool,
 ) -> Option<(usize, bool)> {
-    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Asking(_) | Row::Beside(_));
+    let card = |r: &TlRow| matches!(r.row, Row::Worker(..) | Row::Subs(..) | Row::Beside(_));
     if !range.contains(&top) || !(hold || old[range.clone()].iter().any(card)) {
         return None;
     }
@@ -365,7 +365,7 @@ pub struct Kid<'a> {
     /// Where in time its row goes.
     pub at: i64,
     pub title: &'a str,
-    /// None while its report stands for it.
+    /// None when it is on the row of another.
     pub row: Option<Row>,
 }
 
@@ -436,7 +436,7 @@ fn blocks(
     out
 }
 
-/// `rows` with the row of each sub-thread that has one (by [`Kid::at`]), each put where its latest turn began:
+/// `rows` with the row of each sub-thread that has one (by [`Kid::at`]), each put where it was started:
 /// before the first message that came after it. What a card shows goes from the list: the steps
 /// [`TimelineState::steps`] leaves out, the "Allowed" notes of those steps, and the server's notes
 /// that a sub-thread ended (`Store::report_to_parent`).
@@ -1156,7 +1156,7 @@ impl TimelineState {
                 _ => return false,
             };
             kids.iter()
-                .any(|k| k.row.is_some() && (since..until).contains(&k.at) && text.contains(k.id))
+                .any(|k| (since..until).contains(&k.at) && text.contains(k.id))
         };
         range.filter_map(move |ix| match &self.items[ix] {
             Item::Tool(t) if !self.asked(ix) && (t.ok == Some(false) || !on_card(t)) => {
@@ -1287,7 +1287,7 @@ impl BunshnApp {
     pub(crate) fn sync_timeline(&mut self, working: bool) {
         self.work = self.work_below();
         let reported = latest(&self.tl);
-        let kids = self.kid_cards(&reported);
+        let (kids, batches) = self.kid_cards();
         let mut rows = self.tl.rows(&self.turns);
         // Its card stands where the error does. After a start of the app, or while the harness
         // waits by itself, there is none.
@@ -1322,6 +1322,12 @@ impl BunshnApp {
             let last = self.tl.turn_key();
             rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
         }
+        // What came of a sub-thread is on its line.
+        rows.retain(|r| match r.row {
+            Row::User(a, n) => !self.on_a_line(a, self.turns.get(n)),
+            Row::Item(a) => !self.on_a_line(a, None),
+            _ => true,
+        });
         let rows = blocks(rows, |key| self.worker_folds(key), &self.tl.older_open);
         let mut rows = self.setup_rows(rows);
         if self.offers_settle() {
@@ -1369,6 +1375,7 @@ impl BunshnApp {
             }
         }
         self.tl_rows = rows;
+        self.kids.batches = batches;
         laid.names = self.names();
         laid.reported = reported;
         self.tl_laid = laid;
@@ -1390,7 +1397,6 @@ impl BunshnApp {
             .min_h_0()
             .on_scroll(cx.listener(|app, _, _, cx| {
                 app.aloud_scrolled();
-                app.asked.hold.held.set(false);
                 app.asked.cards.borrow_mut().scrolled = true;
                 // It is about the next frame, also where there was nothing left to scroll.
                 cx.notify();
@@ -1491,14 +1497,10 @@ impl BunshnApp {
                 }) => self.render_steered_msg(a, text, *at, cx),
                 Some(Item::Approval(ap)) => {
                     let card = self.render_approval(ap, self.selected_thread(), cx);
-                    let waits = ap.resolved.is_none();
                     // The one that Esc answers.
                     let next = self.tl.pending_approval().is_some_and(|p| p.id == ap.id);
-                    div()
-                        .relative()
+                    crate::ask::noted(card, ap, &self.asked.cards)
                         .on_key_down(cx.listener(move |app, _, _, _| app.asked.on_card = next))
-                        .child(card)
-                        .children(waits.then(|| self.note_card(&ap.id, false)))
                         .into_any_element()
                 }
                 Some(Item::Msg {
@@ -1644,7 +1646,7 @@ impl BunshnApp {
             Row::Error => self.render_turn_error(cx),
             Row::Settle => self.render_settle(cx),
             Row::Worker(key, edge) => self.render_worker(key, edge, cx),
-            Row::Asking(key) => self.render_asking(key, cx),
+            Row::Subs(key, open) => self.render_subs(key, open, cx),
             Row::Older(key, n, open) => self.render_older(key, n, open, cx),
             Row::Beside(key) => self.render_beside(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
@@ -2222,7 +2224,7 @@ mod tests {
                     Row::Waiting => "waiting".into(),
                     Row::Unsent(..) => "unsent".into(),
                     Row::Setup => "setup".into(),
-                    Row::Worker(k, _) | Row::Asking(k) | Row::Beside(k) => {
+                    Row::Worker(k, _) | Row::Subs(k, _) | Row::Beside(k) => {
                         let id = ["a", "b"].into_iter().find(|id| hash(id) == k);
                         format!("kid-{}", id.unwrap_or("?"))
                     }

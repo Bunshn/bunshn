@@ -17,7 +17,7 @@ pub mod helpers;
 pub mod here;
 pub mod layout;
 pub mod limits;
-pub mod listed;
+pub mod nav;
 pub mod notes;
 pub mod outbox;
 pub mod pulls;

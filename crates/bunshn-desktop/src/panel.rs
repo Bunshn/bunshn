@@ -618,7 +618,8 @@ impl BunshnApp {
     /// There is something for the Threads tab to show.
     pub(crate) fn has_threads(&self) -> bool {
         let open = self.kids.panes.chat == self.selected && !self.kids.panes.open.is_empty();
-        self.selected.is_some() && (open || !self.threads_below().is_empty())
+        self.selected.is_some()
+            && (open || !self.helpers_here().is_empty() || !self.threads_below().is_empty())
     }
 
     /// [`PanelTab::label`], for what the tab holds now.

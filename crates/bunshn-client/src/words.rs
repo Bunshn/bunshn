@@ -2,7 +2,9 @@
 
 use std::cell::RefCell;
 
-use bunshn_protocol::{AllowScope, Run, ShownPlace, Thread, ThreadId, TurnId, Workspace};
+use bunshn_protocol::{
+    AllowScope, Run, ShownPlace, Thread, ThreadId, ThreadOrigin, TurnId, Workspace,
+};
 use serde_json::{Map, Value};
 
 /// Beside an answer in a report that begins with `PASSED_ON`: it is not the user's own.
@@ -182,13 +184,25 @@ pub fn deleted_with(threads: &[Thread], id: &ThreadId) -> String {
         },
         if top { "scratchpad, " } else { "" }
     );
-    let what = match gone.len() - 1 {
-        0 => format!("Its conversation, {more}checkpoints and history are deleted"),
-        n => format!(
-            "It and its {n} sub-thread{} are deleted with their conversations, {more}checkpoints \
-             and history",
-            if n == 1 { "" } else { "s" }
-        ),
+    // A fork can have a row of its own in the list: it is named.
+    let fork = |t: &&&Thread| t.id != *id && t.origin == Some(ThreadOrigin::Fork);
+    let forks = its.iter().filter(fork).count();
+    let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let who = match (gone.len() - 1 - forks, forks) {
+        (0, 0) => None,
+        (subs, 0) => Some(format!("It and its {}", count(subs, "sub-thread"))),
+        (0, forks) => Some(format!("It and its {}", count(forks, "fork"))),
+        (subs, forks) => Some(format!(
+            "It, its {} and its {}",
+            count(subs, "sub-thread"),
+            count(forks, "fork")
+        )),
+    };
+    let what = match who {
+        None => format!("Its conversation, {more}checkpoints and history are deleted"),
+        Some(who) => {
+            format!("{who} are deleted with their conversations, {more}checkpoints and history")
+        }
     };
     let tree = if going(|w| matches!(w, Workspace::Worktree { .. })) {
         ", and its worktree and branch are removed"
@@ -2104,6 +2118,10 @@ mod tests {
         says("main", [true, false, false, true]);
         let all = says("work", [true, true, false, true]);
         assert!(all.starts_with("It and its 2 sub-threads are deleted"));
+        let mut forked = threads.to_vec();
+        forked[3].origin = Some(ThreadOrigin::Fork);
+        let all = deleted_with(&forked, &ThreadId("work".into()));
+        assert!(all.starts_with("It, its 1 sub-thread and its 1 fork are deleted"));
         // Its own sub-thread's worktree goes, the one it shares with its parent stays.
         says("beside", [false, true, false, true]);
         let last = threads[..3].to_vec();

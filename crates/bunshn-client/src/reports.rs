@@ -81,6 +81,16 @@ fn said(reply: &str) -> (String, Option<String>) {
     (plain(line), question.map(plain))
 }
 
+/// The first sentence of a line.
+pub fn sentence(line: &str) -> &str {
+    let ends = [". ", "! ", "? "]
+        .into_iter()
+        .flat_map(|e| line.match_indices(e).map(|(at, _)| at));
+    // "e.g. this" ends nothing: what follows an end begins anew.
+    let new = |at: &usize| line[at + 2..].starts_with(|c: char| !c.is_lowercase());
+    ends.filter(new).min().map_or(line, |at| &line[..=at])
+}
+
 /// The line in the main chat where an answer was passed on. Long parts are cut: the sub-thread has
 /// all of it.
 pub fn passed_line(passed: &PassedOn) -> String {
@@ -162,6 +172,18 @@ mod tests {
         let (state, line, question) = of(&format!("finished. Its reply:\n\n{reply}"));
         assert_eq!(state, State::Done);
         (line, question)
+    }
+
+    #[test]
+    fn a_result_is_cut_to_its_first_sentence() {
+        for (line, first) in [
+            ("All 48 tests pass. I ran them twice.", "All 48 tests pass."),
+            ("It works, e.g. in Edge. Done.", "It works, e.g. in Edge."),
+            ("Version 2.4 is out", "Version 2.4 is out"),
+            ("", ""),
+        ] {
+            assert_eq!(sentence(line), first);
+        }
     }
 
     #[test]

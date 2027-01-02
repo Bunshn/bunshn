@@ -92,39 +92,6 @@ impl PaletteChoice {
     }
 }
 
-/// Where a thread's sub-threads show.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum SubThreads {
-    /// Always listed under their parent.
-    Nested,
-    /// Listed only under the thread that is open; other parents show a count.
-    #[default]
-    Folded,
-    /// Never in the sidebar: tabs above the parent's chat.
-    Tabs,
-    /// Never in the sidebar: only the cards in the parent's chat.
-    Chat,
-}
-
-impl SubThreads {
-    pub const ALL: [SubThreads; 4] = [
-        SubThreads::Folded,
-        SubThreads::Nested,
-        SubThreads::Tabs,
-        SubThreads::Chat,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            SubThreads::Nested => "Always nested",
-            SubThreads::Folded => "Folded",
-            SubThreads::Tabs => "Tabs in the chat",
-            SubThreads::Chat => "Chat only",
-        }
-    }
-}
-
 /// What each tab of the right panel's strip shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -289,17 +256,6 @@ impl From<ChatDetail> for Detail {
     }
 }
 
-/// Which Inbox sections list a thread tree.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum InboxMode {
-    /// Only in the most urgent section it has a thread for.
-    #[default]
-    Urgent,
-    /// In every section that has a matching thread.
-    Every,
-}
-
 /// What "New thread" does in a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -434,11 +390,8 @@ pub struct Settings {
     #[serde(default)]
     pub steer_by_default: bool,
     pub density: Density,
-    pub inbox_mode: InboxMode,
     /// By project id.
     pub new_opens: HashMap<String, NewOpens>,
-    /// Requests of these projects' threads show in no thread above them but the direct parent.
-    pub quiet_projects: HashSet<ProjectId>,
     /// The projects as the user put them; those not in it come last.
     pub project_order: Vec<ProjectId>,
     /// Folded in the sidebar.
@@ -525,7 +478,6 @@ pub struct Settings {
     pub notifications: Option<OldNotifications>,
     /// The server this desktop starts listens on every network, not just this computer.
     pub listen_public: bool,
-    pub sub_threads: SubThreads,
     /// Context tab cards flipped from their default (open or closed), by key.
     pub cards_flipped: Vec<String>,
     pub tab_labels: TabLabels,
@@ -585,9 +537,7 @@ impl Default for Settings {
             show_timestamps: true,
             steer_by_default: false,
             density: Density::default(),
-            inbox_mode: InboxMode::default(),
             new_opens: HashMap::new(),
-            quiet_projects: HashSet::new(),
             project_order: Vec::new(),
             collapsed_projects: HashSet::new(),
             joined: Vec::new(),
@@ -634,7 +584,6 @@ impl Default for Settings {
             notify: Default::default(),
             notifications: None,
             listen_public: false,
-            sub_threads: SubThreads::default(),
             cards_flipped: Vec::new(),
             tab_labels: TabLabels::default(),
             activity_alone: false,
@@ -678,7 +627,6 @@ impl Settings {
             project_order: old.project_order,
             collapsed_projects: old.collapsed_projects,
             new_opens: old.new_opens,
-            quiet_projects: old.quiet_projects,
             joined: old.joined,
             apart: old.apart,
             no_offer: old.no_offer,
@@ -802,7 +750,6 @@ mod tests {
         let mut s = Settings::default();
         s.new_opens.insert("p".into(), NewOpens::Default);
         s.disabled_harnesses.push("opencode".into());
-        s.quiet_projects.insert(ProjectId("p".into()));
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
         assert_eq!(back.new_opens("p"), NewOpens::Default);
@@ -996,7 +943,6 @@ mod tests {
             project_order: vec![ProjectId("a".into())],
             collapsed_projects: [ProjectId("a".into())].into(),
             new_opens: [("a".into(), NewOpens::Default)].into(),
-            quiet_projects: [ProjectId("a".into())].into(),
             joined: vec![vec![ProjectId("a".into()), ProjectId("b".into())]],
             apart: [ProjectId("c".into())].into(),
             no_offer: [ProjectId("d".into())].into(),
@@ -1035,6 +981,10 @@ mod tests {
         let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
         let mut before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
         before["version"] = SETTINGS_VERSION.into();
+        // These set what the list no longer has.
+        for gone in ["inbox_mode", "quiet_projects", "sub_threads"] {
+            before.as_object_mut().unwrap().remove(gone).unwrap();
+        }
         // It is also from before the new layout.
         before["say_moved"] = true.into();
         before["side_open"] = false.into();

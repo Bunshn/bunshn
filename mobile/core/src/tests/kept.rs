@@ -575,7 +575,6 @@ fn a_phone_that_the_computer_no_longer_knows_deletes_its_chats_only() {
     phone.attach(vec![phone.picked("shot.png", 3, false)]);
     let shot = lock(&phone.core.inner).state.store.clone();
     typed_for_bb(&phone);
-    lock(&phone.core.inner).state.off = [ProjectId("p".into())].into();
     phone.core.save();
     // Once may be a token that was swapped at this moment.
     phone.hear(NetMsg::Offline(Link::Unknown));
@@ -593,7 +592,6 @@ fn a_phone_that_the_computer_no_longer_knows_deletes_its_chats_only() {
     assert_eq!(only_here(&phone), all);
     assert!(phone.core.has_unsent("aa".repeat(32)) && attach::holds(&shot));
     let me = lock(&phone.core.inner);
-    assert!(me.state.off.contains(&ProjectId("p".into())));
     // Paired again, it needs the whole list.
     let at = &me.net.as_ref().unwrap().at;
     assert_eq!(at.heard.load(Ordering::Relaxed), 0);

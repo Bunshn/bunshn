@@ -27072,6 +27072,51 @@ async fn a_message_of_an_agent_is_no_report_and_no_answer() {
     server.shutdown().await;
 }
 
+/// An agent puts away what is below it. What becomes of a main thread is for the user to say.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_settles_and_archives_only_what_is_below_it() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let main = rig.thread.clone();
+    let child = child_of(&mut rig, &main).await;
+    rig.thread = child.clone();
+    rig.turn("[text]").await;
+    let deeper = child_of(&mut rig, &child).await;
+    let mut tools = tools_of(&data, &main);
+    let mut inner = tools_of(&data, &child);
+    for tool in ["settle_thread", "archive_thread"] {
+        for (top, id) in [(true, &main), (false, &main), (false, &child)] {
+            let who = if top { &mut tools } else { &mut inner };
+            let said = who.tool(tool, json!({"thread_id": id.0})).await;
+            let said = format!("{:?}", said.unwrap_err());
+            // What is above it is out of its reach altogether.
+            let suggests = said.contains("suggest it to the user");
+            assert_eq!(suggests, id != &main || top, "{tool}: {said}");
+        }
+    }
+    // Its own, as it was before.
+    assert!(inner.tool("settle_thread", json!({})).await.is_err());
+    for id in [&deeper, &child] {
+        let args = json!({"thread_id": id.0});
+        tools.tool("settle_thread", args.clone()).await.unwrap();
+    }
+    let args = json!({"thread_id": deeper.0});
+    inner.tool("archive_thread", args.clone()).await.unwrap();
+    let back = json!({"thread_id": deeper.0, "archived": false});
+    inner.tool("archive_thread", back).await.unwrap();
+    // What a project's one main thread starts are main threads, and what those start is not.
+    assert_eq!(one_main_thread(&mut rig).await, child);
+    let args = json!({"thread_id": child.0});
+    let said = tools.tool("settle_thread", args).await.unwrap_err();
+    assert!(format!("{said:?}").contains("is a main thread"), "{said:?}");
+    let args = json!({"thread_id": deeper.0});
+    tools.tool("settle_thread", args).await.unwrap();
+    server.shutdown().await;
+}
+
 /// The user puts away a thread that asks: that declines the question, and the parent hears it.
 #[tokio::test(flavor = "multi_thread")]
 async fn archiving_or_deleting_a_thread_declines_its_question() {

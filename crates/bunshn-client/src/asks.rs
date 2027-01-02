@@ -1,8 +1,8 @@
 //! What waits for the user below a thread: requests (approvals, questions and tools that ask for
-//! keys) of its sub-threads show in every thread above them, and can be answered there. The rules
-//! are the same in both apps.
+//! keys) of its sub-threads show in the chat of its main thread (`nav.rs` says whose). The rules are
+//! the same in both apps.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use bunshn_protocol::{
@@ -56,44 +56,6 @@ impl<'a> Tree<'a> {
             at = Some(t);
         }
         out
-    }
-
-    /// The highest thread above one, or itself.
-    pub fn top(&self, id: &ThreadId) -> Option<&'a Thread> {
-        self.above(id).last().copied().or(self.0.get(id).copied())
-    }
-
-    /// The threads below `id` that wait for the user. Those of the projects in `off` show in no
-    /// thread above them.
-    pub fn waiting_below(&self, id: &ThreadId, off: &HashSet<ProjectId>) -> Vec<&'a Thread> {
-        let its = |t: &&Thread| {
-            waits(t)
-                && !off.contains(&t.project_id)
-                && self.above(&t.id).iter().any(|a| a.id == *id)
-        };
-        self.0.values().copied().filter(its).collect()
-    }
-
-    /// How many threads wait below each thread that has any.
-    pub fn marks(&self) -> HashMap<&'a ThreadId, u32> {
-        let mut out = HashMap::new();
-        for t in self.0.values().filter(|t| waits(t)) {
-            for above in self.above(&t.id) {
-                *out.entry(&above.id).or_default() += 1;
-            }
-        }
-        out
-    }
-
-    /// How many threads wait of those listed with a project: its own, and what is below them.
-    pub fn asking_in(&self, project: &ProjectId) -> u32 {
-        let its = |t: &&&Thread| {
-            waits(t)
-                && self
-                    .top(&t.id)
-                    .is_some_and(|top| top.project_id == *project)
-        };
-        self.0.values().filter(its).count() as u32
     }
 
     /// The names from the top to `id`, itself last; only those below `from`, if it is one of them.
@@ -400,18 +362,6 @@ mod tests {
         ]
     }
 
-    fn below(threads: &[Thread], of: &str, off: &[&str]) -> Vec<String> {
-        let off = off.iter().map(|p| ProjectId((*p).into())).collect();
-        let tree = Tree::new(threads);
-        let mut out: Vec<_> = tree
-            .waiting_below(&id(of), &off)
-            .iter()
-            .map(|t| t.id.0.clone())
-            .collect();
-        out.sort();
-        out
-    }
-
     #[test]
     fn a_request_has_the_last_sentence_of_its_agent() {
         use Role::{Assistant, User};
@@ -439,44 +389,14 @@ mod tests {
     }
 
     #[test]
-    fn a_request_reaches_every_thread_above() {
-        let mut all = family();
-        // Settled or not, it waits.
-        all[2].settled_at = Some(1);
-        assert_eq!(below(&all, "main", &[]), ["emulator", "side"]);
-        assert_eq!(below(&all, "build", &[]), ["emulator", "side"]);
-        assert_eq!(below(&all, "emulator", &[]), ["side"]);
-        assert_eq!(below(&all, "other", &[]), [""; 0]);
-        let tree = Tree::new(&all);
-        let marks = tree.marks();
-        assert_eq!(marks[&id("main")], 2);
-        assert_eq!(marks[&id("emulator")], 1);
-        assert!(!marks.contains_key(&id("other")));
-        assert_eq!(tree.asking_in(&ProjectId("p".into())), 3);
-        assert_eq!(tree.top(&id("side")).unwrap().id, id("main"));
-        assert_eq!(tree.top(&id("other")).unwrap().id, id("other"));
-    }
-
-    /// The project of the thread that asks has the switch, and the marks do not care.
-    #[test]
-    fn a_project_can_keep_its_requests() {
-        let mut all = family();
-        all[3].project_id = ProjectId("q".into());
-        assert_eq!(below(&all, "main", &["p"]), ["side"]);
-        assert_eq!(Tree::new(&all).marks()[&id("main")], 2);
-    }
-
-    #[test]
     fn threads_in_a_ring_or_without_their_parent() {
         let ring = [
             thread("a", Some("b"), "p", true),
             thread("b", Some("a"), "p", false),
         ];
-        assert_eq!(below(&ring, "b", &[]), ["a"]);
-        assert_eq!(below(&ring, "a", &[]), [""; 0]);
+        assert_eq!(Tree::new(&ring).above(&id("a")).len(), 1);
         let lost = family().split_off(2);
         let tree = Tree::new(&lost);
-        assert_eq!(tree.top(&id("side")).unwrap().id, id("emulator"));
         assert_eq!(tree.path(&id("side"), None, &[]), ["emulator", "Side chat"]);
     }
 

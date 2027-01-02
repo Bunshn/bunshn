@@ -81,8 +81,6 @@ class App : Application(), Listener {
         }
     }
 
-    /** The thread that is being opened with its Work list over it. */
-    var workOf: String? = null
 
     /** Cards with an answer typed or picked and not sent. */
     val answering = mutableSetOf<String>()

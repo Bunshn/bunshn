@@ -521,7 +521,7 @@ pub fn listen(app: WeakEntity<BunshnApp>, window: &Window, cx: &App) {
                     // The tag has no room for the request: the first one it still waits with.
                     let its = app.threads.iter().find(|t| t.id == id);
                     if its.is_some_and(bunshn_client::asks::waits) {
-                        app.go_to_ask((id, None), window, cx)
+                        app.go_to_ask(&id, window, cx)
                     } else {
                         app.open_thread(id, window, cx)
                     }

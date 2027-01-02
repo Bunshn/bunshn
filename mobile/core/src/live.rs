@@ -566,12 +566,10 @@ impl Live {
         };
         let Some(line) = workers::line(&t.id, now, work, at) else {
             let kids = Kids::of(&t.id, state);
-            let hidden = |t: &Thread| state.off.contains(&t.project_id);
             out.text = match kids
                 .limit
                 .map(|s| (workers::limit_name(s), workers::limit_ends(s, at).0))
             {
-                _ if kids.asks.is_some_and(hidden) => "A sub-thread needs you".to_owned(),
                 Some((name, ends)) if ends.is_empty() => format!("Sub-thread: {name}"),
                 Some((name, ends)) => format!("Sub-thread: {name} · {ends}"),
                 None => "Working".to_owned(),
@@ -674,7 +672,7 @@ struct Says {
 /// What the sub-threads below a thread wait for, at any depth. Forks and side chats are none.
 #[derive(Default)]
 struct Kids<'a> {
-    /// One that waits for the user, also where the project does not show that above.
+    /// One that waits for the user.
     asks: Option<&'a Thread>,
     /// A limit after which one goes on by itself.
     limit: Option<&'a LimitStop>,

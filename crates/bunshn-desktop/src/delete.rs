@@ -187,7 +187,6 @@ impl BunshnApp {
         self.setups.retain(|id, _| live(id));
         self.goals.retain(live);
         self.files.kept.retain(|id, _| live(id));
-        self.collapsed.retain(live);
         self.forget_gone_pads();
     }
 
