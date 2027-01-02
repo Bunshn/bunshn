@@ -69,12 +69,32 @@ class App : Application(), Listener {
     /** Goes up when a message that waited is put back into its box. */
     var takenBack by mutableIntStateOf(0)
 
-    /** Read finished replies aloud. Without a voice on the computer the user is asked first. */
-    fun readAloud(on: Boolean, failed: (String) -> Unit) {
-        prefs.readAloud = false
+    /** Reads the replies of the open chat. */
+    val reader = Reader(this)
+
+    /** The open chat reads its replies aloud. */
+    var aloud by mutableStateOf(false)
+
+    /** The switch that the question about the voice is for. */
+    var voiceFor: (Boolean) -> Unit = {}
+        private set
+
+    /** There is no voice: ask, for a chat that is to read aloud already. */
+    fun askVoice() {
+        voiceFor = { if (!it) core.readAloud(false) }
+        voiceAsk = true
+    }
+
+    /** `set` the switch of a chat, or the one of the settings, which new chats start with. Without a voice on
+     * the computer the user is asked first. */
+    fun readAloud(on: Boolean, set: (Boolean) -> Unit, failed: (String) -> Unit) {
+        set(false)
         if (on) scope.launch {
             try {
-                if (core.voice() is Voice.Missing) voiceAsk = true else prefs.readAloud = true
+                if (core.voice() is Voice.Missing) {
+                    voiceFor = set
+                    voiceAsk = true
+                } else set(true)
             } catch (e: CoreException) {
                 failed(why(e))
             }
@@ -109,6 +129,31 @@ class App : Application(), Listener {
             field = on
             core.reading(on && chatUp)
         }
+
+    /** The page to turn to (`Pages`), null once it is there. */
+    var turn by mutableStateOf<Int?>(null)
+        private set
+
+    fun turnTo(page: Int) {
+        turn = page
+    }
+
+    fun turned() {
+        turn = null
+    }
+
+    /** Open a thread, and turn to its chat also if it was open already. Not while the mic is on. */
+    fun open(thread: String) {
+        if (held()) return
+        core.open(thread)
+        turnTo(CHAT)
+    }
+
+    fun openHelper(under: String, id: String) {
+        if (held()) return
+        core.openHelper(under, id)
+        turnTo(CHAT)
+    }
 
     /** The screen of the open chat is up. */
     var chatUp = false
@@ -253,6 +298,7 @@ class App : Application(), Listener {
         }
         if (thread == null || held()) return
         if (ask != null) core.openAsk(thread, ask) else core.open(thread)
+        turnTo(CHAT)
     }
 
     /** Open what a search found, on its computer. */
@@ -260,6 +306,7 @@ class App : Application(), Listener {
         if (busy()) return
         core.switchTo(computer)
         core.openHit(thread, message)
+        turnTo(CHAT)
     }
 
     /** While the mic is on, the open thread must stay: the words go there. */

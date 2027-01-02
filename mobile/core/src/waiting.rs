@@ -6,6 +6,7 @@ use std::fs;
 use std::sync::{Arc, Mutex};
 
 use bunshn_client::outbox::{HereFile, Next, Outbox, Waiting};
+use bunshn_client::review::brief;
 use bunshn_client::{goals, random_hex};
 use bunshn_protocol::{
     FileAt, MessageTo, Reads, Request, Response, Shows, Thread, Unsent, UnsentFile,
@@ -357,7 +358,7 @@ impl Inner {
             });
             let item = Item::Waiting {
                 id: w.id.clone(),
-                text: w.message.text.clone(),
+                text: brief(&w.message.text),
                 files: there.chain(here).collect(),
                 line: line.to_owned(),
                 take_back,

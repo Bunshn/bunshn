@@ -226,7 +226,7 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
                 )
                 body.threadId?.let { id ->
                     Box(
-                        Modifier.clickable(role = Role.Button) { if (!app.held()) app.core.open(id) }.heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                        Modifier.clickable(role = Role.Button) { app.open(id) }.heightIn(min = 48.dp).padding(horizontal = 14.dp),
                         Alignment.Center,
                     ) { Text("Open thread", color = colours.primary, style = MaterialTheme.typography.bodyMedium) }
                 }
@@ -240,7 +240,7 @@ fun ReportRest(app: App, body: WholeReport, away: String, onDoc: (Doc) -> Unit, 
 fun PassedOnLine(app: App, item: Item.PassedOn) = Text(
     item.text,
     Modifier.fillMaxWidth().then(item.threadId?.let { id ->
-        Modifier.clickable(onClickLabel = "Open the thread", role = Role.Button) { if (!app.held()) app.core.open(id) }
+        Modifier.clickable(onClickLabel = "Open the thread", role = Role.Button) { app.open(id) }
     } ?: Modifier).heightIn(min = 48.dp).wrapContentHeight(),
     color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
 )

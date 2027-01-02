@@ -153,9 +153,9 @@ fun VoicePage(app: App, onBack: () -> Unit) = SettingsPage("Voice", onBack) {
     }
     Group("Reading aloud") {
         var unread by remember { mutableStateOf("") }
-        Toggle("Read replies aloud", prefs.readAloud, unread.ifEmpty { "In English, by the computer of the chat" }) {
+        Toggle("Read replies aloud", prefs.readAloud, unread.ifEmpty { "What new chats start with. In English, by the computer of the chat" }) {
             unread = ""
-            app.readAloud(it) { why -> unread = why }
+            app.readAloud(it, { on -> prefs.readAloud = on }) { why -> unread = why }
         }
     }
 }

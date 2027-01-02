@@ -1,6 +1,5 @@
 package dev.bunshn.mobile
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -81,7 +80,7 @@ fun TodayScreen(app: App, version: Int, onClose: () -> Unit) {
             core.askToday()
         }
     }
-    BackHandler { onClose() }
+    Back { onClose() }
     Scaffold(
         topBar = {
             TopAppBar(

@@ -5,6 +5,7 @@
 uniffi::setup_scaffolding!();
 
 mod allowed;
+mod aloud;
 mod around;
 mod ask;
 mod attach;
@@ -30,6 +31,7 @@ mod pads;
 mod places;
 mod play;
 mod quick;
+mod remarks;
 mod reports;
 mod review;
 mod runs;
@@ -473,6 +475,7 @@ struct Inner {
     waiting_files: PathBuf,
     /// How the user reads on this phone.
     reads: Reads,
+    reader: aloud::Reader,
     /// Who waits to hear what came of a message from the home screen, by its number.
     hearing: HashMap<String, smol::channel::Sender<QuickEnd>>,
     pair_error: String,
@@ -910,6 +913,7 @@ impl Inner {
             Some(Ok(Response::Thread(t))) => {
                 self.live().made(&u.to, &u.text, &t.id);
                 self.state.switches.remove(&u.to);
+                self.aloud_made(&u.to, &t.id);
                 if self.state.started(u, t) {
                     self.load(true);
                 }
@@ -935,15 +939,11 @@ impl Inner {
         }
         let now = self.state.typed(to);
         let typed = now.text;
-        let alone = typed.trim().is_empty();
+        let alone = remarks::untyped(&typed);
         let setup = self.state.setup_to_keep(to);
         self.state.put(Unsent {
             to: to.clone(),
-            text: if typed.trim().is_empty() {
-                words.to_owned()
-            } else {
-                format!("{} {words}", typed.trim_end())
-            },
+            text: remarks::and_said(&typed, words),
             setup,
             files: now.files,
         });
@@ -2373,6 +2373,7 @@ impl Core {
         let Some(to) = me.state.open.clone() else {
             return;
         };
+        let text = remarks::retyped(&me.state.typed(&to).text, &text);
         me.state.type_text(to, text);
         self.save_soon(&mut me);
     }
@@ -2407,7 +2408,9 @@ impl Core {
     pub fn text(&self) -> String {
         let me = lock(&self.inner);
         let to = me.state.open.as_ref();
-        to.map_or(String::new(), |to| me.state.typed(to).text)
+        to.map_or(String::new(), |to| {
+            remarks::apart(&me.state.typed(to).text).0
+        })
     }
 
     /// Attach files to the message box of the chat `key` on `computer`, which may be another one
@@ -3207,6 +3210,24 @@ pub(crate) mod tests {
             (requests, ids.last().copied().unwrap_or_default())
         }
 
+        /// The user has said this in the thread, or its agent.
+        pub(crate) fn user_says(&self, thread: &str, text: &str) {
+            self.hear(said(thread, text, None));
+        }
+
+        pub(crate) fn agent_says(&self, thread: &str, text: &str) {
+            self.hear(NetMsg::Event(Event::MessageAppended {
+                thread_id: tid(thread),
+                role: Role::Assistant,
+                text: text.into(),
+                message_id: None,
+            }));
+        }
+
+        pub(crate) fn turns_to(&self, thread: &str, status: ThreadStatus) {
+            self.hear(turns(thread, status));
+        }
+
         pub(crate) fn chat(&self) -> Chat {
             self.core.chat(Detail::ShowAll).unwrap()
         }
@@ -3235,7 +3256,12 @@ pub(crate) mod tests {
 
     fn user(text: &str) -> Item {
         let (files, text) = attach::sent_files(text);
-        Item::User { text, files }
+        let remarks = Vec::new();
+        Item::User {
+            text,
+            files,
+            remarks,
+        }
     }
 
     pub(crate) fn gone() -> NetMsg {
@@ -4432,7 +4458,7 @@ pub(crate) mod tests {
         }));
         let said = phone.items();
         assert_eq!(said, [user(&full)]);
-        let Item::User { text, files } = &said[0] else {
+        let Item::User { text, files, .. } = &said[0] else {
             panic!("{said:?}");
         };
         let files: Vec<_> = files.iter().map(|f| (&*f.name, f.picture)).collect();

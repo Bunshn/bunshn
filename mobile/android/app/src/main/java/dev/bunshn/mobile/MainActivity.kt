@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -36,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -46,7 +48,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
-import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.pairAddress
 
@@ -137,15 +138,22 @@ private fun Root(app: App) {
     // Also after a first pairing that failed.
     LaunchedEffect(link == Link.Unpaired) { app.keepLink() }
     val detail = app.prefs.shows()
-    // It goes with each message.
-    LaunchedEffect(detail, app.prefs.readAloud) { app.core.readsAs(detail, app.prefs.readAloud) }
     val chat = remember(version, detail) { app.core.chat(detail) }
+    val aloud = remember(version, app.prefs.readAloud) { app.core.readsAloud(app.prefs.readAloud) }
+    // It goes with each message.
+    LaunchedEffect(detail, aloud) {
+        app.aloud = aloud
+        app.core.readsAs(detail, aloud)
+    }
+    LaunchedEffect(version, aloud) { app.reader.look() }
     var settings by rememberSaveable { mutableStateOf(false) }
     var search by rememberSaveable { mutableStateOf(false) }
     var automations by rememberSaveable { mutableStateOf(false) }
     var today by rememberSaveable { mutableStateOf(false) }
     // Back from a chat, the list is where it was.
     val screens = rememberSaveableStateHolder()
+    val open by rememberUpdatedState(chat)
+    val pager = rememberPagerState { pages(open) }
     // The list is where the user says what another app's files are for.
     LaunchedEffect(app.shared) {
         if (app.shared != null) {
@@ -176,23 +184,28 @@ private fun Root(app: App) {
                 screens.removeState("settings")
             }
         }
-        chat != null -> ChatScreen(app, chat, link, version)
-        // Back from a chat, what was found is still there.
-        search -> screens.SaveableStateProvider("search") {
-            SearchScreen(app, version) {
-                search = false
-                screens.removeState("search")
+        else -> screens.SaveableStateProvider("pages") {
+            Pages(app, pager, chat, link, version) { version ->
+                when {
+                    // Back from a chat, what was found is still there.
+                    search -> screens.SaveableStateProvider("search") {
+                        SearchScreen(app, version) {
+                            search = false
+                            screens.removeState("search")
+                        }
+                    }
+                    automations -> AutomationsScreen(app, link, version, null) { automations = false }
+                    today -> screens.SaveableStateProvider("today") {
+                        TodayScreen(app, version) {
+                            today = false
+                            screens.removeState("today")
+                        }
+                    }
+                    else -> screens.SaveableStateProvider("threads") {
+                        ThreadsScreen(app, link, version, { search = true }, { automations = true }, { today = true }) { settings = true }
+                    }
+                }
             }
-        }
-        automations -> AutomationsScreen(app, link, version) { automations = false }
-        today -> screens.SaveableStateProvider("today") {
-            TodayScreen(app, version) {
-                today = false
-                screens.removeState("today")
-            }
-        }
-        else -> screens.SaveableStateProvider("threads") {
-            ThreadsScreen(app, link, version, { search = true }, { automations = true }, { today = true }) { settings = true }
         }
     }
     app.update.Dialogs()

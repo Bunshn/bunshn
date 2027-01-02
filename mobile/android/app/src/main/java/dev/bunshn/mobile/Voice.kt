@@ -76,9 +76,14 @@ class Dictation(private val app: App) {
     /** What was said is on its way to text. */
     val writing get() = clips.isNotEmpty()
 
+    /** What the words are for, to read on a page that is not its own. */
+    var name by mutableStateOf("")
+        private set
+
     /** `into` gets the words, if they are not for the message box; `said` the recording itself, with
      * how to tidy it and what `finish` was told. */
-    fun start(said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null, into: ((String) -> Unit)? = null) {
+    fun start(name: String = "", said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null, into: ((String) -> Unit)? = null) {
+        this.name = name
         this.into = into
         this.said = said
         levels.clear()
@@ -97,6 +102,9 @@ class Dictation(private val app: App) {
             finish(send = false)
         }
     }
+
+    /** As `finish`, sent or put into the message box as the settings say. */
+    fun done() = finish(app.prefs.sendDictation)
 
     /** `send`: with nothing else in the message box, the words are sent at once. */
     fun finish(send: Boolean) {
@@ -190,7 +198,7 @@ fun VoiceDialog(app: App, version: Int) {
                 TextButton({
                     run {
                         app.core.downloadVoice()
-                        app.prefs.readAloud = true
+                        app.voiceFor(true)
                     }
                 }) { Text("Download") }
             },
@@ -210,7 +218,7 @@ fun VoiceDialog(app: App, version: Int) {
                 TextButton({
                     run {
                         app.core.cancelVoice()
-                        app.prefs.readAloud = false
+                        app.voiceFor(false)
                         close()
                     }
                 }) { Text("Cancel") }

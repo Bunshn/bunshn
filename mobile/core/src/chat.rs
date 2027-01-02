@@ -1,6 +1,7 @@
 //! What the chat screen draws.
 
 use bunshn_client::asks;
+use bunshn_client::review::brief;
 use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
     PROJECT_ASK, Permit, Text, TextKind, allow_word, keys_note, may_always, may_load, permit,
@@ -19,6 +20,7 @@ use crate::log::{Log, Place, Row};
 use crate::memory::MemoInfo;
 use crate::model::{self, State};
 use crate::places::Spot;
+use crate::remarks::{Remark, apart};
 use crate::reports::{ReportCard, WholeReport, newest, report_key};
 use crate::runs::CommandIs;
 use crate::setup::{Runs, Setup};
@@ -62,6 +64,8 @@ pub enum Item {
     User {
         text: String,
         files: Vec<Attached>,
+        /// Comments on lines of code that came with it.
+        remarks: Vec<Remark>,
     },
     /// Markdown, and what it points to: `Core::image` loads an image that is not a web
     /// address, `Core::file` a file.
@@ -361,6 +365,8 @@ pub struct Chat {
     pub changes: u32,
     /// What is attached to the message in the box, on any device.
     pub files: Vec<Attached>,
+    /// The comments that go with the message in the box: `Core::drop_remark` takes one out.
+    pub remarks: Vec<Remark>,
     /// The message in the box goes by itself once this is over, "" if it does not.
     /// `Core::hold_back` keeps it.
     pub waits: String,
@@ -454,8 +460,10 @@ impl Inner {
         let mut items = self.laid_out(&its);
         let mut last = |key, item| items.push(Shown::plain(key, item));
         if let Some(u) = starting.filter(|_| !part) {
+            let (text, remarks) = apart(&u.text);
             let item = Item::User {
-                text: u.text.clone(),
+                text,
+                remarks,
                 files: u.files.iter().cloned().map(attach::there).collect(),
             };
             last(its.numbered(its.numbers[log.rows.len()]), item);
@@ -514,6 +522,7 @@ impl Inner {
                 .filter(|t| changes(t) && !t.reverted)
                 .count() as u32,
             files: self.state.attached(to),
+            remarks: self.state.remarks(to),
             waits: match self.state.still_waits(to) {
                 Some(_) if self.state.conn == Link::Online => "Goes when the files are there",
                 Some(_) => "Goes when your computer is back",
@@ -595,8 +604,9 @@ pub(crate) fn shown(text: &str) -> String {
         return report.heading();
     }
     let (paths, words) = bunshn_protocol::split_attachments(text);
+    let words = brief(&words);
     if paths.is_empty() {
-        return text.to_owned();
+        return words;
     }
     let name = |p: &&str| p.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
     let names: Vec<_> = paths.iter().map(name).collect();
@@ -624,7 +634,12 @@ impl State {
                     true => (Vec::new(), text.clone()),
                     false => attach::sent_files(text),
                 };
-                Item::User { text, files }
+                let (text, remarks) = apart(&text);
+                Item::User {
+                    text,
+                    files,
+                    remarks,
+                }
             }
             Row::Assistant(text) => match model::html(text) {
                 Some(src) => Item::Html {

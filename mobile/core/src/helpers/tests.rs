@@ -307,7 +307,7 @@ fn the_words_of_a_helper_name_no_files() {
     answer(&phone, id, Response::Helper(its));
     let items = phone.chat().items;
     let user = items.into_iter().find_map(|i| match i.item {
-        Item::User { text, files } => Some((text, files.len())),
+        Item::User { text, files, .. } => Some((text, files.len())),
         _ => None,
     });
     assert_eq!(user, Some((said, 0)));

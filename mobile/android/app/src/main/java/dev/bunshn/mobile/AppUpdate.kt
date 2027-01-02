@@ -375,7 +375,7 @@ class AppUpdate(private val app: App) {
 
     /** What must not be lost to a restart that nobody asked for. */
     private fun held() = app.dictation.listening || app.dictation.writing || app.speaking > 0 || app.sent ||
-        app.holds > 0 || app.prefs.readAloud && app.core.atWork() || answering() || app.core.holdsText()
+        app.holds > 0 || app.aloud && app.core.atWork() || answering() || app.core.holdsText()
 
     /** An answer begun on a card that is still there. */
     private fun answering() = app.answering.isNotEmpty() && app.core.asking().any { it in app.answering }
