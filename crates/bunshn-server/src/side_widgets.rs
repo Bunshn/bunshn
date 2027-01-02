@@ -3,6 +3,7 @@
 //! an app looks at. What a button does is a request that every client can send (`Core::press`).
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::{Duration, Instant},
@@ -61,6 +62,9 @@ pub(crate) struct Sides {
 
 #[derive(Default)]
 struct Side {
+    /// The notes that the agent knows, each with its title. Looking them up asks the disk for their
+    /// files, so it is done once for a turn.
+    notes: RefCell<Option<Vec<(String, String)>>>,
     git: Option<GitStatus>,
     git_asked: bool,
     tools: Vec<ToolServer>,
@@ -504,7 +508,7 @@ impl Store {
                 };
                 threads(&work, unread)
             }
-            Source::Context => self.context_content(&t)?,
+            Source::Context => self.context_content(&t, side)?,
             Source::Usage => {
                 let given = t.model.clone().map(|id| (Some(id), None));
                 let (id, name) = given
@@ -675,7 +679,7 @@ impl Store {
         Ok(last.is_some_and(|(role, text)| role != 0 && text == CONTEXT_CLEARED))
     }
 
-    fn context_content(&self, t: &Thread) -> Result<Value, ProtoError> {
+    fn context_content(&self, t: &Thread, side: &Side) -> Result<Value, ProtoError> {
         let turns = self.turns(&t.id)?;
         if turns.is_empty() {
             return Ok(content(Source::Context, String::new(), Vec::new()));
@@ -696,15 +700,25 @@ impl Store {
             parts.push(json!({"part": "progress", "title": "Used", "note": fact,
                 "value": (share * 10.).round() / 10., "state": state}));
         }
-        let notes = match self.thread_notes(&t.id)? {
-            Response::Notes(n) => n.notes,
-            _ => Vec::new(),
+        let known = side.notes.borrow().clone();
+        let notes = match known {
+            Some(notes) => notes,
+            None => {
+                let notes = match self.thread_notes(&t.id)? {
+                    Response::Notes(n) => n.notes,
+                    _ => Vec::new(),
+                };
+                let notes = notes.into_iter().map(|n| (n.id.to_string(), n.title));
+                let notes: Vec<_> = notes.collect();
+                side.notes.replace(Some(notes.clone()));
+                notes
+            }
         };
         if !notes.is_empty() {
             let mut rows: Vec<Value> = (notes.iter().take(FEW))
-                .map(|n| {
-                    json!({"id": format!("note-{}", n.id), "title": said(&n.title, 300),
-                        "do": open("note", &n.id.to_string())})
+                .map(|(id, title)| {
+                    json!({"id": format!("note-{id}"), "title": said(title, 300),
+                        "do": open("note", id)})
                 })
                 .collect();
             if notes.len() > FEW {
@@ -961,9 +975,34 @@ impl Store {
     pub(crate) fn sides_watched(&mut self, threads: &[ThreadId]) {
         for id in threads {
             let side = self.side(id);
-            side.git_asked = side.git.is_some();
+            // What was known can be old by now.
+            side.git_asked = false;
             side.tools_due.get_or_insert(false);
         }
+        self.sides.news.notify_one();
+    }
+
+    /// The notes of `thread`, or of all, can be others now.
+    pub(crate) fn side_noted(&mut self, thread: Option<&ThreadId>) {
+        for (id, side) in &mut self.sides.of {
+            if thread.is_none_or(|t| t == id) {
+                side.notes.take();
+            }
+        }
+    }
+
+    /// The chats on show that one of `threads` works below.
+    pub(crate) fn sides_above(&self, threads: &[ThreadId]) -> HashSet<ThreadId> {
+        let (mut seen, mut next) = (HashSet::new(), threads.to_vec());
+        while let Some(id) = next.pop() {
+            let up = self.ctx(&id).ok().and_then(|c| c.thread.parent_id);
+            next.extend(up.filter(|up| seen.insert(up.clone())));
+        }
+        seen
+    }
+
+    /// A turn has its snapshot: what it changed can be looked up.
+    pub(crate) fn side_checked(&self) {
         self.sides.news.notify_one();
     }
 
@@ -984,10 +1023,9 @@ impl Store {
             }
             None => drop(self.sides.errors.remove(thread)),
         }
+        self.side_noted(Some(thread));
         // The agent runs now, and can tell them.
-        if let Some(side) = self.sides.of.get_mut(thread)
-            && side.tools.is_empty()
-        {
+        if let Some(side) = self.sides.of.get_mut(thread) {
             side.tools_due.get_or_insert(false);
         }
         self.sides.news.notify_one();
@@ -1058,16 +1096,16 @@ impl Store {
         }
     }
 
-    /// A button did what it stands for.
+    /// The agent of `req` was stopped by the user: its tool servers start again.
     pub(crate) fn sides_after(&mut self, req: &Request) {
         match req {
-            Request::RestartAgent { thread_id } => {
+            Request::RestartAgent { thread_id } if self.looked_at().contains(thread_id) => {
                 let side = self.side(thread_id);
                 (side.tools_due, side.starting) = (Some(true), true);
                 side.tools_error = None;
                 self.follow_one(thread_id, Source::Tools);
             }
-            Request::ClearContext { thread_id } => {
+            Request::ClearContext { thread_id } if self.looked_at().contains(thread_id) => {
                 self.side(thread_id).tools_due.get_or_insert(false);
             }
             _ => return,
@@ -1097,7 +1135,7 @@ impl Store {
         }
     }
 
-    /// What to look up now, which counts as under way from here on, and when a reading gets old.
+    /// What to look up now, which counts as under way from here on, and when a number gets old.
     fn sides_due(&mut self) -> (Vec<Job>, Option<Duration>) {
         let (mut go, mut next) = (Vec::new(), None::<i64>);
         for id in self.looked_at() {
@@ -1118,10 +1156,14 @@ impl Store {
                 side.changes = Some((turn.clone(), Vec::new()));
                 go.push(Job::Changes(id.clone(), turn));
             }
+            let now = now_ms();
             if let Some(r) = self.reading(t.provider)
-                && let Some(age) = r.age(now_ms()).filter(|a| *a < OLD)
+                && let Some(age) = r.age(now).filter(|a| *a < OLD)
             {
-                next = Some(next.map_or(OLD - age, |n| n.min(OLD - age)));
+                // A limit that is reset says nothing any more either.
+                let resets = r.windows(now).iter().filter_map(|w| w.resets_at);
+                let resets = resets.map(|at| r.local(at) - now).filter(|left| *left > 0);
+                next = resets.chain([OLD - age]).chain(next).min();
             }
         }
         (go, next.map(|ms| Duration::from_millis(ms as u64 + 1000)))
@@ -1174,11 +1216,15 @@ impl Core {
                 let got = self
                     .blocking(move |s, cp| checkpoint::get_diff(s, cp, &thread, &scope))
                     .await;
+                let mut store = lock(&self.store);
                 if let Ok(Response::Diff(files)) = got {
                     let files = files
                         .into_iter()
                         .map(|f| (f.path, f.additions, f.deletions));
-                    lock(&self.store).side_changes(&id, turn, files.collect());
+                    store.side_changes(&id, turn, files.collect());
+                } else if let Some(side) = store.sides.of.get_mut(&id) {
+                    // The next news asks again.
+                    side.changes.take_if(|c| c.0 == turn);
                 }
             }
         }
@@ -1499,6 +1545,35 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_that_is_reset_is_drawn_again_at_once() {
+        let mut r = Rig::new();
+        r.look();
+        let now = now_ms();
+        let window = LimitWindow {
+            resets_at: Some(now + 60_000),
+            minutes: Some(300),
+            used: 950,
+            short: "5h".into(),
+            long: "5-hour".into(),
+            full: false,
+            models: vec![],
+            full_at: None,
+        };
+        r.s.limits_read
+            .retain(|l| l.provider != Provider::ClaudeCode);
+        r.s.limits_read.push(AccountLimits {
+            provider: Provider::ClaudeCode,
+            read_at: now,
+            now,
+            state: LimitState::Known(vec![window]),
+            plan: None,
+            account: None,
+        });
+        let left = r.s.sides_due().1.unwrap();
+        assert!(left <= Duration::from_secs(61), "{left:?}");
+    }
+
+    #[test]
     fn tools_say_what_did_not_start() {
         let mut r = Rig::new();
         let id = r.thread.clone();
@@ -1529,6 +1604,11 @@ mod tests {
                 "mail: no such file"
             ]
         );
+        // After a turn they are asked again: one can have come up, or gone.
+        r.s.sides_due();
+        r.turn(&id, 1, None, None);
+        let (jobs, _) = r.s.sides_due();
+        assert!(jobs.iter().any(|j| matches!(j, Job::Tools(_, false))));
     }
 
     #[test]

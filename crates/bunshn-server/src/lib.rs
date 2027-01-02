@@ -937,6 +937,9 @@ impl Core {
                     return Err(bad("the agent already starts fresh"));
                 }
                 self.clear_context(&thread_id, "").await?;
+                lock(&self.store).sides_after(&Request::ClearContext {
+                    thread_id: thread_id.clone(),
+                });
                 self.send_queued(&thread_id).await;
                 Ok(Response::Ok)
             }
@@ -948,6 +951,7 @@ impl Core {
             }
             Request::RestartAgent { thread_id } => {
                 self.restart_agent(&thread_id).await?;
+                lock(&self.store).sides_after(&Request::RestartAgent { thread_id });
                 Ok(Response::Ok)
             }
             Request::ListToolServers { thread_id, start } => {

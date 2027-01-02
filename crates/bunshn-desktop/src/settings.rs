@@ -741,7 +741,7 @@ impl Settings {
         }
         // 2 -> 3: who had the Session tab on show has the panel open.
         if s.version < 3 {
-            s.side_open = s.places.is_open(PanelTab::Side);
+            s.side_open = s.places.on_show(PanelTab::Side);
         }
         s.version = SETTINGS_VERSION;
         if let Some(old) = s.notifications.take() {
@@ -1017,6 +1017,12 @@ mod tests {
         for (rest, open) in [
             (format!(r#""version":2,"details_open":true,{tabs}"#), true),
             (format!(r#""version":2,"details_open":false,{tabs}"#), false),
+            // Behind another tab it was not on show.
+            (
+                r#""version":2,"details_open":true,"panel_tab":"diff","panel_tabs":["context","diff"]"#
+                    .into(),
+                false,
+            ),
             (r#""version":2,"own_windows":["context"]"#.into(), true),
             (
                 r#""version":2,"details_open":true,"panel_tabs":["diff"]"#.into(),

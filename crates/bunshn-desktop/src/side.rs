@@ -91,7 +91,8 @@ impl BunshnApp {
             && places.dock_open()
             && self.seen_tree(Strip::Dock).is_some()
         {
-            self.settings.places.open_side();
+            // Never in a window: one that nobody asked for would come up.
+            self.settings.places.join_side();
         }
         let at = (self.selected.clone(), self.in_sight(PanelTab::Side));
         if self.side.at != at {
@@ -225,7 +226,7 @@ mod tests {
     use crate::BunshnApp;
     use crate::drawn::{main_window, project, working};
     use crate::keymap::Cmd;
-    use crate::place::{Places, Spot, Strip};
+    use crate::place::{Opens, Places, Spot, Strip};
     use crate::settings::PanelTab::{Files, Side};
 
     fn rig(cx: &mut TestAppContext, places: Places) -> (Entity<BunshnApp>, &mut VisualTestContext) {
@@ -323,6 +324,24 @@ mod tests {
             app.run(Cmd::ClosePanel, window, cx);
             assert!(!app.settings.side_open);
         });
+    }
+
+    #[gpui_kit::test]
+    fn no_window_opens_for_it_by_itself(cx: &mut TestAppContext) {
+        for opens in [Opens::Windows, Opens::Tabs] {
+            let (app, cx) = rig(cx, Places::default());
+            wide(cx, 1700.);
+            app.update_in(cx, |app, window, cx| {
+                app.settings.places.set_opens(opens);
+                app.toggle_side(window, cx);
+                assert!(app.side.margin.is_some());
+                app.settings.places.arrange(Files, Spot::Beside).unwrap();
+                app.settings.places.show_dock(true);
+            });
+            wide(cx, 1700.);
+            assert_eq!(at(&app, cx), (false, true));
+            app.read_with(cx, |app, _| assert_eq!(app.settings.places.windows(), []));
+        }
     }
 
     #[gpui_kit::test]

@@ -834,7 +834,6 @@ impl Core {
             },
             _ => WidgetPressed::Done,
         };
-        lock(&self.store).sides_after(&doing.req);
         Ok(Response::WidgetPressed(said))
     }
 

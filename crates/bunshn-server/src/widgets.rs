@@ -162,6 +162,8 @@ impl Source {
     fn folded(self) -> (bool, bool) {
         match self {
             Source::Usage | Source::Details => (true, true),
+            // On the phone it is what this is opened for.
+            Source::Threads => (false, false),
             _ => (false, true),
         }
     }
@@ -576,7 +578,11 @@ impl Store {
         let looked = lock(&watch.of).scopes.clone();
         for scope in scopes.iter().filter(|s| !looked.contains(s)) {
             match &*scope.kind {
-                "thread" => self.follow(&ThreadId(scope.id.clone()), &|_| true)?,
+                "thread" => {
+                    let thread = ThreadId(scope.id.clone());
+                    self.side_noted(Some(&thread));
+                    self.follow(&thread, &|_| true)?;
+                }
                 // What an agent left there can show a thread that nobody has open.
                 _ => {
                     let whose = of(&self.db, scope)?.into_iter();
@@ -953,8 +959,16 @@ impl Store {
         for (call, began) in &heard.calls {
             below |= self.side_call(call, began.as_deref());
         }
+        if heard.noted {
+            self.side_noted(None);
+        }
+        if heard.checked {
+            self.side_checked();
+        }
         if heard.sides || below || !heard.chats.is_empty() {
+            let above = self.sides_above(&heard.chats);
             for thread in self.looked_at() {
+                let below = below || above.contains(&thread);
                 let all = heard.sides || heard.chats.contains(&thread);
                 let which = |s: Source| !s.always() && (all || (below && s == Source::Threads));
                 done = done.and(self.follow(&thread, &which));
@@ -1207,8 +1221,12 @@ pub(crate) struct Heard {
     chats: Vec<ThreadId>,
     /// Something that several chats show changed.
     sides: bool,
-    /// So may what works below it.
+    /// So may what works below each.
     below: bool,
+    /// Notes were changed.
+    noted: bool,
+    /// A turn has its snapshot.
+    checked: bool,
     /// The projects whose rebases changed.
     rebased: Vec<ProjectId>,
 }
@@ -1229,7 +1247,8 @@ impl Heard {
                 ..
             } => {
                 self.chats.push(thread_id.clone());
-                self.below = true;
+                self.noted |= matches!(event, Event::NoteChanged { .. });
+                self.checked |= matches!(event, Event::TurnCheckpointed { .. });
             }
             Event::ThreadCreated(_) | Event::ThreadDeleted { .. } => self.below = true,
             Event::StashesChanged { .. }

@@ -580,14 +580,16 @@ impl Places {
     /// others.
     pub fn open_side(&mut self) {
         let side = PanelTab::Side;
-        let of = self.dock.shown();
-        if self.place(side).is_none()
-            && self.goes_to(side) == Strip::Dock
-            && self.arrange(side, Spot::Split(Edge::Above, of)).is_ok()
-        {
-            return;
+        if self.place(side).is_some() || self.goes_to(side) != Strip::Dock || !self.join_side() {
+            self.open(side);
         }
-        self.open(side);
+    }
+
+    /// Put the chat's panel above the other tools beside the chat, if there are any.
+    pub fn join_side(&mut self) -> bool {
+        let of = self.dock.shown();
+        self.arrange(PanelTab::Side, Spot::Split(Edge::Above, of))
+            .is_ok()
     }
 
     /// The strip that `tool` is in, or that it would open in.
