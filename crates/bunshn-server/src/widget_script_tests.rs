@@ -498,6 +498,7 @@ fn what_an_agent_gives_is_checked_and_shown() {
             "Watch out: Also whatever the project's files make it do by then, which agents can change",
             "It sees: title, state and pull request of this thread",
             "When: every minute; when a turn ends",
+            "Later: its agent can change the code, and as it uses a key you are asked again",
             "Until: you take it back in Settings > Allowed",
         ]
     );
@@ -719,4 +720,129 @@ async fn a_yes_is_to_one_button_as_it_was_shown() {
     let moved = runs.begin_script(&rig.thread, sh, "echo two", Some("elsewhere"));
     assert!(moved.unwrap_err().message.contains("has moved"));
     server.shutdown().await;
+}
+
+fn access(rig: &Rig, access: bunshn_protocol::AgentAccess) {
+    let thread_id = rig.thread.clone();
+    let access = Some(access);
+    let set = Request::SetAgentAccess { thread_id, access };
+    rig.st().handle(set).unwrap();
+}
+
+/// What a website wrote can be in what goes wrong, and "Ask an agent" takes it to any chat.
+#[tokio::test]
+async fn the_words_of_a_failing_script_keep_the_mark_of_the_web() {
+    for code in [
+        r#"function update() error("a website's words") end"#,
+        // Content that is refused names what is in it.
+        r#"function update() return { title = { text = "x" }, ["a website's words"] = 1 } end"#,
+    ] {
+        let rig = Rig::new();
+        access(&rig, bunshn_protocol::AgentAccess::Project);
+        let other = {
+            let mut st = rig.st();
+            let made = st.new_top_thread(&rig.project, "Other".into());
+            made.unwrap().id
+        };
+        let wants = json!({"fetch": ["a.example.com"]});
+        let project = form::of_project(&rig.project);
+        let id = rig.put(None, project.clone(), &given(code, wants), "");
+        rig.step().await;
+        let used_web = || {
+            let st = rig.st();
+            let threads = st.threads().unwrap();
+            let t = threads.iter().find(|t| t.id == other).unwrap();
+            crate::lookup::used_web(&st, &threads, t)
+        };
+        assert!(!used_web());
+        let view = rig.view(project);
+        let mut all = view.lines.into_iter().filter_map(|l| l.press);
+        let ask = all.find(|p| p.label == "Ask an agent").unwrap();
+        let press = Pressing {
+            id,
+            part: ask.part,
+            act: ask.act,
+            values: String::new(),
+            confirm: None,
+            thread: Some(other.clone()),
+        };
+        let did = rig.st().press_widget(&rig.watch, press).unwrap();
+        let Step::Say(WidgetPressed::Put { text, .. }) = did else {
+            panic!("no message")
+        };
+        assert!(text.contains("a website's words"), "{text}");
+        assert!(used_web(), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_project_widget_knows_nothing_of_side_chats() {
+    let rig = Rig::new();
+    access(&rig, bunshn_protocol::AgentAccess::Project);
+    let side = {
+        let mut st = rig.st();
+        let side = st
+            .new_top_thread(&rig.project, "Between us".into())
+            .unwrap();
+        let sql = "UPDATE threads SET parent_id = ?1, origin = ?2 WHERE id = ?3";
+        let origin = crate::store::origin_to_i(bunshn_protocol::ThreadOrigin::Side);
+        let its = params![rig.thread.0, origin, side.id.0];
+        st.db().execute(sql, its).unwrap();
+        st.ctx(&side.id).unwrap().thread
+    };
+    let code = r#"function update(e) return { title = { text = e.name }, fact = tostring(#threads()) } end"#;
+    let on = json!({"on": ["turn.ended", "pull.changed"]});
+    let project = form::of_project(&rig.project);
+    rig.put(None, project.clone(), &given(code, on), "");
+    rig.step().await;
+    assert_eq!(rig.view(project).fact, "1");
+    rig.later();
+    let ended = |thread_id: &ThreadId| News {
+        thread: thread_id.clone(),
+        what: What::Named("turn.ended", json!({})),
+    };
+    rig.st().scripts_hear(vec![ended(&side.id)]).unwrap();
+    assert_eq!(rig.step().await, 0);
+    let threads = rig.st().threads().unwrap();
+    assert!(!rig.st().pulls_for_scripts(&threads).contains(&side.id));
+    rig.st().scripts_hear(vec![ended(&rig.thread)]).unwrap();
+    assert_eq!(rig.step().await, 1);
+}
+
+/// What the user takes from an agent its scripts do not have any more either.
+#[tokio::test]
+async fn a_project_widget_stops_when_its_maker_may_not_reach_the_project() {
+    use bunshn_protocol::AgentAccess;
+    for less in [AgentAccess::Tree, AgentAccess::Off] {
+        let rig = Rig::new();
+        access(&rig, AgentAccess::Project);
+        let project = form::of_project(&rig.project);
+        let on = json!({"on": ["plan.changed"]});
+        let id = rig.put(None, project.clone(), &given(COUNTS, on.clone()), "");
+        let own = rig.mine(&given(COUNTS, on));
+        assert_eq!(rig.step().await, 2);
+        access(&rig, less);
+        rig.later();
+        rig.plan(1);
+        rig.step().await;
+        let now = rig.view(project.clone());
+        assert_eq!(now.title, "Run 1", "{less:?}");
+        // One of the chat's own goes on.
+        assert_eq!(rig.here().title, "Run 2");
+        // Nor does the agent itself write there any more.
+        let mut st = rig.st();
+        let me = Scope::of(&st, &rig.thread).unwrap();
+        let gone = widgets::call(&mut st, &me, "widget_remove", &json!({"id": id}));
+        assert!(gone.is_err());
+        assert!(widgets::call(&mut st, &me, "widget_remove", &json!({"id": own})).is_ok());
+        drop(st);
+        // The user gives it back, and starts it again.
+        access(&rig, AgentAccess::Project);
+        let mut all = now.lines.into_iter().filter_map(|l| l.press);
+        let again = all.find(|p| p.label == "Try again").unwrap();
+        rig.press(&id, &again.part, again.act, None).unwrap();
+        rig.later();
+        rig.step().await;
+        assert_eq!(rig.view(project).title, "Run 2");
+    }
 }

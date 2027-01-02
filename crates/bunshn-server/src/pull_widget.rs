@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
-    Core,
+    Core, Lane,
     store::{Store, bad, internal, lock},
     widgets::{Next, Pressing, Step, Watch},
 };
@@ -51,8 +51,8 @@ pub(crate) struct Pulls {
     of: HashMap<ThreadId, Seen>,
     /// The number of the last look.
     looks: u64,
-    /// Threads in which a button is at work.
-    busy: HashSet<ThreadId>,
+    /// Threads in which a button is at work, and whether on what has an order there.
+    busy: HashSet<(ThreadId, bool)>,
     /// There may be one to look at.
     news: Arc<Notify>,
 }
@@ -756,27 +756,30 @@ fn merge_words(
     out
 }
 
-/// One button of a thread is at work; over when this is dropped.
+/// One button of a thread is at work, or waits for its turn; over when this is dropped. One that
+/// waits holds up only those that would wait too.
 struct Busy {
     store: Arc<Mutex<Store>>,
-    thread: ThreadId,
+    of: (ThreadId, bool),
 }
 
 impl Busy {
-    fn new(store: &Arc<Mutex<Store>>, thread: &ThreadId) -> Result<Self, ProtoError> {
-        if !lock(store).pulls.busy.insert(thread.clone()) {
+    fn new(store: &Arc<Mutex<Store>>, doing: &Doing) -> Result<Self, ProtoError> {
+        let ordered = matches!(crate::lane(&doing.req), Lane::Git | Lane::Work);
+        let of = (doing.thread.clone(), ordered);
+        if !lock(store).pulls.busy.insert(of.clone()) {
             return Err(bad("another button of this thread is still at work"));
         }
         Ok(Busy {
             store: store.clone(),
-            thread: thread.clone(),
+            of,
         })
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        lock(&self.store).pulls.busy.remove(&self.thread);
+        lock(&self.store).pulls.busy.remove(&self.of);
     }
 }
 
@@ -798,18 +801,49 @@ fn with_stash(req: &Request) -> Request {
     req
 }
 
+/// A press that stands for a request, which waits for its turn as that one would.
+pub(crate) struct Pressed {
+    doing: Doing,
+    _busy: Option<Busy>,
+}
+
+impl Pressed {
+    pub fn req(&self) -> &Request {
+        &self.doing.req
+    }
+}
+
+pub(crate) enum Press {
+    Said(Response),
+    Does(Box<Pressed>),
+}
+
 impl Core {
-    /// `Request::PressWidget`. `may`: why a connection may not send a request, as the loop of it
-    /// says for every request that comes in by itself.
+    /// Both halves of a press at once.
+    #[cfg(test)]
     pub(crate) async fn press(
         &self,
         watch: &Watch,
         press: Pressing,
         may: impl Fn(&Request) -> Option<&'static str>,
     ) -> Result<Response, ProtoError> {
+        match self.press_begins(watch, press, may)? {
+            Press::Said(said) => Ok(said),
+            Press::Does(pressed) => self.press_goes_on(watch, *pressed).await,
+        }
+    }
+
+    /// `Request::PressWidget`, up to the request that it stands for. `may`: why a connection may not
+    /// send a request, as the loop of it says for every request that comes in by itself.
+    pub(crate) fn press_begins(
+        &self,
+        watch: &Watch,
+        press: Pressing,
+        may: impl Fn(&Request) -> Option<&'static str>,
+    ) -> Result<Press, ProtoError> {
         let step = lock(&self.store).press_widget(watch, press)?;
         let doing = match step {
-            Step::Say(said) => return Ok(Response::WidgetPressed(said)),
+            Step::Say(said) => return Ok(Press::Said(Response::WidgetPressed(said))),
             Step::Do(doing) => *doing,
         };
         // Before a question too: nobody is asked about what they may not do.
@@ -818,11 +852,23 @@ impl Core {
         }
         if let Some(text) = doing.ask {
             let confirm = watch.ask(doing.what);
-            return Ok(Response::WidgetPressed(WidgetPressed::Ask {
-                text,
-                confirm,
-            }));
+            let ask = WidgetPressed::Ask { text, confirm };
+            return Ok(Press::Said(Response::WidgetPressed(ask)));
         }
+        let _busy = match doing.folder {
+            Some(_) => None,
+            None => Some(Busy::new(&self.store, &doing)?),
+        };
+        Ok(Press::Does(Box::new(Pressed { doing, _busy })))
+    }
+
+    /// The rest of it, in the lane of its request.
+    pub(crate) async fn press_goes_on(
+        &self,
+        watch: &Watch,
+        pressed: Pressed,
+    ) -> Result<Response, ProtoError> {
+        let Pressed { doing, _busy } = pressed;
         if let (Some(folder), Request::RunScript { shell, script, .. }) =
             (&doing.folder, &doing.req)
         {
@@ -832,7 +878,6 @@ impl Core {
                 .await?;
             return Ok(Response::WidgetPressed(WidgetPressed::Done));
         }
-        let _busy = Busy::new(&self.store, &doing.thread)?;
         if let Some(how) = doing.keep {
             let how = json!(how).to_string();
             lock(&self.store).set_config(HOW, Some(&how))?;

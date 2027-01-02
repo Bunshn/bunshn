@@ -175,7 +175,8 @@ fn whole(mut content: Value) -> Value {
     content
 }
 
-/// `widget_put` with a script. The user is asked only for what it may reach and did not before.
+/// `widget_put` with a script. The user is asked only for what it may reach and did not before, and
+/// for a key again with each other code: what the code sends with it, no list of hosts tells.
 pub async fn put(core: &Core, me: &Scope, args: &Value) -> ToolResult {
     let thread = &me.me.id;
     let why = |e: ProtoError| e.message;
@@ -214,7 +215,9 @@ pub async fn put(core: &Core, me: &Scope, args: &Value) -> ToolResult {
         };
         let mut new = given.wants.rights(&folder);
         if let Some(id) = &put.id {
-            new.retain(|r| !st.has_right(id, thread, r));
+            let kept = st.script(id).map_err(why)?;
+            let same = kept.is_some_and(|s| s.code == given.code);
+            new.retain(|r| r.kind == "key" && !same || !st.has_right(id, thread, r));
         }
         st.room_for(new.len()).map_err(why)?;
         let keys = given.wants.keys.iter();
@@ -318,6 +321,11 @@ fn card(
             .join("\n")
             .into();
     }
+    card["later"] = match given.wants.keys.is_empty() {
+        true => "its agent can change the code without asking you, within what is allowed here",
+        false => "its agent can change the code, and as it uses a key you are asked again",
+    }
+    .into();
     if !uses.is_empty() {
         card["uses"] = uses.join(", ").into();
     }
@@ -748,11 +756,18 @@ impl Store {
             .map_err(internal)
     }
 
+    /// Whose widgets hear of `thread`. None do of a side chat: that one is between the user and the
+    /// agents in there.
     fn project_of(&self, thread: &ThreadId) -> Option<String> {
-        let sql = "SELECT project_id FROM threads WHERE id = ?1";
+        let sql = "WITH RECURSIVE up(id, parent, origin) AS (
+                       SELECT id, parent_id, origin FROM threads WHERE id = ?1 UNION
+                       SELECT t.id, t.parent_id, t.origin FROM threads t JOIN up ON t.id = up.parent)
+                   SELECT project_id FROM threads WHERE id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM up WHERE origin = ?2)";
+        let side = crate::store::origin_to_i(bunshn_protocol::ThreadOrigin::Side);
         let found = self.db().prepare_cached(sql);
         found
-            .and_then(|mut s| s.query_row([&thread.0], |r| r.get(0)))
+            .and_then(|mut s| s.query_row(params![thread.0, side], |r| r.get(0)))
             .ok()
     }
 
@@ -760,11 +775,10 @@ impl Store {
     pub fn pulls_for_scripts(&self, threads: &[bunshn_protocol::Thread]) -> HashSet<ThreadId> {
         let all = self.listeners().unwrap_or_default();
         let heard = |t: &&bunshn_protocol::Thread| {
+            let project = self.project_of(&t.id);
             let hears = |l: &Listener| {
                 let names = ["pull.changed", "check.failed"];
-                names
-                    .iter()
-                    .any(|n| l.hears(n, &t.id, Some(&t.project_id.0)))
+                names.iter().any(|n| l.hears(n, &t.id, project.as_deref()))
             };
             all.iter().any(hears)
         };
@@ -942,10 +956,6 @@ impl Store {
         let Some(now) = now.filter(|s| s.generation == script.generation) else {
             return Err("it was replaced meanwhile".into());
         };
-        // The agent hears of it, and what went wrong can be a website's words.
-        if ran.is_err() && !script.wants.rights("").is_empty() {
-            self.mark_web(&script.maker).map_err(|e| e.message)?;
-        }
         let (why, stop, again) = match ran {
             Ok(out) => match self.script_made(script, out) {
                 Ok(()) => return Ok(()),
@@ -954,12 +964,20 @@ impl Store {
             Err(Ended::Script(Stopped::Stuck)) => (Stopped::Stuck.to_string(), true, false),
             Err(Ended::Script(why)) => (why.to_string(), false, true),
             Err(Ended::NoRight(why)) => (why, true, false),
+            Err(Ended::NoAccess) => (NO_ACCESS.into(), true, true),
         };
+        // The agent hears of it, as does whoever is asked for help with the widget, and what went
+        // wrong can be a website's words.
+        let web = !script.wants.rights("").is_empty();
+        if web {
+            self.mark_web(&script.maker).map_err(|e| e.message)?;
+        }
         let mut why = why;
         crate::shared::clean_text(&mut why, &self.shared_secrets());
         let why = fit(&why, 400).unwrap_or_else(|| "the script failed".into());
         let failures = now.failures + 1;
-        let stop = stop || failures >= FAILURES;
+        let tired = !stop && failures >= FAILURES;
+        let stop = stop || tired;
         let sql = "SELECT ok_at FROM widget_scripts WHERE widget_id = ?1";
         let ok_at = (self.db()).query_row(sql, [id], |r| r.get::<_, Option<i64>>(0));
         // How old what it still shows is.
@@ -967,18 +985,18 @@ impl Store {
         let at = since.map(|(at, _)| at);
         let after = at.as_ref().map(|at| format!(" (not updated since {at})"));
         let age = at.map(|at| format!("Not updated since {at}. "));
-        let text = match (stop, again) {
-            (true, true) => format!(
+        let text = match (tired, stop) {
+            (true, _) => format!(
                 "Stopped after {failures} failures in a row. {}{why}",
                 age.unwrap_or_default()
             ),
-            (true, false) => format!("Stopped: {why}{}", after.unwrap_or_default()),
+            (_, true) => format!("Stopped: {why}{}", after.unwrap_or_default()),
             _ => match age {
                 Some(age) => format!("{age}{why}"),
                 None => format!("Not up to date: {why}"),
             },
         };
-        let said = self.script_trouble(id, failures, stop, again, &text);
+        let said = self.script_trouble(id, failures, stop, again, &text, web);
         said.map_err(|e| e.message)?;
         Err(why)
     }
@@ -990,6 +1008,7 @@ impl Store {
         stop: bool,
         again: bool,
         text: &str,
+        web: bool,
     ) -> Result<(), ProtoError> {
         let again = again.then(|| widgets::next(self.db())).transpose()?;
         let ask = widgets::next(self.db())?;
@@ -998,7 +1017,7 @@ impl Store {
         let again = again.map(|n| n as i64);
         let its = params![widget, failures, stop, text, again, ask as i64];
         self.db().execute(sql, its).map_err(internal)?;
-        self.widget_changed(widget)
+        self.widget_changed(widget, web)
     }
 
     fn script_made(&mut self, script: &Kept, out: Vec<Value>) -> Result<(), String> {
@@ -1057,7 +1076,12 @@ enum Ended {
     Script(Stopped),
     /// The user has taken something back.
     NoRight(String),
+    /// Its maker may not reach the project of the widget any more.
+    NoAccess,
 }
+
+const NO_ACCESS: &str = "the agent that made it can no longer use this project's threads. You can \
+change that under Details in its chat";
 
 /// What one run may do.
 struct Mine {
@@ -1130,10 +1154,17 @@ impl Mine {
     fn threads(&self) -> Result<Value, String> {
         let st = lock(&self.store);
         let w = st.widget_about(&self.widget).map_err(|e| e.message)?;
+        let me = Scope::of(&st, &self.maker)?;
+        if !widgets::reaches(&me, &w.scope) {
+            return Err(NO_ACCESS.into());
+        }
         let mut all = st.threads().map_err(|e| e.message)?;
         all.retain(|t| match &*w.scope.kind {
             "thread" => t.id.0 == w.scope.id,
-            _ => t.project_id.0 == w.scope.id && !t.archived && t.settled_at.is_none(),
+            _ => {
+                let open = !t.archived && t.settled_at.is_none();
+                t.project_id.0 == w.scope.id && open && me.sees(t)
+            }
         });
         let one = |t: &bunshn_protocol::Thread| {
             let status = match t.status {
@@ -1199,6 +1230,14 @@ async fn ran(
     let s = &job.script;
     let gone: Vec<String> = {
         let st = lock(store);
+        let scope = st.widget_about(&s.widget).map(|w| w.scope);
+        let me = Scope::of(&st, &s.maker);
+        // What is gone altogether is told further on.
+        if let (Ok(scope), Ok(me)) = (scope, me)
+            && !widgets::reaches(&me, &scope)
+        {
+            return Err(Ended::NoAccess);
+        }
         let all = s.wants.rights(&s.folder).into_iter();
         let gone = all.filter(|r| !st.has_right(&s.widget, &s.maker, r));
         gone.map(|r| r.text()).collect()
@@ -1250,7 +1289,7 @@ pub fn about() -> Value {
         },
         "event": "event.name is one of these, clock, start or widget.pressed; event.thread; event.events has all since the last run",
         "buttons": "{\"action\": \"script\", \"fn\": \"refresh\"} calls that global function of the script like update; event.values has what the choices and switches of its takes stand at, by id. {\"action\": \"run\", \"command\": ...} runs a command in the thread's terminal. The user is asked first, and Bunshn writes their labels",
-        "limits": "16 MB, 1 s of computing, 60 s in all, 50 calls. After 3 failures in a row it stops",
+        "limits": "16 MB, 1 s of computing, 60 s in all, 50 calls. After 3 failures in a row it stops. With keys the user is asked again each time the code changes",
     })
 }
 

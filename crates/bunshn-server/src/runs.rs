@@ -34,7 +34,7 @@ use tokio::{
 };
 
 use crate::{
-    acp_adapter::{approval_json, truncate},
+    acp_adapter::{APPROVAL_JSON_MAX, truncate},
     actions, addresses,
     allowed::Call,
     job::{self, Ending, Tree},
@@ -415,7 +415,8 @@ pub(crate) fn may(
     Ok((ctx, call, free))
 }
 
-/// Ask the user whether the thread's agent may use one of Bunshn's own tools.
+/// Ask the user whether the thread's agent may use one of Bunshn's own tools. They say yes to all
+/// of `input`, so what a card cannot hold is refused.
 pub fn ask_user(
     store: &Mutex<Store>,
     thread: &ThreadId,
@@ -424,15 +425,22 @@ pub fn ask_user(
     input: &Value,
     call_id: Option<String>,
 ) -> Result<(), ProtoError> {
+    let input_json = input.to_string();
+    if input_json.len() > APPROVAL_JSON_MAX {
+        return Err(bad(
+            "this is too long to show the user all of it, so they were not asked and nothing was \
+             done: make it shorter",
+        ));
+    }
     let mut st = lock(store);
     let summary = input["command"].as_str().map(str::to_owned);
-    let summary = summary.unwrap_or_else(|| input.to_string());
+    let summary = summary.unwrap_or_else(|| input_json.clone());
     let asked = Event::ApprovalRequested {
         thread_id: thread.clone(),
         approval_id: approval.clone(),
         tool_name: format!("{}__{tool}", crate::mcp::NAME),
         input_summary: summary,
-        input_json: approval_json(input),
+        input_json,
         call_id: call_id.or_else(|| st.open_call(thread, tool)),
     };
     let busy = st.ctx(thread)?.thread.status != ThreadStatus::Idle;

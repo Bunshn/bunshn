@@ -13795,6 +13795,20 @@ async fn a_script_gets_around_nothing() {
     rig.wait_idle_after_turn().await;
     rig.prompt("[slow]").await;
 
+    // Only so many of these in a turn, whatever came of each.
+    for (tool, most) in [("spawn_thread", 25), ("layout_change", 10)] {
+        let many = format!(
+            r#"local why
+               for i = 1, {most} do
+                   why = select(2, pcall(call, "{tool}", {{ prompt = "x", harness = "none" }}))
+                   if string.find(why, "in one turn") then return "too soon" end
+               end
+               return select(2, pcall(call, "{tool}", {{ prompt = "x", harness = "none" }}))"#
+        );
+        let said = mcp.say("run_script", code(&many)).await;
+        assert!(said.contains("in one turn"), "{said}");
+    }
+
     // What only Bunshn says on a card.
     let false_card = r#"return pcall(call, "send_message", { from_script = "x" })"#;
     let said = mcp.say("run_script", code(false_card)).await;
@@ -13858,6 +13872,36 @@ async fn a_script_gets_around_nothing() {
         .say("run_script", json!({"id": id, "wait_seconds": 15}))
         .await;
     assert!(said.contains("was stopped"), "{said}");
+    server.shutdown().await;
+}
+
+/// The user says yes to all of a call, so one that no card can show is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_does_not_fit_on_a_card_is_not_asked() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_scripts(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    rig.prompt("[slow]").await;
+    let long = r#"return select(2, pcall(call, "spawn_thread",
+        { prompt = string.rep("x", 1100000) .. " and this" }))"#;
+    let quick = Duration::from_secs(30);
+    for (tool, args) in [
+        ("run_script", json!({"code": long, "wait_seconds": 20})),
+        (
+            "run_command",
+            json!({"command": format!("echo {}", "x".repeat(1_100_000)), "wait_seconds": 1}),
+        ),
+    ] {
+        let said = tokio::time::timeout(quick, mcp.say(tool, args)).await;
+        let said = said.expect("no question");
+        assert!(said.contains("too long to show"), "{tool}: {said:.300}");
+    }
+    rig.call(Request::ListProjects).await;
+    let asked = |(_, e): &(u64, Event)| matches!(e, Event::ApprovalRequested { .. });
+    assert!(!rig.events.iter().any(asked));
     server.shutdown().await;
 }
 
@@ -29379,14 +29423,53 @@ async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
     };
     let kinds: Vec<_> = lines.iter().map(|l| &*l.kind).collect();
     assert_eq!(kinds, ["fetch", "run", "key"]);
-    // The same again, with other code: nothing new to ask.
+    // The same again: nothing new to ask.
     let mut same = put.clone();
     same["id"] = first.id.clone().into();
+    let quick = Duration::from_secs(20);
+    let did = tokio::time::timeout(quick, mcp.tool("widget_put", same.clone())).await;
+    assert_eq!(did.expect("no question").unwrap()["script"], "ran");
+    // With other code it is asked about the key again, and only about that.
     same["script"]["code"] = code.replace("event.name", "'2 ' .. event.name").into();
     let again = same.clone();
-    let same = mcp.tool("widget_put", same).await.unwrap();
+    for decision in [ApprovalDecision::Deny, ApprovalDecision::AllowOnce] {
+        rig.events.clear();
+        let answer = async {
+            let asked = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+            let asked = tokio::time::timeout(quick, rig.wait_event(asked)).await;
+            let asked = asked.expect("a question");
+            rig.answer(&approval_id(&asked), decision, None).await;
+            asked
+        };
+        let (did, asked) = tokio::join!(mcp.tool("widget_put", same.clone()), answer);
+        let Event::ApprovalRequested { input_json, .. } = asked else {
+            unreachable!()
+        };
+        let card: serde_json::Value = serde_json::from_str(&input_json).unwrap();
+        assert_eq!(card["uses"], "Builds at api.example.com");
+        assert!(card["code"].as_str().unwrap().contains("'2 '"));
+        assert!(card["keys"].is_null() && card["fetch"].is_null() && card["run"].is_null());
+        assert_eq!(did.is_ok(), decision == ApprovalDecision::AllowOnce);
+    }
     let thread = rig.thread.clone();
-    assert_eq!(same["script"], "ran");
+    // Without the key, other code is not asked about.
+    let mut plain = put.clone();
+    plain["script"]["keys"] = json!({});
+    plain["script"]["on"] = json!([]);
+    let allow = async {
+        rig.events.clear();
+        let asked = |e: &Event| matches!(e, Event::ApprovalRequested { .. });
+        let asked = rig.wait_event(asked).await;
+        rig.answer(&approval_id(&asked), ApprovalDecision::AllowOnce, None)
+            .await;
+    };
+    let (made, ()) = tokio::join!(mcp.tool("widget_put", plain.clone()), allow);
+    plain["id"] = made.unwrap()["id"].clone();
+    plain["script"]["code"] = code.replace("event.name", "'3'").into();
+    let did = tokio::time::timeout(quick, mcp.tool("widget_put", plain.clone())).await;
+    assert_eq!(did.expect("no question").unwrap()["script"], "ran");
+    let gone = json!({"id": plain["id"]});
+    mcp.tool("widget_remove", gone).await.unwrap();
     // In plan mode not even that.
     let mode = |permission_mode| Request::SetThreadOptions {
         thread_id: thread.clone(),
@@ -30332,6 +30415,56 @@ async fn a_host_is_looked_at_for_a_widget_on_show() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(asked(&m), first);
     m.server.shutdown().await;
+}
+
+/// A press waits for what its request would wait for, and for nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_keeps_the_order_of_its_request() {
+    use bunshn_client::widgets::{about, read};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    init_repo(&dir);
+    git_in(&dir, &["branch", "other"]);
+    let hook = dir.join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\nsleep 3\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let all = widgets(&mut rig, Vec::new()).await.list;
+    let details = all.iter().find(|w| about(&w.about).source == "details");
+    let details = details.expect("details");
+    let view = read(&details.content);
+    let press = |part: &str, values: serde_json::Value| Request::PressWidget {
+        id: details.id.clone(),
+        part: part.into(),
+        act: button_of(&view, part).act,
+        values: values.to_string(),
+        confirm: None,
+        thread: Some(rig.thread.clone()),
+    };
+    let access = press("access", serde_json::json!({"access": "off"}));
+    let goes_on = press("continue", serde_json::json!({"continue": true}));
+    let switch = Request::SwitchBranch {
+        thread_id: rig.thread.clone(),
+        to: SwitchTo::Local("other".into()),
+        stash: false,
+    };
+    for (id, req) in [(901, switch), (902, access), (903, goes_on)] {
+        rig.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
+    }
+    let mut order = Vec::new();
+    while order.len() < 3 {
+        match rig.next_msg().await {
+            ServerMsg::Response { id, result } => {
+                result.unwrap();
+                order.push(id);
+            }
+            other => rig.absorb(other),
+        }
+    }
+    assert_eq!(order, [903, 901, 902]);
+    server.shutdown().await;
 }
 
 // ---- Where the tools of the computer's app are (`layout.rs`) ----

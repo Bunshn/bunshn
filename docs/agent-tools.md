@@ -269,11 +269,12 @@ An agent writes one Luau script instead of many calls (`code_mode.rs`; the engin
 | Who gets it | Claude. OpenCode and Codex have a code mode of their own; Grok and Antigravity were not checked. Settings > the computer has a switch (`SetCodeMode`, on by default), for agents that start from then on |
 | What a script has | `call(tool, args)` for the tools of Bunshn and of the connected tool servers, `run(command)` with `{ok, code, out, err}`, `kept(number)`, `json`, and Luau's `string`, `table`, `math`. Not the harness's own tools, so files are changed by direct calls |
 | What it may not call | `NOT_IN_A_SCRIPT`: itself, `tool_search`, `run_command`, `ask_user`, and the tools that change tool servers |
-| Limits | 64 MB, 10 s of computing (waiting does not count), 500 calls, 32 KB of code and for a command, 4 scripts for a thread, 32 for a server; 4 MB of calls in the chat for a turn |
+| Limits | 64 MB, 10 s of computing (waiting does not count), 500 calls, 32 KB of code and for a command, 4 scripts for a thread, 32 for a server; for a turn 4 MB of calls in the chat, 25 calls of `spawn_thread` and 10 of `layout_change`, done or not (`IN_A_TURN`) |
 | A long one | after `wait_seconds` (50, at most 600) the agent gets its id and what it did, and looks again with it |
 | A long answer | cut at 10,000 characters; the whole is kept (the newest 10 of a thread, table `script_answers`) for `kept(number)` in a later script of the same thread |
 
 - **Each call is checked like a direct one.** Access level, tool limits, side chats and plan mode are checked in the place direct calls use (`mcp.rs` `invoke`). For a direct call the harness asks the user; for one in a script the server does (`shared.rs` `confirm_in_script`), by permission mode, allow list and the web mark. Deny refuses that call only: it throws in the script, which can catch it. "Always" counts for that tool, in this thread and permission mode, until the server restarts.
+- **A question shows all of what it asks.** What is over 1 MB as a card is refused without asking (`runs.rs` `ask_user`), also for a direct call that Bunshn asks about itself.
 - **It ends with its turn,** and Stop ends it with what it started, and with the question it waits for; so does switching scripts off. A call to Bunshn's own tools that has begun is finished first, never half done.
 - **In the chat** a script is one line with its calls inside (`bunshn-client` `turn.rs`): its event is `mcp__bunshn__script`, and the number of each call in it begins with `bunshn-script-`. In Observability each call is an event.
 - **Claude Code** hides the tools of servers until it searches for them, and cuts a server's instructions after about 2 KB. So both tools carry `_meta` `anthropic/alwaysLoad`, and their sentence comes first.
@@ -294,7 +295,7 @@ An agent writes one Luau script instead of many calls (`code_mode.rs`; the engin
 | Field | Meaning |
 |---|---|
 | `code` | Luau, at most 32 KB |
-| `fetch`, `run`, `keys` | hosts, exact commands, and names of keys with the host each goes to. The user is asked for what is new; a key is entered on the card and never seen by agent or script |
+| `fetch`, `run`, `keys` | hosts, exact commands, and names of keys with the host each goes to. The user is asked for what is new, and for a key again whenever the code changes, as it may send anything to that host with it. Without a key other code is not asked about, which the card says. A key is entered on the card and never seen by agent or script |
 | `on` | events: `turn.started`, `turn.ended`, `thread.created`, `thread.asks`, `queue.changed`, `goal.changed`, `plan.changed`, `files.changed`, `git.changed`, `pull.changed`, `check.failed` |
 | `every` | minutes, from 1 |
 
@@ -302,6 +303,7 @@ An agent writes one Luau script instead of many calls (`code_mode.rs`; the engin
 - **Limits of a run:** 16 MB, 1 s of computing, 60 s in all, 50 calls, 4 scripts at once. `fetch`: https, 20 s, 1 MB. `run`: 30 s, 256 KB. Runs that events start are at least 3 s apart, and what came meanwhile is in `event.events`.
 - **Fetch** goes only to the public internet: the name is looked up by Bunshn, refused if any address is private or this computer's own, and curl connects to just those. Each redirect is checked again and needs its own right. No proxy is used. An answer over 256 KB comes as `text` only. Keys are taken out of every answer; a host that gets a key and sends it back in a form of its own could still tell the script.
 - **Plan mode:** a thread in it can put in only a script that computes. One that the user allowed before goes on.
+- **Its maker's access counts at each run.** A widget of the project stops when the user lowers it to Tree or Off, until the user raises it again and presses "Try again"; the agent cannot change the widget meanwhile. `threads()` and the events leave out side chats.
 - **A failure** leaves the last content with its age, and a line above it. After 3 in a row the script stops until "Try again" or a new `widget_put`. A right taken back in Settings > Allowed stops it at once; a command that runs at that moment still ends by itself (30 s at most).
 - **Buttons:** `{"action": "run", "command"}` runs a command in the thread's terminal as the user's own act; `{"action": "script", "fn"}` calls a global function of the script, with what its choices and switches (`takes`) stand at in `event.values`; `run` takes none. Bunshn writes label and question. A yes counts once, for this button, these values, this chat, this command in this folder and this version of the script. In what a script made, `run` has to be one of its own commands.
 - **Not there:** a thread or tool being opened in an app, or an option changed: the server does not hear of these.
