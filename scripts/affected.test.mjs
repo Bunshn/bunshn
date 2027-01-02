@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { affected, dependencies, jobName, local, named, outputs, ranWindows } from "./affected.mjs";
+import { affected, dependencies, jobName, lastMacPass, local, named, outputs, ranWindows } from "./affected.mjs";
 
 const deps = dependencies(fileURLToPath(new URL("..", import.meta.url)));
 const crates = (...n) => n.map((c) => `bunshn-${c}`).sort();
@@ -91,6 +91,31 @@ test("what decides the build, and what is not known, runs everything", () => {
 });
 
 const everything = ["unit 1/2", "unit 2/2", "integration 1/3", "integration 2/3", "integration 3/3", "all 1/2", "all 2/2"];
+
+test("code only for the Mac chooses its crate, or everything", () => {
+  const root = fileURLToPath(new URL("..", import.meta.url));
+  // Without mobile/, whose core also builds for a Mac: macos.yml does not test it.
+  const only = ["grep", "-lE", 'target_os *= *"(macos|ios)"|target_vendor *= *"apple"', "--", "*.rs", "*.toml", ":!mobile/"];
+  const files = execFileSync("git", ["-C", root, ...only], { encoding: "utf8" }).split("\n").filter(Boolean);
+  assert.ok(files.includes("crates/bunshn-desktop/src/mac.rs"), files.join("\n"));
+  for (const f of files) {
+    const crate = /^crates\/([^/]+)\/.*\.rs$/.exec(f)?.[1];
+    const result = affected([f], deps);
+    assert.ok(crate ? result.crates.includes(crate) : result === "all", f);
+  }
+  for (const f of ["macos", "weekly"]) assert.equal(affected([`.github/workflows/${f}.yml`], deps), "all");
+});
+
+test("on a Mac it counts from the last pass, and from none before a weekly run that did not pass there", () => {
+  const runs = [["red", "05"], ["gone", "04"], ["new", "03"], ["old", "01"]].map(([head_sha, d]) => ({ head_sha, created_at: `2027-01-${d}T00:00:00Z` }));
+  const weekly = (d, passed) => ({ updated_at: `2027-01-${d}T00:00:00Z`, passed });
+  const ok = (run, job) => (job === "macos" ? run.head_sha !== "red" : job === "mac / macos" && run.passed);
+  const from = (w) => lastMacPass(runs, w, ok, (sha) => sha !== "gone")?.head_sha;
+  assert.equal(from(undefined), "new");
+  assert.equal(from(weekly("02", false)), "new");
+  assert.equal(from(weekly("04", true)), "new");
+  assert.equal(from(weekly("04", false)), undefined);
+});
 
 test("the jobs that follow", () => {
   const of = (files, event = "pull_request") => outputs(affected(files, deps), event);

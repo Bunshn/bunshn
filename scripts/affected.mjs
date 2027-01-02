@@ -6,6 +6,7 @@
 // Anything else, the label `full-ci`, a red weekly run, or any doubt: everything.
 // `node scripts/affected.mjs local`, for scripts/test-all.ps1: the cargo packages that this checkout's
 // changes against origin/dev can affect, uncommitted and new files too.
+// `node scripts/affected.mjs mac`, for macos.yml: what changed since the last commit that passed there.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -115,23 +116,47 @@ const isAncestor = (sha) => {
   }
 };
 // The check of a push is `ci / check` of release.yml's run. The run as a whole may be red for the release.
-const passed = (run) =>
-  api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === "ci / check" && j.conclusion === "success");
+const passed = (run) => succeeded(run, "ci / check");
 
 /** Whether the jobs of a pull request's run tested everything on Windows: only a full run does. */
 export const ranWindows = (jobs) =>
   ON_WINDOWS.every((part) => jobs.some((j) => j.conclusion === "success" && j.name === jobName(part)));
 
-/** Whether the last weekly run found what the runs of pushes let through. */
-function weeklyRed() {
+const succeeded = (run, job) =>
+  api(`actions/runs/${run.id}/jobs?per_page=100`).jobs.some((j) => j.name === job && j.conclusion === "success");
+
+/** The last weekly run that ended. */
+function lastWeekly() {
   try {
-    const [last] = api("actions/workflows/weekly.yml/runs?status=completed&per_page=1").workflow_runs;
-    return Boolean(last) && last.conclusion !== "success";
+    return api("actions/workflows/weekly.yml/runs?status=completed&per_page=1").workflow_runs[0];
   } catch (error) {
     // GitHub does not know the workflow until it is on main.
-    if (String(error.stderr).includes("HTTP 404")) return false;
+    if (String(error.stderr).includes("HTTP 404")) return undefined;
     throw error;
   }
+}
+
+/** Whether the last weekly run found what the runs of pushes let through. Its Mac is macos.yml's affair. */
+function weeklyRed() {
+  const last = lastWeekly();
+  return Boolean(last) && !succeeded(last, "full / check");
+}
+
+/** Of macos.yml's `runs`, newest first, the one to count from. If the last weekly run did not pass on a
+ * Mac, or had none, only a run begun after it counts: the first one after it then tests everything. */
+export const lastMacPass = (runs, weekly, ok, known) => {
+  const after = weekly && !ok(weekly, "mac / macos") ? weekly.updated_at : "";
+  return runs.find((r) => r.created_at > after && known(r.head_sha) && ok(r, "macos"));
+};
+
+/** For a push, on a Mac: what has not passed there yet. */
+function sinceMacPass(deps) {
+  const branch = encodeURIComponent(process.env.GITHUB_REF_NAME);
+  const runs = api(`actions/workflows/macos.yml/runs?event=push&branch=${branch}&per_page=50`).workflow_runs;
+  const last = lastMacPass(runs, lastWeekly(), succeeded, isAncestor);
+  if (!last) throw new Error("no commit that passed on a Mac since the last weekly run");
+  console.error(`changed since ${last.head_sha}, which passed on a Mac`);
+  return affected(diff(last.head_sha), deps);
 }
 
 /** For a push: what has not passed yet. */
@@ -177,6 +202,7 @@ export function local(root, base = "origin/dev") {
 
 function main() {
   if (process.argv[2] === "local") return console.log(local(git("rev-parse", "--show-toplevel")));
+  const mac = process.argv[2] === "mac";
   const { GITHUB_EVENT_NAME: event, PR_NUMBER: pr } = process.env;
   let result = ALL;
   let full = event !== "pull_request";
@@ -188,7 +214,7 @@ function main() {
       // HEAD is the merge of the pull request into its base.
       if (!full) result = affected(diff("HEAD^1"), deps);
     } else if (event === "push") {
-      result = sinceLastPass(deps);
+      result = mac ? sinceMacPass(deps) : sinceLastPass(deps);
     }
   } catch (error) {
     full = true;
