@@ -30,7 +30,7 @@ use crate::sidebar::{icon, spinner};
 use crate::theme::{Palette, palette, text};
 use crate::timeline::{ApprovalItem, Item, TimelineState, now_ms};
 use crate::windows::KeepWindow as _;
-use crate::{BunshnApp, View};
+use crate::{BunshnApp, View, clock};
 
 #[derive(Default)]
 pub(crate) struct Below {
@@ -100,7 +100,7 @@ impl Open {
         if !self.read.unread() {
             return;
         }
-        self.read.loaded(all, Instant::now());
+        self.read.loaded(all, clock::now());
         if let Some(a) = self.read.ask.as_ref().filter(|_| self.tl.items.is_empty()) {
             // With what the agent said, which its card quotes.
             let said = |m: &Message| Item::message(m.role, m.text.clone(), 0);
@@ -427,7 +427,7 @@ impl BunshnApp {
 
     /// Read a request above the message box.
     fn show_ask(&mut self, asked: Asked, cx: &mut Context<Self>) {
-        let read = Reading::new(asked, Instant::now());
+        let read = Reading::new(asked, clock::now());
         // An answer on its way may come back.
         let busy = self.below.open.as_ref().is_some_and(|o| o.sent);
         let Some(of) = self.selected.clone().filter(|_| !busy) else {
@@ -487,7 +487,7 @@ impl BunshnApp {
 
     /// No request can be answered for a moment.
     pub(crate) fn moved(&mut self, cx: &mut Context<Self>) {
-        self.below.moved = Some(Instant::now());
+        self.below.moved = Some(clock::now());
         Self::after_quiet(cx);
     }
 
@@ -578,7 +578,7 @@ impl BunshnApp {
     /// Whether the user can have read this request, and its buttons were not another one's just
     /// now.
     pub(crate) fn may_answer(&self, id: &ApprovalId) -> bool {
-        let now = Instant::now();
+        let now = clock::now();
         if self.below.moved.is_some_and(|at| now < at + QUIET) {
             return false;
         }
@@ -1051,7 +1051,7 @@ mod tests {
             assert_eq!(self.read(cx), Some((ask(n), false)));
             self.allow(n, cx);
             assert!(self.serve(cx).is_empty());
-            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
             assert_eq!(self.read(cx), Some((ask(n), true)));
         }
 
@@ -1239,7 +1239,7 @@ mod tests {
         rig.serve(cx);
         rig.app.update(cx, |app, cx| app.permit_sync(cx));
         rig.serve(cx);
-        let wait = || std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        let wait = || crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         let cover = |what: &str, on: bool, rig: &Rig, cx: &mut VisualTestContext| {
             if what == "picture" && on {
                 return crate::ask::tests::picture(&rig.app, cx);
@@ -1336,7 +1336,7 @@ mod tests {
             assert!(!rig.app.read_with(cx, |app, _| app.may_answer(&ask(5))));
             rig.allow(5, cx);
             assert!(rig.serve(cx).is_empty());
-            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
             assert!(rig.app.read_with(cx, |app, _| app.may_answer(&ask(5))));
         };
         // The last one is answered, and the reply takes its time.
@@ -1348,7 +1348,7 @@ mod tests {
         rig.rests(1, cx);
         rig.allow(1, cx);
         let sent = rig.serve(cx);
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         rig.asks.clear();
         rig.app
             .update(cx, |app, _| app.threads.retain(|t| t.id != id(3)));
@@ -1370,7 +1370,7 @@ mod tests {
         rig.draw(cx);
         for beside in [true, false] {
             // The dialog has just gone.
-            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+            crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
             rig.app.update_in(cx, |app, window, cx| {
                 let say = app.below.open.as_ref().unwrap().say.clone().unwrap();
                 say.update(cx, |i, cx| {
@@ -1487,7 +1487,7 @@ mod tests {
         };
         assert_eq!(pick(&rig, "large", cx), Some(vec![half("large")]));
         // Changed on another device: not to be submitted unread.
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         assert!(may(&rig, cx));
         rig.app.update(cx, |app, cx| app.save_unsent(cx));
         for to_be in ["large", "medium"] {
@@ -1623,7 +1623,7 @@ mod tests {
         }
         let line = cx.debug_bounds("asking").expect("the line").center();
         cx.simulate_mouse_move(line, None, gpui_kit::Modifiers::default());
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         rig.draw(cx);
         assert_eq!(rig.read(cx), Some((ask(1), true)));
         rig.asks.retain(|a| a.approval_id != ask(2));
@@ -1705,7 +1705,7 @@ mod tests {
                 app.may_answer(&ask(2))
             })
         };
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         assert!(may(&rig, cx));
         rig.end(cx);
     }

@@ -1410,7 +1410,13 @@ mod tests {
 
     #[test]
     fn judging_stays_small() {
-        let many = |t: &str| vec![from(&format!("{t} ").repeat(20_000), Kind::Reply)];
+        // Just over the limit: this is slow without optimisation.
+        let many = |t: &str| {
+            vec![from(
+                &format!("{t} ").repeat(MAX_COMPARED + 1_000),
+                Kind::Reply,
+            )]
+        };
         let compared = |text: &str, theirs: &str| own(text, many(theirs), &names()).1;
         assert_eq!(
             compared("fix the build and the tests now", "Opus did it."),

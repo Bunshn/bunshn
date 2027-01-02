@@ -897,7 +897,8 @@ fn collect(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let flags = crate::job::console_flags(cmd.get_program());
+        cmd.creation_flags(flags);
     }
     // A process group of its own, to be killed as one.
     #[cfg(unix)]

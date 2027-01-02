@@ -21,6 +21,7 @@ mod browser;
 mod cards;
 mod children;
 mod chrome;
+mod clock;
 mod codemap;
 mod complete;
 mod composer;

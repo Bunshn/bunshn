@@ -407,7 +407,7 @@ impl Viewing {
 }
 
 /// A Markdown file up to this long is made into its page at once (a few ms).
-const PAGE_AT_ONCE: usize = 16 * 1024;
+pub(crate) const PAGE_AT_ONCE: usize = 16 * 1024;
 
 /// Put the cursor at a line and column, and the keyboard too if `focus`. The line is marked
 /// either way, unless it is the first: that is the whole file.

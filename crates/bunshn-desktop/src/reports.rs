@@ -1193,7 +1193,7 @@ mod tests {
             all.filter(|r| matches!(r, Request::AnswerQuestion { .. }))
                 .count()
         };
-        let wait = || std::thread::sleep(QUIET + Duration::from_millis(20));
+        let wait = || crate::clock::pass(QUIET + Duration::from_millis(20));
         assert_eq!(at(cx), 0);
         wait();
         on(cx);
@@ -1253,7 +1253,7 @@ mod tests {
         });
         cx.simulate_keystrokes("enter");
         cx.simulate_keystrokes("escape");
-        std::thread::sleep(QUIET + Duration::from_millis(20));
+        crate::clock::pass(QUIET + Duration::from_millis(20));
         app.update(cx, |_, cx| cx.notify());
         draw(cx);
         cx.simulate_keystrokes("enter");
@@ -1321,7 +1321,7 @@ mod tests {
         let messages = vec![(Role::Assistant, "All is well. ".repeat(400))];
         let (app, _asked, cx) = main_thread(vec![sub(100, ThreadStatus::Idle)], messages, cx);
         let id = own_asks(&app, 70_000, vec![question("Guests?")], cx);
-        std::thread::sleep(QUIET + Duration::from_millis(20));
+        crate::clock::pass(QUIET + Duration::from_millis(20));
         let before = bounds("request".into(), cx).expect("the card is in view");
         // Where it is after it went up, too.
         let pointer = before.origin + point(px(60.), px(30.));
@@ -1340,7 +1340,7 @@ mod tests {
     }
 
     fn wait(cx: &mut VisualTestContext) {
-        std::thread::sleep(QUIET + Duration::from_millis(20));
+        crate::clock::pass(QUIET + Duration::from_millis(20));
         draw(cx);
     }
 

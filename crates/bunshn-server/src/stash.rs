@@ -467,7 +467,8 @@ impl Vault {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            let flags = crate::job::console_flags(cmd.get_program());
+            cmd.creation_flags(flags);
         }
         let mut child = cmd
             .stdin(Stdio::piped())

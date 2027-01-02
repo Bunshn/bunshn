@@ -1,9 +1,26 @@
 //! On Windows the `git.exe` on `PATH` (in `Git\cmd`, or `Git\bin` on CI) is a launcher that
 //! starts the real one, a second process for each of the tests' tens of thousands of calls. Put the
 //! real one's folder first, for the tests and the server they run.
+//!
+//! The server gives each git a console of its own, which is one more process. The tests have one
+//! that git can use: without this, a quarter of git's time goes there.
 
 #[cfg(windows)]
-extern "C" fn prefer_direct_git() {
+unsafe extern "system" {
+    safe fn GetConsoleCP() -> u32;
+}
+
+#[cfg(windows)]
+extern "C" fn before_main() {
+    // 0: there is none, and git would open a window.
+    if GetConsoleCP() != 0 {
+        super::share_console();
+    }
+    prefer_direct_git();
+}
+
+#[cfg(windows)]
+fn prefer_direct_git() {
     let Some(path) = std::env::var_os("PATH") else {
         return;
     };
@@ -30,4 +47,4 @@ extern "C" fn prefer_direct_git() {
 #[cfg(windows)]
 #[used]
 #[unsafe(link_section = ".CRT$XCU")]
-static BEFORE_MAIN: extern "C" fn() = prefer_direct_git;
+static BEFORE_MAIN: extern "C" fn() = before_main;

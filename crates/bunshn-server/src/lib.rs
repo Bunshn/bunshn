@@ -100,6 +100,10 @@ mod widgets;
 mod workspace;
 mod write;
 
+#[cfg(windows)]
+#[doc(hidden)]
+pub use job::share_console;
+
 use rights::Right;
 use std::{
     collections::{HashMap, HashSet},

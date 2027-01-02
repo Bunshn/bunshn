@@ -556,7 +556,7 @@ fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
     let (net, sent) = async_channel::unbounded::<crate::net::Cmd>();
     let text = format!(
         "![a](https://example.com/a.png)\n{}",
-        "word\n".repeat(20_000)
+        "word\n".repeat(crate::files::PAGE_AT_ONCE / 4)
     );
     app.update_in(cx, |app, window, cx| {
         let env = app.envs[0].cfg.id.clone();
