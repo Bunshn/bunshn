@@ -87,10 +87,30 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       - run: cargo clippy --workspace --all-targets --locked --keep-going -- -D warnings
       # Each step runs even if one before it failed, so that one run shows all there is to mend.
-      # The tests take about 8 minutes.
+      # As ci.yml `test`; this Mac has no ~/.cargo/bin.
+      - name: Install cargo-nextest
+        if: ${{ !cancelled() }}
+        timeout-minutes: 5
+        env:
+          VERSION: 0.9.154
+          SHA256: 0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/nextest.tar.gz" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$VERSION/cargo-nextest-$VERSION-universal-apple-darwin.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/nextest.tar.gz" | shasum -a 256 -c
+          mkdir "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      # On one Mac: a second one is often not to be had, and then the run is red after 15 minutes.
       - if: ${{ !cancelled() }}
         timeout-minutes: 35
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo nextest run --workspace --profile ci --locked --no-fail-fast
+        env:
+          # It has 3 CPUs, and the tests mostly wait: more of them run at once.
+          NEXTEST_TEST_THREADS: 9
+      # nextest runs no doc tests.
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: cargo test --workspace --locked --no-fail-fast --doc
       # The install lines, as install.yml runs them elsewhere. Last, as they put programs in place.
       - if: ${{ !cancelled() }}
         timeout-minutes: 10
