@@ -369,8 +369,7 @@ impl BunshnApp {
                 }
                 other => {
                     if let Some(Err(e)) = &other {
-                        let note = Notification::error(format!("Could not ask aside: {e}"));
-                        window.push_notification(note, cx);
+                        crate::fault::failed(format!("Could not ask aside: {e}"), window, cx);
                     } else {
                         app.on_reply(other, cx);
                     }

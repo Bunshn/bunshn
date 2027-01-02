@@ -399,7 +399,7 @@ impl BunshnApp {
                 app.branch_menu.error = Some(error);
                 app.fetch_branch_list(false, cx);
             } else {
-                window.push_notification(Notification::error(error), cx);
+                crate::fault::failed(error, window, cx);
             }
         });
     }
@@ -1253,7 +1253,7 @@ impl BunshnApp {
                     app.branch_menu.open = None;
                     app.checkout_moved(&thread, window, cx);
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 None => {}
             }
             cx.notify();
@@ -1273,7 +1273,7 @@ impl BunshnApp {
                 let note = Notification::success(names.concat()).title("Kept as a branch");
                 window.push_notification(note, cx);
             }
-            Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+            Some(Err(e)) => crate::fault::failed(e, window, cx),
             _ => {}
         });
     }

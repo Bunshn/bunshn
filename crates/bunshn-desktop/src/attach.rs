@@ -14,12 +14,11 @@ use bunshn_protocol::{
     FileAt, MAX_ATTACHMENT, MAX_ATTACHMENTS, MessageTo, Request, Response, Role, ThreadId,
     UnsentFile, split_attachments,
 };
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
 };
-use gpui_kit::component::{WindowExt as _, input::Textarea};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -231,7 +230,7 @@ fn too_large() -> String {
 }
 
 fn notice(text: String, window: &mut Window, cx: &mut App) {
-    window.push_notification(Notification::error(text), cx);
+    crate::fault::failed(text, window, cx);
 }
 
 impl BunshnApp {

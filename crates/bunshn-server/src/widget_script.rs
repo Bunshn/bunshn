@@ -399,7 +399,8 @@ pub fn say_trouble(db: &Connection, widget: &str, content: &mut Value, acts: &mu
         let why = content["parts"][0]["text"].as_str().unwrap_or_default();
         let say = format!("Its script fails. {why}\nFind the cause and fix the script.");
         let does = json!({"action": "message", "say": say});
-        let button = json!({"part": "button", "id": ASK_AGENT, "label": "Ask an agent", "do": does});
+        let button =
+            json!({"part": "button", "id": ASK_AGENT, "label": "Ask an agent", "do": does});
         let at = 1 + usize::from(again.is_some());
         if let Some(parts) = content["parts"].as_array_mut() {
             parts.insert(at, button);
@@ -1026,7 +1027,8 @@ impl Store {
         let web = !script.wants.fetch.is_empty() || !script.wants.run.is_empty();
         self.widget_made(&me, &script.widget, content, web)
             .map_err(why)?;
-        let sql = "UPDATE widget_scripts SET state = ?2, failures = 0, trouble = NULL, again = NULL,
+        let sql =
+            "UPDATE widget_scripts SET state = ?2, failures = 0, trouble = NULL, again = NULL,
                    ask = NULL, ok_at = ?3 WHERE widget_id = ?1";
         let its = params![script.widget, state, crate::store::now_ms()];
         let done = self.db().execute(sql, its);

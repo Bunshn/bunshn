@@ -82,7 +82,7 @@ impl BunshnApp {
                 "Bunshn does not recognise {}: it works with GitHub, GitLab and Bitbucket",
                 forge.host
             );
-            window.push_notification(Notification::error(text), cx);
+            crate::fault::failed(text, window, cx);
             return;
         };
         let app = cx.entity().downgrade();

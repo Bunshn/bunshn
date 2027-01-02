@@ -18668,7 +18668,10 @@ async fn a_parent_does_not_hear_of_a_limit_that_is_waited_for() {
     let messages = rig.timeline().await.messages;
     assert_eq!(notes(&messages), 1);
     let note = format!("stopped without finishing: {why}");
-    assert!(messages.iter().any(|m| m.text.ends_with(&note)), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m.text.ends_with(&note)),
+        "{messages:?}"
+    );
     server.shutdown().await;
 }
 

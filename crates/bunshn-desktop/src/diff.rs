@@ -1281,7 +1281,7 @@ impl BunshnApp {
             let text = match self.diff.view {
                 View::Uncommitted => "Nothing uncommitted",
                 View::Base => "No changes",
-                _ => "No changes yet",
+                _ => "No changes yet. What an agent edits shows here.",
             };
             ("file-diff", text.to_owned())
         } else if let Some(t) = self.diff_turn() {
@@ -1299,7 +1299,10 @@ impl BunshnApp {
                 "Checkpoints unavailable for this turn".to_owned(),
             )
         } else if self.turns.is_empty() {
-            ("file-diff", "No changes yet".to_owned())
+            (
+                "file-diff",
+                "No changes yet. What an agent edits shows here.".to_owned(),
+            )
         } else {
             ("file-diff", "No changes in this turn".to_owned())
         };
@@ -1312,7 +1315,13 @@ impl BunshnApp {
             .gap(px(8.))
             .text_color(pal.muted_fg)
             .child(icon(glyph).with_size(Size::Size(px(crate::theme::glyph::XL))))
-            .child(div().text_size(px(crate::theme::text::MD)).child(text))
+            .child(
+                div()
+                    .px_4()
+                    .text_center()
+                    .text_size(px(crate::theme::text::MD))
+                    .child(text),
+            )
             .into_any_element()
     }
 

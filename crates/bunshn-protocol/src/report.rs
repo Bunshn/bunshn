@@ -112,8 +112,7 @@ impl fmt::Display for ChildReport<'_> {
             (false, _) => {
                 f.write_str(STOPPED)?;
                 let line = |w: &str| w.split_whitespace().collect::<Vec<_>>().join(" ");
-                self.why
-                    .map_or(Ok(()), |w| write!(f, "{WHY}{}", line(w)))
+                self.why.map_or(Ok(()), |w| write!(f, "{WHY}{}", line(w)))
             }
         }
     }

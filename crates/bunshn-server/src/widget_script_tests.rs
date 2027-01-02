@@ -228,7 +228,10 @@ async fn it_keeps_the_last_content_and_stops_after_three_failures() {
     let Step::Say(WidgetPressed::Put { text, .. }) = did else {
         panic!("not put into the box");
     };
-    assert!(text.contains("\u{201c}Good\u{201d}") && text.contains("the tracker is down"), "{text}");
+    assert!(
+        text.contains("\u{201c}Good\u{201d}") && text.contains("the tracker is down"),
+        "{text}"
+    );
     assert!(rig.press(&id, &again.part, again.act + 1, None).is_err());
     let did = rig.press(&id, &again.part, again.act, None).unwrap();
     assert!(matches!(did, Step::Say(WidgetPressed::Done)));

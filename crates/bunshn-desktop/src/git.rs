@@ -158,7 +158,7 @@ pub(crate) fn notify_ok(window: &mut Window, cx: &mut App, text: impl Into<Share
 }
 
 pub(crate) fn notify_err(window: &mut Window, cx: &mut App, text: impl Into<SharedString>) {
-    window.push_notification(Notification::error(text), cx);
+    crate::fault::failed(text, window, cx);
 }
 
 /// The most files a notification about conflicts names.

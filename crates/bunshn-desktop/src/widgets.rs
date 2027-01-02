@@ -820,7 +820,7 @@ impl BunshnApp {
             }
             let did = match reply {
                 Some(Ok(Response::WidgetPressed(did))) => did,
-                Some(Err(e)) => return window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => return crate::fault::failed(e, window, cx),
                 other => return app.on_reply(other, cx),
             };
             let did = match did {
@@ -967,7 +967,7 @@ impl BunshnApp {
                     self.open_terminal(id, cx);
                 }
             }
-            _ => window.push_notification(Notification::error(form::UPDATE), cx),
+            _ => crate::fault::failed(form::UPDATE, window, cx),
         }
     }
 }

@@ -1,20 +1,22 @@
 //! Trouble where it belongs: a failed turn says why at the end of its work, with the button that
 //! helps, and an agent that is signed out is said above the message box, which keeps the message.
+//! What else fails is said in one line there too, not in a window over the work.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bunshn_client::words::{error_text, plain_error, signs_out};
 use bunshn_protocol::{MessageTo, Provider, Request, ThreadId};
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, Size,
+    Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    notification::Notification,
 };
 use gpui_kit::*;
 
 use crate::lines::Ready;
 use crate::sidebar::icon;
 use crate::theme::{glyph, palette, text};
-use crate::{BunshnApp, providers};
+use crate::{BunshnApp, View, providers};
 
 #[derive(Default)]
 pub(crate) struct Faults {
@@ -22,6 +24,38 @@ pub(crate) struct Faults {
     details: Option<ThreadId>,
     /// "Try again" was pressed, and its turn is not over.
     pub trying: HashSet<ThreadId>,
+    /// The last thing that failed, until it is put away.
+    pub line: Option<SharedString>,
+}
+
+/// The app of each main window, for what fails where only the window is at hand.
+#[derive(Default)]
+struct Mains(HashMap<WindowId, WeakEntity<BunshnApp>>);
+
+impl Global for Mains {}
+
+pub(crate) fn watch(window: &Window, cx: &mut Context<BunshnApp>) {
+    let app = cx.weak_entity();
+    let id = window.window_handle().window_id();
+    cx.default_global::<Mains>().0.insert(id, app);
+}
+
+/// Say that something failed: above the message box, or in a notification where that line is not
+/// on show, as in the settings' window or behind a dialog.
+pub(crate) fn failed(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    let text = text.into();
+    // The app may be the caller.
+    window.defer(cx, move |window, cx| {
+        let mains = cx.try_global::<Mains>();
+        let app = mains.and_then(|m| m.0.get(&window.window_handle().window_id())?.upgrade());
+        match app.filter(|a| a.read(cx).view == View::Chat && !window.has_active_dialog(cx)) {
+            Some(app) => app.update(cx, |app, cx| {
+                app.faults.line = Some(text);
+                cx.notify();
+            }),
+            None => window.push_notification(Notification::error(text), cx),
+        }
+    });
 }
 
 impl BunshnApp {
@@ -102,6 +136,47 @@ impl BunshnApp {
                 )
                 .child(other)
                 .child(sign_in)
+                .into_any_element(),
+        )
+    }
+
+    /// Above the message box: what failed last.
+    pub(crate) fn render_failed(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let said = self.faults.line.clone()?;
+        let pal = palette(cx);
+        Some(
+            div()
+                .debug_selector(|| "failed-line".into())
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .mb(px(6.))
+                .pl_3()
+                .pr_1()
+                .py(px(4.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.card)
+                .text_size(px(text::MD))
+                .child(
+                    icon("triangle-alert")
+                        .with_size(Size::Size(px(glyph::MD)))
+                        .text_color(pal.error_fg),
+                )
+                .child(div().flex_1().min_w_0().line_clamp(3).child(said))
+                .child(
+                    Button::new("failed-close")
+                        .debug_selector(|| "failed-close".into())
+                        .icon(icon("x"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip("Put away")
+                        .on_click(cx.listener(|app, _, _, cx| {
+                            app.faults.line = None;
+                            cx.notify();
+                        })),
+                )
                 .into_any_element(),
         )
     }
@@ -280,6 +355,29 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn what_fails_is_said_in_a_line_above_the_box_until_put_away(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::main_window(cx);
+        app.update(cx, |app, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.selected = Some(ThreadId("t1".into()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| super::failed("Could not merge", window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("failed-line").is_some());
+        app.update(cx, |app, cx| {
+            assert_eq!(app.faults.line.as_deref(), Some("Could not merge"));
+            app.faults.line = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("failed-line").is_none());
+    }
+
+    #[gpui_kit::test]
     fn a_signed_out_agent_is_said_above_the_box_which_keeps_the_message(cx: &mut TestAppContext) {
         let (app, cx, sent) = failed("Not logged in \u{b7} Please run /login", cx);
         assert!(cx.debug_bounds("signed-out").is_none(), "not known yet");
@@ -294,7 +392,8 @@ mod tests {
                 account: None,
             };
             app.limits_got(&env, limits, cx);
-            app.input.update(cx, |i, cx| i.set_value("Now the docs", window, cx));
+            app.input
+                .update(cx, |i, cx| i.set_value("Now the docs", window, cx));
             cx.notify();
         });
         cx.run_until_parked();

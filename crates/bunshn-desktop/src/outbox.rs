@@ -13,9 +13,8 @@ use bunshn_protocol::{
     FileAt, MessageTo, Outgoing, Project, Reads, Request, Response, Role, Shows, Thread, UnsentFile,
 };
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -626,7 +625,7 @@ impl BunshnApp {
                 None if w.message.text.is_empty() => format!("{why} {}", w.names().join(", ")),
                 None => format!("{why} \u{201c}{}\u{201d}", w.message.text),
             };
-            window.push_notification(Notification::error(why), cx);
+            crate::fault::failed(why, window, cx);
         }
         if lost {
             return;
@@ -679,7 +678,7 @@ impl BunshnApp {
                 }),
                 (None, None) => {
                     let why = format!("Attach {} again: it could not be read", f.name);
-                    window.push_notification(Notification::error(why), cx);
+                    crate::fault::failed(why, window, cx);
                 }
             }
         }

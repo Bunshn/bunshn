@@ -14,13 +14,12 @@ use bunshn_client::edit::{Arrived, Base, Edit, Keep, Place, changed, moved, plai
 use bunshn_client::here::Edited;
 use bunshn_protocol::{FileText, Request, Response, ThreadId, ThreadStatus, Written};
 use gpui_kit::component::{
-    Sizable as _, Size, WindowExt as _,
+    Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     input::{
         EditorState, InputEvent, LineDecoration, LineDecorationProvider, RopeExt as _, Spacer,
         SpacerProvider,
     },
-    notification::Notification,
 };
 use gpui_kit::*;
 
@@ -555,7 +554,7 @@ impl BunshnApp {
             "The thread left the folder of {}: what was not saved there is gone",
             key.1
         );
-        window.push_notification(Notification::error(why), cx);
+        crate::fault::failed(why, window, cx);
         cx.notify();
     }
 
@@ -1292,13 +1291,10 @@ mod tests {
         });
         disk.serve(cx);
         assert_eq!(disk.text.as_deref(), Some("me a\nb\nc\n"));
-        let told = |cx: &mut VisualTestContext| {
-            cx.update(|window, cx| {
-                use gpui_kit::component::WindowExt as _;
-                window.notifications(cx).len()
-            })
-        };
-        assert_eq!(told(cx), 1);
+        // Whether it was said since the last look.
+        let told =
+            |cx: &mut VisualTestContext| app.update(cx, |app, _| app.faults.line.take().is_some());
+        assert!(told(cx));
 
         // The same when the file is only read again there. Without text to lose, nothing is said.
         let move_to = |path: &str, cx: &mut VisualTestContext| {
@@ -1317,10 +1313,10 @@ mod tests {
         move_to("/third", cx);
         disk.serve(cx);
         assert_eq!(seen(&app, &key, cx), ("theirs\n".into(), false));
-        assert_eq!(told(cx), 2);
+        assert!(told(cx));
         move_to("/fourth", cx);
         disk.serve(cx);
-        assert_eq!(told(cx), 2);
+        assert!(!told(cx));
     }
 
     #[gpui_kit::test]

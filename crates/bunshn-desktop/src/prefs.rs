@@ -1127,13 +1127,12 @@ impl BunshnApp {
 
     /// Ask the page's computer for its sign-ins, or to change them.
     pub(crate) fn forges_ask(&self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
-        use gpui_kit::component::notification::Notification;
         let env = self.prefs.git_env.clone();
         let done = {
             let env = env.clone();
             move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| match reply {
                 Some(Ok(Response::Forges(all))) => app.set_forges(&env, all, cx),
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 _ => {}
             }
         };
@@ -1153,10 +1152,7 @@ impl BunshnApp {
         match reply {
             Some(Ok(Response::GitSettings(s))) if on_page => self.prefs.git = Some(s),
             Some(Err(e)) => {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(e),
-                    cx,
-                );
+                crate::fault::failed(e, window, cx);
             }
             _ => {}
         }
@@ -2044,7 +2040,7 @@ pub(crate) mod tests {
         there.update(windows::close);
         refuse(cx);
         assert!(cx.update(|_, cx| windows::find(SETTINGS, cx).is_none()));
-        assert_eq!(said(cx), 1);
+        assert!(app.update(cx, |app, _| app.faults.line.is_some()));
     }
 
     /// Nor when Bunshn quits.

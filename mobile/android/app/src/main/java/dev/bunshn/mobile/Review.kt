@@ -267,7 +267,7 @@ private fun FileList(app: App, scope: Scope, online: Boolean, stamp: Int, start:
             }
             else if (shown == null && error.isEmpty()) Box(Modifier.fillMaxWidth().padding(40.dp), Alignment.Center) { Spinner(24.dp) }
             else if (shown == null) Box(Modifier.padding(14.dp)) { ErrorNote(error) }
-            else if (shown.isEmpty()) FrameNote("No changes")
+            else if (shown.isEmpty()) FrameNote("No changes yet. What an agent edits shows here.")
             else if (start != null && shown.none { it.path == start }) FrameNote("${start} is not among these changes")
             else if (shown.size > 1) Row(
                 Modifier.padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(10.dp),

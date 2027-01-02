@@ -1638,7 +1638,12 @@ pub fn plain_error(err: &str) -> String {
         "its service is overloaded."
     } else if has(&["rate limit", "rate_limit", "too many requests"]) {
         "its service got too many requests."
-    } else if has(&["internal server error", "server_error", "bad gateway", "unavailable"]) {
+    } else if has(&[
+        "internal server error",
+        "server_error",
+        "bad gateway",
+        "unavailable",
+    ]) {
         "its service had a fault."
     } else if has(&["connection", "network", "timed out", "could not resolve"]) {
         "its service could not be reached."

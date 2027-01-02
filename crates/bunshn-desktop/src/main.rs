@@ -35,8 +35,8 @@ mod diff;
 mod drawn;
 mod edits;
 mod env;
-mod fault;
 mod facts;
+mod fault;
 mod files;
 mod find;
 mod flow;
@@ -487,6 +487,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        fault::watch(window, cx);
         let linked_images = cx.new(|_| linked_image::Cache::default());
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
         let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
@@ -1172,6 +1173,7 @@ impl BunshnApp {
         }
         self.selected = Some(id);
         self.draft = None;
+        self.faults.line = None;
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
@@ -1441,6 +1443,7 @@ impl BunshnApp {
             self.save_unsent(cx);
         }
         self.pad_seen(cx);
+        self.faults.line = None;
         if self.send_settle(&u, window, cx) {
             return;
         }
@@ -1520,7 +1523,7 @@ impl BunshnApp {
                     Some(Ok(_)) => return,
                     Some(Err(e)) if starts => {
                         let note = format!("Could not start the thread: {e}");
-                        window.push_notification(Notification::error(note), cx);
+                        crate::fault::failed(note, window, cx);
                     }
                     other => app.on_reply(other, cx),
                 }
@@ -2319,21 +2322,12 @@ impl Render for BunshnApp {
             .chain(self.unsent.note.take())
         {
             cx.defer_at(window, move |_, window, cx| {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(e).autohide(false),
-                    cx,
-                );
+                crate::fault::failed(e, window, cx);
             });
         }
         if std::mem::take(&mut self.reply_lost) {
             cx.defer_at(window, |_, window, cx| {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(
-                        "Connection lost, this may not have been done",
-                    )
-                    .autohide(false),
-                    cx,
-                );
+                crate::fault::failed("Connection lost, this may not have been done", window, cx);
             });
         }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
@@ -2464,6 +2458,7 @@ impl Render for BunshnApp {
                             .children(self.render_arranged(cx))
                             .children(
                                 self.render_signed_out(cx)
+                                    .or_else(|| self.render_failed(cx))
                                     .or_else(|| self.render_notice(cx)),
                             )
                             .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),

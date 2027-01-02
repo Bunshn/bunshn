@@ -753,7 +753,7 @@ impl Core {
             }
             match self.hears(&threads, t).filter(|(p, _)| !gone.contains(p)) {
                 Some((parent, owed)) => {
-                    self.report(&parent, t, turn, ok, None, owed, false).await;
+                    self.report(&parent, t, turn, (ok, None), owed, false).await;
                     told.push(parent);
                 }
                 None => {
@@ -796,8 +796,7 @@ impl Core {
                 continue;
             }
             if let Some(t) = threads.iter().find(|t| t.id == id) {
-                self.report_turn(&threads, t, &turn, ok, None, false)
-                    .await;
+                self.report_turn(&threads, t, &turn, ok, None, false).await;
             }
         }
     }
@@ -837,14 +836,14 @@ impl Core {
                         .iter()
                         .any(|n| n.id == t.id && settled_with_parent(&now, n));
                     if over && !put_away {
-                        core.report(&pid, &t, &turn, ok, None, owed, more).await;
+                        core.report(&pid, &t, &turn, (ok, None), owed, more).await;
                     } else {
                         // A later turn reports instead.
                         lock(&core.store).claim_report(&turn);
                     }
                 });
             } else {
-                self.report(&pid, t, turn_id, ok, error.as_deref(), owed, more)
+                self.report(&pid, t, turn_id, (ok, error.as_deref()), owed, more)
                     .await;
             }
         } else {
@@ -884,8 +883,7 @@ impl Core {
         parent: &ThreadId,
         child: &Thread,
         turn: &TurnId,
-        ok: bool,
-        error: Option<&str>,
+        (ok, error): (bool, Option<&str>),
         owed: bool,
         more: bool,
     ) {
