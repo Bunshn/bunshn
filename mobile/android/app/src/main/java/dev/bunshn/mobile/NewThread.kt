@@ -241,7 +241,7 @@ fun ColumnScope.Agent(app: App, runs: Runs? = null) {
     val listed = harnesses.find { it.listed }
     val note = when {
         listed?.on == false ->
-            (if (runs?.begun == true) "${listed.name} will not know what was said so far. " else "") + "Pick a model to switch."
+            (if (runs?.begun == true) "${listed.name} gets the conversation so far. " else "") + "Pick a model to switch."
         harnesses.any { !it.free && !it.missing } -> "Another agent can take over when this turn is done"
         else -> null
     }

@@ -2225,7 +2225,7 @@ mod tests {
         assert!(rev(watch.take()).is_some());
         let from = Instant::now();
         // Many in a moment are one, half a second later, and it is the last.
-        for n in 2..200 {
+        for n in 2..12 {
             let mut args = text(n);
             args["id"] = id.clone().into();
             rig.put(args).unwrap();

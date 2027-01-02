@@ -1682,7 +1682,7 @@ impl BunshnApp {
             row(pal, "Sidebar", key(Cmd::ToggleSidebar).as_deref(), sidebar),
             row(
                 pal,
-                "Details panel",
+                "Tools beside the chat",
                 key(Cmd::ToggleDetails).as_deref(),
                 details,
             ),
@@ -1713,7 +1713,7 @@ impl BunshnApp {
             ));
         }
         window.push(row(pal, "Tools open in", None, self.render_opens(cx)));
-        window.push(row(pal, "Tool panel tabs", None, tab_labels));
+        window.push(row(pal, "Tool tabs", None, tab_labels));
         let themes = div()
             .flex()
             .gap(px(12.))

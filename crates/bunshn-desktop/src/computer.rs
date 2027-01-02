@@ -722,10 +722,10 @@ mod tests {
                     "Code colours",
                     "Diagram font",
                     "Sidebar",
-                    "Details panel",
+                    "Tools beside the chat",
                     "Open files in another editor",
                     "Tools open in",
-                    "Tool panel tabs",
+                    "Tool tabs",
                 ],
             ),
             (

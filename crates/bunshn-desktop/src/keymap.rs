@@ -80,7 +80,7 @@ commands! {
     Find "find" "Find in thread" ["ctrl-f"] ["cmd-f"]
     Stop "stop" "Stop the running turn" ["ctrl-."] ["cmd-."]
     PickModel "pick-model" "Pick harness and model" ["ctrl-shift-m"] ["cmd-shift-m"]
-    Dictate "dictate" "Dictate into the composer" ["ctrl-shift-space"] ["cmd-shift-space"]
+    Dictate "dictate" "Dictate into the message box" ["ctrl-shift-space"] ["cmd-shift-space"]
     ReadAloud "read-aloud" "Read the last reply aloud, or stop" ["ctrl-shift-r"] ["cmd-shift-r"]
     ToggleSidebar "toggle-sidebar" "Toggle sidebar" ["ctrl-b"] ["cmd-b"]
     ToggleDetails "toggle-details" "Show or hide the tools beside the chat" ["ctrl-shift-d"] ["cmd-shift-d"]

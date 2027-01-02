@@ -848,7 +848,7 @@ impl BunshnApp {
                 .pb(px(6.))
                 .text_size(px(theme::text::SM))
                 .text_color(pal.muted_fg)
-                .child(format!("{name} will not know what was said so far"))
+                .child(format!("{name} gets the conversation so far"))
         });
         // What the Effort row and the switch show is of the model that is picked.
         let announced = env.runs.get().is_some();
