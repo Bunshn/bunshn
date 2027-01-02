@@ -30,6 +30,8 @@ Set-Content -LiteralPath (Join-Path $dir '.cargo/config.toml') -Value "# Written
 if (-not $NoSeed) {
     $candidates = if ($From) { @([IO.Path]::GetFullPath($From)) } else {
         @(@($co.Main) + $co.Worktrees | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'target/debug') } |
+            # One built with another linker is of no use: cargo would build it all again.
+            Where-Object { Select-String -LiteralPath (Join-Path $_ '.cargo/config.toml') -Pattern 'rust-lld' -Quiet -ErrorAction Ignore } |
             Sort-Object { (Get-Item -LiteralPath (Join-Path $_ 'target/debug') -Force).LastWriteTimeUtc } -Descending)
     }
     $seed = $null

@@ -581,7 +581,7 @@ jobs:
         with:
           ref: ${{ needs.macos-release.outputs.commit || github.sha }}
           persist-credentials: false
-      # No build cache, as in `build`.
+      # No build cache, as in `compile`.
       - name: Version
         run: |
           perl -pi -e 's/^version = "0\.0\.0-dev"/version = "$ENV{VERSION}"/' Cargo.toml
