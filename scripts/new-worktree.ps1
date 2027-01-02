@@ -21,14 +21,17 @@ if ($From -and -not (Test-Path -LiteralPath (Join-Path $From 'target/debug'))) {
 git -C $co.Main worktree add --no-track -b $Branch $dir $Base
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-# Incremental builds, for this computer's dev builds only: CI has no such file, and the scripts that
-# build a release turn it off.
+# For this computer's dev builds only: CI has no such file, and the scripts that build a release turn it
+# off. Incremental builds, and the linker that comes with Rust: a changed line in the server is built in
+# half the time. It is set here for every cargo command, as another linker makes cargo build all again.
 New-Item -ItemType Directory -Force (Join-Path $dir '.cargo') | Out-Null
-Set-Content -LiteralPath (Join-Path $dir '.cargo/config.toml') -Value "# Written by scripts/new-worktree.ps1.`n[build]`nincremental = true"
+Set-Content -LiteralPath (Join-Path $dir '.cargo/config.toml') -Value "# Written by scripts/new-worktree.ps1.`n[build]`nincremental = true`n`n[target.x86_64-pc-windows-msvc]`nlinker = `"rust-lld.exe`""
 
 if (-not $NoSeed) {
     $candidates = if ($From) { @([IO.Path]::GetFullPath($From)) } else {
         @(@($co.Main) + $co.Worktrees | Where-Object { Test-Path -LiteralPath (Join-Path $_ 'target/debug') } |
+            # One built with another linker is of no use: cargo would build it all again.
+            Where-Object { Select-String -LiteralPath (Join-Path $_ '.cargo/config.toml') -Pattern 'rust-lld' -Quiet -ErrorAction Ignore } |
             Sort-Object { (Get-Item -LiteralPath (Join-Path $_ 'target/debug') -Force).LastWriteTimeUtc } -Descending)
     }
     $seed = $null

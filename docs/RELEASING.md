@@ -18,9 +18,9 @@ Two products come from this repository, each with its own version, tags and note
 The phone app updates itself too ("Phone app").
 
 ```
-push ─┬─ CI (changes + protocol, lint, test, deps) ──────────────────────────────┐
-      └─ version ─┬─ build Windows + Linux ── attest ── sign ── install-test ─────┤
-                  └─ mobile.yml (check, APK) ── sign-apk ── attest, start ────────┴─ publish ─ update-test (desktop)
+push ─┬─ CI (changes + protocol, lint, test, deps) ─────────────────────────────────────┐
+      └─ version ─┬─ compile (each program) ── build ── attest ── sign ── install-test ──┤
+                  └─ mobile.yml (check, APK) ── sign-apk ── attest, start ───────────────┴─ publish ─ update-test (desktop)
 ```
 
 On `dev` macOS follows in a run of its own, and no push waits for it ("macOS"):

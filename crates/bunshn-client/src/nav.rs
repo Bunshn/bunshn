@@ -1,7 +1,9 @@
 //! Which threads the navigation lists and what each row stands for, the same in every Bunshn app.
 //!
 //! The list has the main threads (`bunshn_protocol::is_main`). All else is below one of them, and is
-//! read and answered in its Sub-threads tool. So each thread has exactly one place.
+//! read and answered in its Sub-threads tool. So each thread has exactly one place in the list. The
+//! main threads that a project's only main thread, or the orchestrator, started are in its
+//! Sub-threads tool too ([`Nav::tool`]).
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -165,16 +167,31 @@ impl<'a> Nav<'a> {
         self.shape.stands[self.at(main)?]
     }
 
-    /// What the Sub-threads tool has beside the chat `top`, each with how deep it is, a thread
-    /// before those under it.
+    /// What is below the chat `top`, each with how deep it is, a thread before those under it.
     pub fn below(&self, top: &ThreadId) -> Vec<(usize, &'a Thread)> {
+        self.tree(top, false)
+    }
+
+    /// What the Sub-threads tool has beside the chat `top`: [`Nav::below`], and the threads with
+    /// rows of their own that `top` started, with what is below those.
+    pub fn tool(&self, top: &ThreadId) -> Vec<(usize, &'a Thread)> {
+        self.tree(top, true)
+    }
+
+    fn tree(&self, top: &ThreadId, started: bool) -> Vec<(usize, &'a Thread)> {
         let Some(top) = self.at(top) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         let mut seen = HashSet::from([top]);
         let kids = |at: usize| self.shape.below[at].iter().copied().rev();
-        let mut next: Vec<(usize, usize)> = kids(top).map(|at| (0, at)).collect();
+        let mut first: Vec<usize> = kids(top).collect();
+        if started {
+            first.extend(&self.shape.started[top]);
+            // The oldest first, as the others.
+            first.sort_by_key(|at| self.threads[*at].created_at);
+        }
+        let mut next: Vec<(usize, usize)> = first.into_iter().map(|at| (0, at)).collect();
         while let Some((depth, at)) = next.pop() {
             if seen.insert(at) {
                 out.push((depth, &self.threads[at]));
@@ -481,6 +498,32 @@ mod tests {
             names(&Nav::new(&all, &projects).mains()),
             ["o1", "orchestrator"]
         );
+    }
+
+    #[test]
+    fn the_tool_also_has_what_the_chat_started() {
+        use ThreadOrigin::{Agent, Fork};
+        let (_, projects) = many(0);
+        let of = |project: usize, main| {
+            let mut all = tree(
+                project,
+                &[
+                    (main, "", None),
+                    ("work", main, Some(Agent)),
+                    ("part", "work", Some(Agent)),
+                    ("fork", main, Some(Fork)),
+                ],
+            );
+            all.iter_mut()
+                .for_each(|t| t.archived = t.id == id("orchestrator"));
+            let nav = Nav::new(&all, &projects);
+            let list = nav.tool(&id(main)).into_iter();
+            list.map(|(d, t)| format!("{d} {}", t.id.0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of(0, "main-one"), ["0 work", "1 part"]);
+        // An ordinary thread: what is below it, its fork having a row of its own.
+        assert_eq!(of(1, "main-many"), ["0 work", "1 part"]);
     }
 
     #[test]

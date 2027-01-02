@@ -73,15 +73,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy ${{ needs.changes.outputs.packages }} --all-targets --locked -- -D warnings
 
-  # Windows is slow, so with the server's tests they are in two jobs, which together run what the one on
-  # Linux does.
+  # Shared out among several computers (scripts/affected.mjs `split`): those of a system together run every
+  # test, each once. Each builds for itself: it takes 2 to 3 minutes, and passing on what one built no less.
   test:
     needs: changes
     if: needs.changes.outputs.packages != 'none'
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.changes.outputs.tests) }}
-    # scripts/affected.mjs `ranWindows` reads the names of these jobs: test (os, part, args).
+    # scripts/affected.mjs `ranWindows` reads these names.
+    name: test (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -91,8 +92,8 @@ jobs:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Both jobs on Windows have the same crates and share one cache, which one of them saves.
-          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.part != 'integration' }}
+          # The jobs of a system have the same crates and share one cache, which one of them saves.
+          save-if: ${{ github.ref == 'refs/heads/dev' && matrix.first }}
       - if: runner.os == 'Linux'
         run: sh scripts/linux-deps.sh
       # A pinned prebuilt release: compiling it would take longer than it saves.
@@ -114,9 +115,9 @@ jobs:
         env:
           # Linux has 4 CPUs, and its tests mostly wait: more of them run at once.
           NEXTEST_TEST_THREADS: ${{ runner.os == 'Linux' && '12' || 'num-cpus' }}
-      # nextest runs no doc tests. They run once on each system: not in the integration part. Cargo fails
+      # nextest runs no doc tests. They run once on each system, in its first job. Cargo fails
       # where no chosen crate has a library (the desktop alone), so bunshn-protocol is always named.
-      - if: ${{ !cancelled() && matrix.part != 'integration' }}
+      - if: ${{ !cancelled() && matrix.first }}
         run: cargo test ${{ needs.changes.outputs.packages }} -p bunshn-protocol --locked --no-fail-fast --doc
 
   install:

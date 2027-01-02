@@ -60,21 +60,24 @@ jobs:
           PRODUCT: mobile
           GITHUB_TOKEN: ${{ github.token }}
 
-  # At the same time as CI, to be quick; nothing is published unless both pass.
-  # macOS has a run of its own (at the end).
-  build:
+  # At the same time as CI, to be quick; nothing is published unless both pass. Each program on a computer
+  # of its own: together they take nearly twice as long. macOS has a run of its own (at the end).
+  compile:
     needs: version
     if: ${{ !cancelled() && (needs.version.outputs.desktop || (github.event_name == 'workflow_dispatch' && !inputs.macos)) }}
     strategy:
       matrix:
         # An old Ubuntu: a Linux build needs the glibc of its build machine or a newer one.
         os: [windows-latest, ubuntu-22.04]
+        program: [bunshn-server, bunshn-desktop]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
-    # One per system: the legs of a matrix share the job's outputs.
+    # One per leg: the legs of a matrix share the job's outputs.
     outputs:
-      windows: ${{ steps.artifact.outputs.windows }}
-      linux: ${{ steps.artifact.outputs.linux }}
+      windows-server: ${{ steps.artifact.outputs.windows-server }}
+      windows-desktop: ${{ steps.artifact.outputs.windows-desktop }}
+      linux-server: ${{ steps.artifact.outputs.linux-server }}
+      linux-desktop: ${{ steps.artifact.outputs.linux-desktop }}
     defaults:
       run:
         shell: pwsh
@@ -96,20 +99,73 @@ jobs:
           "DIR=bunshn-$env:VERSION-$("$env:RUNNER_OS".ToLower())-x86_64" >> $env:GITHUB_ENV
         env:
           VERSION: ${{ needs.version.outputs.desktop || '0.0.0-test' }}
-      # What can be wrong with the licences comes before the long build.
-      - run: ./scripts/release-notices.ps1 -Out $env:DIR
-      - run: ./scripts/release-build.ps1
+      # What can be wrong with the licences comes before the long build. With the server, the shorter one.
+      - if: matrix.program == 'bunshn-server'
+        run: ./scripts/release-notices.ps1 -Out $env:DIR
+      - run: ./scripts/release-build.ps1 -Program $env:PROGRAM
+        env:
+          PROGRAM: ${{ matrix.program }}
+      - run: |
+          New-Item -ItemType Directory -Force $env:DIR | Out-Null
+          Copy-Item "target/release/$env:PROGRAM$($IsWindows ? '.exe' : '')" $env:DIR
+        env:
+          PROGRAM: ${{ matrix.program }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: compiled-${{ runner.os }}-${{ matrix.program }}
+          path: ${{ env.DIR }}/
+          if-no-files-found: error
+      - id: artifact
+        run: '"$($env:RUNNER_OS.ToLower())-$($env:PROGRAM -replace "^bunshn-")=$env:ID" >> $env:GITHUB_OUTPUT'
+        env:
+          PROGRAM: ${{ matrix.program }}
+          ID: ${{ steps.upload.outputs.artifact-id }}
+
+  # The downloads, from what `compile` made.
+  build:
+    needs: [version, compile]
+    if: ${{ !cancelled() && needs.compile.result == 'success' }}
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    # One per system, as above.
+    outputs:
+      windows: ${{ steps.artifact.outputs.windows }}
+      linux: ${{ steps.artifact.outputs.linux }}
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DIR: bunshn-${{ needs.version.outputs.desktop || '0.0.0-test' }}-${{ matrix.os == 'windows-latest' && 'windows' || 'linux' }}-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # By ID, one step each, for the reasons at `attest`.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ (matrix.os == 'windows-latest' && needs.compile.outputs.windows-server || needs.compile.outputs.linux-server) || 'missing' }}
+          path: ${{ env.DIR }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ (matrix.os == 'windows-latest' && needs.compile.outputs.windows-desktop || needs.compile.outputs.linux-desktop) || 'missing' }}
+          path: ${{ env.DIR }}
       # The installers are built from the same folder as the archives (packaging/).
       # The runner image has no NSIS.
       - if: runner.os == 'Windows'
         run: choco install nsis --version=3.13.0 --yes --no-progress
       - name: Package
         run: |
+          foreach ($p in 'bunshn-server', 'bunshn-desktop') {
+            if (-not (Test-Path "$env:DIR/$p$($IsWindows ? '.exe' : '')")) { throw "no $p in $env:DIR" }
+          }
+          if (-not (Test-Path "$env:DIR/licences/*")) { throw "no licences in $env:DIR" }
           if ($IsWindows) {
-            Copy-Item target/release/bunshn-server.exe, target/release/bunshn-desktop.exe $env:DIR
             ./packaging/windows/package.ps1 -Dir $env:DIR -Version $env:VERSION
           } else {
-            Copy-Item target/release/bunshn-server, target/release/bunshn-desktop $env:DIR
             sh packaging/linux/package.sh $env:DIR $env:VERSION
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
@@ -525,7 +581,7 @@ jobs:
         with:
           ref: ${{ needs.macos-release.outputs.commit || github.sha }}
           persist-credentials: false
-      # No build cache, as in `build`.
+      # No build cache, as in `compile`.
       - name: Version
         run: |
           perl -pi -e 's/^version = "0\.0\.0-dev"/version = "$ENV{VERSION}"/' Cargo.toml

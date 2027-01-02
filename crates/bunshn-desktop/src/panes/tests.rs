@@ -1285,3 +1285,85 @@ fn the_row_shows_the_dot_and_how_many_need_the_user(cx: &mut TestAppContext) {
     at(cx, "dot-t3");
     assert!(cx.debug_bounds("dot-t2").is_none(), "it is in front");
 }
+
+/// "t1" is a main thread whose threads have rows of their own: one at work (2) with a part (31),
+/// six finished and a fork. "t50" is another chat.
+fn starter(
+    cx: &mut TestAppContext,
+    orchestrator: bool,
+) -> (Entity<BunshnApp>, &mut VisualTestContext) {
+    let (app, _asked, cx) = rig(cx, 0, 800.);
+    app.update_in(cx, |app, _, _| {
+        let env = app.envs[0].cfg.id.clone();
+        let mut main = working(1);
+        if orchestrator {
+            main.project_id.0 = bunshn_protocol::ORCHESTRATOR_PROJECT.into();
+        } else {
+            let mut only = project("p", "t1");
+            only.single_thread = true;
+            app.put_project(env, only);
+        }
+        let done = |n: i64| {
+            let mut t = kid(n);
+            t.status = ThreadStatus::Idle;
+            t
+        };
+        let mut part = kid(31);
+        part.parent_id = Some(tid(2));
+        let mut fork = kid(30);
+        fork.origin = Some(ThreadOrigin::Fork);
+        let mut all = vec![main, kid(2), part, fork, working(50)];
+        all.extend((10..16).map(done));
+        app.threads = all.into();
+    });
+    draw(cx);
+    (app, cx)
+}
+
+fn lists_what_it_started(app: &Entity<BunshnApp>, cx: &mut VisualTestContext) {
+    app.update(cx, |app, _| {
+        let rows = app.menu_rows();
+        let mut all: Vec<_> = rows.shown.iter().map(|(d, t)| (*d, t.id.clone())).collect();
+        assert_eq!(all[..2], [(0, tid(2)), (1, tid(31))]);
+        all.extend(rows.finished.iter().map(|t| (0, t.id.clone())));
+        // Not the fork.
+        assert_eq!(all.len(), 8);
+        assert!(all.iter().all(|(_, id)| *id != tid(30)));
+        assert_eq!((rows.finished.len(), rows.needs, rows.working), (1, 0, 2));
+        assert!(app.has_threads());
+    });
+}
+
+#[gpui_kit::test]
+fn the_only_main_thread_lists_what_it_started_and_keeps_their_tabs(cx: &mut TestAppContext) {
+    let (app, cx) = starter(cx, false);
+    lists_what_it_started(&app, cx);
+    // None opens by itself.
+    hear(&app, cx, NetEvent::Event(Event::ThreadCreated(kid(4))));
+    draw(cx);
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(open(app), []);
+        app.open_kid_panel(tid(2), window, cx);
+        app.select(tid(50), window, cx);
+    });
+    draw(cx);
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(open(app), []);
+        app.select(tid(1), window, cx);
+    });
+    draw(cx);
+    app.update(cx, |app, _| assert_eq!(open(app), [key(2)]));
+    restart(&app, cx);
+    app.update_in(cx, |app, window, cx| {
+        assert_eq!(open(app), [key(2)]);
+        app.close_pane(&key(2), window, cx);
+    });
+    restart(&app, cx);
+    app.update(cx, |app, _| assert_eq!(open(app), []));
+}
+
+#[gpui_kit::test]
+fn the_orchestrator_lists_what_it_started(cx: &mut TestAppContext) {
+    let (app, cx) = starter(cx, true);
+    lists_what_it_started(&app, cx);
+}

@@ -271,6 +271,13 @@ impl BunshnApp {
         open.map_or_else(Vec::new, |id| self.nav().below(id))
     }
 
+    /// What the Sub-threads tool lists and keeps tabs of: [`Self::threads_below`], and the threads
+    /// with rows of their own that the open chat started.
+    pub(crate) fn threads_listed(&self) -> Vec<(usize, &Thread)> {
+        let open = self.selected.as_ref();
+        open.map_or_else(Vec::new, |id| self.nav().tool(id))
+    }
+
     /// The helpers below the open chat that can be read: whose they are, their call and title.
     pub(crate) fn helpers_here(&self) -> Vec<(ThreadId, String, String)> {
         let of = |w: &Worker| match &w.of {
@@ -1095,9 +1102,11 @@ impl BunshnApp {
             chat: Some(chat.clone()),
             ..Panes::default()
         };
-        let below: Vec<ThreadId> = (self.threads_below().iter())
-            .map(|(_, t)| t.id.clone())
-            .collect();
+        let ids = |of: Vec<(usize, &Thread)>| -> Vec<ThreadId> {
+            of.into_iter().map(|(_, t)| t.id.clone()).collect()
+        };
+        let (below, listed) = (ids(self.threads_below()), ids(self.threads_listed()));
+        // Those that open by themselves.
         let mut direct: Vec<&Thread> = (self.kid_threads().into_iter())
             .filter(|t| is_worker(t) && below.contains(&t.id))
             .collect();
@@ -1107,7 +1116,7 @@ impl BunshnApp {
         let (open, tree, arranged): (Vec<ThreadId>, Option<Node<ThreadId>>, bool) = match saved {
             Some(s) => {
                 let mut open = s.open.clone();
-                open.retain(|id| below.contains(id));
+                open.retain(|id| listed.contains(id));
                 // Started while the chat was not on screen.
                 let new = direct.iter().filter(|t| busy(t) && !s.seen.contains(&t.id));
                 open.extend(new.map(|t| t.id.clone()));
@@ -1503,7 +1512,7 @@ impl BunshnApp {
     /// newest activity first, each with those under it. Of the finished ones only the last 5 and
     /// those with a panel show; the settled and the older ones are behind one row.
     pub(crate) fn menu_rows(&self) -> MenuRows<'_> {
-        let below = self.threads_below();
+        let below = self.threads_listed();
         let mut idle: Vec<&Thread> = (below.iter().map(|(_, t)| *t))
             .filter(|t| Filter::Idle.matches(t))
             .collect();
