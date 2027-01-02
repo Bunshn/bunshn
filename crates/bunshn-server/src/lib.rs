@@ -5,6 +5,7 @@
 mod acp;
 mod acp_adapter;
 mod actions;
+mod addresses;
 mod allowed;
 mod antigravity;
 mod attachments;
@@ -1517,6 +1518,11 @@ impl Core {
             Request::GetRuns { thread_id } => {
                 Ok(Response::Runs(self.terminals.runs.list(&thread_id)))
             }
+            Request::GetAddresses { thread_id } => {
+                let runs = self.terminals.runs.clone();
+                self.blocking_ok(move |_| Ok(Response::Addresses(runs.addresses(&thread_id))))
+                    .await
+            }
             Request::SuggestActions { project_id } => {
                 self.blocking_ok(move |store| actions::suggest(store, &project_id))
                     .await
@@ -2904,6 +2910,8 @@ async fn serve_connection(
     write_frame(&mut send, &tracks).await?;
     let layout = ServerMsg::Ephemeral(EphemeralEvent::TakesLayout);
     write_frame(&mut send, &layout).await?;
+    let addresses = ServerMsg::Ephemeral(EphemeralEvent::FindsAddresses);
+    write_frame(&mut send, &addresses).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -3170,6 +3178,7 @@ impl Follows {
             | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::TakesLayout
+            | EphemeralEvent::FindsAddresses
             // Sent by the connection it is for (`layout.rs`).
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
@@ -3223,6 +3232,7 @@ fn lane(req: &Request) -> Lane {
         | Request::Search { .. }
         | Request::FindInThread { .. }
         | Request::FindFiles { .. }
+        | Request::GetAddresses { .. }
         // Its own lock and the version it names keep the order.
         | Request::WriteFile { .. }
         | Request::PolishText { .. }

@@ -28374,6 +28374,63 @@ async fn codex_ends_the_agents_that_its_exit_ends() {
 
 /// A script of the chat runs by a press of the user, also in plan mode, in the shell its kind
 /// names and exactly as written: quotes, `$` and backslashes over several lines.
+/// A development server's address comes to the app from what its command prints, and goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_hears_where_a_running_command_listens() {
+    use bunshn_protocol::{RunAddress, RunOp, ScriptShell};
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let (_tx, mut rx, _w) = connect(server.pairing(), None).await.unwrap();
+    let announced = async {
+        while !matches!(
+            rx.recv().await.unwrap(),
+            ServerMsg::Ephemeral(EphemeralEvent::FindsAddresses)
+        ) {}
+    };
+    let announced = tokio::time::timeout(Duration::from_secs(10), announced).await;
+    announced.expect("FindsAddresses is announced");
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread_id = rig.thread.clone();
+    let get = || Request::GetAddresses {
+        thread_id: thread_id.clone(),
+    };
+    assert_eq!(rig.call(get()).await, Response::Addresses(vec![]));
+    let play = Request::RunScript {
+        thread_id: thread_id.clone(),
+        shell: ScriptShell::PowerShell,
+        script: "echo 'Local: http://localhost:5173 and https://example.org'; sleep 600".into(),
+    };
+    let Response::Runs(runs) = rig.call(play).await else {
+        panic!("a run")
+    };
+    let id = runs[0].id;
+    let want = Response::Addresses(vec![RunAddress {
+        run: id,
+        address: "http://localhost:5173/".into(),
+    }]);
+    let found = async {
+        while rig.call(get()).await != want {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let found = tokio::time::timeout(Duration::from_secs(60), found).await;
+    found.expect("the address is found");
+    let op = RunOp::Stop;
+    rig.call(Request::Run {
+        thread_id: thread_id.clone(),
+        id,
+        op,
+    })
+    .await;
+    let gone = async {
+        while rig.call(get()).await != Response::Addresses(vec![]) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let gone = tokio::time::timeout(Duration::from_secs(60), gone).await;
+    gone.expect("a command that has ended listens no more");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_the_user_plays_runs_unchanged_in_its_shell() {
     use bunshn_protocol::{Run, RunOp, ScriptShell};

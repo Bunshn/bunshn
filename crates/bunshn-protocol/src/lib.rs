@@ -2867,6 +2867,12 @@ pub enum Request {
         ask: u64,
         result: Result<String, String>,
     },
+    /// The addresses on the server's computer that the thread's running commands printed (appended,
+    /// v40). Send only to a server that announced `EphemeralEvent::FindsAddresses`. Responds
+    /// `Addresses`.
+    GetAddresses {
+        thread_id: ThreadId,
+    },
 }
 
 /// The most bytes of each part of `Request::TellLayout`.
@@ -3954,7 +3960,8 @@ impl Request {
             | Request::GetTurnTimes { thread_id, .. }
             | Request::GetFigures { thread_id, .. }
             | Request::GetEvents { thread_id, .. }
-            | Request::GetEventDetail { thread_id, .. } => Some(thread_id),
+            | Request::GetEventDetail { thread_id, .. }
+            | Request::GetAddresses { thread_id } => Some(thread_id),
             Request::PressWidget { thread, .. } => thread.as_ref(),
             Request::SendMessage(m) => m.message.to.thread(),
             Request::SpawnThread { parent_id, .. } => Some(parent_id),
@@ -4235,6 +4242,17 @@ pub enum Response {
     EventDetail(EventDetail),
     /// Appended, v40. Only answers `Request::LastLayout`. `None`: no app told one yet.
     LastLayout(Option<String>),
+    /// Appended, v40. Only answers `Request::GetAddresses`.
+    Addresses(Vec<RunAddress>),
+}
+
+/// An address that a running command printed, such as a development server's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAddress {
+    /// `Run::id`.
+    pub run: u64,
+    /// `http` or `https`, and a name of the server's own computer.
+    pub address: String,
 }
 
 /// What one file of a project offers as actions.
@@ -4812,6 +4830,9 @@ pub enum EphemeralEvent {
         thread_id: ThreadId,
         change: String,
     },
+    /// Sent once on each connection: this server answers `Request::GetAddresses`. Older clients
+    /// skip it (appended, v40).
+    FindsAddresses,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

@@ -159,6 +159,7 @@ pub enum PanelTab {
     Files,
     Automations,
     Preview,
+    /// No tab any more, only in files from before: `place.rs` makes it Files, by name.
     Code,
     /// A sub-thread's chat beside its parent; shown only while one is picked.
     Thread,
@@ -511,6 +512,9 @@ pub struct Settings {
     pub auto_archive_days: u32,
     /// The Files tab's tree sits right of the file viewer.
     pub files_tree_right: bool,
+    /// The list in Files is of names, not of files.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub files_by_name: bool,
     pub notify: crate::notify::Notify,
     /// Read once: [`Settings::load`] makes `notify` of it.
     #[serde(skip_serializing)]
@@ -621,6 +625,7 @@ impl Default for Settings {
             keys: Default::default(),
             auto_archive_days: 7,
             files_tree_right: true,
+            files_by_name: false,
             notify: Default::default(),
             notifications: None,
             listen_public: false,
@@ -748,7 +753,7 @@ impl Settings {
         if let Some(old) = s.notifications.take() {
             s.notify = crate::notify::Notify::from_old(old);
         }
-        s.places.restore();
+        s.files_by_name |= s.places.restore();
         s
     }
 
@@ -965,7 +970,7 @@ mod tests {
             palette code_font syntax_theme panel_width panel_max dictation aloud chat_width \
             chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
             chat_line_height reply_font code_block_size zoom auto_archive_days \
-            files_tree_right notify sub_threads cards_flipped tab_labels activity_alone \
+            files_tree_right files_by_name notify sub_threads cards_flipped tab_labels activity_alone \
             delete_branch auto_update own_editor last_editor memory_told say_moved";
         let kept: Vec<&str> = KEPT.split_whitespace().collect();
         let cleared: Vec<&str> = CLEARED.split_whitespace().collect();

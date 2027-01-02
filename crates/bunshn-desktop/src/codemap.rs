@@ -1,6 +1,7 @@
-//! Code tab: the server's tree-sitter index of the thread's workspace. With no query it is
-//! the code map (files ranked by how much of the project uses what they define, each with its
-//! definitions); a query searches symbol names. Clicking a symbol opens it in the Files tab.
+//! The list of names in the Files tab: the server's tree-sitter index of the thread's workspace.
+//! With no query it is the code map (files ranked by how much of the project uses what they
+//! define, each with its definitions); a query searches symbol names. Clicking a symbol opens it
+//! beside the list.
 
 use std::collections::HashSet;
 use std::time::Duration;
@@ -19,15 +20,17 @@ use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette, text};
 
+/// A list narrower than this has names only, px.
+const WIDE: f32 = 340.;
 /// Files shown per page of the map.
 const PAGE: usize = 40;
 
 pub(crate) struct CodeState {
-    /// Files changed on disk while the tab was hidden; the map is re-read when it is shown.
+    /// Files changed on disk while the list was hidden; the map is re-read when it is shown.
     pub stale: bool,
     pub(crate) thread: Option<ThreadId>,
     map: Option<Vec<CodeFile>>,
-    loading: bool,
+    pub(crate) loading: bool,
     error: Option<String>,
     pub(crate) query: Entity<InputState>,
     /// The query the results answer.
@@ -45,7 +48,7 @@ impl CodeState {
         cx: &mut Context<BunshnApp>,
     ) -> Entity<InputState> {
         let query = cx.new(|cx| {
-            let input = InputState::new(window, cx).placeholder("Find a symbol");
+            let input = InputState::new(window, cx).placeholder("Find a name");
             input.default_value(typed)
         });
         cx.subscribe(&query, |app, _, ev: &InputEvent, cx| {
@@ -114,9 +117,9 @@ fn split_path(path: &str) -> (&str, &str) {
 }
 
 impl BunshnApp {
-    /// Load the selected thread's code map when the Code tab is showing and it is not loaded.
+    /// Load the selected thread's code map when the list of names is showing and it is not loaded.
     pub(crate) fn code_sync(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.places.on_show(PanelTab::Code) {
+        if !self.settings.files_by_name || !self.settings.places.on_show(PanelTab::Files) {
             return;
         }
         if self.code.thread != self.selected {
@@ -133,6 +136,14 @@ impl BunshnApp {
         if (self.code.map.is_none() || stale) && !self.code.loading {
             self.code_fetch(cx);
         }
+    }
+
+    /// Files lists names, or files.
+    pub(crate) fn list_by_name(&mut self, names: bool, cx: &mut Context<Self>) {
+        self.settings.files_by_name = names;
+        self.save_settings();
+        self.code_sync(cx);
+        cx.notify();
     }
 
     /// Re-read the map (files changed on disk).
@@ -236,24 +247,13 @@ impl BunshnApp {
         });
     }
 
-    pub(crate) fn render_code(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The list of names, `width` px wide.
+    pub(crate) fn render_names(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let toolbar = crate::panel::toolbar(&pal)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .child(Input::new(&self.code.query).small().cleanable(true)),
-            )
-            .child(
-                Button::new("code-reload")
-                    .icon(icon("refresh-cw"))
-                    .ghost()
-                    .small()
-                    .loading(self.code.loading)
-                    .tooltip("Re-index")
-                    .on_click(cx.listener(|app, _, _, cx| app.code_refresh(cx))),
-            );
+        let find = div()
+            .flex_none()
+            .p_2()
+            .child(Input::new(&self.code.query).small().cleanable(true));
         let note = |s: String| {
             div()
                 .p_4()
@@ -282,14 +282,14 @@ impl BunshnApp {
             match &self.code.map {
                 None => note("Indexing…".into()),
                 Some(files) if files.is_empty() => note("No symbols".into()),
-                Some(files) => self.render_map(&pal, files, cx),
+                Some(files) => self.render_map(&pal, files, width >= WIDE, cx),
             }
         };
         div()
             .flex()
             .flex_col()
             .size_full()
-            .child(toolbar)
+            .child(find)
             .child(
                 div()
                     .id("code-body")
@@ -301,7 +301,14 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn render_map(&self, pal: &Palette, files: &[CodeFile], cx: &mut Context<Self>) -> AnyElement {
+    fn render_map(
+        &self,
+        pal: &Palette,
+        files: &[CodeFile],
+        wide: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let viewed = self.files.shown_path();
         let defs: u32 = files.iter().map(|f| f.defs).sum();
         let mut rows = vec![
             div()
@@ -332,7 +339,11 @@ impl BunshnApp {
                     .px_2()
                     .rounded(px(5.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(pal.accent.opacity(0.5)))
+                    .map(|d| match viewed.as_ref() == Some(&f.path) {
+                        true => d.bg(pal.accent),
+                        false => d.hover(|s| s.bg(pal.accent.opacity(0.5))),
+                    })
+                    .tooltip(crate::panel::tip(f.path.clone()))
                     .text_size(px(text::MD))
                     .child(
                         icon(if open {
@@ -357,18 +368,23 @@ impl BunshnApp {
                             .items_baseline()
                             .child(
                                 div()
-                                    .flex_none()
+                                    .map(|d| match wide {
+                                        true => d.flex_none(),
+                                        false => d.min_w_0().truncate(),
+                                    })
                                     .text_color(pal.foreground)
                                     .child(name.to_owned()),
                             )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(text::SM))
-                                    .text_color(pal.muted_fg)
-                                    .child(dir.to_owned()),
-                            ),
+                            .when(wide, |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(text::SM))
+                                        .text_color(pal.muted_fg)
+                                        .child(dir.to_owned()),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -378,21 +394,23 @@ impl BunshnApp {
                             .child(f.defs.to_string()),
                     )
                     // Importance against the top file.
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(48.))
-                            .h(px(4.))
-                            .rounded_full()
-                            .bg(pal.muted)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .bg(pal.primary)
-                                    .w(px(48. * f.rank.clamp(0.04, 1.))),
-                            ),
-                    )
+                    .when(wide, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .w(px(48.))
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(pal.muted)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(pal.primary)
+                                        .w(px(48. * f.rank.clamp(0.04, 1.))),
+                                ),
+                        )
+                    })
                     .on_click(cx.listener(move |app, _, _, cx| {
                         if !app.code.expanded.remove(&p) {
                             app.code.expanded.insert(p.clone());
@@ -460,6 +478,7 @@ impl BunshnApp {
             .rounded(px(5.))
             .cursor_pointer()
             .hover(|st| st.bg(pal.accent.opacity(0.5)))
+            .tooltip(crate::panel::tip(format!("{path}:{}\n{sig}", line + 1)))
             .child(
                 div()
                     .flex()
@@ -477,7 +496,8 @@ impl BunshnApp {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .font_family(crate::theme::mono())
                             .text_color(pal.foreground)
                             .child(s.name.clone()),

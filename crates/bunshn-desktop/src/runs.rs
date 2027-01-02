@@ -100,11 +100,15 @@ impl BunshnApp {
         let old = runs.iter().find(|r| r.id == run.id);
         let news = old.is_none_or(|old| old.ended_at != run.ended_at);
         let id = run.id;
+        let printed = here.then(|| run.clone());
         upsert(runs, run, |r| &r.id);
         // Only its row in the chat and the Session tab show the last line.
         let tab = self.settings.places.on_show(PanelTab::Context);
         if here && (news || tab || self.sees_run(id)) {
             cx.notify();
+        }
+        if let Some(run) = printed {
+            self.run_printed(&run, news, cx);
         }
     }
 

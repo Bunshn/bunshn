@@ -8,7 +8,7 @@ use super::*;
 use crate::net::NetEvent;
 use crate::place::Opens;
 use crate::settings::PanelTab::{
-    Code, Context as Session, Diff, Files, Preview, Scratch, Terminal, Thread,
+    Context as Session, Diff, Files, Preview, Scratch, Terminal, Thread,
 };
 use crate::toolwin::tests::Bunshn;
 
@@ -436,7 +436,7 @@ fn a_narrow_window_shows_the_chat_or_the_tools(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn every_tool_opens_from_the_plus_and_says_something(cx: &mut TestAppContext) {
     let mut b = Bunshn::with(Places::docked(&[Session]), cx);
-    for tool in [Diff, Files, Terminal, Thread, Scratch, Preview, Code] {
+    for tool in [Diff, Files, Terminal, Thread, Scratch, Preview] {
         b.act(|app, window, cx| {
             app.send_tool(tool, Spot::With(Session), window, cx);
             app.pick_tab(tool, window, cx);
@@ -445,7 +445,7 @@ fn every_tool_opens_from_the_plus_and_says_something(cx: &mut TestAppContext) {
         at(&mut b);
         assert!(b.act(|app, _, _| app.in_sight(tool)), "{tool:?}");
     }
-    assert!(b.act(|app, window, _| app.term_focus.is_focused(window) || app.in_sight(Code)));
+    assert!(b.act(|app, window, _| app.term_focus.is_focused(window) || app.in_sight(Preview)));
     // Closing them all leaves the chat alone.
     for tool in PanelTab::ALL {
         b.act(|app, window, cx| app.close_panel_tab(tool, window, cx));

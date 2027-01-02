@@ -1119,6 +1119,34 @@ mod tests {
         }
     }
 
+    /// Also in a message that goes into a running turn, and when it is only in a picture.
+    #[test]
+    fn what_a_page_printed_counts_as_the_web_when_the_user_sends_it() {
+        let error = bunshn_client::review::Comment::page("http://localhost:5173/", "TypeError");
+        let said = bunshn_client::review::join("Fix it", &[error]);
+        let shot = ["/a/web-page-localhost-5173.png".to_owned()];
+        let shot = bunshn_protocol::with_attachments(&shot, "Look");
+        for (said, steers) in [&said, &shot]
+            .into_iter()
+            .flat_map(|s| [(s, false), (s, true)])
+        {
+            let r = Rig::new("Other");
+            let args = json!({"thread_id": r.other.id.0});
+            let web = || {
+                let got = r.ask("read_thread", args.clone()).unwrap();
+                got.contains("used the web: yes")
+            };
+            let id = &r.other.id;
+            let first = if steers { "Hello" } else { said };
+            lock(&r.store).begin_turn(id, first).unwrap();
+            assert_eq!(web(), !steers);
+            if steers {
+                lock(&r.store).steered(id, said, None).unwrap();
+                assert!(web());
+            }
+        }
+    }
+
     /// Claude's `Monitor` waits for a command, or brings what a WebSocket says into the chat.
     #[test]
     fn a_monitor_of_an_address_counts_as_the_web() {

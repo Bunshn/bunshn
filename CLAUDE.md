@@ -1,7 +1,7 @@
 # Bunshn
 
 Rust-only native client/server for coding agents.
-**Goal:** native Rust UI, light on the machine ("How to work"). No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat). It must load lazily, cost nothing when closed, and never host app UI.
+**Goal:** native Rust UI, light on the machine ("How to work"). No Electron, Tauri or JS app code. A webview only as a last resort, for content Rust cannot render well (today: HTML previews in chat, and the user's own web app in Preview). It must load lazily, cost nothing when closed, and never host app UI.
 
 ## How to work
 

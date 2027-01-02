@@ -342,6 +342,18 @@ impl BunshnApp {
         self.read_chip(key, None, window, cx, read);
     }
 
+    /// Attach a picture that Bunshn took for the user, like one that is pasted.
+    pub(crate) fn attach_png(
+        &mut self,
+        to: &MessageTo,
+        name: String,
+        png: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attach(to, name.clone(), window, cx, move || Ok((name, png)));
+    }
+
     /// Get a chip's bytes off the window's thread, keep them on the disk unless they are there
     /// already (`disk`), and upload them.
     fn read_chip<N: Into<String> + Send + 'static>(

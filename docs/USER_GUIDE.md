@@ -512,13 +512,27 @@ window closes its tools; "+" opens them again. Sub-threads and Preview stay besi
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
 | Sub-threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Changes | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | file tree and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | two lists, **Files** (the tree) and **Names** (the most important files with their definitions, and a search by name), and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Terminal | your shell and the commands of agents ([more](#terminal)) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
-| Code | the most important files and their definitions, plus symbol search |
-| Preview | a live HTML page opened from a chat card (Windows only) |
+| Preview | your own app while it runs, or a live HTML page from the chat or Files ([more](#preview)) |
 
 The "+" menu also has a Git submenu.
+
+### Preview
+
+Type the address of your app, such as `localhost:3000`, or press one that the thread's commands
+printed; a dot on the tab says that there is a new one. Above the page are Back, Load again, its
+address, a camera, and a button for your browser.
+
+- The camera puts a picture of the page in the message box. Errors that the page prints stand under
+  it, and **Add to message** puts one there too. Both wait there, each with a ×, until you send the
+  message.
+- Only pages on this computer open. A link to elsewhere opens in your browser. Without a click a page
+  can open your browser once; after that you are asked.
+- The page gets no camera, microphone, clipboard, downloads or other programs, and reaches nothing of
+  Bunshn. What it keeps, such as a sign-in, is gone when you close it.
+- It works on Windows. On Linux and macOS the address opens in your browser.
 
 ### Automations
 
@@ -936,6 +950,6 @@ but these features differ off Windows:
 | Feature | Off Windows |
 |---|---|
 | Dictation (microphone capture) | Linux: works, with `pw-record`, `parec` or `arecord`; macOS: not available |
-| HTML snapshots and the Preview tab | snapshots: Linux with Chrome, Chromium, Edge or Brave; the Preview tab is Windows only |
+| HTML snapshots and the Preview tab | snapshots: Linux with Chrome, Chromium, Edge or Brave; the Preview tab is Windows only, and opens the address of your app in the browser elsewhere |
 | Tray icon, hide to tray | Linux: with X11 only, on Wayland closing minimises; macOS: the Dock |
 | The sound of notifications | the desktop decides |

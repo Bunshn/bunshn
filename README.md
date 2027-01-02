@@ -23,7 +23,7 @@ Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast an
   other threads and set up automations.
 - **Understands your code:** syntax highlighting, language-server diagnostics and hover, a code
   map and symbol search, all also available to agents.
-- **Tools beside the chat:** context, activity, diff, files, code, automations and preview tabs,
+- **Tools beside the chat:** context, activity, diff, files and preview tabs,
   plus a terminal per thread.
 - **Rich chat:** Markdown, Mermaid diagrams, SVG and HTML previews, images.
 - **Overview:** see every agent's activity, cost and waits on one timeline.

@@ -1931,6 +1931,7 @@ impl Store {
             | Request::SendWithFiles { .. }
             | Request::RemoveProject { .. }
             | Request::GetRuns { .. }
+            | Request::GetAddresses { .. }
             | Request::ClearContext { .. }
             | Request::RestartAgent { .. }
             | Request::ListToolServers { .. }
@@ -3076,8 +3077,9 @@ impl Store {
                 [&thread_id.0],
             )
             .map_err(internal)?;
-            // It may search the web and not say so (`lookup::used_web`).
-            if ctx.thread.provider == Provider::Grok {
+            // It may search the web and not say so (`lookup::used_web`), or a page wrote a part
+            // of the message.
+            if ctx.thread.provider == Provider::Grok || bunshn_client::review::has_page(text) {
                 tx.execute("UPDATE threads SET web = 1 WHERE id = ?1", [&thread_id.0])
                     .map_err(internal)?;
             }
@@ -3127,6 +3129,9 @@ impl Store {
             };
             record(tx, events, user)
         })?;
+        if bunshn_client::review::has_page(text) {
+            self.mark_web(thread_id)?;
+        }
         if let Some(written) = typed {
             let turn = self.open_turn(thread_id);
             self.mark_typed(thread_id, turn.as_ref(), written, false)?;

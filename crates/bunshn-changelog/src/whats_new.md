@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Preview now shows your own app while it runs, and puts a picture or an error of it in your message; Files now also lists by name, which was the Code tab. (computer)
 - A new install opens on the message box, with which agents are ready; after an update one line says that things have moved, and "As before" puts the Terminal under the chat again; notices no longer cover the chat.
 - Widgets can keep themselves up to date, also while the app is closed: an agent gives one a small script, and Bunshn asks you once before it may fetch from a website, run a command or use a key.
 - In a question such as "Delete?", Enter now presses the button you moved to with Tab, so on Cancel it cancels; and on a page such as Automations only that page is highlighted in the thread list. (computer)
