@@ -856,11 +856,13 @@ mod win {
                 assert!(host.send(preview, &dir).is_ok());
                 pump(Duration::from_millis(150));
             }
-            pump(Duration::from_secs(3));
             let mut heights = Vec::new();
-            while let Ok(card) = rx.try_recv() {
-                heights.push(card.unwrap().h);
-            }
+            until("12 cards", || {
+                while let Ok(card) = rx.try_recv() {
+                    heights.push(card.unwrap().h);
+                }
+                heights.len() >= 12
+            });
             assert_eq!(heights.len(), 12);
             assert!(heights.is_sorted(), "{heights:?}");
             host.close_preview();
@@ -974,6 +976,17 @@ mod win {
                    [`new WebTransport('https://127.0.0.1:{other_port}/')`])));
                  const empty = document.body.appendChild(document.createElement('iframe'));
                  say('empty-rtc', typeof empty.contentWindow.RTCPeerConnection);
+                 // No script of ours runs in this one, but the page gets at what it has.
+                 const still = document.createElement('iframe');
+                 still.sandbox = 'allow-same-origin';
+                 document.body.append(still);
+                 const Call = still.contentWindow.RTCPeerConnection;
+                 say('still-rtc', typeof Call);
+                 if (Call) for (const port of [{port}, {other_port}]) {{
+                   const c = new Call({{ iceServers: [{{ urls: `stun:127.0.0.1:${{port}}` }}] }});
+                   c.createDataChannel('x');
+                   c.createOffer().then(o => c.setLocalDescription(o));
+                 }}
                  setTimeout(() => location = 'http://localhost:{port}/', 3000);
                  </script>"
             );
@@ -991,6 +1004,8 @@ mod win {
                 "frame-transport",
                 "frame-rtc",
                 "worker-rtc",
+                "empty-rtc",
+                "still-rtc",
             ] {
                 let none = format!("/said?{way}=undefined");
                 assert!(asked.contains(&none), "{none}: {asked:?}");
@@ -998,10 +1013,6 @@ mod win {
             assert!(
                 other.recv(&mut [0; 2048]).is_ok(),
                 "the worker sends nothing at all"
-            );
-            assert!(
-                asked.contains(&"/said?empty-rtc=undefined".into()),
-                "{asked:?}"
             );
             assert!(tcp.accept().is_err(), "the page reached a port of Bunshn");
             assert!(udp.recv(&mut [0; 64]).is_err(), "the page sent a packet");
@@ -1049,7 +1060,9 @@ mod win {
             for (page, to) in [
                 ("/out", "http://away.invalid/login"),
                 ("/go", "http://go.invalid/"),
+                ("/out", "http://away.invalid/login"),
             ] {
+                let none_yet = page == "/out" && shared.seen().address.is_empty();
                 visit(&host, &shared, &format!("{site}{page}"));
                 let mut open = None;
                 until(page, || {
@@ -1059,7 +1072,8 @@ mod win {
                 assert_eq!(open.as_deref(), Some(to));
                 pump(Duration::from_millis(500));
                 let seen = shared.seen();
-                assert_eq!(seen.failed, None);
+                // Without a page below it the tab says why.
+                assert_eq!(seen.failed.is_some(), none_yet, "{seen:?}");
                 assert!(
                     !seen.loading && !seen.address.contains("invalid"),
                     "{seen:?}"
@@ -1156,7 +1170,15 @@ mod win {
             let app = "<h1 style='background:#f00'>App</h1><script>
                 console.log('quiet'); console.error('loud', 3); null.x</script>";
             let close = "<script>window.close()</script>";
-            let (site, asked) = serve(&[("/", app), ("/500", broken), ("/close", close)]);
+            let file = "HTTP/1.1 200 OK\nContent-Type: application/octet-stream\n\nx";
+            let huge = "<script>console.error('x'.repeat(3e6)); console.error('small')</script>";
+            let (site, asked) = serve(&[
+                ("/", app),
+                ("/500", broken),
+                ("/close", close),
+                ("/file", file),
+                ("/huge", huge),
+            ]);
             let (host, parent) = (Host::default(), create_window().unwrap());
             let shared = live(&host, parent, "bunshn-live-shown", vec![]);
             let home = format!("{site}/");
@@ -1186,8 +1208,23 @@ mod win {
             until("loaded", || !shared.seen().loading);
             assert_eq!(shared.seen().failed, None);
             until("back", || shared.seen().back);
+            visit(&host, &shared, &format!("{site}/huge"));
+            until("small", || {
+                let errors = shared.seen().errors;
+                errors.len() == 1 && errors[0].0.starts_with("small")
+            });
+            host.live(Live::Back);
+            until("500 again", || shared.seen().address.ends_with("/500"));
             host.live(Live::Back);
             until("went back", || shared.seen().address == home);
+            // A file is no page: the one that is there stays, with its errors.
+            until("its errors", || shared.seen().errors.len() == 2);
+            visit(&host, &shared, &format!("{site}/file"));
+            until("no page", || {
+                asked.lock().unwrap().contains(&"/file".into()) && !shared.seen().loading
+            });
+            assert_eq!(shared.seen().address, home);
+            assert_eq!(shared.seen().errors.len(), 2);
             let other = home.replace("127.0.0.1", "localhost");
             visit(&host, &shared, &other);
             until("other errors", || {
@@ -1240,6 +1277,10 @@ mod win {
                  call(window);
                  const empty = document.body.appendChild(document.createElement('iframe'));
                  call(empty.contentWindow);
+                 const still = document.createElement('iframe');
+                 still.sandbox = 'allow-same-origin';
+                 document.body.append(still);
+                 call(still.contentWindow);
                  const inner = document.createElement('iframe');
                  inner.srcdoc = '<script>(' + call + ')(window)<' + '/script>';
                  document.body.append(inner);

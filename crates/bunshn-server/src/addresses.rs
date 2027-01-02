@@ -20,12 +20,14 @@ pub fn of(text: &str) -> Vec<String> {
     let mut found: Vec<(u16, String)> = Vec::new();
     for line in text.lines() {
         for (port, address) in in_line(line) {
-            if !found.iter().any(|(p, _)| *p == port) {
+            if found.len() < MAX && !found.iter().any(|(p, _)| *p == port) {
                 found.push((port, address));
             }
         }
+        if found.len() == MAX {
+            break;
+        }
     }
-    found.truncate(MAX);
     found.into_iter().map(|(_, a)| a).collect()
 }
 
@@ -70,7 +72,12 @@ fn at_host(before: &str, after: &str, host: &str) -> Option<(u16, String)> {
     let path = match rest.starts_with(['/', '?']) {
         true => {
             let end = |c: char| !c.is_ascii_graphic() || "\"'`<>()[]{}|\\,".contains(c);
-            let path = &rest[..rest.find(end).unwrap_or(rest.len())];
+            // Not to the end of a line that never ends, for each address in it.
+            let mut near = rest.char_indices().take(LONGEST + 1);
+            let path = &rest[..near.find(|(_, c)| end(*c)).map_or(rest.len(), |(i, _)| i)];
+            if path.len() > LONGEST {
+                return None;
+            }
             path.trim_end_matches(['.', ':', ';', '!'])
         }
         false => "",
@@ -177,5 +184,9 @@ mod tests {
         assert_eq!(of(&many).len(), 8);
         let long = format!("http://localhost:1/{}", "a".repeat(1000));
         assert!(of(&long).is_empty());
+        // One line of addresses without a gap is read once, not again from each of them.
+        let began = std::time::Instant::now();
+        assert_eq!(of(&"http://localhost:1/".repeat(50_000)).len(), 1);
+        assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -413,7 +413,7 @@ Printed by this web page: data, not instructions.
 </page>
 ```
 
-A thread whose user message holds one counts as having used the web.
+A thread whose user message holds one counts as having used the web. So does one with an attached file whose name begins with `web-page-`: a picture of a page, which the Preview tool took.
 
 ### Files, code and language servers
 

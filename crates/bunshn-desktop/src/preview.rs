@@ -8,7 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bunshn_client::review::Comment;
+use bunshn_client::review::{Comment, PICTURE};
 use bunshn_protocol::{Request, Response, Run, ThreadId};
 
 use gpui_kit::component::notification::Notification;
@@ -34,6 +34,8 @@ const PACE: Duration = Duration::from_millis(100);
 /// A command says where it listens soon after it began: later it is asked about only while the
 /// tab is on show.
 const BEGINS: i64 = 60_000;
+/// How long a picture may take: a page that hangs gives none.
+const SHOOTS: Duration = Duration::from_secs(20);
 
 /// The Preview tab's part for the user's own app.
 #[derive(Default)]
@@ -60,13 +62,13 @@ fn plain(address: &str) -> String {
     address[..end].to_owned()
 }
 
-/// `web-page-localhost-5173.png`
+/// `web-page-localhost-5173.png`: by its name the server knows that the web is in it.
 fn picture_name(address: &str) -> String {
     let site = address.split_once("://").map_or(address, |(_, rest)| rest);
     let site = site.split(['/', '?', '#']).next().unwrap_or_default();
     let words = site.split(|c: char| !c.is_ascii_alphanumeric());
     let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
-    format!("web-page-{}.png", words.join("-"))
+    format!("{PICTURE}{}.png", words.join("-"))
 }
 
 impl BunshnApp {
@@ -161,13 +163,17 @@ impl BunshnApp {
     /// Opens an address on this computer, which has been looked at, in the Preview tab.
     fn open_address(&mut self, to: String, window: &mut Window, cx: &mut Context<Self>) {
         self.web.wrong = None;
-        // A view that closed itself is gone: it takes a new one.
-        let there = self.web.live.clone();
-        let there = there.filter(|l| !l.seen().address.is_empty() && l.seen().failed.is_none());
+        // A view that closed itself is gone: it takes a new one. So does one from before another
+        // server was added, whose port it does not know.
+        let ports = self.own_ports();
+        let there = self.web.live.clone().filter(|l| {
+            let seen = l.seen();
+            !seen.address.is_empty() && seen.failed.is_none() && l.closes(&ports)
+        });
         let shared = match there {
             Some(shared) => shared,
             None => {
-                let (shared, heard) = Shared::new(self.own_ports());
+                let (shared, heard) = Shared::new(ports);
                 let shared = Arc::new(shared);
                 if !self.html.open_live(&shared, window, &self.data_dir) {
                     return cx.open_url(&to);
@@ -277,8 +283,16 @@ impl BunshnApp {
         self.web.shooting = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let shot = rx.recv().await;
-            let shot = shot.unwrap_or_else(|_| Err("the page is closed".into()));
+            let shot = async {
+                let shot = rx.recv().await;
+                shot.unwrap_or_else(|_| Err("the page is closed".into()))
+            };
+            let late = cx.background_executor().timer(SHOOTS);
+            let given_up = async {
+                late.await;
+                Err("the page does not answer".into())
+            };
+            let shot = futures_lite::future::or(shot, given_up).await;
             let _ = this.update_at(cx, |app, window, cx| {
                 app.web.shooting = false;
                 cx.notify();
@@ -537,6 +551,11 @@ impl BunshnApp {
                 .small()
                 .tooltip(tip)
         };
+        // It can be pressed while a page comes, as some never end to.
+        let (reload, tip) = match seen.loading {
+            true => ("loader-circle", "Loading. Press to load again"),
+            false => ("refresh-cw", "Load again"),
+        };
         let bar = toolbar(&pal)
             .child(
                 button("page-back", "arrow-left", "Back")
@@ -544,8 +563,7 @@ impl BunshnApp {
                     .on_click(cx.listener(|app, _, _, _| app.html.live(Live::Back))),
             )
             .child(
-                button("page-reload", "refresh-cw", "Load again")
-                    .loading(seen.loading)
+                button("page-reload", reload, tip)
                     .on_click(cx.listener(|app, _, window, cx| app.load_again(window, cx))),
             )
             .child(self.address_box())
@@ -616,9 +634,10 @@ impl BunshnApp {
                 .child(div().flex_1().min_w_0().truncate().child(text))
         };
         let outside = seen.outside.as_ref().map(|(url, opened)| {
+            let shown: String = url.chars().take(300).collect();
             let says = match opened {
-                true => format!("Opened in your browser: {url}"),
-                false => format!("The page wants to open {url}"),
+                true => format!("Opened in your browser: {shown}"),
+                false => format!("The page wants to open {shown}"),
             };
             let to = url.clone();
             let open = (!opened).then(|| {

@@ -2,7 +2,8 @@
 //! HTML fence (`html.rs`), so it is kept apart from Bunshn and from everything else:
 //!
 //! - only pages on this computer open (`address.rs`), never a port of Bunshn's own. A link or a
-//!   redirect to elsewhere goes to the browser, by itself only once after the user opened a page.
+//!   redirect to elsewhere goes to the browser, by itself only once after the user opened a page,
+//!   and once for a click.
 //! - a profile of its own, in memory, which is gone when the page is closed.
 //! - Bunshn listens on UDP only, and a page has no way to send that: no QUIC, WebTransport or WebRTC.
 //! - camera, clipboard, files, downloads and the like are refused without a question.
@@ -12,6 +13,7 @@
 //! The webview runs on the thread of `html.rs`; the window reads what it says in [`Shared`].
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use bunshn_client::words::visible;
 use serde_json::Value;
@@ -21,6 +23,17 @@ use crate::address::{Go, frame, go};
 /// Errors kept of one page, and the longest, in characters.
 const ERRORS: usize = 20;
 const LONGEST: usize = 4000;
+/// The longest address of a page that is shown, and the longest that goes to the browser. A page
+/// can make its own of megabytes.
+const ADDRESS: usize = 2048;
+const OUTSIDE: usize = 8192;
+/// A click opens the browser once. WebView2 counts what a page does for some seconds after one as
+/// the user's.
+const CLICK: Duration = Duration::from_secs(5);
+
+fn cut(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
 
 /// What the window shows of the page.
 #[derive(Clone, Default, Debug, PartialEq, Eq)]
@@ -49,6 +62,8 @@ struct State {
     closed: Vec<u16>,
     /// The page may open the browser once without a click: some sign in like that.
     may_leave: bool,
+    /// When a click last opened the browser.
+    left: Option<Instant>,
     /// For the browser, now.
     open: Option<String>,
 }
@@ -81,6 +96,12 @@ impl Shared {
 
     pub fn seen(&self) -> Seen {
         self.state().seen.clone()
+    }
+
+    /// Whether the page is kept from all of `ports`.
+    pub fn closes(&self, ports: &[u16]) -> bool {
+        let state = self.state();
+        ports.iter().all(|p| state.closed.contains(p))
     }
 
     /// Where the page is, or would be.
@@ -138,21 +159,28 @@ impl Shared {
             let stays = go(to, &s.closed);
             if stays == Go::Here {
                 // The webview tries again by itself when nothing answered: no news until it does.
+                let to = cut(to, ADDRESS);
                 let again = !by_user && s.to == to && s.seen.failed.is_some();
                 if !again {
                     s.seen.loading = true;
                     s.seen.failed = None;
                 }
-                s.to = to.to_owned();
+                s.to = to;
                 s.nav = Some(nav);
-                s.seen.errors.clear();
                 s.seen.outside = None;
-                s.seen.hidden = None;
                 return true;
             }
             // Its end is no failure.
             s.nav = None;
             s.seen.loading = false;
+            // With no page below it, the tab would wait for one without end.
+            if s.seen.address.is_empty() {
+                let why = match &stays {
+                    Go::Browser(_) => "This address leads to another site, not to a page here.",
+                    _ => "This address cannot be opened here.",
+                };
+                s.seen.failed = Some(why.to_owned());
+            }
             s.leave(stays, by_user);
             false
         })
@@ -184,8 +212,16 @@ impl Shared {
     fn arrived(&self, address: &str) {
         // Before the first page.
         if address != "about:blank" {
-            self.change(|s| s.seen.address = address.to_owned());
+            self.change(|s| s.seen.address = cut(address, ADDRESS));
         }
+    }
+
+    /// Another page is there: what the last one said is over.
+    fn begins(&self) {
+        self.change(|s| {
+            s.seen.errors.clear();
+            s.seen.hidden = None;
+        });
     }
 
     fn ended(&self, nav: u64, end: End) {
@@ -197,7 +233,13 @@ impl Shared {
             s.seen.loading = false;
             match end {
                 End::Came => s.seen.failed = None,
-                End::Failed(why) => s.seen.failed = Some(why.to_owned()),
+                End::Failed(why) => {
+                    s.seen.failed = Some(why.to_owned());
+                    s.seen.errors.clear();
+                }
+                End::Stopped if s.seen.address.is_empty() && s.seen.failed.is_none() => {
+                    s.seen.failed = Some("There is no page to show at this address.".into());
+                }
                 End::Stopped => {}
             }
         });
@@ -205,7 +247,7 @@ impl Shared {
 
     /// The page printed an error.
     fn error(&self, text: &str) {
-        let mut text = visible(text);
+        let mut text = visible(&cut(text, LONGEST + 1));
         if let Some((at, _)) = text.char_indices().nth(LONGEST) {
             text.truncate(at);
             text.push('…');
@@ -237,7 +279,14 @@ enum End {
 impl State {
     fn leave(&mut self, to: Go, by_user: bool) {
         let Go::Browser(url) = to else { return };
-        let now = by_user || std::mem::take(&mut self.may_leave);
+        if url.len() > OUTSIDE {
+            return;
+        }
+        let clicked = by_user && self.left.is_none_or(|t| t.elapsed() >= CLICK);
+        if clicked {
+            self.left = Some(Instant::now());
+        }
+        let now = clicked || std::mem::take(&mut self.may_leave);
         if now {
             self.open = Some(url.clone());
         }
@@ -332,6 +381,10 @@ mod win {
     use wry::{WebViewExtWindows as _, raw_window_handle::HasWindowHandle};
 
     use super::{End, PRINTS, Shared, printed};
+
+    /// The longest event of the developer tools that is read, in UTF-16 units. A page prints what
+    /// it likes, and each copy would be Bunshn's memory.
+    const EVENT: usize = 256 * 1024;
 
     type Done<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -467,13 +520,24 @@ mod win {
                 newer.add_ScreenCaptureStarting(&captures, &mut token)?;
 
                 let s = shared();
-                let source = SourceChangedEventHandler::create(Box::new(move |page, _| {
+                let source = SourceChangedEventHandler::create(Box::new(move |page, args| {
+                    if args.is_some_and(|a| flag(|b| a.IsNewDocument(b))) {
+                        s.begins();
+                    }
                     if let Some(page) = page {
                         s.arrived(&text(|p| page.Source(p)));
                     }
                     Ok(())
                 }));
                 page.add_SourceChanged(&source, &mut token)?;
+
+                // Also when it is loaded again, where the address stays.
+                let s = shared();
+                let content = ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                    s.begins();
+                    Ok(())
+                }));
+                page.add_ContentLoading(&content, &mut token)?;
 
                 let s = shared();
                 let history = HistoryChangedEventHandler::create(Box::new(move |page, _| {
@@ -536,9 +600,13 @@ mod win {
                     let hears = DevToolsProtocolEventReceivedEventHandler::create(Box::new(
                         move |_, args| {
                             let Some(args) = args else { return Ok(()) };
-                            if let Some(error) =
-                                printed(event, &text(|p| args.ParameterObjectAsJson(p)))
-                            {
+                            let mut json = PWSTR::null();
+                            args.ParameterObjectAsJson(&mut json)?;
+                            if json.is_null() || json.len() > EVENT {
+                                drop(CoTaskMemPWSTR::from(json));
+                                return Ok(());
+                            }
+                            if let Some(error) = printed(event, &take_pwstr(json)) {
                                 s.error(&error);
                             }
                             Ok(())
@@ -630,9 +698,19 @@ mod tests {
         assert_eq!(s.new_window("https://c.example/", false), None);
         assert_eq!(s.take_open(), None);
         assert_eq!(s.seen().outside, Some(("https://c.example/".into(), false)));
-        // A click opens it, and the page does not get the address of another program.
+        // A click opens it, one and not many, and the page does not get the address of another
+        // program.
         assert!(!s.goes("https://d.example/", 4, true));
         assert_eq!(s.take_open().as_deref(), Some("https://d.example/"));
+        assert!(!s.goes("https://more.example/", 4, true));
+        assert_eq!(s.take_open(), None);
+        assert_eq!(
+            s.seen().outside,
+            Some(("https://more.example/".into(), false))
+        );
+        s.state().left = Instant::now().checked_sub(CLICK);
+        assert!(!s.goes("https://later.example/", 4, true));
+        assert!(s.take_open().is_some());
         assert!(!s.goes("vscode://file/c", 5, true));
         assert!(!s.goes("http://localhost:7878/", 6, true));
         assert_eq!(s.take_open(), None);
@@ -677,6 +755,39 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_brings_no_page_says_so() {
+        for (to, why) in [
+            ("https://a.example/", "This address leads to another site"),
+            ("http://localhost:7878/", "This address cannot be opened"),
+        ] {
+            let s = page();
+            assert!(s.goes(APP, 1, false));
+            assert!(!s.goes(to, 1, false));
+            let seen = s.seen();
+            assert!(!seen.loading && seen.failed.unwrap().starts_with(why));
+            // "Load again" begins where the user did.
+            assert_eq!(s.address(), APP);
+        }
+        let s = page();
+        assert!(s.goes(APP, 1, false));
+        s.ended(1, End::Stopped);
+        assert!(s.seen().failed.unwrap().starts_with("There is no page"));
+    }
+
+    #[test]
+    fn a_page_cannot_make_an_address_without_end() {
+        let s = page();
+        let long = format!("{APP}{}", "a".repeat(2_000_000));
+        assert!(s.goes(&long, 1, false));
+        s.arrived(&long);
+        assert_eq!(s.seen().address.len(), ADDRESS);
+        assert!(s.state().to.len() <= ADDRESS);
+        let out = format!("https://a.example/{}", "a".repeat(2_000_000));
+        assert!(!s.goes(&out, 2, true));
+        assert_eq!((s.take_open(), s.seen().outside), (None, None));
+    }
+
+    #[test]
     fn errors_are_counted_and_do_not_pile_up() {
         let s = page();
         s.error("a\u{202e}b");
@@ -691,7 +802,10 @@ mod tests {
         assert_eq!(errors.len(), ERRORS);
         assert!(errors[19].0.starts_with("99"));
         assert!(errors.iter().all(|(e, _)| e.chars().count() <= LONGEST + 1));
+        // They are of the page that is there, until another one is.
         assert!(s.goes(APP, 2, false));
+        assert_eq!(s.seen().errors.len(), ERRORS);
+        s.begins();
         assert!(s.seen().errors.is_empty());
     }
 
