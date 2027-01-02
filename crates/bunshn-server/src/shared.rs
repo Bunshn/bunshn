@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use bunshn_client::words::{LANGUAGE_SERVER, command_words as words};
+use bunshn_client::words::{ALWAYS, FROM_SCRIPT, LANGUAGE_SERVER, command_words as words};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, FoundTool, PermissionMode, ProtoError, Provider, Response,
     Secret, SharedTool, ThreadId, ToolCheck, ToolNeeds, ToolServerState, ToolSource,
@@ -814,6 +814,15 @@ const DRAFT: i64 = 3_600_000;
 #[derive(Clone)]
 pub struct Shared(Arc<Inner>);
 
+/// A call that can be cancelled. A script that is stopped drops its call.
+struct Listed<'a>(&'a Shared, (ThreadId, String));
+
+impl Drop for Listed<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.0.calls).remove(&self.1);
+    }
+}
+
 /// The question of a call. It goes with the call.
 struct Question<'a>(&'a Shared, ApprovalId);
 
@@ -1381,11 +1390,12 @@ impl Shared {
         let stopped = Arc::new(Notify::new());
         let at = (thread.clone(), call);
         lock(&self.0.calls).insert(at.clone(), stopped.clone());
+        let listed = Listed(self, at);
         let mut done = tokio::select! {
             r = self.run(thread, name, args) => r,
             () = stopped.notified() => Err("cancelled".into()),
         };
-        lock(&self.0.calls).remove(&at);
+        drop(listed);
         let defs = lock(&self.0.defs);
         let secrets: Vec<String> = defs.values().flat_map(Def::secrets).collect();
         drop(defs);
@@ -1586,6 +1596,39 @@ impl Shared {
         asked.map(|_| ())
     }
 
+    /// Ask about a tool that a script calls, as the harness would about a direct call, unless the
+    /// user said "always" to it in this thread and this permission mode.
+    pub async fn confirm_in_script(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        args: &Value,
+        mode: PermissionMode,
+    ) -> Result<(), String> {
+        let always = format!("{name} in scripts in {mode:?}");
+        if lock(&self.0.always).contains(&(thread.clone(), always.clone())) {
+            return Ok(());
+        }
+        let covers = format!(
+            "Every later {name} of a script, whatever it is for, in this thread and this \
+             permission mode, until the server restarts"
+        );
+        let asked = self.ask_with(thread, name, args, always, None, Some(covers));
+        asked.await.map(drop)
+    }
+
+    /// Ask about a command that a script runs, as `run_command` does.
+    pub async fn confirm_command(
+        &self,
+        thread: &ThreadId,
+        args: &Value,
+        call: Option<Call>,
+    ) -> Result<(), String> {
+        let always = format!("run_command {args}");
+        let asked = self.ask(thread, "run_command", args, always, call);
+        asked.await.map(drop)
+    }
+
     /// The same, with the keys that `args` names in `keys`, which the user enters.
     pub async fn confirm_with_keys(
         &self,
@@ -1638,6 +1681,19 @@ impl Shared {
         always: String,
         call: Option<Call>,
     ) -> Result<Vec<(String, Secret)>, String> {
+        self.ask_with(thread, name, args, always, call, None).await
+    }
+
+    /// `covers`: what "always" is for, as the card says it, where there is no `call`.
+    async fn ask_with(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        args: &Value,
+        always: String,
+        call: Option<Call>,
+        covers: Option<String>,
+    ) -> Result<Vec<(String, Secret)>, String> {
         let id = ApprovalId(uuid::Uuid::now_v7().to_string());
         let (tx, rx) = oneshot::channel();
         let ask = Ask {
@@ -1652,8 +1708,25 @@ impl Shared {
         if name != LANGUAGE_SERVER {
             lock(&self.0.store).offer(thread, &question.1, call, &mut card);
         }
-        runs::ask_user(&self.0.store, thread, &question.1, name, &card).map_err(|e| e.message)?;
-        match timeout(CALL, rx).await {
+        let mut script = crate::code_mode::asking();
+        if let Some(fields) = card.as_object_mut() {
+            fields.extend(covers.map(|c| (ALWAYS.to_owned(), json!(c))));
+            let from = script.as_ref().map(|s| json!(s.from));
+            fields.extend(from.map(|f| (FROM_SCRIPT.to_owned(), f)));
+        }
+        let id = script.as_ref().map(|s| s.call_id.clone());
+        runs::ask_user(&self.0.store, thread, &question.1, name, &card, id)
+            .map_err(|e| e.message)?;
+        // A script waits as long as its turn goes on, and its question ends with it.
+        let answered = match &mut script {
+            Some(s) => tokio::select! {
+                biased;
+                () = s.stopped() => return Err("the script was stopped".into()),
+                answer = rx => Ok(answer),
+            },
+            None => timeout(CALL, rx).await,
+        };
+        match answered {
             Ok(Ok(answer)) => answer,
             Ok(Err(_)) => Err("your turn ended before the user answered".into()),
             Err(_) => Err("the user has not answered".into()),

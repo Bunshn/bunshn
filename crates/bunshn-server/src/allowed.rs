@@ -12,7 +12,7 @@
 
 use std::{path::Path, time::Instant};
 
-use bunshn_client::words::{OFFERS, scope_word, visible};
+use bunshn_client::words::{ALWAYS, FROM_SCRIPT, OFFERS, scope_word, visible};
 use bunshn_protocol::{
     AllowScope, AllowedLine, ApprovalId, EphemeralEvent, PermissionMode, ProjectId, ProtoError,
     ThreadId,
@@ -161,10 +161,13 @@ pub fn without(input: &Value, names: &[&str]) -> Value {
     rest
 }
 
+/// What only Bunshn says on a card.
+pub const ONLY_OURS: [&str; 3] = [ALWAYS, OFFERS, FROM_SCRIPT];
+
 /// Take out of a card what only Bunshn says there: an agent writes the rest of it.
 pub fn clean(card: &mut Value) {
     if let Some(card) = card.as_object_mut() {
-        card.retain(|name, _| name != "always_allow" && name != OFFERS);
+        card.retain(|name, _| !ONLY_OURS.contains(&name.as_str()));
     }
 }
 
@@ -226,7 +229,7 @@ impl Store {
             scopes.push(AllowScope::Everywhere);
         }
         let words: Vec<_> = scopes.iter().map(|s| scope_word(*s)).collect();
-        fields.insert("always_allow".to_owned(), json!(call.covers()));
+        fields.insert(ALWAYS.to_owned(), json!(call.covers()));
         fields.insert(OFFERS.to_owned(), json!(words.join(", ")));
         // It would be cut, and the user not see all of it.
         if card.to_string().len() > crate::acp_adapter::APPROVAL_JSON_MAX {

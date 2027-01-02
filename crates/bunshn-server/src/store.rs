@@ -851,6 +851,7 @@ impl Store {
         db.execute_batch(crate::message::SCHEMA)?;
         db.execute_batch(crate::widget_script::SCHEMA)?;
         crate::widget_script::tidy(&db)?;
+        db.execute_batch(crate::code_mode::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -1598,13 +1599,14 @@ impl Store {
     }
 
     /// The thread's latest call of Bunshn's tool `tool` that has not returned yet. Each harness
-    /// puts its own prefix before the name.
+    /// puts its own prefix before the name. What a script calls is known without this.
     pub fn open_call(&self, thread: &ThreadId, tool: &str) -> Option<String> {
         let call = self.db.query_row(
             "SELECT call_id FROM tool_calls
              WHERE thread_id = ?1 AND ok IS NULL AND substr(name, -length(?2)) = ?2
+             AND substr(call_id, 1, length(?3)) <> ?3
              ORDER BY rowid DESC LIMIT 1",
-            [&thread.0, tool],
+            [&thread.0, tool, bunshn_client::words::SCRIPT_CALL],
             |r| r.get(0),
         );
         call.optional().ok().flatten()
@@ -1752,6 +1754,11 @@ impl Store {
             } => self
                 .set_agent_limits(sub_thread_minutes, other_minutes, warm, priority)
                 .map(Response::AgentLimits),
+            Request::SetCodeMode { on } => {
+                self.set_config("code_mode", Some(if on { "on" } else { "off" }))?;
+                self.kept(EphemeralEvent::CodeMode { on });
+                Ok(Response::Ok)
+            }
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
                 Ok(Response::Ok)
@@ -2543,7 +2550,7 @@ impl Store {
         } else {
             0
         };
-        let tool_calls = self
+        let mut tool_calls: Vec<ToolCall> = self
             .db
             .prepare(
                 "SELECT call_id, name, input_summary, input_json, ok, output_excerpt, after_message_id,
@@ -2570,6 +2577,7 @@ impl Store {
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)?;
+        crate::code_mode::lighten(&mut tool_calls);
         // Pending approvals belong to the newest page only.
         let approvals = if before.is_some() {
             Vec::new()
@@ -5711,6 +5719,7 @@ impl Store {
                     "helpers",
                     "helper_steps",
                     "helper_runs",
+                    "script_answers",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),

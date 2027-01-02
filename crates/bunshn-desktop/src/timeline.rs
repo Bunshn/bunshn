@@ -2,7 +2,7 @@
 
 use std::{cell::OnceCell, ops::Range, path::Path, rc::Rc};
 
-use bunshn_client::words::{PROJECT_ASK, is_report, own_tool};
+use bunshn_client::words::{PROJECT_ASK, RUN_SCRIPT, is_report, own_tool};
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, GOAL_NOTE, HANDOFF, HalfAnswer,
     HandedOver, NOTE, NoteCard, PlanEntry, Question, Role, STEERED, Timeline, TurnInfo,
@@ -1151,6 +1151,8 @@ impl TimelineState {
                     None => return true,
                 },
                 Some("wait_thread") => &t.input_json,
+                // The line of the script says what it does.
+                Some(RUN_SCRIPT) => return true,
                 _ => return false,
             };
             kids.iter()

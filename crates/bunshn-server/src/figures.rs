@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 
+use bunshn_client::words::{RUN_SCRIPT, own_tool};
 use bunshn_protocol::{
     EVENT_PAGE, EventAsk, EventCursor, EventDetail, EventFilter, EventKind, EventResult, Events,
     Figures, ProtoError, Role, SubFigures, Thread, ThreadEvent, ThreadId, ThreadOrigin,
@@ -233,6 +234,8 @@ impl Store {
                 Ok(e)
             },
         )?);
+        // The event of the script says what it did.
+        events.retain(|e| own_tool(&e.name) != Some(RUN_SCRIPT) || e.result == EventResult::Failed);
 
         events.extend(self.rows(
             "SELECT approval_id, tool_name, summary, question, decision, started_at, ended_at
@@ -748,6 +751,9 @@ mod tests {
         };
         s.emit(&t, None, call("c1", "Bash", false)).unwrap();
         s.emit(&t, None, call("c2", "Bash", true)).unwrap();
+        // What the script did has events of its own.
+        let run = call("c3", "mcp__bunshn__run_script", true);
+        s.emit(&t, None, run).unwrap();
         s.emit(
             &t,
             None,

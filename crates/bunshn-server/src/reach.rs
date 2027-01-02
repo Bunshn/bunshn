@@ -573,7 +573,7 @@ pub async fn run(args: &[Value], folder: &str, gate: &dyn Gate) -> Result<Value,
 }
 
 #[allow(clippy::disallowed_methods)]
-fn in_shell(command: &str, folder: &str) -> Command {
+pub(crate) fn in_shell(command: &str, folder: &str) -> Command {
     let (shell, name) = crate::runs::shell();
     let mut cmd = Command::new(shell);
     if name.contains("PowerShell") {
@@ -589,7 +589,7 @@ fn in_shell(command: &str, folder: &str) -> Command {
 
 /// Run `cmd` to its end with `input`. Past a limit, or when this is given up, it ends with all that
 /// it started.
-async fn bounded(
+pub(crate) async fn bounded(
     mut cmd: Command,
     input: &str,
     max: usize,

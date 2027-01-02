@@ -783,6 +783,7 @@ impl BunshnApp {
             | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::TakesLayout
             | EphemeralEvent::FindsAddresses
+            | EphemeralEvent::CodeMode { .. }
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts

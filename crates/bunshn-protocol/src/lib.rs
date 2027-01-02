@@ -2873,6 +2873,13 @@ pub enum Request {
     GetAddresses {
         thread_id: ThreadId,
     },
+
+    /// Whether agents whose harness has nothing like it get `run_script`, with which one script
+    /// makes many calls. For a person's press only. Send only to a server that sent
+    /// `EphemeralEvent::CodeMode`, which also tells the change. Responds `Ok` (appended, v40).
+    SetCodeMode {
+        on: bool,
+    },
 }
 
 /// The most bytes of each part of `Request::TellLayout`.
@@ -3986,6 +3993,7 @@ impl Request {
             | Request::TellLayout { .. }
             | Request::LastLayout
             | Request::LayoutDone { .. }
+            | Request::SetCodeMode { .. }
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
@@ -4833,6 +4841,11 @@ pub enum EphemeralEvent {
     /// Sent once on each connection: this server answers `Request::GetAddresses`. Older clients
     /// skip it (appended, v40).
     FindsAddresses,
+    /// What `Request::SetCodeMode` set. Sent once on each connection, which also says that this
+    /// server takes the request, and after each change. Older clients skip it (appended, v40).
+    CodeMode {
+        on: bool,
+    },
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

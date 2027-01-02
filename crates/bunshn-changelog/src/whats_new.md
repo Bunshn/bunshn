@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- Claude can now do many steps in one script, which fills less of its context; the chat shows it as one line that opens to every step, and it asks you about each step as before.
 - Preview now shows your own app while it runs, and puts a picture or an error of it in your message; Files now also lists by name, which was the Code tab. (computer)
 - A new install opens on the message box, with which agents are ready; after an update one line says that things have moved, and "As before" puts the Terminal under the chat again; notices no longer cover the chat.
 - Widgets can keep themselves up to date, also while the app is closed: an agent gives one a small script, and Bunshn asks you once before it may fetch from a website, run a command or use a key.

@@ -217,6 +217,7 @@ pub(crate) fn of(req: &Request) -> Right {
         | Request::MoveThread { .. }
         | Request::GetAgentLimits
         | Request::SetAgentLimits { .. }
+        | Request::SetCodeMode { .. }
         | Request::ListSkills { .. }
         | Request::HarnessModels { .. }
         | Request::SetProjectRuns { .. }

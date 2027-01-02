@@ -17,7 +17,10 @@ use std::{
     future::Future,
     pin::{Pin, pin},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -274,12 +277,21 @@ fn load(lua: &Lua, code: &str) -> mlua::Result<Function> {
     chunk.set_mode(ChunkMode::Text).into_function()
 }
 
-/// Run `code`, then its function `function` with `args`: what that returns. `place` is dropped when
-/// its thread has really ended, also if nobody waited for that. Given up, it ends at its
-/// next look at the time.
+/// Set when nobody waits for a run any more.
+struct GivenUp(Arc<AtomicBool>);
+
+impl Drop for GivenUp {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Run `code`, then its function `function` with `args`: what that returns. Without a function, what
+/// `code` itself returns. `place` is dropped when its thread has really ended, also if nobody waited
+/// for that. Given up, it ends at its next look at the time.
 pub async fn run(
     code: String,
-    function: String,
+    function: Option<String>,
     args: Vec<Value>,
     host: Arc<dyn Host>,
     limits: Limits,
@@ -288,10 +300,12 @@ pub async fn run(
     let runtime = tokio::runtime::Handle::current();
     // Dropped with this future.
     let (_alive, gone) = tokio::sync::oneshot::channel::<()>();
+    let given_up = GivenUp(Arc::default());
+    let stop = given_up.0.clone();
     let ran = tokio::task::spawn_blocking(move || {
         let _place = place;
         let all = async {
-            let script = in_engine(&code, &function, args, host, limits);
+            let script = in_engine(&code, function.as_deref(), args, host, limits, stop);
             match limits.whole {
                 Some(whole) => {
                     (tokio::time::timeout(whole, script).await).unwrap_or(Err(Stopped::Slow))
@@ -326,13 +340,16 @@ struct Clock {
     since: Cell<Instant>,
     /// It is over, whatever the script makes of that.
     over: Cell<bool>,
+    stop: Arc<AtomicBool>,
 }
 
 impl Clock {
     fn look(&self) -> mlua::Result<VmState> {
         if !self.over.get() {
-            self.over
-                .set(self.used.get() + self.since.get().elapsed() > self.limit);
+            self.over.set(
+                self.stop.load(Ordering::Relaxed)
+                    || self.used.get() + self.since.get().elapsed() > self.limit,
+            );
         }
         match self.over.get() {
             // Can be caught, and is thrown again at the next look.
@@ -349,16 +366,18 @@ impl Clock {
 
 async fn in_engine(
     code: &str,
-    function: &str,
+    function: Option<&str>,
     args: Vec<Value>,
     host: Arc<dyn Host>,
     limits: Limits,
+    stop: Arc<AtomicBool>,
 ) -> Result<Vec<Value>, Stopped> {
     let clock = Rc::new(Clock {
         limit: limits.busy,
         used: Cell::default(),
         since: Cell::new(Instant::now()),
         over: Cell::default(),
+        stop,
     });
     let why = |e: mlua::Error| match &e {
         _ if clock.over.get() => Stopped::Slow,
@@ -370,17 +389,23 @@ async fn in_engine(
     };
     let lua = engine(host, limits, &clock).map_err(why)?;
     let main = async {
-        load(&lua, code)?.call_async::<()>(()).await?;
-        let f: Lv = lua.globals().get(function)?;
-        let Lv::Function(f) = f else {
-            return Err(mlua::Error::runtime(format!(
-                "the script has no function {function}"
-            )));
+        let all = load(&lua, code)?;
+        let out: Variadic<Lv> = match function {
+            None => all.call_async(()).await?,
+            Some(function) => {
+                all.call_async::<()>(()).await?;
+                let f: Lv = lua.globals().get(function)?;
+                let Lv::Function(f) = f else {
+                    return Err(mlua::Error::runtime(format!(
+                        "the script has no function {function}"
+                    )));
+                };
+                let args: Vec<Lv> = (args.iter())
+                    .map(|a| to_lua(&lua, a, 0, &clock))
+                    .collect::<mlua::Result<_>>()?;
+                f.call_async(Variadic::from_iter(args)).await?
+            }
         };
-        let args: Vec<Lv> = (args.iter())
-            .map(|a| to_lua(&lua, a, 0, &clock))
-            .collect::<mlua::Result<_>>()?;
-        let out: Variadic<Lv> = f.call_async(Variadic::from_iter(args)).await?;
         let mut left = limits.out;
         out.iter()
             .map(|v| to_json(v, &mut left, 0, &clock))
@@ -684,7 +709,7 @@ mod tests {
     };
 
     async fn go(code: &str) -> Result<Vec<Value>, Stopped> {
-        let (code, f) = (code.to_owned(), "f".to_owned());
+        let (code, f) = (code.to_owned(), Some("f".to_owned()));
         run(code, f, vec![json!({"n": 2})], Arc::new(Echo), SMALL, ()).await
     }
 
@@ -880,7 +905,43 @@ mod tests {
             ..SMALL
         };
         let code = "function f() wait() return 1 end".to_owned();
-        let out = run(code, "f".into(), vec![], Arc::new(Echo), limits, ()).await;
+        let out = run(code, Some("f".into()), vec![], Arc::new(Echo), limits, ()).await;
         assert_eq!(out, Ok(vec![json!(1)]));
+        // Its answer is what it returns itself.
+        let code = "local a = echo(1) return { a = a[1] }, 2".to_owned();
+        let out = run(code, None, vec![], Arc::new(Echo), limits, ()).await;
+        assert_eq!(out, Ok(vec![json!({"a": 1}), json!(2)]));
+    }
+
+    /// Says when it is dropped.
+    struct Place(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for Place {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn given_up_it_stops_computing_at_once() {
+        let limits = Limits {
+            whole: None,
+            busy: Duration::from_secs(60),
+            ..SMALL
+        };
+        let (tx, ended) = tokio::sync::oneshot::channel();
+        let code = "while true do pcall(function() while true do end end) end".to_owned();
+        let going = tokio::spawn(run(
+            code,
+            None,
+            vec![],
+            Arc::new(Echo),
+            limits,
+            Place(Some(tx)),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        going.abort();
+        let ended = tokio::time::timeout(Duration::from_secs(3), ended).await;
+        assert!(ended.is_ok());
     }
 }
