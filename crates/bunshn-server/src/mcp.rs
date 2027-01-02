@@ -628,7 +628,7 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         None => Vec::new(),
     };
     if crate::code_mode::is_on(&store, caller) && may_use(&line, crate::code_mode::RUN) {
-        text += crate::code_mode::INSTRUCTIONS;
+        text.insert_str(0, crate::code_mode::INSTRUCTIONS);
     }
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";

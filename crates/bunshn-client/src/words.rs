@@ -847,6 +847,27 @@ pub fn bunshn_call(name: &str, v: &Value, thread: &dyn Fn(&str) -> String) -> Op
             };
             ("eye", "Show you a place?", "Showed", "Showing", target)
         }
+        SCRIPT => (
+            "code",
+            "Run a script?",
+            "Ran script",
+            "Running script",
+            s("name"),
+        ),
+        RUN_SCRIPT => (
+            "code",
+            "Run a script?",
+            "Ran script",
+            "Running script",
+            s("name"),
+        ),
+        "tool_search" => (
+            "search",
+            "Look for a tool?",
+            "Looked for tool",
+            "Looking for tool",
+            quoted(&s("query")),
+        ),
         // One of an MCP server that the user shares with every agent.
         _ if tool.contains("__") => (
             "wrench",
@@ -1203,6 +1224,19 @@ pub const ALWAYS: &str = "always_allow";
 pub const FROM_SCRIPT: &str = "from_script";
 /// The tool call that stands for a whole script of an agent; each call in it follows as its own.
 pub const SCRIPT: &str = "script";
+/// The tool with which an agent starts a script. What it did is on the line of the script.
+pub const RUN_SCRIPT: &str = "run_script";
+/// How the number of a script's call begins. Those of the calls in it go on with "/1", "/2" ...
+pub const SCRIPT_CALL: &str = "bunshn-script-";
+
+/// The script that the call `call` is, or is a part of, and whether it is a part.
+pub fn script_of(call: &str) -> Option<(&str, bool)> {
+    let script = call.starts_with(SCRIPT_CALL).then_some(call)?;
+    Some(match script.split_once('/') {
+        Some((script, _)) => (script, true),
+        None => (script, false),
+    })
+}
 
 pub fn scope_word(scope: AllowScope) -> &'static str {
     match scope {
@@ -1234,6 +1268,8 @@ pub fn permit(
     thread: &dyn Fn(&str) -> String,
 ) -> Permit {
     let v: Value = serde_json::from_str(input_json).unwrap_or(Value::Null);
+    let mut v = v;
+    let from = (v.as_object_mut()).and_then(|o| take(o, &[FROM_SCRIPT]));
     // What is shown is taken out of it, and what is left at the end is shown under its own name.
     let mut rest = match &v {
         Value::Object(o) => o.clone(),
@@ -1247,6 +1283,7 @@ pub fn permit(
         title: format!("Use {}?", visible(name)),
         ..Permit::default()
     };
+    p.add("From", &from.unwrap_or_default());
     // A command is one, whichever tool runs it.
     let own = own_tool(name).filter(|tool| *tool != "run_command");
     let tool = name.to_ascii_lowercase();

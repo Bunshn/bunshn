@@ -8,6 +8,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
     radio::{Radio, RadioGroup},
+    switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -21,11 +22,12 @@ use crate::sidebar::icon;
 use crate::theme::{self, Palette};
 
 /// The rows of a computer's page, named here so that they also show while it is off.
-const AGENTS: [&str; 4] = [
+const AGENTS: [&str; 5] = [
     "Go on after a usage limit",
     "New goals stop at",
     "Suggest the next prompt",
     "Effort of sub-threads that agents start",
+    "Many calls in one script",
 ];
 const GIT: [&str; 4] = [
     "Sign in to pull requests",
@@ -258,7 +260,30 @@ impl BunshnApp {
             rows.push(row(pal, AGENTS[2], Some(what), switch));
         }
         rows.extend(self.child_effort_row(id, pal, cx));
+        rows.extend(self.code_mode_row(id, pal, cx));
         rows
+    }
+
+    /// Whether agents get scripts: only of a server that says so.
+    fn code_mode_row(
+        &self,
+        id: &EnvId,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let on = *self.code_mode.get(id)?;
+        let env = id.clone();
+        let switch = Switch::new("code-mode").checked(on).on_click(cx.listener(
+            move |app, on: &bool, _, cx| {
+                let Some(e) = app.env(&env) else { return };
+                // The server tells what it then is.
+                e.dispatch(Request::SetCodeMode { on: *on });
+                cx.notify();
+            },
+        ));
+        let what = "Claude Code: only the answer fills the context. Each call still asks as it \
+                    does now. For agents that start from now on";
+        Some(row(pal, AGENTS[4], Some(what), switch))
     }
 
     /// Which harnesses are there, as last heard.
@@ -297,6 +322,7 @@ impl BunshnApp {
         let suggest = div().children(self.suggest_switch(id, cx));
         rows.push(row(pal, AGENTS[2], None, suggest));
         rows.push(row(pal, AGENTS[3], None, div()));
+        rows.push(row(pal, AGENTS[4], None, div()));
         rows.into_iter()
             .map(|r| div().opacity(0.5).child(r).into_any_element())
             .collect()
@@ -633,6 +659,7 @@ mod tests {
                     priority: AgentPriority::BelowNormal,
                 };
                 app.agent_limits.insert(e.cfg.id.clone(), limits);
+                app.code_mode.insert(e.cfg.id.clone(), true);
             }
             app.open_settings(Page::Appearance, cx);
         });

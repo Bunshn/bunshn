@@ -42,6 +42,7 @@ private fun stepIcon(name: String) = when (name) {
     "bot" -> R.drawable.bot
     "brain" -> R.drawable.brain
     "circle-x" -> R.drawable.circle_x
+    "code" -> R.drawable.code
     "eye" -> R.drawable.eye
     "file-pen" -> R.drawable.file_pen
     "file-text" -> R.drawable.file_text

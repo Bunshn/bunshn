@@ -578,9 +578,6 @@ const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
 const WARM: RangeInclusive<u32> = 0..=32;
 
-/// How the numbers of a script's calls begin (`code_mode.rs`).
-pub(crate) const SCRIPT_CALL: &str = "bunshn-script-";
-
 /// Whether the tool `name`, as any harness calls it, changes no file and runs no command.
 pub(crate) fn only_reads(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
@@ -1609,7 +1606,7 @@ impl Store {
              WHERE thread_id = ?1 AND ok IS NULL AND substr(name, -length(?2)) = ?2
              AND substr(call_id, 1, length(?3)) <> ?3
              ORDER BY rowid DESC LIMIT 1",
-            [&thread.0, tool, SCRIPT_CALL],
+            [&thread.0, tool, bunshn_client::words::SCRIPT_CALL],
             |r| r.get(0),
         );
         call.optional().ok().flatten()

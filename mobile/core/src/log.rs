@@ -9,8 +9,8 @@ use bunshn_client::find::{self, Term};
 use bunshn_client::reports::passed_line;
 use bunshn_client::turn::Did;
 use bunshn_client::words::{
-    Described, UNFINISHED, describe, error_text, exit_code, is_report, looked_up, one_line,
-    own_tool,
+    Described, RUN_SCRIPT, UNFINISHED, describe, error_text, exit_code, is_report, looked_up,
+    one_line, own_tool,
 };
 use bunshn_protocol::{
     Approval, ApprovalDecision, ApprovalId, CONTEXT_CLEARED, Event, Message, NOTE, NoteCard,
@@ -168,6 +168,8 @@ impl Step {
                 // About to be a card.
                 Some("spawn_thread") => true,
                 Some("wait_thread") => at.names_kid(input),
+                // The line of the script says what it does.
+                Some(RUN_SCRIPT) => true,
                 _ => name.eq_ignore_ascii_case("todowrite"),
             },
             lead: None,
@@ -1302,6 +1304,18 @@ pub mod tests {
             "note: \u{201c}far\u{201d} finished.",
         ];
         assert_eq!(chat.shows(), shown);
+        // A script has the line of what it did, and one of its own only if it could not begin.
+        chat.log.rows.clear();
+        let run = |id: &str| start(id, "mcp__bunshn__run_script", r#"{"name":"Count"}"#);
+        chat.hear(vec![run("one"), finish("one", true, "3")]);
+        assert!(
+            chat.log
+                .rows
+                .iter()
+                .all(|r| matches!(r, Row::Step(s) if s.on_card))
+        );
+        chat.hear(vec![run("two"), finish("two", false, "no code")]);
+        assert!(matches!(chat.log.rows.last(), Some(Row::Step(s)) if !s.on_card));
     }
 
     #[test]

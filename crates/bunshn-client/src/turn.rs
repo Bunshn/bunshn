@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::goals::time;
-use crate::words::{Described, UNFINISHED, ended_verb};
+use crate::words::{Described, UNFINISHED, ended_verb, script_of};
 
 /// How much of a turn is open by itself. The user can open or fold any turn or line in all three.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +68,8 @@ pub enum Event<'a> {
     Text,
     /// `ms`: how long it took, `None` while it goes on.
     Thought { ms: Option<i64> },
-    /// A tool call. Leave out one that only a card shows, such as a wait on a sub-thread.
+    /// A tool call. Leave out one that only a card shows, such as a wait on a sub-thread. A script
+    /// of the agent and the calls in it ([`script_of`]) have a line of their own.
     Step {
         call: &'a str,
         did: Did<'a>,
@@ -183,7 +184,7 @@ pub struct Line {
     /// step that still runs and so has no row. Keep under it whether the user opened the line, by a
     /// key of your own if your events can move.
     pub id: usize,
-    /// Never empty.
+    /// Never empty. Of a script: its calls, then the script itself.
     pub rows: Vec<Row>,
     /// Whether it is open until the user says otherwise.
     pub open: bool,
@@ -374,9 +375,11 @@ struct Card {
     asks: bool,
 }
 
-/// Texts in a row, what was done for them, and the cards that go below that.
+/// Texts in a row, what was done for them, and the cards that go below that. Or one script.
 #[derive(Default)]
 struct Block {
+    /// The script itself. `rows` are its calls.
+    script: Option<Row>,
     /// Thoughts from before the texts that no step followed, and no line above could take.
     lead: Vec<Row>,
     /// Thoughts that led to the texts. They are the first of `rows` in the end, but not under an
@@ -477,6 +480,14 @@ fn gather(events: &[Event], over: bool) -> Gathered {
     let permits = Permits::new(events);
     let (mut running, mut allowed) = (Vec::new(), Vec::new());
     let mut blocks = vec![Block::default()];
+    let scripts: HashMap<&str, usize> = (events.iter().enumerate())
+        .filter_map(|(i, e)| match e {
+            Event::Step { call, .. } => script_of(call).filter(|s| !s.1).map(|s| (s.0, i)),
+            _ => None,
+        })
+        .collect();
+    // The blocks of those that have begun.
+    let mut begun: HashMap<usize, usize> = HashMap::new();
     // Thoughts whose place is known with what follows them.
     let mut late: Vec<Row> = Vec::new();
     for (i, e) in events.iter().enumerate() {
@@ -491,6 +502,47 @@ fn gather(events: &[Event], over: bool) -> Gathered {
             }
             _ if permits.told[i] => continue,
             _ => {}
+        }
+        let script = match e {
+            Event::Step { call, .. } => script_of(call).and_then(|s| scripts.get(s.0)).copied(),
+            _ => None,
+        };
+        if let (
+            Some(whole),
+            &Event::Step {
+                did, ok, exit, ms, ..
+            },
+        ) = (script, e)
+        {
+            let at = *begun.entry(whole).or_insert_with(|| {
+                let mut block = Block {
+                    first: Some(whole),
+                    worked: true,
+                    closed: true,
+                    ..Block::default()
+                };
+                block.add(late.drain(..));
+                blocks.push(block);
+                blocks.len() - 1
+            });
+            let word = permits.of[i];
+            let how = match (ok, word) {
+                (_, Some((_, false))) => How::Denied,
+                (Some(true), _) => How::Done,
+                (Some(false), _) => How::Failed,
+                (None, _) if i != whole && !over => {
+                    running.push(i);
+                    allowed.extend(word.map(|(at, _)| at));
+                    continue;
+                }
+                (None, _) => How::Unfinished,
+            };
+            let row = step(i, &did, how, word, exit, ms);
+            match i == whole {
+                true => blocks[at].script = Some(row),
+                false => blocks[at].add([row]),
+            }
+            continue;
         }
         let last = &blocks[blocks.len() - 1];
         if last.closed || matches!(e, Event::Text) && !last.speaks() {
@@ -622,6 +674,13 @@ fn items(blocks: Vec<Block>, answer: Option<usize>, over: bool, detail: Detail) 
     };
     let mut out = Vec::new();
     for (i, b) in blocks.into_iter().enumerate() {
+        if let Some(script) = b.script {
+            out.push(Item {
+                is: Is::Line(of_script(script, b.rows, detail)),
+                stays: false,
+            });
+            continue;
+        }
         out.extend(line(b.lead.first().map(|r| r.event), b.lead));
         out.extend(b.texts.into_iter().map(|event| Item {
             is: Is::Text {
@@ -640,6 +699,33 @@ fn items(blocks: Vec<Block>, answer: Option<usize>, over: bool, detail: Detail) 
         }));
     }
     out
+}
+
+/// "Count the fixes, 12 calls in 48s".
+fn of_script(mut script: Row, mut rows: Vec<Row>, detail: Detail) -> Line {
+    let n = rows.iter().filter(|r| r.kind != Kind::Thought).count();
+    let calls = if n == 1 { "call" } else { "calls" };
+    let more = match (script.how, script.time.as_str()) {
+        (How::Unfinished, _) => format!("{n} {calls} so far"),
+        (_, "") => format!("{n} {calls}"),
+        (_, time) => format!("{n} {calls} in {time}"),
+    };
+    let part = Part {
+        kind: Kind::Other,
+        icon: script.icon.clone(),
+        name: std::mem::replace(&mut script.name, "Script".to_owned()),
+        more,
+        lines: Lines::default(),
+        bad: script.how.bad(),
+    };
+    let id = script.event;
+    rows.push(script);
+    Line {
+        parts: vec![part],
+        id,
+        rows,
+        open: detail == Detail::ShowAll,
+    }
 }
 
 fn thought(event: usize, ms: Option<i64>) -> Row {
@@ -676,6 +762,7 @@ fn step(
     // The icon says what was done, but not for the tools that share one.
     let verb = ended_verb(did.verb, !how.bad());
     let name = match (kind, did.target) {
+        (_, target) if did.icon == "code" && !target.is_empty() => target.to_owned(),
         (_, "") => verb.to_owned(),
         (Kind::Other, target) if verb != "Used" => format!("{verb} {target}"),
         (_, target) => target.to_owned(),
@@ -1071,6 +1158,95 @@ mod tests {
         for detail in Detail::ALL {
             assert_eq!(draw(&turn(&events, WELL), detail), ["say 0"]);
         }
+    }
+
+    #[test]
+    fn a_script_has_a_line_of_its_own() {
+        const S: &str = "bunshn-script-a";
+        const ONE: &str = "bunshn-script-a/1";
+        const TWO: &str = "bunshn-script-a/2";
+        let whole = |ok, secs: i64| Event::Step {
+            call: S,
+            did: Did {
+                icon: "code",
+                ..did("Ran script", "Count the fixes")
+            },
+            ok,
+            exit: None,
+            ms: ok.map(|_| secs * 1000),
+        };
+        let part = |call, ok| Event::Step {
+            call,
+            did: did("Ran", "git log"),
+            ok,
+            exit: None,
+            ms: None,
+        };
+        let mut events = vec![
+            Event::Text,
+            done("Read", "a.rs"),
+            thought(3),
+            whole(None, 0),
+            part(ONE, Some(true)),
+            part(TWO, None),
+            Event::Approval {
+                call: Some(TWO),
+                did: did("Ran", "git log"),
+                allowed: None,
+            },
+        ];
+        // While it works, its line is there, and what it waits for is a card.
+        let t = turn(&events, State::Working);
+        let now = [
+            "say 0",
+            "- file-text a.rs",
+            "- code Count the fixes 1 call so far",
+            "card 6",
+        ];
+        assert_eq!(draw(&t, Detail::Summarised), now);
+        assert_eq!(lay_out(&t, Detail::Summarised, None).running, [5]);
+        nothing_is_lost(&t);
+
+        events[3] = whole(Some(true), 48);
+        events[5] = part(TWO, Some(false));
+        events[6] = Event::Approval {
+            call: Some(TWO),
+            did: did("Ran", "git log"),
+            allowed: Some(false),
+        };
+        // Not in it: what the agent did itself, also meanwhile.
+        events.insert(5, done("Read", "b.rs"));
+        events.push(Event::Text);
+        let t = turn(&events, WELL);
+        nothing_is_lost(&t);
+        assert_eq!(
+            draw(&t, Detail::ShowAll)[1..],
+            [
+                "past 0",
+                "- file-text a.rs",
+                "  file-text a.rs",
+                "- code Count the fixes 2 calls in 48s",
+                "  brain Thought 3s",
+                "  terminal git log",
+                "  ! ban git log",
+                "  code Script 48s",
+                "- file-text b.rs",
+                "  file-text b.rs",
+                "say 8",
+            ]
+        );
+        assert_eq!(
+            draw(&t, Detail::Summarised),
+            ["Worked for 2m 05s >", "say 8"]
+        );
+        // An app asks again for one line, with its rows as they stand there, and for one row.
+        let again = [thought(3), part(ONE, Some(true)), whole(Some(true), 48)];
+        let t = turn(&again, WELL);
+        let all = drawn(&lay_out(&t, Detail::Summarised, Some(true)));
+        assert_eq!(all[1..], ["- code Count the fixes 1 call in 48s"]);
+        let alone = [part(ONE, Some(true))];
+        let all = draw(&turn(&alone, WELL), Detail::ShowAll);
+        assert_eq!(all[1..], ["- terminal git log", "  terminal git log"]);
     }
 
     #[test]

@@ -13434,8 +13434,10 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     server.shutdown().await;
 }
 
+type ScriptRow = (String, String, Option<(bool, String)>);
+
 /// The rows of a script's calls: name, input, and how each ended.
-fn script_rows(events: &[(u64, Event)]) -> Vec<(String, String, Option<(bool, String)>)> {
+fn script_rows(events: &[(u64, Event)]) -> Vec<ScriptRow> {
     let mut rows = Vec::new();
     for (_, e) in events {
         match e {

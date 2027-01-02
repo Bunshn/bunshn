@@ -452,6 +452,8 @@ struct BunshnApp {
     server_updates: std::collections::HashMap<env::EnvId, serverupdate::Remote>,
     /// The agent limits of each connected computer whose server has them.
     agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
+    /// Whether agents get scripts, of each connected computer whose server has them.
+    code_mode: std::collections::HashMap<env::EnvId, bool>,
     /// Computers whose server answers `ListSkills`.
     pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
@@ -734,6 +736,7 @@ impl BunshnApp {
             quit_asked: Default::default(),
             server_updates: Default::default(),
             agent_limits: Default::default(),
+            code_mode: Default::default(),
             skill_servers: Default::default(),
             widgets: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
@@ -1656,6 +1659,7 @@ impl BunshnApp {
             NetEvent::Version(v) => {
                 // A server that has them says so again.
                 self.agent_limits.remove(&env_id);
+                self.code_mode.remove(&env_id);
                 self.skill_servers.remove(&env_id);
                 self.helper_servers.remove(&env_id);
                 self.script_servers.remove(&env_id);
@@ -1802,6 +1806,10 @@ impl BunshnApp {
             }
             NetEvent::Ephemeral(EphemeralEvent::AgentLimits(limits)) => {
                 self.agent_limits.insert(env_id, limits);
+                cx.notify();
+            }
+            NetEvent::Ephemeral(EphemeralEvent::CodeMode { on }) => {
+                self.code_mode.insert(env_id, on);
                 cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::TakesMessages { days }) => {

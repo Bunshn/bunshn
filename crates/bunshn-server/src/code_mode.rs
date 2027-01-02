@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bunshn_client::words::visible;
+use bunshn_client::words::{SCRIPT_CALL, visible};
 use bunshn_protocol::{AgentAccess, Event, PermissionMode, Provider, ThreadId, TurnId};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS script_answers(
 CREATE INDEX IF NOT EXISTS script_answers_thread ON script_answers(thread_id);";
 
 pub const SEARCH: &str = "tool_search";
-pub const RUN: &str = "run_script";
+pub const RUN: &str = bunshn_client::words::RUN_SCRIPT;
 /// The name of the event that stands for a whole script.
 const WHOLE: &str = bunshn_client::words::SCRIPT;
 /// What a script does not get: what starts another one, what goes on after it, what asks the user
@@ -278,7 +278,7 @@ impl Desk {
         }
         let script = Arc::new(Script {
             number: self.last.fetch_add(1, Ordering::Relaxed) + 1,
-            id: format!("{}{}", crate::store::SCRIPT_CALL, uuid::Uuid::now_v7()),
+            id: format!("{}{}", SCRIPT_CALL, uuid::Uuid::now_v7()),
             thread: thread.clone(),
             turn,
             name,
@@ -304,12 +304,16 @@ pub fn is_on(store: &Store, thread: &ThreadId) -> bool {
     store.code_mode() && provider.is_ok_and(lacks_its_own)
 }
 
-pub const INSTRUCTIONS: &str = " When a task needs several calls of these tools or much output of \
-which you need little, write one script for it with run_script instead: only what it returns costs \
-you context. For one small call use the tool itself.";
+/// First in the instructions: Claude Code cuts them after about 2 KB.
+pub const INSTRUCTIONS: &str = "When a task takes three or more calls of MCP tools, such as the \
+same call for each of many things, or reads long output for a short answer, write one script \
+with run_script instead of the calls: only what it returns enters your context, which costs far \
+less. For one or two small calls use the tools themselves. ";
 
 pub fn tools() -> [Value; 2] {
     let (_, shell) = crate::runs::shell();
+    // Claude Code hides the tools of servers until it searches for them, and would not know of these.
+    let shown = json!({"anthropic/alwaysLoad": true});
     [
         json!({
             "name": SEARCH,
@@ -318,10 +322,11 @@ pub fn tools() -> [Value; 2] {
                 "query": {"type": "string", "description": "Words for what the tool does, or the exact name of one for all about it."},
             }, "required": ["query"]},
             "annotations": {"readOnlyHint": true},
+            "_meta": &shown,
         }),
         json!({
             "name": RUN,
-            "description": format!("Run a Luau script that calls tools, and get only what it returns: for several calls that build on each other, the same call for many things, or long output of which you need little. What it has: call(\"tool_name\", {{arguments}}) for the tools of Bunshn and of the connected tool servers (find them with tool_search; not your own, so files are changed by direct calls); run(\"command\"), which runs a command in {shell} in your working directory to its end and gives {{ok, code, out, err}}; kept(number) for a whole answer that was cut; json.encode, json.decode; and Luau's string, table and math. No print, require, files or network. End with `return` and the answer, short. A call that fails or that the user refuses throws: catch it with pcall to go on. The user may be asked about a call, and the script waits for that. Calls run one after another. A script that goes on after wait_seconds is looked at again with its id; it ends with your turn. Example: local r = run(\"git log --oneline -500\") local n = 0 for line in r.out:gmatch(\"[^\\n]+\") do if line:find(\"fix\") then n += 1 end end return n"),
+            "description": format!("Run a Luau script that calls tools, and get only what it returns. Use it instead of three or more calls of MCP tools, such as the same call for each of many things, and for long output of which you need little; not for one or two small calls. What it has: call(\"tool_name\", {{arguments}}) for the tools of Bunshn and of the connected tool servers (find them with tool_search; not your own, so files are changed by direct calls); run(\"command\"), which runs a command in {shell} in your working directory to its end and gives {{ok, code, out, err}}; kept(number) for a whole answer that was cut; json.encode, json.decode; and Luau's string, table and math. No print, require, files or network. End with `return` and the answer, short. A call that fails or that the user refuses throws: catch it with pcall to go on. The user may be asked about a call, and the script waits for that. Calls run one after another. A script that goes on after wait_seconds is looked at again with its id; it ends with your turn. Example: local r = run(\"git log --oneline -500\") local n = 0 for line in r.out:gmatch(\"[^\\n]+\") do if line:find(\"fix\") then n += 1 end end return n"),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "What it does, for the user, in a few words."},
                 "code": {"type": "string", "description": "The script, at most 32 KB."},
@@ -331,6 +336,7 @@ pub fn tools() -> [Value; 2] {
             }},
             // Codex asks the user about every other kind of tool. About what it calls the server asks.
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
+            "_meta": &shown,
         }),
     ]
 }

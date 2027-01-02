@@ -2,10 +2,11 @@
 //! allows any approval. `cargo run -p bunshn-client --example drive --features smol -- \
 //!   [--data-dir DIR] --path PROJECT_DIR [--model haiku] [--prompt TEXT] [--hold]
 //!   [--provider claude|opencode|codex|grok|antigravity] [--mode default|edits|plan|bypass] [--wait SECS]
-//!   [--new TITLE] [--agent ID]`
+//!   [--new TITLE] [--agent ID] [--scripts on|off]`
 //! (`--hold` leaves the first approval pending; `--wait` pauses before each approval, for
 //! recordings; `--provider` switches the thread's harness, so pass it on the first run only;
-//! `--new` runs in a new thread with that title instead of the project's default thread)
+//! `--new` runs in a new thread with that title instead of the project's default thread;
+//! `--scripts` sets the server's switch for code mode first)
 
 use anyhow::{Result, bail};
 use bunshn_client::{ClientRx, ClientTx, connect, default_data_dir, load_pairing};
@@ -29,6 +30,7 @@ fn main() -> Result<()> {
     let mut hold = false;
     let mut new_title = None;
     let mut agent = None;
+    let mut scripts = None;
     let (mut provider, mut mode, mut wait) = (None, PermissionMode::Default, 0u64);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -63,6 +65,7 @@ fn main() -> Result<()> {
             ("--wait", Some(v)) => wait = v.parse()?,
             ("--new", v) => new_title = v,
             ("--agent", v) => agent = v,
+            ("--scripts", Some(v)) => scripts = Some(v == "on"),
             _ => bail!("usage: drive [--data-dir D] --path P [--model M] [--prompt T]"),
         }
     }
@@ -79,6 +82,9 @@ fn main() -> Result<()> {
     let pairing = load_pairing(&dir)?;
     smol::block_on(async {
         let (mut tx, mut rx, _) = connect(&pairing, None).await?;
+        if let Some(on) = scripts {
+            call(&mut tx, &mut rx, 14, Request::SetCodeMode { on }).await?;
+        }
         let p = match call(
             &mut tx,
             &mut rx,
