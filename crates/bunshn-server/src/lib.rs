@@ -1773,7 +1773,7 @@ impl Core {
                     Request::ArchiveThread {
                         thread_id,
                         archived: true,
-                    } => (lock(&self.store).subtree(thread_id)?, true),
+                    } => (lock(&self.store).settles_with(thread_id)?, true),
                     Request::SettleThread {
                         thread_id,
                         settled: true,

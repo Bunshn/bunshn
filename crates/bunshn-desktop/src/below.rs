@@ -2,7 +2,9 @@
 //! is read and answered above the message box. A question is answered in the Sub-threads tool, and
 //! has a line there (`active.rs`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Instant;
 
 use bunshn_client::asks::{Asked, QUIET, Reading, Tree, line_up, waited, waits};
@@ -21,6 +23,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::ask::Cards;
 use crate::env::EnvId;
 use crate::net::Reply;
 use crate::sidebar::{icon, spinner};
@@ -42,6 +45,8 @@ pub(crate) struct Below {
     /// another device changed what is filled in on a card:
     /// what is under the pointer now was not there before.
     pub(crate) moved: Option<Instant>,
+    /// Where the request above the message box stands.
+    pub(crate) cards: Rc<RefCell<Cards>>,
 }
 
 #[derive(Default)]
@@ -233,12 +238,22 @@ impl BunshnApp {
         out
     }
 
+    /// A permission is on show above the message box.
+    fn permit_shown(&self, cx: &App) -> bool {
+        let open = self.below.open.as_ref();
+        open.is_some_and(|o| {
+            Some(&o.of) == self.selected.as_ref() && !self.kid_beside(&o.read.thread, cx)
+        })
+    }
+
     /// The threads that ask something else, or what is not known yet, in the order in which they
-    /// began to: they have one line.
+    /// began to: they have one line. So have the permissions while none is on show.
     pub(crate) fn asking(&self, cx: &App) -> Vec<ThreadId> {
+        let shown = self.permit_shown(cx);
         let mut out: Vec<ThreadId> = Vec::new();
         for a in self.asks_strip(cx) {
-            if self.line_of(&a).is_none_or(|l| l.question) && !out.contains(&a.0) {
+            let line = self.line_of(&a);
+            if (!shown || line.is_none_or(|l| l.question)) && !out.contains(&a.0) {
                 out.push(a.0);
             }
         }
@@ -693,11 +708,7 @@ impl BunshnApp {
 
     /// The permission that is read, at most `max` high.
     pub(crate) fn render_ask_open(&self, max: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.below.open.as_ref()?;
-        let selected = self.selected.as_ref();
-        if Some(&open.of) != selected || self.kid_beside(&open.read.thread, cx) {
-            return None;
-        }
+        let open = self.below.open.as_ref().filter(|_| self.permit_shown(cx))?;
         let pal = palette(cx);
         let r = &open.read;
         let line = self.permits(cx);
@@ -730,7 +741,7 @@ impl BunshnApp {
             .px_3()
             .border_b_1()
             .border_color(pal.border)
-            .child(way(&self.way_to(&r.thread, selected), &pal))
+            .child(way(&self.way_to(&r.thread, self.selected.as_ref()), &pal))
             .child(
                 div()
                     .flex_none()
@@ -826,6 +837,8 @@ impl BunshnApp {
             div()
                 .id("ask-open")
                 .debug_selector(|| "ask-open".into())
+                .relative()
+                .children(r.id.clone().map(|id| self.watch_strip(id, cx)))
                 .flex()
                 .flex_col()
                 .max_h(px(max))
@@ -1415,6 +1428,91 @@ mod tests {
             // It has its question itself now.
             assert!(!app.asking(cx).contains(&id(3)));
         });
+        rig.end(cx);
+    }
+
+    /// Words typed for one request do not hide the next while the first is read in its panel.
+    #[gpui_kit::test]
+    fn a_permission_read_in_its_panel_hides_no_other(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.draw(cx);
+        rig.serve(cx);
+        rig.draw(cx);
+        rig.app.update_in(cx, |app, window, cx| {
+            let say = app.below.open.as_ref().unwrap().say.clone().unwrap();
+            say.update(cx, |i, cx| i.set_value("use yarn", window, cx));
+            app.go_to_ask(&id(3), window, cx);
+        });
+        rig.serve(cx);
+        rig.draw(cx);
+        // The tool brings both; the user closes the other.
+        rig.app.update_in(cx, |app, window, cx| {
+            app.close_pane(&crate::panes::Key::Thread(id(4)), window, cx)
+        });
+        rig.draw(cx);
+        rig.app.read_with(cx, |app, cx| {
+            assert!(app.kid_beside(&id(3), cx));
+            assert_eq!(app.asking(cx), [id(4)]);
+        });
+        assert!(cx.debug_bounds("asking").is_some());
+        rig.end(cx);
+    }
+
+    /// The line under a permission goes, and the permission slides under the pointer.
+    #[gpui_kit::test]
+    fn a_permission_that_slides_under_the_pointer_takes_no_press(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        questions(&mut rig);
+        rig.asks[1].questions.clear();
+        rig.serve(cx);
+        for _ in 0..3 {
+            rig.draw(cx);
+            rig.serve(cx);
+        }
+        let line = cx.debug_bounds("asking").expect("the line").center();
+        cx.simulate_mouse_move(line, None, gpui_kit::Modifiers::default());
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        rig.draw(cx);
+        assert_eq!(rig.read(cx), Some((ask(1), true)));
+        rig.asks.retain(|a| a.approval_id != ask(2));
+        rig.event(resolved(4, 2), cx);
+        rig.serve(cx);
+        rig.draw(cx);
+        assert!(cx.debug_bounds("ask-open").unwrap().contains(&line));
+        assert_eq!(rig.read(cx), Some((ask(1), false)));
+        rig.end(cx);
+    }
+
+    /// Three main threads, each with a sub-thread that asks: the shortcut comes to all.
+    #[gpui_kit::test]
+    fn the_shortcut_comes_to_every_main_thread(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        rig.app.update(cx, |app, _| {
+            let (top, sub) = (app.threads[0].clone(), app.threads[2].clone());
+            app.threads.retain(|t| t.id != id(4));
+            for n in [10, 20] {
+                let mut main = top.clone();
+                main.id = id(n);
+                let mut kid = sub.clone();
+                (kid.id, kid.parent_id, kid.updated_at) = (id(n + 1), Some(id(n)), n);
+                app.threads.extend([main, kid]);
+            }
+        });
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            (rig.app).update_in(cx, |app, window, cx| app.next_needing(window, cx));
+            rig.serve(cx);
+            rig.draw(cx);
+            seen.push(
+                rig.app
+                    .read_with(cx, |app, _| app.below.at.clone().unwrap()),
+            );
+        }
+        seen[..3].sort_by(|a, b| a.0.cmp(&b.0));
+        let mut all = [id(3), id(11), id(21)];
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(seen[..3], all);
         rig.end(cx);
     }
 

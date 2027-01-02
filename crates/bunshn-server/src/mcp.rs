@@ -2198,7 +2198,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             let archived = args["archived"].as_bool().unwrap_or(true);
             let asks = {
                 let st = lock(&core.store);
-                let ids = st.subtree(&t).map_err(|e| e.message)?;
+                let ids = st.settles_with(&t).map_err(|e| e.message)?;
                 ids.into_iter().any(|id| st.asks(&ThreadId(id)))
             };
             if archived && asks {

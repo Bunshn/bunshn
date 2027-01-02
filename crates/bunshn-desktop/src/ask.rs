@@ -155,6 +155,32 @@ impl BunshnApp {
         .size_0()
     }
 
+    /// Goes into the request above the message box: turns the answers off for a moment when it has
+    /// moved under the pointer, as when a line below it went away.
+    pub(crate) fn watch_strip(
+        &self,
+        id: ApprovalId,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (cards, app) = (self.below.cards.clone(), cx.weak_entity());
+        canvas(
+            move |at, window, cx| {
+                let mut cards = cards.borrow_mut();
+                cards.drawn.push((id, at));
+                let all = Bounds::new(Point::default(), window.viewport_size());
+                if cards.laid(all, window.mouse_position()) {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.moved(cx)).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full()
+    }
+
     /// The row of the approval that Enter and Esc answer, and its key. The next question of a
     /// request must be seen first too.
     fn ask_row(&self) -> Option<(usize, u64)> {

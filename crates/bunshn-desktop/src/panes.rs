@@ -239,6 +239,17 @@ impl BunshnApp {
         open.map_or_else(Vec::new, |id| self.nav().below(id))
     }
 
+    /// The helpers below the open chat that can be read: whose they are, their call and title.
+    pub(crate) fn helpers_here(&self) -> Vec<(ThreadId, String, String)> {
+        let of = |w: &Worker| match &w.of {
+            Of::Helper(call) if self.helpers.opens(&w.under, call) => {
+                Some((w.under.clone(), call.clone(), w.title.clone()))
+            }
+            _ => None,
+        };
+        self.work.rows.iter().filter_map(|(_, w)| of(w)).collect()
+    }
+
     /// How a sub-thread stands.
     fn thread_worker(&self, t: &Thread) -> Worker {
         let tl = self.kids.tl.get(&t.id);
@@ -1156,14 +1167,7 @@ impl BunshnApp {
         let its = app.read(cx);
         let now = crate::timeline::now_ms();
         let rows = its.menu_rows();
-        let helpers: Vec<_> = (its.work.rows.iter())
-            .filter_map(|(_, w)| match &w.of {
-                Of::Helper(call) if its.helpers.opens(&w.under, call) => {
-                    Some((w.under.clone(), call.clone(), w.title.clone()))
-                }
-                _ => None,
-            })
-            .collect();
+        let helpers = its.helpers_here();
         let mut menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
         if rows.shown.is_empty() {
             menu = menu.item(PopupMenuItem::label("Nothing working or recently finished"));

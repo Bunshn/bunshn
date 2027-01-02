@@ -83,7 +83,9 @@ fn said(reply: &str) -> (String, Option<String>) {
 
 /// The first sentence of a line.
 pub fn sentence(line: &str) -> &str {
-    let ends = [". ", "! ", "? "].iter().filter_map(|e| line.find(e));
+    let ends = [". ", "! ", "? "]
+        .into_iter()
+        .flat_map(|e| line.match_indices(e).map(|(at, _)| at));
     // "e.g. this" ends nothing: what follows an end begins anew.
     let new = |at: &usize| line[at + 2..].starts_with(|c: char| !c.is_lowercase());
     ends.filter(new).min().map_or(line, |at| &line[..=at])

@@ -5470,7 +5470,8 @@ impl Store {
         })
     }
 
-    /// Archive or restore a thread and everything below it. A restored thread that is settled
+    /// Archive a thread with what is settled along with it, or restore it with everything below it:
+    /// the fork of a main thread is a main thread itself and stays. A restored thread that is settled
     /// waits its days again, or `auto_archive` would take it back at once.
     fn archive_thread(
         &mut self,
@@ -5481,7 +5482,10 @@ impl Store {
         if archived && self.is_default(thread_id)? {
             return Err(bad("a project's default thread cannot be archived"));
         }
-        let ids = self.subtree(&thread.id)?;
+        let ids = match archived {
+            true => self.settles_with(&thread.id)?,
+            false => self.subtree(&thread.id)?,
+        };
         if archived {
             let mut aside = false;
             let threads = self.threads()?;
@@ -9821,6 +9825,16 @@ mod tests {
         assert!(s.ctx(&c.id).unwrap().thread.archived);
         archive(&mut s, &t.id, false).unwrap();
         assert!(!s.ctx(&c.id).unwrap().thread.archived);
+        // Its fork has a row of its own in the list, and stays there.
+        let Response::Thread(fork) = s
+            .child_thread(&t.id, ThreadOrigin::Fork, "f".into(), None, None, false)
+            .unwrap()
+        else {
+            panic!("fork")
+        };
+        archive(&mut s, &t.id, true).unwrap();
+        assert!(s.ctx(&c.id).unwrap().thread.archived);
+        assert!(!s.ctx(&fork.id).unwrap().thread.archived);
     }
 
     #[test]

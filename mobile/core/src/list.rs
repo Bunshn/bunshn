@@ -47,7 +47,7 @@ pub fn pin(t: &Thread) -> Option<i64> {
 }
 
 /// In the order of the list.
-fn sort<'a>(mut all: Vec<(&'a Thread, Stand)>) -> Vec<(&'a Thread, Stand)> {
+fn sort(mut all: Vec<(&Thread, Stand)>) -> Vec<(&Thread, Stand)> {
     all.sort_by_key(|(t, _)| {
         let pin = (pin(t).is_none(), pin(t));
         (!t.projectless(), pin, Reverse(t.updated_at))
@@ -136,14 +136,15 @@ impl State {
         rows
     }
 
+    /// `id` and what is settled and archived with it.
+    fn with(&self, id: &ThreadId) -> Vec<&Thread> {
+        let one = bunshn_protocol::one_main(&self.projects);
+        bunshn_protocol::settled_with(&self.threads, one, id)
+    }
+
     /// The threads that work among `id` and what is settled with it.
     pub fn working_with(&self, id: &ThreadId) -> Vec<ThreadId> {
-        let all = bunshn_protocol::settled_with(
-            &self.threads,
-            bunshn_protocol::one_main(&self.projects),
-            id,
-        )
-        .into_iter();
+        let all = self.with(id).into_iter();
         all.filter(|t| !t.archived && t.status == ThreadStatus::Working)
             .map(|t| t.id.clone())
             .collect()
@@ -179,10 +180,13 @@ impl State {
         let main = project.is_some() || t.projectless() && t.parent_id.is_none();
         // Archived ones go too.
         let goes = !main && !self.busy(id);
+        // The fork of a main thread stays.
+        let idle = |t: &&Thread| t.status == ThreadStatus::Idle;
+        let rests = !main && self.with(id).iter().all(idle);
         Some(Menu {
             pinned: root.then_some(t.pinned_at.is_some()),
             settled: (!main && !t.archived).then_some(t.settled_at.is_some()),
-            archived: (t.archived || goes).then_some(t.archived),
+            archived: (t.archived || rests).then_some(t.archived),
             delete: goes.then(|| deleted_with(&self.threads, id)),
             branch: !t.archived,
         })

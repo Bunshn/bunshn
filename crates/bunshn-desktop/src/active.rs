@@ -39,6 +39,9 @@ impl BunshnApp {
         };
         let height = window_h - below;
         let permit = self.render_ask_open(height * 0.5, cx);
+        if permit.is_none() {
+            self.below.cards.borrow_mut().hidden();
+        }
         if waiting.is_empty() && line.is_none() && permit.is_none() {
             return None;
         }

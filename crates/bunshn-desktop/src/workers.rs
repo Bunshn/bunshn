@@ -657,8 +657,12 @@ impl BunshnApp {
             true => "chevron-down",
             false => "chevron-right",
         };
+        // The one that asks before one that works.
         let first = (kids.iter())
-            .find(|id| self.work_of(id).is_some_and(|w| !w.state.over()))
+            .filter_map(|id| Some((id, self.work_of(id)?.state)))
+            .filter(|(_, state)| !state.over())
+            .min_by_key(|(_, state)| !matches!(state, State::NeedsYou | State::Below))
+            .map(|(id, _)| id)
             .or(kids.first())
             .cloned();
         let head = div()

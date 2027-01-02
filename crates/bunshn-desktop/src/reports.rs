@@ -1669,7 +1669,7 @@ mod tests {
         cx.simulate_click(at, Modifiers::none());
         draw(cx);
         let id = ThreadId(uuid(100));
-        assert_eq!(read_marks(&asked), [id.clone()]);
+        assert_eq!(read_marks(&asked), std::slice::from_ref(&id));
         assert!(!app.read_with(cx, |app, cx| app.kid_beside(&id, cx)));
     }
 
