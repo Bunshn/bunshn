@@ -631,6 +631,9 @@ pub struct HarnessInfo {
     pub version: Option<String>,
 }
 
+/// How `LimitState::Unknown` ends when nobody is signed in to the harness: the apps read it.
+pub const NOT_SIGNED_IN: &str = " is not signed in.";
+
 /// `SkillsAsked::failed` of a harness that the server's computer does not have.
 pub const NOT_INSTALLED: &str = "not installed";
 

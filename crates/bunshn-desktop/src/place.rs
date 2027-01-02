@@ -232,6 +232,14 @@ impl PartialEq for Moved {
     }
 }
 
+/// Where the Terminal was before [`Places::as_before`].
+#[derive(Debug, Clone, Copy)]
+pub struct Before {
+    /// Where it was open, if not under the chat already.
+    was: Option<Strip>,
+    under: bool,
+}
+
 /// Where every open tool is. A tool is in one place only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(from = "Saved", into = "Saved")]
@@ -568,6 +576,42 @@ impl Places {
         }
     }
 
+    /// The old places, where the new layout can have them: the Terminal under the chat. The tools
+    /// beside it came along as they were.
+    pub fn as_before(&mut self) -> Before {
+        use PanelTab::Terminal;
+        let before = Before {
+            was: self.place(Terminal).filter(|s| *s != Strip::Below),
+            under: self.under.contains(&Terminal),
+        };
+        if before.was.is_some() {
+            // It may always go there.
+            let _ = self.arrange(Terminal, Spot::Below);
+        } else if !before.under {
+            self.under.push(Terminal);
+        }
+        // The chat's side panel takes the place of the Session tab: its old place goes here.
+        before
+    }
+
+    /// Takes [`Self::as_before`] back. What the user moved since stays.
+    pub fn back_from(&mut self, before: Before) {
+        use PanelTab::Terminal;
+        let moved_it = before.was.is_some() || !before.under;
+        let below = moved_it && self.place(Terminal) == Some(Strip::Below);
+        if !before.under {
+            self.under.retain(|t| *t != Terminal);
+        }
+        if below {
+            let back = match before.was {
+                Some(Strip::Tabs | Strip::Own(_)) => Spot::Window,
+                None if self.opens != Opens::Dock => Spot::Window,
+                _ => Spot::Beside,
+            };
+            let _ = self.arrange(Terminal, back);
+        }
+    }
+
     /// Bring `tool` to the front where it is. Closed, it opens where the setting says.
     pub fn open(&mut self, tool: PanelTab) -> Strip {
         let to = self.goes_to(tool);
@@ -579,8 +623,9 @@ impl Places {
     pub fn goes_to(&self, tool: PanelTab) -> Strip {
         match self.place(tool) {
             Some(here) => here,
-            None if self.opens != Opens::Dock && Self::can_leave(tool) => self.window_for(tool),
+            // Where it was last says more than where tools open.
             None if self.under.contains(&tool) => Strip::Below,
+            None if self.opens != Opens::Dock && Self::can_leave(tool) => self.window_for(tool),
             None => Strip::Dock,
         }
     }
@@ -952,6 +997,47 @@ mod tests {
     }
 
     // ---- where a tool opens ---------------------------------------------------------------
+
+    #[core::prelude::v1::test]
+    fn as_before_puts_the_terminal_under_the_chat_and_can_be_taken_back() {
+        use PanelTab::{Diff, Terminal};
+        // Closed: it opens under the chat.
+        let mut p = Places::docked(&[Diff]);
+        let was = p.as_before();
+        assert_eq!(p.goes_to(Terminal), Strip::Below);
+        assert_eq!(p.place(Diff), Some(Strip::Dock));
+        p.back_from(was);
+        assert_eq!(p.goes_to(Terminal), Strip::Dock);
+        // Opened under the chat since: that was "As before", and Undo takes it along.
+        let was = p.as_before();
+        p.open(Terminal);
+        p.back_from(was);
+        assert_eq!(p.place(Terminal), Some(Strip::Dock));
+        p.close(Terminal);
+        // Open beside the chat: it moves, and moves back.
+        p.open(Terminal);
+        let was = p.as_before();
+        assert_eq!(p.place(Terminal), Some(Strip::Below));
+        p.back_from(was);
+        assert_eq!(p.place(Terminal), Some(Strip::Dock));
+        // Tools that open in windows: the Terminal had its place under the chat all the same.
+        let mut windows = Places::default();
+        windows.set_opens(Opens::Windows);
+        let was = windows.as_before();
+        assert_eq!(windows.goes_to(Terminal), Strip::Below);
+        windows.back_from(was);
+        assert_eq!(windows.goes_to(Terminal), Strip::Own(Terminal));
+        windows.open(Terminal);
+        let was = windows.as_before();
+        assert_eq!(windows.place(Terminal), Some(Strip::Below));
+        windows.back_from(was);
+        assert_eq!(windows.place(Terminal), Some(Strip::Own(Terminal)));
+        // Moved by the user since: it stays.
+        let was = p.as_before();
+        p.arrange(Terminal, Spot::Beside).unwrap();
+        p.back_from(was);
+        assert_eq!(p.place(Terminal), Some(Strip::Dock));
+    }
 
     #[test]
     fn a_tool_opens_where_the_setting_says() {

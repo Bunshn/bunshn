@@ -361,6 +361,8 @@ impl BunshnApp {
         self.limits.front = front;
         if front {
             self.limits_look(cx);
+            // Back from signing in, perhaps.
+            self.ready_look(true, cx);
         }
     }
 

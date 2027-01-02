@@ -294,7 +294,12 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             }
         },
     ) { inner ->
-        if (chat.setup != null && chat.items.isEmpty()) Greeting(if (chat.setup?.checkout == "") "" else chat.project, Modifier.padding(inner))
+        if (chat.setup != null && chat.items.isEmpty()) {
+            LaunchedEffect(Unit) { app.core.firstStartAgain() }
+            val version = app.changes()
+            val agents = remember(version) { app.core.firstStart() }
+            Greeting(if (chat.setup?.checkout == "") "" else chat.project, agents, Modifier.padding(inner))
+        }
         // Back from a sub-thread, its parent's chat is where it was.
         else if (chat.missing) Box(Modifier.padding(inner).fillMaxSize().padding(28.dp), Alignment.Center) {
             Text(

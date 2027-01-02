@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- A new install opens on the message box, with which agents are ready; after an update one line says that things have moved, and "As before" puts the Terminal under the chat again; notices no longer cover the chat.
 - Widgets can keep themselves up to date, also while the app is closed: an agent gives one a small script, and Bunshn asks you once before it may fetch from a website, run a command or use a key.
 - In a question such as "Delete?", Enter now presses the button you moved to with Tab, so on Cancel it cancels; and on a page such as Automations only that page is highlighted in the thread list. (computer)
 - The pull request beside the chat is now a card like Plan, so your phone has it too: you can read its checks there, push, update and merge.

@@ -533,6 +533,8 @@ pub struct Settings {
     pub last_editor: String,
     /// The user was told that agents share notes.
     pub memory_told: bool,
+    /// Settings from before the new layout: one line says that things have moved, until answered.
+    pub say_moved: bool,
     /// Where each window was, by its name (`windows.rs`).
     pub windows: crate::window_place::Places,
     /// [`SETTINGS_VERSION`] of the build that wrote the file; 0 in files from before it.
@@ -553,10 +555,13 @@ pub struct Settings {
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
 /// 1: the calm UI (Ai, flat sidebar, one-line rows). 2: the Inbox instead of the flat list.
-pub const SETTINGS_VERSION: u32 = 2;
+/// 3: the new layout.
+pub const SETTINGS_VERSION: u32 = 3;
 /// There once this data folder's settings were saved by a build that has made the move from the
 /// plain list.
 const LIST_MOVED: &str = "desktop.list-moved";
+/// The same for the new layout: an older build drops `say_moved`, and is not to bring it back.
+const LAYOUT_MOVED: &str = "desktop.layout-moved";
 
 impl Default for Settings {
     fn default() -> Self {
@@ -628,6 +633,7 @@ impl Default for Settings {
             own_editor: String::new(),
             last_editor: String::new(),
             memory_told: false,
+            say_moved: false,
             windows: Default::default(),
             version: SETTINGS_VERSION,
             look_reset: false,
@@ -718,6 +724,8 @@ impl Settings {
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self {
                 new_device: true,
+                // Nothing changed for a new user: nothing to tell.
+                memory_told: true,
                 ..Self::default()
             },
             Err(e) => unread(e),
@@ -732,6 +740,9 @@ impl Settings {
         // an older build saves version 1 again.
         if s.version < 2 && s.group == Group::None && !dir.join(LIST_MOVED).exists() {
             s.group = Group::Inbox;
+        }
+        if s.version < 3 && !s.new_device && !dir.join(LAYOUT_MOVED).exists() {
+            s.say_moved = true;
         }
         s.version = SETTINGS_VERSION;
         if let Some(old) = s.notifications.take() {
@@ -761,6 +772,7 @@ impl Settings {
         std::fs::rename(&tmp, Self::path(dir))?;
         // Beside the file, where an older build leaves it. Without it the move only runs again.
         let _ = std::fs::write(dir.join(LIST_MOVED), "");
+        let _ = std::fs::write(dir.join(LAYOUT_MOVED), "");
         Ok(())
     }
 }
@@ -784,6 +796,31 @@ mod tests {
         assert_eq!(back.new_opens("p"), NewOpens::Default);
         assert_eq!(back.new_opens("q"), NewOpens::Fresh);
         assert!(!back.harness_enabled("opencode"));
+    }
+
+    #[core::prelude::v1::test]
+    fn only_settings_from_before_the_new_layout_say_that_things_moved() {
+        let dir = std::env::temp_dir().join(format!("bunshn-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A new install: nothing moved, and nothing to tell about notes.
+        let new = Settings::load(&dir);
+        assert!(!new.say_moved && new.memory_told);
+        // As 0.5 wrote it.
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = r#"{"theme":"mocha","details_open":true,"panel_tab":"files","panel_tabs":["diff","files"],"terminal_height":250.0,"version":2}"#;
+        std::fs::write(dir.join("desktop.json"), old).unwrap();
+        let mut s = Settings::load(&dir);
+        assert!(s.say_moved && !s.memory_told);
+        // Until it is answered, also after a restart.
+        s.save(&dir).unwrap();
+        assert!(Settings::load(&dir).say_moved);
+        s.say_moved = false;
+        s.save(&dir).unwrap();
+        assert!(!Settings::load(&dir).say_moved);
+        // An older build saves its own version again: still answered.
+        std::fs::write(dir.join("desktop.json"), old).unwrap();
+        assert!(!Settings::load(&dir).say_moved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[core::prelude::v1::test]
@@ -929,7 +966,7 @@ mod tests {
             chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
             chat_line_height reply_font code_block_size zoom auto_archive_days \
             files_tree_right notify sub_threads cards_flipped tab_labels activity_alone \
-            delete_branch auto_update own_editor last_editor memory_told";
+            delete_branch auto_update own_editor last_editor memory_told say_moved";
         let kept: Vec<&str> = KEPT.split_whitespace().collect();
         let cleared: Vec<&str> = CLEARED.split_whitespace().collect();
         // With the fields that a default file leaves out.
@@ -986,6 +1023,8 @@ mod tests {
         let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
         let mut before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
         before["version"] = SETTINGS_VERSION.into();
+        // It is also from before the new layout.
+        before["say_moved"] = true.into();
         assert_eq!(loaded, before);
         assert!(!dir.join("desktop.json.bad").exists());
         std::fs::remove_dir_all(&dir).ok();

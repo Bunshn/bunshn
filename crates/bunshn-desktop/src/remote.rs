@@ -292,8 +292,9 @@ impl BunshnApp {
             let (dot, state) = match &e.status {
                 crate::net::Status::Connected => (
                     pal.success,
-                    match (&e.cfg.kind, bunshn_client::load_pairing(&self.data_dir)) {
-                        (Kind::Local, Ok(p)) => format!("bunshn-server on {}", p.addr),
+                    match e.cfg.kind {
+                        // Its address is of no use to the user.
+                        Kind::Local => "Connected".to_owned(),
                         _ => e.cfg.describe(),
                     },
                 ),
