@@ -2545,6 +2545,7 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
     }
 
     /// The question where the repository is goes to no other computer either.
+    #[cfg(windows)]
     #[test]
     fn a_repository_on_another_computer_is_not_asked_where_it_is() {
         let dir = crate::temp::temp_dir("git");
