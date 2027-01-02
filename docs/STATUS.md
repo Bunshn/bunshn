@@ -1,12 +1,12 @@
 # Status log
 
-What is built, in the order it was built: a feature-to-file index for finding code. Where a later entry replaced an earlier design, the earlier entry points to it. The protocol is v18 (`PROTOCOL_VERSION`; v3 when the desktop began sending `Request::GetTimelinePage`, which a v2 server cannot decode; v4 when every token began to expire; v5 when `Thread` and `Project` gained fields an older client cannot read in a snapshot; v6 when the server began to keep unsent text; v7 with the scratchpad; the later ones are in `docs/PROTOCOL.md`). Changes are append-only; one an older peer cannot read bumps the version. Open work is under "Next" at the end. Add one line per shipped feature; keep rules in `CLAUDE.md`.
+What is built, in the order it was built: a feature-to-file index for finding code. Where a later entry replaced an earlier design, the earlier entry points to it. The protocol is v40 (`PROTOCOL_VERSION`; v3 when the desktop began sending `Request::GetTimelinePage`, which a v2 server cannot decode; v4 when every token began to expire; v5 when `Thread` and `Project` gained fields an older client cannot read in a snapshot; v6 when the server began to keep unsent text; v7 with the scratchpad; the later ones are in `docs/PROTOCOL.md`). Changes are append-only; one an older peer cannot read bumps the version. Open work is under "Next" at the end. Add one line per shipped feature; keep rules in `CLAUDE.md`.
 
 | Milestone | State |
 |---|---|
 | M0 foundation, M1 Claude Code, M2 all harnesses | done (real Codex smoke deferred) |
 | M3 checkpoints, M4 worktrees and git, M5 remote, M6 terminal, M7 code intelligence | done |
-| UI passes 1–3, child threads, agent tools, automations, dictation, previews, Overview | done |
+| UI passes 1–3, child threads, agent tools, automations, dictation, previews, Observability (was Overview) | done |
 
 - M0 (foundation) done: protocol v1, QUIC transport with pinned cert + token, SQLite event log with snapshot/replay, desktop sidebar of projects and threads with live updates, auto-reconnect.
 - M1 server and protocol done (protocol v2): Claude Code runs as one `claude` child per thread (`crates/bunshn-server/src/claude.rs`, trait in `provider.rs`), with streamed text (ephemeral `TextDelta`), tool calls, approvals, interrupt, `--resume` after restart, per-project default thread. Verified CLI protocol: `docs/providers/claude-code.md`. Tests use a fake `claude` (`tests/support/fake_claude.rs`, fixtures in `tests/fixtures/claude`); the real smoke test is `cargo test -p bunshn-server --test integration -- --ignored real_claude`. `BUNSHN_CLAUDE_BIN` overrides the executable.

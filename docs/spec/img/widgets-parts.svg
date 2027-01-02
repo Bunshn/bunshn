@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 810" width="1228" height="810">
+<rect width="1228" height="810" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">The parts, all from GPUI kit</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">Sorted by what they are for. Groups, tabs, folding sections and columns arrange them.</text>
+<text x="24" y="112.3" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">To show</text>
+<rect x="24.5" y="132.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="37" y="155.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Text, with Markdown</text>
+<text x="37" y="205.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Due on</text>
+<text x="84.4" y="205.1" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Friday</text>
+<text x="123.4" y="205.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">, see</text>
+<text x="156.5" y="205.1" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">notes.md</text>
+<rect x="323" y="132.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="335.5" y="155.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Facts</text>
+<text x="335.5" y="192.4" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Version</text>
+<text x="562.8" y="192.4" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">2.4.0</text>
+<text x="335.5" y="218.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Branch</text>
+<text x="549.1" y="218.3" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">release</text>
+<rect x="621.5" y="132.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="634" y="155.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">List</text>
+<g transform="translate(642 179) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="665" y="190.6" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Linux</text>
+<text x="866.2" y="190.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">4m</text>
+<g transform="translate(642 220) scale(0.583)" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></g>
+<text x="665" y="231.6" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Windows</text>
+<text x="853.3" y="231.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">failed</text>
+<rect x="920" y="132.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="932.5" y="155.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Table</text>
+<text x="932.5" y="183" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">File</text>
+<text x="1164.9" y="183" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Size</text>
+<text x="932.5" y="208.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">app.js</text>
+<text x="1150" y="208.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">184 kB</text>
+<text x="932.5" y="234.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">app.css</text>
+<text x="1155.8" y="234.7" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">22 kB</text>
+<rect x="24.5" y="258.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="37" y="281.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tree</text>
+<g transform="translate(37 307.9) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<g transform="translate(57 306.9) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g>
+<text x="79" y="318.4" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">src</text>
+<g transform="translate(57 332.7) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/></g>
+<text x="79" y="344.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">fetch.rs</text>
+<rect x="323" y="258.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="335.5" y="281.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Chart</text>
+<rect x="335.5" y="336.8" width="20" height="18" rx="3" fill="#ff6b47"/>
+<rect x="362.5" y="324.8" width="20" height="30" rx="3" fill="#ff6b47"/>
+<rect x="389.5" y="330.8" width="20" height="24" rx="3" fill="#ff6b47"/>
+<rect x="416.5" y="308.8" width="20" height="46" rx="3" fill="#ff6b47"/>
+<rect x="443.5" y="316.8" width="20" height="38" rx="3" fill="#ff6b47"/>
+<rect x="470.5" y="300.8" width="20" height="54" rx="3" fill="#ff6b47"/>
+<rect x="621.5" y="258.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="634" y="281.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Steps</text>
+<rect x="634" y="315.8" width="22" height="22" rx="11" fill="#ff6b47"/>
+<g transform="translate(638.5 320.3) scale(0.542)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></g>
+<text x="663" y="331.4" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Notes</text>
+<rect x="706.2" y="325.8" width="105.5" height="2" fill="#2f3d52"/>
+<rect x="818.7" y="315.8" width="22" height="22" rx="11" fill="#ff6b47"/>
+<text x="826" y="331.1" font-family="Inter, sans-serif" font-size="12" fill="#141b26">2</text>
+<text x="847.7" y="331.4" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Publish</text>
+<rect x="920" y="258.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="932.5" y="281.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Progress</text>
+<text x="932.5" y="324.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Upload</text>
+<text x="1162.2" y="324.9" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">62%</text>
+<rect x="932.5" y="336.7" width="258.5" height="6" rx="3" fill="#243042"/>
+<rect x="932.5" y="336.7" width="160.3" height="6" rx="3" fill="#ff6b47"/>
+<rect x="24.5" y="384.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="37" y="407.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Changes of a file</text>
+<rect x="37" y="424.4" width="258.5" height="56.8" rx="6" fill="#0d131b"/>
+<rect x="37" y="432.4" width="258.5" height="20.4" fill="#f0506e" fill-opacity="0.2"/>
+<text x="47" y="446.4" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">- let n = 3;</text>
+<rect x="37" y="452.8" width="258.5" height="20.4" fill="#50b487" fill-opacity="0.2"/>
+<text x="47" y="466.8" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">+ let n = 4;</text>
+<rect x="323" y="384.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="335.5" y="407.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Code</text>
+<text x="335.5" y="456.1" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">cargo test -p shop</text>
+<rect x="621.5" y="384.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="634" y="407.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Notice</text>
+<g transform="translate(634 445.8) scale(0.583)" fill="none" stroke="#efc46a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></g>
+<text x="656" y="457.4" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Signing key ends in 9 days</text>
+<rect x="920" y="384.1" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="932.5" y="407.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tags</text>
+<rect x="932.5" y="441.8" width="41.1" height="22" rx="6" fill="#243042"/>
+<text x="940.5" y="457.1" font-family="Inter, sans-serif" font-size="12" fill="#e3e9f2">beta</text>
+<rect x="981.6" y="441.8" width="55.4" height="22" rx="6" fill="#243042"/>
+<text x="989.6" y="457.1" font-family="Inter, sans-serif" font-size="12" fill="#e3e9f2">3 open</text>
+<text x="24" y="528.6" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">To enter</text>
+<rect x="24.5" y="548.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="37" y="571.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Text field</text>
+<rect x="37.5" y="602.6" width="257.5" height="29" rx="6" fill="#141b26" stroke="#2f3d52"/>
+<text x="47" y="621.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2.4.0</text>
+<rect x="323" y="548.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="335.5" y="571.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Choice</text>
+<rect x="336" y="602.6" width="257.5" height="29" rx="6" fill="#141b26" stroke="#2f3d52"/>
+<text x="345.5" y="621.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Stable</text>
+<g transform="translate(572 611.1) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<rect x="621.5" y="548.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="634" y="571.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Date</text>
+<rect x="634.5" y="602.6" width="257.5" height="29" rx="6" fill="#141b26" stroke="#2f3d52"/>
+<text x="644" y="621.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">9 January</text>
+<g transform="translate(868.5 610.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v3"/><path d="M16 2v3"/><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18"/></g>
+<rect x="920" y="548.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="932.5" y="571.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Buttons</text>
+<rect x="933" y="602.6" width="70.6" height="29" rx="6" fill="#ff6b47"/>
+<text x="945.5" y="621.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Publish</text>
+<rect x="1012.6" y="602.6" width="64.8" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="1025.1" y="621.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Check</text>
+<rect x="24.5" y="674.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="37" y="697.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Switch</text>
+<text x="37" y="747.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Tell the team</text>
+<rect x="265.5" y="734.6" width="30" height="17" rx="8.5" fill="#ff6b47"/>
+<rect x="280.5" y="736.6" width="13" height="13" rx="6.5" fill="#141b26"/>
+<rect x="323" y="674.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="335.5" y="697.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Check boxes</text>
+<rect x="335.5" y="735.1" width="16" height="16" rx="4" fill="#ff6b47"/>
+<g transform="translate(337.5 737.1) scale(0.5)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></g>
+<text x="359.5" y="747.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Windows</text>
+<rect x="621.5" y="674.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="634" y="697.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">One of several</text>
+<rect x="634.5" y="735.6" width="15" height="15" rx="8" fill="none" stroke="#ff6b47"/>
+<text x="658" y="747.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Now</text>
+<rect x="694.5" y="735.6" width="15" height="15" rx="8" fill="none" stroke="#93a1b5"/>
+<text x="718" y="747.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Later</text>
+<rect x="920" y="674.4" width="283.5" height="111" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="932.5" y="697.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Slider</text>
+<rect x="932.5" y="740.1" width="220" height="6" rx="3" fill="#243042"/>
+<rect x="932.5" y="740.1" width="120" height="6" rx="3" fill="#ff6b47"/>
+<rect x="1044.5" y="735.1" width="16" height="16" rx="8" fill="#e3e9f2"/>
+</svg>

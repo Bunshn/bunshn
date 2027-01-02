@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 647" width="1228" height="647">
+<rect width="1228" height="647" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">Trouble shows where it belongs, with the way out</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">One line or one card, never a window over your work. Each says what happened and has the button that helps.</text>
+<text x="24" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">An agent is signed out</text>
+<text x="24" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Above the message box. Your message is kept.</text>
+<rect x="24.5" y="154.4" width="577" height="189" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c2"><rect x="25" y="154.9" width="576" height="188" rx="9"/></clipPath><g clip-path="url(#c2)">
+<rect x="25" y="154.9" width="576" height="188" fill="#2f3d52"/>
+<rect x="25" y="154.9" width="576" height="188" fill="#141b26"/>
+<rect x="41.5" y="217.4" width="543" height="47" rx="10" fill="#1b2431" stroke="#d9a441"/>
+<g transform="translate(54 233.9) scale(0.583)" fill="none" stroke="#efc46a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m10 17 5-5-5-5"/><path d="M15 12H3"/><path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/></g>
+<text x="77" y="245.5" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Claude Code</text>
+<text x="161.4" y="245.5" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">is signed out.</text>
+<rect x="356.9" y="226.4" width="139.5" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="369.4" y="245.5" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Use another agent</text>
+<rect x="506.4" y="226.4" width="67.1" height="29" rx="6" fill="#ff6b47"/>
+<text x="518.9" y="245.5" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Sign in</text>
+<rect x="41.5" y="277.4" width="543" height="51" rx="12" fill="#1b2431" stroke="#2f3d52"/>
+<text x="55" y="307.5" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Now update the docs too.</text>
+<g transform="translate(521 295.9) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>
+<rect x="543" y="288.9" width="28" height="28" rx="14" fill="#ff6b47"/>
+<g transform="translate(549.5 295.4) scale(0.625)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></g>
+</g>
+<text x="626" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">The agent stopped with an error</text>
+<text x="626" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">At the end of its work, in the chat. The thread is in Finished, marked.</text>
+<rect x="626.5" y="154.4" width="577" height="189" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c3"><rect x="627" y="154.9" width="576" height="188" rx="9"/></clipPath><g clip-path="url(#c3)">
+<rect x="627" y="154.9" width="576" height="188" fill="#2f3d52"/>
+<rect x="627" y="154.9" width="576" height="188" fill="#141b26"/>
+<rect x="988.6" y="168.9" width="198.4" height="38.3" rx="14" fill="#212c3c"/>
+<text x="1002.6" y="192.9" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Now update the docs too.</text>
+<rect x="643.5" y="219.7" width="543" height="47" rx="10" fill="#1b2431" stroke="#f0506e"/>
+<g transform="translate(656 236.2) scale(0.583)" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></g>
+<text x="679" y="247.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">The agent stopped: its service is overloaded.</text>
+<text x="1041.4" y="247.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Details</text>
+<rect x="1092.7" y="228.7" width="82.8" height="29" rx="6" fill="#ff6b47"/>
+<text x="1105.2" y="247.8" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Try again</text>
+</g>
+<text x="24" y="387.9" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">A widget of your own fails</text>
+<text x="24" y="417.6" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Only in the widget. It keeps its last data and says how old it is; after 3 failures in a row it stops.</text>
+<rect x="24.5" y="433" width="577" height="189" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c4"><rect x="25" y="433.5" width="576" height="188" rx="9"/></clipPath><g clip-path="url(#c4)">
+<rect x="25" y="433.5" width="576" height="188" fill="#2f3d52"/>
+<rect x="25" y="433.5" width="576" height="188" fill="#141b26"/>
+<rect x="41.5" y="448" width="543" height="116.7" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(55 460.5) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20v-9"/><path d="M14 7a4 4 0 0 1 4 4v3a6 6 0 0 1-12 0v-3a4 4 0 0 1 4-4z"/><path d="M14.12 3.88 16 2"/><path d="M21 21a4 4 0 0 0-3.81-4"/><path d="M21 5a4 4 0 0 1-3.55 3.97"/><path d="M22 13h-4"/><path d="M3 21a4 4 0 0 1 3.81-4"/><path d="M3 5a4 4 0 0 0 3.55 3.97"/><path d="M6 13H2"/><path d="m8 2 1.88 1.88"/><path d="M9 7.13V6a3 3 0 1 1 6 0v1.13"/></g>
+<text x="77" y="472.1" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Open bugs</text>
+<text x="518.4" y="471.8" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">your own</text>
+<text x="54" y="501.8" font-family="JetBrains Mono, monospace" font-size="12" fill="#93a1b5">SHOP-91</text>
+<text x="113.4" y="503.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Basket is empty</text>
+<g transform="translate(55 528.3) scale(0.583)" fill="none" stroke="#efc46a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></g>
+<text x="77" y="530.5" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Not updated since 14:05. Linear did not</text>
+<text x="77" y="549.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">answer.</text>
+<rect x="372.8" y="520.8" width="82.8" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="385.3" y="539.9" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Try again</text>
+<rect x="464.6" y="520.8" width="105.9" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="477.1" y="539.9" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Ask an agent</text>
+</g>
+<text x="626" y="387.9" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">Nothing to show</text>
+<text x="626" y="417.6" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">A tool says what will be here, in one sentence. A widget with nothing to show is hidden.</text>
+<rect x="626.5" y="433" width="577" height="189" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c5"><rect x="627" y="433.5" width="576" height="188" rx="9"/></clipPath><g clip-path="url(#c5)">
+<rect x="627" y="433.5" width="576" height="188" fill="#2f3d52"/>
+<rect x="627" y="433.5" width="576" height="188" fill="#141b26"/>
+<g transform="translate(904 502.1) scale(0.917)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/></g>
+<text x="762.8" y="548.1" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">No changes yet. What an agent edits shows here.</text>
+</g>
+</svg>

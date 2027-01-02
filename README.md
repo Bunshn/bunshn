@@ -19,14 +19,19 @@ Bunshn is written entirely in Rust with a native GPU-drawn UI. It starts fast an
   rewind a whole thread.
 - **Git built in:** a worktree per thread, commit with a generated message, push, open a pull
   request.
-- **Threads that work together:** sub-threads and forks; agents can start, message and wait on
-  other threads and set up automations.
+- **Threads that work together:** sub-threads as tabs, and forks; agents can start, message and wait
+  on other threads and set up automations.
+- **You stay in control:** "Always allow" for a thread, a project or everywhere, taken back in one
+  list; many tool calls in one script (Claude Code), each step still asked about.
 - **Understands your code:** syntax highlighting, language-server diagnostics and hover, a code
   map and symbol search, all also available to agents.
-- **Tools beside the chat:** context, activity, diff, files and preview tabs,
-  plus a terminal per thread.
+- **Tools beside the chat:** changes, files, terminal, sub-threads, scratchpad and a preview of your
+  own app, in groups and tabs you arrange.
+- **A panel for the chat:** plan, context, usage, pull request and cards that agents add, which can
+  keep themselves up to date.
 - **Rich chat:** Markdown, Mermaid diagrams, SVG and HTML previews, images.
-- **Overview:** see every agent's activity, cost and waits on one timeline.
+- **Observability:** every agent's activity, cost and waits on one timeline, down to a single step.
+- **Automations:** prompts that run on a schedule or when a thread finishes, on a page of their own.
 - **Remote machines:** pair another machine over QUIC, or reach it over SSH.
 - **Dictation:** local speech to text, optionally tidied into a prompt.
 
@@ -108,6 +113,9 @@ Or unpack the `.tar.gz` and start `bunshn-desktop` in the folder. Your threads a
 in `~/.local/share/bunshn` whichever you use. The script and the `.deb` work from the first release
 that has the installers.
 
+The server needs the C++ library `libstdc++` (package `libstdc++6`). The `.deb` brings it in; the
+script does not check for it, and a bare server system may lack it.
+
 ### macOS
 
 For Apple Silicon (M1 or later) with macOS 12 or later. There are only **test builds** so far. They pass
@@ -163,7 +171,7 @@ Or hand it to a coding agent:
 
 ## More
 
-[User guide](docs/USER_GUIDE.md) · [Developing](docs/DEVELOPING.md) · [Wire protocol](docs/PROTOCOL.md) · [Contributing](CONTRIBUTING.md) · [Help](SUPPORT.md) · [About and acknowledgements](docs/ABOUT.md) ·
+[User guide](docs/USER_GUIDE.md) · [Design](docs/spec/README.md) · [Developing](docs/DEVELOPING.md) · [Wire protocol](docs/PROTOCOL.md) · [Contributing](CONTRIBUTING.md) · [Help](SUPPORT.md) · [About and acknowledgements](docs/ABOUT.md) ·
 [Security](SECURITY.md)
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

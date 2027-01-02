@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 407" width="1228" height="407">
+<rect width="1228" height="407" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">A message is more than text</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">Everything you add stands above the text, and can be taken out again. The speaker reads each reply aloud while it is on.</text>
+<rect x="282.5" y="93.8" width="663" height="73" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<rect x="287" y="98.3" width="654" height="32" rx="6" fill="#243042"/>
+<g transform="translate(295 107.3) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/></g>
+<text x="318" y="118.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">fetch.rs</text>
+<text x="915.5" y="118.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">src</text>
+<g transform="translate(295 139.3) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 12.5 8 15l2 2.5"/><path d="m14 12.5 2 2.5-2 2.5"/></g>
+<text x="318" y="150.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">fetch_test.rs</text>
+<text x="905.7" y="150.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">tests</text>
+<rect x="282.5" y="175.8" width="663" height="197.8" rx="14" fill="#1b2431" stroke="#2f3d52"/>
+<rect x="297.5" y="188.8" width="53" height="53" rx="8" fill="#243042" stroke="#2f3d52"/>
+<g transform="translate(314 205.3) scale(0.833)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></g>
+<rect x="359.5" y="188.8" width="53" height="53" rx="8" fill="#243042" stroke="#2f3d52"/>
+<g transform="translate(376 205.3) scale(0.833)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></g>
+<rect x="297" y="256.3" width="114.6" height="30" rx="8" fill="#243042"/>
+<g transform="translate(306 264.3) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M14 2v5a1 1 0 0 0 1 1h5"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></g>
+<text x="326" y="275.2" font-family="Inter, sans-serif" font-size="12.5" fill="#e3e9f2">server.log</text>
+<g transform="translate(390.6 265.3) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g>
+<rect x="419.6" y="256.3" width="183.3" height="30" rx="8" fill="#243042"/>
+<g transform="translate(428.6 264.3) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 14a2 2 0 0 0 2-2V8h-2"/><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/><path d="M8 14a2 2 0 0 0 2-2V8H8"/></g>
+<text x="448.6" y="275.2" font-family="Inter, sans-serif" font-size="12.5" fill="#e3e9f2">fetch.rs, lines 12 to 14</text>
+<g transform="translate(581.9 265.3) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g>
+<text x="297" y="314.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">It still fails like in these pictures. Look at</text>
+<text x="544" y="314.3" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#ff6b47">@fet</text>
+<g transform="translate(297 340.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></g>
+<text x="319" y="351.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Claude Code · model</text>
+<g transform="translate(450.2 341.1) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<g transform="translate(470.2 340.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></g>
+<text x="492.2" y="351.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Asks first</text>
+<g transform="translate(557.6 341.1) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<rect x="843" y="333.1" width="28" height="28" rx="7" fill="#243042"/>
+<g transform="translate(849 339.1) scale(0.667)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></g>
+<g transform="translate(879 339.1) scale(0.667)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>
+<rect x="903" y="333.1" width="28" height="28" rx="14" fill="#ff6b47"/>
+<g transform="translate(910 340.1) scale(0.583)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></g>
+</svg>

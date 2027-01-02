@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 618" width="1228" height="618">
+<rect width="1228" height="618" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">The mic is always in reach</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">In the list it starts a new thread, in the chat it answers, in a tool it speaks about what you see. Swipe between them, or use the button at the top.</text>
+<rect x="24.5" y="93.8" width="259" height="499" rx="26" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c0"><rect x="25" y="94.3" width="258" height="498" rx="25"/></clipPath><g clip-path="url(#c0)">
+<text x="53" y="129.7" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#e3e9f2">Threads</text>
+<g transform="translate(211 115.8) scale(0.708)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-4.34-4.34"/><circle cx="11" cy="11" r="8"/></g>
+<g transform="translate(238 115.8) scale(0.708)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></g>
+<text x="55" y="183.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#93a1b5">Needs you</text>
+<text x="117.8" y="183.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#e3e9f2">1</text>
+<text x="55" y="218.1" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Retry when the network i…</text>
+<rect x="245" y="209.6" width="8" height="8" rx="4" fill="#efc46a"/>
+<text x="55" y="259.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#93a1b5">Finished</text>
+<text x="106.1" y="259.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#e3e9f2">2</text>
+<text x="55" y="294.1" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Release 2.4</text>
+<text x="241" y="293.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1h</text>
+<text x="55" y="332.1" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Trip to Norway</text>
+<text x="232" y="331.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tue</text>
+<text x="55" y="373.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#93a1b5">Working</text>
+<text x="105.7" y="373.3" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#e3e9f2">1</text>
+<text x="55" y="408.1" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Faster product search</text>
+<g transform="translate(240 396.8) scale(0.929)"><path d="M10.5 3.5A5 5 0 1 0 10.5 10.5" fill="none" stroke="#ff6b47" stroke-width="1.7" stroke-linecap="round"/></g>
+<g transform="translate(53 509.3) scale(0.833)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></g>
+<rect x="125" y="486.3" width="66" height="66" rx="33" fill="#ff6b47"/>
+<g transform="translate(144 505.3) scale(1.167)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>
+<rect x="139" y="571.3" width="6" height="6" rx="3" fill="#e3e9f2"/>
+<rect x="151" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+<rect x="163" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+</g>
+<rect x="302.5" y="93.8" width="259" height="499" rx="26" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c1"><rect x="303" y="94.3" width="258" height="498" rx="25"/></clipPath><g clip-path="url(#c1)">
+<g transform="translate(331 115.8) scale(0.708)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></g>
+<text x="358" y="129.1" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Retry when the net…</text>
+<g transform="translate(516 115.8) scale(0.708)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></g>
+<rect x="409" y="164.3" width="124" height="38.3" rx="14" fill="#212c3c"/>
+<text x="423" y="188.3" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Try four times.</text>
+<text x="331" y="232.6" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">The fetcher now tries four</text>
+<text x="331" y="256.6" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">times.</text>
+<rect x="329.5" y="424.8" width="205" height="43" rx="10" fill="#1b2431" stroke="#d9a441"/>
+<rect x="342" y="442.3" width="8" height="8" rx="4" fill="#efc46a"/>
+<text x="358" y="451.1" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Docs</text>
+<text x="396.4" y="451.1" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">asks</text>
+<rect x="469" y="427.8" width="58.5" height="37" rx="9" fill="#ff6b47"/>
+<text x="481.5" y="450.9" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Open</text>
+<g transform="translate(331 509.3) scale(0.833)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 8h.01"/><path d="M12 12h.01"/><path d="M14 8h.01"/><path d="M16 12h.01"/><path d="M18 8h.01"/><path d="M6 8h.01"/><path d="M7 16h10"/><path d="M8 12h.01"/><rect width="20" height="16" x="2" y="4" rx="2"/></g>
+<g transform="translate(367 509.3) scale(0.833)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></g>
+<rect x="403" y="486.3" width="66" height="66" rx="33" fill="#ff6b47"/>
+<g transform="translate(422 505.3) scale(1.167)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>
+<g transform="translate(521 509.3) scale(0.833)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z"/><path d="m16.5 14.5 5-5"/><path d="m16.5 9.5 5 5"/></g>
+<rect x="417" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+<rect x="429" y="571.3" width="6" height="6" rx="3" fill="#e3e9f2"/>
+<rect x="441" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+</g>
+<rect x="580.5" y="93.8" width="259" height="499" rx="26" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c2"><rect x="581" y="94.3" width="258" height="498" rx="25"/></clipPath><g clip-path="url(#c2)">
+<g transform="translate(609 115.8) scale(0.708)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></g>
+<text x="636" y="129.1" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Retry when the net…</text>
+<g transform="translate(794 115.8) scale(0.708)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></g>
+<rect x="687" y="164.3" width="124" height="38.3" rx="14" fill="#212c3c"/>
+<text x="701" y="188.3" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Try four times.</text>
+<text x="609" y="232.6" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">The fetcher now tries four</text>
+<text x="609" y="256.6" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">times.</text>
+<rect x="595" y="423.3" width="230" height="159" rx="18" fill="#1b2431"/>
+<path d="M595 423.8L825 423.8" stroke="#2f3d52"/>
+<rect x="605" y="436.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(628.3 447.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/></g>
+<text x="614.2" y="482.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Changes</text>
+<rect x="677.7" y="436.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(701 447.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></g>
+<text x="698" y="482.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Files</text>
+<rect x="750.3" y="436.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(773.7 447.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/></g>
+<text x="760.4" y="482.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Terminal</text>
+<rect x="605" y="506.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(628.3 517.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></g>
+<text x="605" y="552.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Sub-threads</text>
+<rect x="677.7" y="506.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(701 517.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4"/><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z"/></g>
+<text x="680.1" y="552.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Scratchpad</text>
+<rect x="750.3" y="506.3" width="64.7" height="62" rx="10" fill="#243042"/>
+<g transform="translate(773.7 517.3) scale(0.75)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>
+<text x="762" y="552.3" font-family="Inter, sans-serif" font-size="11" fill="#e3e9f2">Preview</text>
+</g>
+<rect x="858.5" y="93.8" width="259" height="499" rx="26" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c3"><rect x="859" y="94.3" width="258" height="498" rx="25"/></clipPath><g clip-path="url(#c3)">
+<rect x="880" y="110.1" width="97.5" height="28.3" rx="6" fill="#243042"/>
+<g transform="translate(889 117.3) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/></g>
+<text x="909" y="129.1" font-family="Inter, sans-serif" font-size="14" font-weight="500" fill="#e3e9f2">Changes</text>
+<g transform="translate(989.5 117.3) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/></g>
+<g transform="translate(1015.5 117.3) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></g>
+<text x="889" y="176.6" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">src/fetch.rs</text>
+<text x="1043" y="176.6" font-family="JetBrains Mono, monospace" font-size="12" fill="#7fd1a8">+38</text>
+<text x="1072.6" y="176.6" font-family="JetBrains Mono, monospace" font-size="12" fill="#ff8fa3">-4</text>
+<rect x="881" y="190.3" width="214" height="97.6" rx="6" fill="#0d131b"/>
+<rect x="881" y="198.3" width="214" height="20.4" fill="#f0506e" fill-opacity="0.2"/>
+<text x="891" y="212.3" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">- return get(url);</text>
+<rect x="881" y="218.7" width="214" height="20.4" fill="#50b487" fill-opacity="0.2"/>
+<text x="891" y="232.7" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">+ match get(url) {</text>
+<rect x="881" y="239.1" width="214" height="20.4" fill="#50b487" fill-opacity="0.2"/>
+<text x="891" y="253.1" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">+   Ok(r) =&gt; return Ok(r),</text>
+<rect x="881" y="259.5" width="214" height="20.4" fill="#50b487" fill-opacity="0.2"/>
+<text x="891" y="273.5" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">+   Err(_) =&gt; wait(n),</text>
+<rect x="1043" y="506.3" width="44" height="44" rx="22" fill="#ff6b47"/>
+<g transform="translate(1055 518.3) scale(0.833)" fill="none" stroke="#141b26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19v3"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><rect x="9" y="2" width="6" height="13" rx="3"/></g>
+<rect x="973" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+<rect x="985" y="571.3" width="6" height="6" rx="3" fill="#3a4a63"/>
+<rect x="997" y="571.3" width="6" height="6" rx="3" fill="#e3e9f2"/>
+</g>
+</svg>

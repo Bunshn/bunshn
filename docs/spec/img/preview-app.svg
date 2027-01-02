@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="616 165 598 350" width="598" height="350">
+<rect x="616" y="165" width="598" height="350" fill="#141b26"/>
+<rect x="626.5" y="175.5" width="577" height="329" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c3"><rect x="627" y="176" width="576" height="328" rx="9"/></clipPath><g clip-path="url(#c3)">
+<rect x="627" y="176" width="576" height="328" fill="#2f3d52"/>
+<rect x="627" y="176" width="576" height="328" fill="#141b26"/>
+<rect x="634" y="182.6" width="87.5" height="26.8" rx="6" fill="#243042"/>
+<g transform="translate(643 189) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>
+<text x="663" y="200.6" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Preview</text>
+<g transform="translate(724.5 189) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></g>
+<g transform="translate(639 222) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></g>
+<rect x="661.5" y="216.5" width="463" height="25" rx="6" fill="#1b2431" stroke="#2f3d52"/>
+<text x="671" y="233.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">localhost:5173/basket</text>
+<g transform="translate(1133 222) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></g>
+<g transform="translate(1155 222) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.997 4a2 2 0 0 1 1.76 1.05l.486.9A2 2 0 0 0 18.003 7H20a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2h1.997a2 2 0 0 0 1.759-1.048l.489-.904A2 2 0 0 1 10.004 4z"/><circle cx="12" cy="13" r="3"/></g>
+<g transform="translate(1177 222) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></g>
+<rect x="637" y="252" width="556" height="186" rx="8" fill="#f6f4ef"/>
+<text x="653" y="284" font-family="Inter, sans-serif" font-size="17" font-weight="600" fill="#22252b">Shop</text>
+<rect x="653" y="301.6" width="168" height="64" rx="6" fill="#dcd6c8"/>
+<rect x="831" y="301.6" width="168" height="64" rx="6" fill="#dcd6c8"/>
+<rect x="1009" y="301.6" width="168" height="64" rx="6" fill="#dcd6c8"/>
+<rect x="653" y="376.6" width="114.7" height="32.8" rx="6" fill="#2d5d4b"/>
+<text x="667" y="397.6" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#ffffff">Add to basket</text>
+<rect x="639.5" y="448.5" width="551" height="45" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(650 464) scale(0.583)" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></g>
+<text x="672" y="475.3" font-family="Inter, sans-serif" font-size="12" fill="#e3e9f2">1 error in the page</text>
+<rect x="1053" y="456.5" width="126.5" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="1065.5" y="475.6" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Add to message</text>
+</g>
+</svg>

@@ -9,6 +9,7 @@ bunshn-desktop ──QUIC or SSH stdio, postcard frames──▶ bunshn-server �
 | `bunshn-protocol` | wire types and `postcard` framing, shared by both sides |
 | `bunshn-client` | QUIC client: fingerprint-pinned TLS, token hello |
 | `bunshn-update` | update checks, download, swap and undo, shared by desktop and server |
+| `bunshn-changelog` | "What's new": release notes, shared by desktop and phone |
 | `bunshn-server` | tokio + quinn server, SQLite state and event log, agent processes, checkpoints, git, terminals, language servers, code index, MCP tools for agents |
 | `bunshn-desktop` | the GPUI app (gpui-kit) |
 | `bunshn-dictate` | local speech to text (Parakeet TDT, plain Rust) |
@@ -38,7 +39,7 @@ Before a pull request, on Windows: `pwsh -File scripts/test-all.ps1` (needs
 Linux, macOS and the release path, and runs everything, Windows too, on `dev` pushes (what changed),
 weekly and for the label `full-ci` (all of it). It runs no Windows test on a pull request without that label.
 
-Toolchain 1.100.1 (pinned). Windows: MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
+Toolchain 1.100.1 (pinned). The server builds Luau, which is C++, so a C++ compiler is needed. Windows: MSVC, VS C++ Build Tools, the Windows SDK and CMake on PATH.
 
 Once per clone, turn on the commit checks (dependencies against `deny.toml`, no user folder names):
 

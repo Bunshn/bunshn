@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 515" width="1228" height="515">
+<rect width="1228" height="515" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">The built-in ones</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">What Bunshn has today, as widgets. Each is open, or folded to its name and one key fact.</text>
+<text x="42" y="119.3" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">About the chat</text>
+<rect x="40.5" y="134.6" width="347" height="127" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 147.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 5h8"/><path d="M13 12h8"/><path d="M13 19h8"/><path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/></g>
+<text x="76" y="158.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Plan</text>
+<text x="319.9" y="158.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">2 of 3</text>
+<g transform="translate(361 147.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<g transform="translate(53 178.1) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="76" y="189.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Read how it fails</text>
+<g transform="translate(53 206.1) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="76" y="217.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Try four times</text>
+<g transform="translate(53 234.6) scale(0.929)"><path d="M10.5 3.5A5 5 0 1 0 10.5 10.5" fill="none" stroke="#ff6b47" stroke-width="1.7" stroke-linecap="round"/></g>
+<text x="75" y="245.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Check it on Windows</text>
+<rect x="40.5" y="272.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 282.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M8 3H3v5"/><path d="M12 22v-8.3a4 4 0 0 0-1.172-2.872L3 3"/><path d="m15 9 6-6"/></g>
+<text x="76" y="293.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Threads</text>
+<rect x="302.8" y="285.1" width="8" height="8" rx="4" fill="#efc46a"/>
+<text x="318.8" y="293.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1 asks</text>
+<g transform="translate(361 282.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="40.5" y="316.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 326.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></g>
+<text x="76" y="337.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Context</text>
+<text x="284.4" y="337.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">53k of 200k</text>
+<g transform="translate(361 326.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="40.5" y="360.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 370.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13.744 17.736a6 6 0 1 1-7.48-7.48"/><path d="M15 6h1v4"/><path d="m6.134 14.768.866-.5 2 3.464"/><circle cx="16" cy="8" r="6"/></g>
+<text x="76" y="381.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Usage</text>
+<text x="322.1" y="381.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">$1.20</text>
+<g transform="translate(361 370.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="40.5" y="404.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 414.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"/></g>
+<text x="76" y="425.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Tools</text>
+<text x="309.9" y="425.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">3 ready</text>
+<g transform="translate(361 414.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="40.5" y="448.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(54 458.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></g>
+<text x="76" y="469.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Details</text>
+<text x="279.5" y="469.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Claude Code</text>
+<g transform="translate(361 458.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<text x="442" y="119.3" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">About the code</text>
+<rect x="440.5" y="134.6" width="347" height="139" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(454 147.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" x2="6" y1="9" y2="21"/></g>
+<text x="476" y="158.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Pull request</text>
+<text x="713.6" y="158.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1 failed</text>
+<g transform="translate(761 147.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<g transform="translate(453 178.1) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="476" y="189.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Linux</text>
+<text x="756.7" y="189.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">4m</text>
+<g transform="translate(453 206.1) scale(0.583)" fill="none" stroke="#ff8fa3" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></g>
+<text x="476" y="217.7" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Windows</text>
+<text x="735.6" y="217.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1 failed</text>
+<rect x="453.5" y="233.6" width="64.2" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<g transform="translate(466 241.1) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.106-3.105c.32-.322.863-.22.983.218a6 6 0 0 1-8.259 7.057l-7.91 7.91a1 1 0 0 1-2.999-3l7.91-7.91a6 6 0 0 1 7.057-8.259c.438.12.54.662.219.984z"/></g>
+<text x="487" y="252.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Fix</text>
+<rect x="440.5" y="284.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(454 294.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/></g>
+<text x="476" y="305.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Changes</text>
+<text x="718.3" y="305.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">4 files</text>
+<g transform="translate(761 294.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="440.5" y="328.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(454 338.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></g>
+<text x="476" y="349.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Stashed</text>
+<text x="748.1" y="349.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1</text>
+<g transform="translate(761 338.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<text x="842" y="119.3" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">About your next message</text>
+<rect x="840.5" y="134.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(854 144.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/></g>
+<text x="876" y="155.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Goal</text>
+<g transform="translate(1088.3 144.6) scale(0.929)"><path d="M10.5 3.5A5 5 0 1 0 10.5 10.5" fill="none" stroke="#ff6b47" stroke-width="1.7" stroke-linecap="round"/></g>
+<text x="1109.3" y="155.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">round 2</text>
+<g transform="translate(1161 144.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="840.5" y="178.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(854 188.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 5H3"/><path d="M11 12H3"/><path d="M16 19H3"/><path d="M18 9v6"/><path d="M21 12h-6"/></g>
+<text x="876" y="199.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Queue</text>
+<text x="1145.7" y="199.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">2</text>
+<g transform="translate(1161 188.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<rect x="840.5" y="222.6" width="347" height="33" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<g transform="translate(854 232.1) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="M16 9a5 5 0 0 1 0 6"/><path d="M19.364 18.364a9 9 0 0 0 0-12.728"/></g>
+<text x="876" y="243.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Read aloud</text>
+<text x="1112.1" y="243.4" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">playing</text>
+<g transform="translate(1161 232.6) scale(0.542)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+</svg>

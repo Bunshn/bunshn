@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 768" width="1228" height="768">
+<rect width="1228" height="768" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">3. One thread: the figures</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">Time, latency, cost and what it touched.</text>
+<rect x="24.5" y="93.8" width="1179" height="649" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c2"><rect x="25" y="94.3" width="1178" height="648" rx="9"/></clipPath><g clip-path="url(#c2)">
+<rect x="25" y="94.3" width="1178" height="648" fill="#2f3d52"/>
+<rect x="25" y="94.3" width="1178" height="648" fill="#141b26"/>
+<text x="39" y="118.9" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Observability</text>
+<g transform="translate(130.2 108.3) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<text x="145.2" y="118.9" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Retry when the network is down</text>
+<text x="372.1" y="118.9" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#93a1b5">Events</text>
+<rect x="425.9" y="100.9" width="64.2" height="26.8" rx="6" fill="#243042"/>
+<text x="434.9" y="118.9" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Figures</text>
+<g transform="translate(1111 107.3) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></g>
+<g transform="translate(1145 108.3) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/></g>
+<g transform="translate(1177 107.3) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></g>
+<rect x="43.5" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="55" y="164.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">5m 20s</text>
+<text x="55" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Worked</text>
+<rect x="235.2" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="246.7" y="164.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">45s</text>
+<text x="246.7" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Waited for you</text>
+<rect x="426.8" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="438.3" y="164.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">11</text>
+<text x="438.3" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tool calls</text>
+<rect x="618.5" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="630" y="163.3" font-family="JetBrains Mono, monospace" font-size="15" font-weight="600" fill="#ff8fa3">1</text>
+<text x="630" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Failed</text>
+<rect x="810.2" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="821.7" y="164.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">$0.60</text>
+<text x="821.7" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">96k tokens</text>
+<rect x="1001.8" y="140.8" width="182.7" height="55.1" rx="8" fill="#1b2431" stroke="#2f3d52"/>
+<text x="1013.3" y="164.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">53k</text>
+<text x="1013.3" y="184" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">of 200k context</text>
+<rect x="43.5" y="210.9" width="1141" height="91.2" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="58" y="237.4" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Where the time went</text>
+<rect x="58" y="251.3" width="521.5" height="12" fill="#ff6b47"/>
+<rect x="579.5" y="251.3" width="389.2" height="12" fill="#93a1b5"/>
+<rect x="968.7" y="251.3" width="155.7" height="12" fill="#d9a441"/>
+<rect x="1124.4" y="251.3" width="45.6" height="12" fill="#4c9be8"/>
+<rect x="58" y="276" width="10" height="10" rx="3" fill="#ff6b47"/>
+<text x="84" y="285.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tools 2m 30s</text>
+<rect x="176.3" y="276" width="10" height="10" rx="3" fill="#93a1b5"/>
+<text x="202.3" y="285.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Model 1m 52s</text>
+<rect x="296.5" y="276" width="10" height="10" rx="3" fill="#d9a441"/>
+<text x="322.5" y="285.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Waited for you 45s</text>
+<rect x="445.5" y="276" width="10" height="10" rx="3" fill="#4c9be8"/>
+<text x="471.5" y="285.3" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Thinking 13s</text>
+<rect x="43.5" y="315.2" width="1141" height="205" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="58" y="341.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Tools and latency</text>
+<text x="58" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tool</text>
+<text x="842.3" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Calls</text>
+<text x="896.3" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Failed</text>
+<text x="968.3" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Usually</text>
+<text x="1045.5" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Slowest</text>
+<text x="1142.4" y="368.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Total</text>
+<text x="58" y="394.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Command</text>
+<text x="862.1" y="394.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2</text>
+<text x="922.8" y="394.9" font-family="JetBrains Mono, monospace" font-size="12" fill="#ff8fa3">1</text>
+<text x="969.1" y="394.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1m 14s</text>
+<text x="1052.1" y="394.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2m 9s</text>
+<text x="1125.4" y="394.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2m 27s</text>
+<text x="58" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Read</text>
+<text x="862.3" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">5</text>
+<text x="921.8" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0</text>
+<text x="983.6" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.2s</text>
+<text x="1063.8" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.3s</text>
+<text x="1143.5" y="422.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.9s</text>
+<text x="58" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Search</text>
+<text x="862.1" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2</text>
+<text x="921.8" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0</text>
+<text x="984.9" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.7s</text>
+<text x="1063.8" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.8s</text>
+<text x="1145.7" y="449.1" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1.4s</text>
+<text x="58" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Edit</text>
+<text x="864.7" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1</text>
+<text x="921.8" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0</text>
+<text x="983.1" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.4s</text>
+<text x="1063.1" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.4s</text>
+<text x="1143.1" y="476" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.4s</text>
+<text x="58" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Start a sub-thread</text>
+<text x="864.7" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1</text>
+<text x="921.8" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0</text>
+<text x="983.8" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.3s</text>
+<text x="1063.8" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.3s</text>
+<text x="1143.8" y="502.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">0.3s</text>
+<rect x="43.5" y="533.2" width="564" height="155.8" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="58" y="559.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Turns and cost</text>
+<text x="58" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Turn</text>
+<text x="336.8" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Time</text>
+<text x="385.3" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Calls</text>
+<text x="442.8" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Cost</text>
+<text x="488.3" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Tokens</text>
+<text x="548.7" y="586.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Context</text>
+<text x="58" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1</text>
+<text x="324.3" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1m 10s</text>
+<text x="405.6" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">7</text>
+<text x="436.8" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">$0.18</text>
+<text x="505.4" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">34k</text>
+<text x="572.5" y="612.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">31k</text>
+<text x="58" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2</text>
+<text x="321.2" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">4m 10s</text>
+<text x="404.6" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">4</text>
+<text x="432.7" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">$0.42</text>
+<text x="505.9" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">62k</text>
+<text x="570.1" y="639.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">53k</text>
+<rect x="620.5" y="533.2" width="564" height="155.8" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="635" y="559.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">What it touched</text>
+<text x="635" y="587.5" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Files changed</text>
+<text x="1114" y="587.5" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1 ·</text>
+<text x="1130.3" y="587.5" font-family="JetBrains Mono, monospace" font-size="12" fill="#7fd1a8">+38</text>
+<text x="1155.6" y="587.5" font-family="JetBrains Mono, monospace" font-size="12" fill="#ff8fa3">−4</text>
+<text x="635" y="615.9" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Commands run</text>
+<text x="1162.1" y="615.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">2</text>
+<text x="635" y="643.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Approvals</text>
+<text x="1114" y="643.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1 allowed</text>
+<text x="635" y="671.6" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Sub-threads started</text>
+<text x="1164.7" y="671.6" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">1</text>
+</g>
+</svg>

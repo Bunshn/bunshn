@@ -15,9 +15,11 @@ How to use the Bunshn desktop app. For building and contributing, see [DEVELOPIN
 - [Diff, revert and rewind](#diff-revert-and-rewind)
 - [Git: worktrees, commit, push, pull requests](#git-worktrees-commit-push-pull-requests)
 - [Terminal](#terminal)
-- [Overview](#overview)
+- [Automations](#automations)
+- [Observability](#observability)
 - [Notifications and tray](#notifications-and-tray)
 - [Settings](#settings)
+- [The phone app](#the-phone-app)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Platform support](#platform-support)
 
@@ -33,17 +35,23 @@ flowchart LR
   D[bunshn-desktop] --> Q{local server running?}
   Q -->|yes| C[connect]
   Q -->|no| S[start bunshn-server beside it, windowless] --> C
-  C --> A[agents: claude, codex, opencode, grok]
+  C --> A[agents: claude, codex, opencode, grok, agy]
 ```
 
 - If no local server is running, the desktop starts `bunshn-server --owned` from its own folder.
   That server stops when the desktop quits, and logs to `server.log` in the data folder.
 - The machine that runs the server needs the agent CLIs you want (`claude`, `codex`, `opencode`,
-  `grok`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
+  `grok`, `agy`) and `git` on `PATH`. Language servers are optional (diagnostics and hover).
 - Data folder: `bunshn` inside your platform data folder (`%APPDATA%\bunshn` on Windows).
   Pass `--data-dir DIR` to use another one. Its server then listens on a free port, which it keeps
   if it can, so it can run beside the normal Bunshn on 7878.
 - On Windows a second launch shows the window that is already running.
+
+**First start.** A new install opens on the message box, in "No project". A line says which agents
+are ready; one that is signed out has **Sign in** (on Windows) or **Copy sign-in command**. Type and
+send; add a project when you need one. After an update from the earlier layout, one line says that
+things have moved: **As before** puts the Terminal under the chat again and the chat's panel among
+the tools, and **Undo** takes it back.
 
 ### macOS
 
@@ -76,25 +84,30 @@ is not signed with an Apple certificate:
 
 ```
 ┌───────────────┬──────────────────────────────────┬─────────────────────────┐
-│ Sidebar       │ Header: title · project · branch │ Tool tabs +       ⤢ hide│
-│  search, +    ├──────────────────────────────────┼─────────────────────────┤
-│  filter chips │                                  │ Changes | Files |       │
-│  projects     │  Chat timeline                   │ Terminal | Sub-threads |│
-│   threads     │                                  │ Scratchpad | Preview    │
+│ New thread    │ Header: title · project · branch │ Tool tabs +       ⤢ hide│
+│ Search        ├──────────────────────────────────┼─────────────────────────┤
+│ Observability │                                  │ Changes | Files |       │
+│ Automations   │  Chat timeline        (chat's    │ Terminal | Sub-threads |│
+│ threads       │                        panel)    │ Scratchpad | Preview    │
 │               ├──────────────────────────────────┤ or another group below  │
 │               │  Composer                        │                         │
-│               ├──────────────────────────────────┤                         │
+│ computer  + ⚙ ├──────────────────────────────────┤                         │
 │               │  Tools below the chat, if any    │                         │
 ├───────────────┴──────────────────────────────────┴─────────────────────────┤
 │ Status bar (only while something is wrong)                                 │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): main threads, grouped by Inbox, Projects, Computer or None. Filter chips:
-  All, Working, Needs you, Idle, Settled. Buttons for search, Overview, show archived, add
-  project and settings.
+- **Sidebar** (Ctrl+B, or the button at the window's top left, hides and shows it): rows for New
+  thread, Search, [Observability](#observability) and [Automations](#automations), then the main
+  threads; below them add project and settings. **Search** also shows how to group (Inbox, Projects,
+  Computer or None), the filter chips (All, Working, Needs you, Idle, Settled) and show archived.
+- **Inbox**, the grouping at the start: main and pinned threads on top, then **Needs you**,
+  **Finished** and **Working**, and one line for **Settled**. A thread stays in the list until you
+  settle it.
 - **Tools** (Ctrl+Shift+D): in groups with tabs beside the chat, or below it ([more](#tools)). Drag
   an edge to resize.
+- **The chat's panel** (Ctrl+Shift+S): cards about the open thread ([more](#the-chats-panel)).
 - **In a narrow window** the sidebar goes first. Then you see the chat or the tools, and the switch
   at the top right changes between them; a dot says that there is something new on the other side.
 - **Command palette** (Ctrl+K or Ctrl+P): threads, commands and projects, with fuzzy search.
@@ -227,7 +240,7 @@ flowchart TD
 - **Fork thread** (palette) or **Fork from here** (on a user message): a new thread seeded
   with the conversation so far.
 - **Spawn:** agents can start, message, wait on and stop other threads through Bunshn's agent
-  tools. What a thread's agent may reach is set in Session > Details > Agent tools: Off, Its
+  tools. What a thread's agent may reach is set on the **Details** card of the [chat's panel](#the-chats-panel): Off, Its
   sub-threads, and reads its project (default), Threads in this project (default for default
   threads) or All threads.
   With the default, an agent can also read the other threads of its project, but not write to them.
@@ -271,8 +284,8 @@ flowchart TD
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, or a sub-thread waits for you, Bunshn asks first and stops it; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
-| Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
+| Settle / Reopen | hover tick on a row, **Settle** under the last answer, `/settle`, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, or a sub-thread waits for you, Bunshn asks first and stops it; the Settled line and search show them. A new turn reopens it. Automations that work in the thread are deleted, with **Undo** on the computer. | default threads, the orchestrator |
+| Pin / Unpin | hover pin on a main thread's row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads (not forks of a main thread) from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
 | Delete thread… | hover trash, palette | Deletes the thread, its sub-threads and its forks, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
@@ -364,6 +377,11 @@ sub-threads in any project. It cannot be archived or deleted.
   files, may ask you to run a command, and can change files once you take it out of Plan mode.
 - **Earlier prompts:** Up in an empty message box brings back what you sent in this thread, Down
   goes forward.
+- **Without a connection** a message shows in the chat, dimmed: "Goes when connected", with
+  **Take back**. It goes by itself, in order and with its files, also after a restart of the app. If
+  its thread was settled meanwhile, it comes back to the box; if deleted, to a new thread.
+- **Signed out:** a line above the message box offers **Use another agent** and **Sign in**. Your
+  message stays.
 - **Stop:** the Stop button or Ctrl+. stops the running turn, and the agents Claude started.
 - **Unsent text** and its files stay with their thread, also after you close the app, and show on your phone
   and other computers that use the same server. So does a new thread you have not sent yet, with
@@ -494,7 +512,12 @@ git answer.
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
 - Each turn that changed files ends with "Changed N files · View diff".
-- A failed or interrupted turn offers **Retry** and **Edit and resend**.
+- A failed turn ends with a card in plain words, with **Details** and **Try again**. A stopped one
+  offers **Retry** and **Edit and resend**.
+- **Agents know how you read.** With Summarised or Minimal the agent is told that its last reply must
+  stand by itself; with replies read aloud, to keep it short. A permission request shows the last
+  thing the agent said.
+- Under the last answer, **Settle** marks the thread done.
 - Hover a user message for **Edit from here** (rewind, then put the prompt back in the
   composer) and **Fork from here**.
 - **Diagrams:** ```` ```mermaid ```` blocks render as images; so do
@@ -531,12 +554,18 @@ window closes its tools; "+" opens them again. Sub-threads and Preview stay besi
 |---|---|
 | Sub-threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Changes | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | two lists, **Files** (the tree; **Find a file** above it searches by name and path, Enter opens the first one) and **Names** (the most important files with their definitions, and a search by name), and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | two lists, **Files** (the tree; **Find a file** above it searches by name and path, Enter opens the first one) and **Names** (the most important files with their definitions, and a search by name), and a viewer with a tab for each open file, where you can edit, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Terminal | your shell and the commands of agents ([more](#terminal)) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Preview | your own app while it runs, or a live HTML page from the chat or Files ([more](#preview)) |
 
 The "+" menu also has a Git submenu.
+
+### Files
+
+Click into the viewer to edit a file. It is saved when you leave the editor or press Ctrl+S. If an
+agent changed the file meanwhile, both changes are put together; where they meet on the same lines,
+both versions stand there for you to choose.
 
 ### Preview
 
@@ -575,15 +604,14 @@ there, until you close its tab.
 | Tools | the agent's tool servers, Refresh |
 | Details | agent, model, folder, branch, which threads the agent can use |
 
-Agents can add cards of their own. Click a card's title to fold it; its menu hides it. What is folded
-is the same on all your computers.
+Click a card's title to fold it; its menu hides it. What is folded is the same on all your
+computers.
 
-### Automations
-
-**Automations** at the top of the sidebar lists the scheduled and triggered prompts of every
-project, with how each last run went; pick one for its runs and their threads. For a new one,
-say or type what should run and when, change what you like in the form, and press Create.
-Settling a thread deletes the automations that work in it; **Undo** brings both back.
+**Widgets** are cards that agents add: ask for "a card with the open bugs". The menu of one also
+removes it, and "1 hidden" at the end of the panel brings hidden ones back. A button that writes a
+message only puts it in the message box; a web address, or a command, is shown and asked about
+first. A widget can keep itself up to date with a
+[script](#approvals-and-questions).
 
 ### Thread panels
 
@@ -764,7 +792,7 @@ no `post-checkout` hook: run such a setup step yourself, or ask the agent.
 The thread then works in its own worktree on branch `bunshn/<thread>` (the folder and the `bunshn/` prefix are settings). Only offered for a draft,
 or an idle thread with no messages that is still in the main checkout.
 
-The header shows the branch; its menu (and the palette, and the panel's Git submenu) has:
+The header shows the branch; its menu (and the palette, and the Git submenu of the tools' "+") has:
 
 | Command | What it does |
 |---|---|
@@ -827,6 +855,12 @@ on a terminal that you both see.
 A command goes on after the agent's turn. It ends when you archive or delete the thread, or when
 the server stops.
 
+### Project actions
+
+An action is a command of the project with a button in the Terminal, such as Dev or Test. Add them in
+Settings > Projects; one can also run in every new worktree. An action that fails shows a card, where
+you can run it again or ask the agent.
+
 ### Run a script from the chat
 
 A finished reply's code block labelled `bash`, `sh`, `shell`, `zsh`, `powershell`, `pwsh`, `ps1`,
@@ -843,19 +877,43 @@ stop it; the button says running, done or failed with the exit code.
 - It is your own act: the thread's permission mode does not limit it, and the agent is not told. An
   agent cannot press it.
 
-## Overview
+## Automations
 
-Ctrl+Shift+O (or the chart button in the sidebar) replaces the chat with an overview of every
-agent.
+**Automations** at the top of the sidebar (Ctrl+Shift+A) lists the scheduled and triggered prompts of
+every project, with how each last run went; pick one for its runs and their threads. An automation
+either writes in a thread or starts a thread or sub-thread each run, on a timer, daily, or when a
+thread finishes a turn or needs approval.
 
-| Lens | Shows |
+- **New:** say or type what should run and when, change what you like in the form, and press
+  **Create**. Nothing is made before that. An agent can make one too, but none that may do more than
+  it may itself.
+- **Settle a run that ended well and asks nothing** tidies away the threads that runs start. It is
+  off at first.
+- Settling a thread deletes the automations that work in it; **Undo** brings both back.
+
+## Observability
+
+**Observability** at the top of the sidebar (Ctrl+Shift+O) shows where time and money went: all
+threads, then one thread, a turn and a single step. Esc goes back.
+
+| All threads | Shows |
 |---|---|
 | Timeline | one lane per thread: turns, cost/token/time beads, waits on you in red, spawn and report links |
 | Breakdown | project › thread › child blocks sized by Cost, Tokens or Time |
 | Workload | how many agents were working (above the line) or waiting on you (below) |
+| Limits | what is left of your plans, and which threads used it |
 
 Ctrl+wheel zooms, drag or Shift+wheel pans, drag across the activity strip picks a window and
-Fit (or double-click the strip) resets. Click a bead to open that turn's diff. Esc goes back.
+Fit (or double-click the strip) resets. Click a bead to pick that turn; its **Changes** button opens
+the diff.
+
+| One thread | Shows |
+|---|---|
+| Events | thoughts, replies, tool calls and questions with their times; filter by kind, **Longest first**; click one for its input and output, and **In the chat** leads to it |
+| Figures | time, calls, failed calls, cost and tokens; where the time went; each tool and turn; what was touched; goal rounds |
+
+**With sub-threads** adds theirs. A turn's button in the chat opens that turn here. What was not
+measured says "not recorded", as in turns from before this version.
 
 ## Notifications and tray
 
@@ -884,11 +942,12 @@ The list has four groups.
 | | Notifications | [what Bunshn tells you, and how](#notifications-and-tray) |
 | | Voice | [reading aloud](#reading-replies-aloud): the English voice, its speed, every reply; dictation: its shortcut, Tidy dictation and custom instruction, the model that rewrites, the speech model |
 | | Shortcuts | every command with its keys: click a key and press another, add one with +, find a command by name or by pressing its keys |
-| Projects and agents | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects |
+| Projects and agents | Projects | each project's place in the list, name, folders, "One main thread" and "New thread opens"; add and remove projects, [actions](#project-actions) |
 | | Agents | each harness: your default model and effort, on or off, and on which computers it was not found |
 | | Memory | [the notes](#memory) of each project and those about you, and the switches |
 | | Skills | the skills the agents have for a project, to read |
 | | Tools | [shared tools](#shared-tools) (MCP servers) for every agent |
+| | Allowed | [what runs without asking](#approvals-and-questions), to take back |
 | Computers | one per computer | see below; your own is **This computer** |
 | | Add computer | [adds another one](#computers) |
 | Bunshn | About and updates | [updates](#updates), [what's new](#whats-new), versions, data folder, ssh, reset desktop settings |
@@ -945,6 +1004,13 @@ you sit at speaks, also for threads on other machines. The paragraph you hear is
 bar above the message box goes back, pauses, goes on and changes the speed. **After every reply**
 reads each new reply of the open thread by itself.
 
+## The phone app
+
+An [Android app](../mobile/README.md) is a companion. Thread list, chat and one tool stand side by
+side: swipe between them, or tap the button at the top right of a chat for all tools. The big mic in
+the list starts a new thread with what you say; the mic in a tool speaks about what is on the screen,
+such as a line in Changes. Pair it in Settings > This computer.
+
 ## Keyboard shortcuts
 
 These are the defaults; change them in Settings > Shortcuts. On macOS they have Cmd in place of
@@ -968,13 +1034,14 @@ Ctrl, except Ctrl+` for the terminal.
 | Ctrl+=, Ctrl++ | Zoom in |
 | Ctrl+- | Zoom out |
 | Ctrl+0 | Reset zoom |
-| Ctrl+Shift+O | Overview |
+| Ctrl+Shift+O | Observability |
 | Ctrl+Shift+A | Automations |
 | Ctrl+. | Stop the running turn |
 | Ctrl+Shift+M | Harness and model picker |
 | Ctrl+Shift+N | The next request below the open thread, then the next thread that needs you: approvals and questions first, then finished ones you have not seen since the app started |
 | Ctrl+Shift+B | Side chat about this thread |
 | Ctrl+Shift+E | Open the shown file, or the thread's folder, in the editor used last |
+| Ctrl+S | Save the file you are editing |
 | F6 / Shift+F6 | Next / previous part of the window: chat, each group of tools (in Sub-threads each panel), thread list. A ring shows where you are; in the thread list the arrows and Enter open a thread |
 | Shift+Escape | Enlarge the thread panel with the keyboard, or back |
 | Ctrl+W | Close the thread panel or the tool with the keyboard |
@@ -992,10 +1059,10 @@ In context:
 | Composer, approval pending | type, then Enter | deny with feedback |
 | Chat or composer, approval pending | Esc | deny |
 | Completions, picker | Up, Down, Enter (Tab in completions), Esc | move, pick, close |
-| Anywhere | Esc | close diagram viewer, find, rename, search, settings or overview |
+| Anywhere | Esc | close diagram viewer, find, rename, search, settings or Observability |
 | Header | double-click title | rename |
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
-| Overview, diagram viewer | Ctrl+wheel | zoom |
+| Observability timeline, diagram viewer | Ctrl+wheel | zoom |
 | Tools | middle-click a tab | close it |
 | Thread panels | middle-click a tab | close it |
 

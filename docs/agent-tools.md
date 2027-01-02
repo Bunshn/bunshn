@@ -223,7 +223,7 @@ Further limits:
 
 ## Desktop
 
-- The Context tab has an **Agent tools** section with an access menu and the auto-continue switch.
+- The **Details** card of the chat's panel has the access menu and the auto-continue switch.
 - The **Automations** page (navigation, Ctrl+Shift+A) lists every project's automations with their runs, and has the form for new ones, which an agent can fill in from a sentence.
 
 ## Tests
