@@ -2102,6 +2102,9 @@ impl BunshnApp {
                 if let Event::TurnCompleted { .. } = &ev {
                     self.faults.trying.remove(&thread_id);
                 }
+                if let Event::TurnStarted { .. } = &ev {
+                    self.faults.failed.remove(&thread_id);
+                }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
                     let sum = self.usage_sum.entry(thread_id.clone()).or_insert((

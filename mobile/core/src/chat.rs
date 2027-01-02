@@ -4,9 +4,8 @@ use bunshn_client::asks;
 use bunshn_client::choices::{harness_name, sign_in_command};
 use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
-    error_text, plain_error,
-    PROJECT_ASK, Permit, Text, TextKind, allow_word, keys_note, may_always, may_load, permit,
-    shorten,
+    PROJECT_ASK, Permit, Text, TextKind, allow_word, error_text, keys_note, may_always, may_load,
+    permit, plain_error, shorten,
 };
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
@@ -202,7 +201,10 @@ pub enum Item {
     /// The last turn did not end well. With a `why`, in plain words, it failed: `said` is what
     /// the agent's program said, and `Core::try_again` goes on. Without, it was stopped, and its
     /// message can be sent again: `Core::retry`.
-    Again { why: String, said: String },
+    Again {
+        why: String,
+        said: String,
+    },
 }
 
 /// What a thread is to the one above it.

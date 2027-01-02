@@ -228,6 +228,8 @@ pub enum ListItem {
         asking: u32,
         /// It has said something that the user has not looked at.
         unread: bool,
+        /// Its last turn failed.
+        failed: bool,
     },
     /// "139 finished": sub-threads below the thread `of` that are not listed. They are in its Work
     /// list.
@@ -860,7 +862,11 @@ impl Inner {
             return;
         }
         // It stays in the box, and the line above says why.
-        if let Some(p) = self.state.signed_out(to).filter(|_| !waiting::own_command(&text)) {
+        if let Some(p) = self
+            .state
+            .signed_out(to)
+            .filter(|_| !waiting::own_command(&text))
+        {
             return self.ask_account(p);
         }
         self.state.waits.remove(to);
@@ -1434,6 +1440,19 @@ fn on_net(
                 }
             }
             NetMsg::Event(e) => {
+                if let Event::TurnStarted { thread_id, .. } = &e {
+                    me.state.failed.remove(thread_id);
+                }
+                if let Event::TurnCompleted {
+                    thread_id,
+                    ok: false,
+                    error,
+                    ..
+                } = &e
+                    && error.as_deref() != Some("interrupted")
+                {
+                    me.state.failed.insert(thread_id.clone());
+                }
                 if let Event::TurnCompleted {
                     thread_id,
                     error: Some(error),
@@ -2238,6 +2257,7 @@ impl Core {
                 folded,
                 asking: marks.get(&t.id).copied().unwrap_or(0),
                 unread: t.unread_at.is_some(),
+                failed: me.state.failed.contains(&t.id),
             },
         });
         rows.collect()
@@ -6951,6 +6971,8 @@ pub(crate) mod tests {
             usage: None,
         };
         phone.hear(NetMsg::Event(end));
+        let failed = |i: &ListItem| matches!(i, ListItem::Thread { failed: true, .. });
+        assert!(core.threads(true, false, false).iter().any(failed));
         let Some(Item::Again { why, said }) = phone.items().pop() else {
             panic!("no card");
         };

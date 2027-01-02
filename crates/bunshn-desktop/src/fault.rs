@@ -15,13 +15,15 @@ use gpui_kit::*;
 
 use crate::lines::Ready;
 use crate::sidebar::icon;
-use crate::theme::{glyph, palette, text};
+use crate::theme::{Palette, glyph, palette, text};
 use crate::{BunshnApp, View, providers};
 
 #[derive(Default)]
 pub(crate) struct Faults {
     /// The thread whose error card shows what the harness said.
     details: Option<ThreadId>,
+    /// The threads whose last turn failed, as far as this app has heard.
+    pub failed: HashSet<ThreadId>,
     /// "Try again" was pressed, and its turn is not over.
     pub trying: HashSet<ThreadId>,
     /// The last thing that failed, until it is put away.
@@ -81,8 +83,27 @@ impl BunshnApp {
         Some(self.signed_out_of(self.unsent.to.as_ref()?)?.1)
     }
 
+    /// In place of the age on the thread's row.
+    pub(crate) fn fail_mark(&self, id: &ThreadId, pal: &Palette) -> Option<AnyElement> {
+        self.faults.failed.contains(id).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(text::XS))
+                .text_color(pal.error_fg)
+                .child(icon("triangle-alert").with_size(Size::Size(px(glyph::SM))))
+                .child("failed")
+                .into_any_element()
+        })
+    }
+
     /// A turn failed with `error`: one of a signed-out agent has its account looked at again.
     pub(crate) fn fault_heard(&mut self, thread: &ThreadId, error: &str, cx: &mut Context<Self>) {
+        if error == "interrupted" {
+            return;
+        }
+        self.faults.failed.insert(thread.clone());
         if !signs_out(error) {
             return;
         }

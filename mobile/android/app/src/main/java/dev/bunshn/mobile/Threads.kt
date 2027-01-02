@@ -445,6 +445,7 @@ private fun RowScope.ThreadLine(row: ListItem.Thread) {
         row.status == Status.NEEDS_YOU -> Dot()
         row.asking > 0u -> Ring(row.asking)
         row.status == Status.WORKING -> Spinner()
+        row.failed -> Text("Failed", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
         else -> Text(row.age, color = muted, style = MaterialTheme.typography.bodySmall)
     }
 }
