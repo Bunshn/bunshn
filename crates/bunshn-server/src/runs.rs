@@ -391,6 +391,27 @@ pub fn shell() -> (std::ffi::OsString, String) {
     }
 }
 
+/// Whether the thread's agent may run `command` now, or why not. With the thread, what an answer for
+/// always is about, and whether the user is not asked.
+pub(crate) fn may(
+    store: &Mutex<Store>,
+    thread: &ThreadId,
+    command: &str,
+) -> Result<(ThreadCtx, Option<Call>, bool), String> {
+    let st = lock(store);
+    let ctx = st.ctx(thread).map_err(|e| e.message)?;
+    let mode = ctx.thread.permission_mode;
+    if mode == PermissionMode::Plan {
+        return Err("this thread is in plan mode, in which no commands run".into());
+    }
+    let (at, none) = (Path::new(&ctx.cwd), Value::Null);
+    let call = Call::command("Bunshn", &shell().1, command, &none, at);
+    let free = mode == PermissionMode::BypassPermissions
+        || (mode == PermissionMode::Auto && crate::limits::only_reads(command))
+        || st.allows(thread, call.as_ref());
+    Ok((ctx, call, free))
+}
+
 /// Ask the user whether the thread's agent may use one of Bunshn's own tools.
 pub fn ask_user(
     store: &Mutex<Store>,
@@ -398,6 +419,7 @@ pub fn ask_user(
     approval: &ApprovalId,
     tool: &str,
     input: &Value,
+    call_id: Option<String>,
 ) -> Result<(), ProtoError> {
     let mut st = lock(store);
     let summary = input["command"].as_str().map(str::to_owned);
@@ -408,7 +430,7 @@ pub fn ask_user(
         tool_name: format!("{}__{tool}", crate::mcp::NAME),
         input_summary: summary,
         input_json: approval_json(input),
-        call_id: st.open_call(thread, tool),
+        call_id: call_id.or_else(|| st.open_call(thread, tool)),
     };
     let busy = st.ctx(thread)?.thread.status != ThreadStatus::Idle;
     let status = busy.then_some(ThreadStatus::NeedsYou);
@@ -446,21 +468,10 @@ impl Runs {
     /// says so. A command that is asked about or runs already is not started again.
     pub fn begin(&self, thread: &ThreadId, command: &str) -> Result<Arc<Entry>, String> {
         let mut all = lock(&self.all);
-        let (ctx, head) = {
-            let st = lock(&self.store);
-            (st.ctx(thread).map_err(|e| e.message)?, st.head())
-        };
-        let mode = ctx.thread.permission_mode;
-        if mode == PermissionMode::Plan {
-            return Err("this thread is in plan mode, in which no commands run".into());
-        }
-        let (at, none) = (Path::new(&ctx.cwd), Value::Null);
-        let call = Call::command("Bunshn", &shell().1, command, &none, at);
+        let (ctx, call, allowed) = may(&self.store, thread, command)?;
+        let head = lock(&self.store).head();
         all.last_id = head.map_err(|e| e.to_string())?.max(all.last_id + 1);
         let id = all.last_id;
-        let allowed = mode == PermissionMode::BypassPermissions
-            || (mode == PermissionMode::Auto && crate::limits::only_reads(command))
-            || lock(&self.store).allows(thread, call.as_ref());
         let mine = all.threads.entry(thread.clone()).or_default();
         let going = || mine.iter().filter(|e| e.going());
         // Not a script of the user: it may run in another shell, and was not allowed to the agent.
@@ -482,7 +493,14 @@ impl Runs {
         } else {
             let mut card = json!({"command": command});
             lock(&self.store).offer(thread, &entry.approval, call, &mut card);
-            let asked = ask_user(&self.store, thread, &entry.approval, "run_command", &card);
+            let asked = ask_user(
+                &self.store,
+                thread,
+                &entry.approval,
+                "run_command",
+                &card,
+                None,
+            );
             if let Err(e) = asked {
                 entry.refuse(e.message);
             }

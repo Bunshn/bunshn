@@ -38,8 +38,8 @@ use crate::{
 pub const NAME: &str = "bunshn";
 /// Tools that no harness asks the user about: they only read, write on the scratchpad or a note,
 /// show something or end the thread's own commands. Before `run_command` runs one, an MCP server
-/// is changed or a project is removed, the server asks.
-pub const FREE_TOOLS: [&str; 42] = [
+/// is changed or a project is removed, the server asks; so it does for what a script calls.
+pub const FREE_TOOLS: [&str; 44] = [
     "list_threads",
     "list_projects",
     "read_thread",
@@ -82,6 +82,8 @@ pub const FREE_TOOLS: [&str; 42] = [
     "layout_read",
     "layout_change",
     "layout_undo",
+    crate::code_mode::SEARCH,
+    crate::code_mode::RUN,
 ];
 
 /// How a sub-thread asks the user something (`questions.rs`).
@@ -395,42 +397,21 @@ pub(crate) async fn handle(
             "instructions": instructions(core, &caller),
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => {
-            let (access, line) = caller_may(core, &caller);
-            let mut tools = tools(access);
-            with_actions(&mut tools, &told(core, &caller).await);
-            if access != AgentAccess::Off {
-                tools.extend(core.shared.tools());
-            }
-            let notes = line
-                .first()
-                .is_some_and(|t| crate::notes::has_memory(&lock(&core.store), t));
-            tools.retain(|t| {
-                let name = t["name"].as_str().unwrap_or_default();
-                may_use(&line, name) && (notes || !name.starts_with("memory_"))
-            });
-            Ok(json!({"tools": tools}))
-        }
+        "tools/list" => Ok(json!({"tools": listed(core, &caller).await})),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("").to_owned();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let shared = name.contains("__") || crate::shared::manages(&name);
-            let (access, line) = caller_may(core, &caller);
-            let out = if !may_use(&line, &name) {
-                Err(format!("this thread was started without {name}"))
-            } else if shared && access != AgentAccess::Off {
-                if name.contains("__")
-                    && let Err(e) = lock(&core.store).mark_web(&caller)
-                {
-                    return Err(e);
+            let out = if [crate::code_mode::SEARCH, crate::code_mode::RUN].contains(&name.as_str())
+            {
+                let (access, line) = caller_may(core, &caller);
+                match access != AgentAccess::Off && may_use(&line, &name) {
+                    true => crate::code_mode::call(core, &caller, &name, &args).await,
+                    false => Err(format!("this thread was started without {name}")),
                 }
-                match core
-                    .shared
-                    .call(&caller, id.to_string(), &name, &args)
-                    .await
-                {
+            } else {
+                match invoke(core, &caller, id.to_string(), &name, &args).await {
                     // It goes on as the shared tool gave it.
-                    Ok(result) => {
+                    Ok((true, result)) => {
                         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
                         let mut reply = reply.to_string();
                         if name.ends_with("_mcp_server") {
@@ -441,10 +422,9 @@ pub(crate) async fn handle(
                         }
                         return Ok(Response::Mcp(reply));
                     }
+                    Ok((false, own)) => Ok(own),
                     Err(e) => Err(e),
                 }
-            } else {
-                call(core, &caller, &name, &args).await
             };
             Ok(match out {
                 // Only an object may be `structuredContent`.
@@ -470,6 +450,57 @@ pub(crate) async fn handle(
         Err(e) => e,
     };
     Ok(Response::Mcp(reply.to_string()))
+}
+
+/// The tools that the thread's agent has now.
+pub(crate) async fn listed(core: &Core, caller: &ThreadId) -> Vec<Value> {
+    let (access, line) = caller_may(core, caller);
+    let mut tools = tools(access);
+    with_actions(&mut tools, &told(core, caller).await);
+    if access != AgentAccess::Off {
+        tools.extend(core.shared.tools());
+    }
+    let (notes, scripts) = {
+        let st = lock(&core.store);
+        let notes = line
+            .first()
+            .is_some_and(|t| crate::notes::has_memory(&st, t));
+        (notes, crate::code_mode::is_on(&st, caller))
+    };
+    tools.retain(|t| {
+        let name = t["name"].as_str().unwrap_or_default();
+        let script = [crate::code_mode::SEARCH, crate::code_mode::RUN].contains(&name);
+        may_use(&line, name)
+            && (notes || !name.starts_with("memory_"))
+            && (scripts && access != AgentAccess::Off || !script)
+    });
+    tools
+}
+
+/// Call a tool for the thread's agent, if it may: directly, or from one of its scripts. `call` is
+/// the number of the call. With whether the result is that of a shared tool, in the shape of MCP.
+pub(crate) async fn invoke(
+    core: &Core,
+    caller: &ThreadId,
+    call: String,
+    name: &str,
+    args: &Value,
+) -> Result<(bool, Value), String> {
+    let shared = name.contains("__") || crate::shared::manages(name);
+    let (access, line) = caller_may(core, caller);
+    if !may_use(&line, name) {
+        return Err(format!("this thread was started without {name}"));
+    }
+    if !shared || access == AgentAccess::Off {
+        let own = self::call(core, caller, name, args).await?;
+        return Ok((false, own));
+    }
+    if name.contains("__") {
+        let marked = lock(&core.store).mark_web(caller);
+        marked.map_err(|e| e.message)?;
+    }
+    let result = core.shared.call(caller, call, name, args).await?;
+    Ok((true, result))
 }
 
 fn text_of(v: &Value) -> String {
@@ -591,6 +622,14 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         text += crate::notes::INSTRUCTIONS;
     }
     text += &crate::message::in_instructions(&store, caller);
+    let line = store.threads().unwrap_or_default();
+    let line: Vec<Thread> = match thread.and_then(|t| line.iter().find(|l| l.id == t.id)) {
+        Some(t) => upward(&line, t).cloned().collect(),
+        None => Vec::new(),
+    };
+    if crate::code_mode::is_on(&store, caller) && may_use(&line, crate::code_mode::RUN) {
+        text += crate::code_mode::INSTRUCTIONS;
+    }
     if !folders.is_empty() {
         text += " The project also has these folders, which you may work in like in your own: ";
         text += &folders.join(", ");
@@ -602,7 +641,7 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
 // ---- tools -----------------------------------------------------------------------------------
 
 /// The caller's access, and its thread with those above it, which limit its tools.
-fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Vec<Thread>) {
+pub(crate) fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Vec<Thread>) {
     let st = lock(&core.store);
     let threads = st.threads().unwrap_or_default();
     match threads.iter().find(|t| &t.id == caller) {
@@ -612,7 +651,7 @@ fn caller_may(core: &Core, caller: &ThreadId) -> (AgentAccess, Vec<Thread>) {
 }
 
 /// Whether the first thread of `line` (see `caller_may`) may use `tool`.
-fn may_use(line: &[Thread], tool: &str) -> bool {
+pub(crate) fn may_use(line: &[Thread], tool: &str) -> bool {
     let Some(me) = line.first() else {
         return permits(Some(&[]), tool);
     };
@@ -873,6 +912,7 @@ fn tools(access: AgentAccess) -> Vec<Value> {
     out.extend(lsp_tools());
     out.extend(code_tools());
     out.extend(panel_tools());
+    out.extend(crate::code_mode::tools());
     out.extend(server_tools());
     out.extend(crate::notes::tools());
     out.extend(crate::widgets::tools());
@@ -2821,7 +2861,9 @@ mod side_tests {
 
     /// Free tools a side chat does not get. A new free tool goes here or in `SIDE_TOOLS`: may it
     /// change anything, or reach beyond the side chat?
-    const NOT_ASIDE: [&str; 15] = [
+    const NOT_ASIDE: [&str; 17] = [
+        crate::code_mode::SEARCH,
+        crate::code_mode::RUN,
         "layout_change",
         "layout_undo",
         "widget_put",

@@ -13434,6 +13434,252 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     server.shutdown().await;
 }
 
+/// The rows of a script's calls: name, input, and how each ended.
+fn script_rows(events: &[(u64, Event)]) -> Vec<(String, String, Option<(bool, String)>)> {
+    let mut rows = Vec::new();
+    for (_, e) in events {
+        match e {
+            Event::ToolCallStarted {
+                call_id,
+                name,
+                input_json,
+                ..
+            } if call_id.starts_with("bunshn-script-") => {
+                rows.push((call_id.clone(), name.clone(), input_json.clone(), None));
+            }
+            Event::ToolCallFinished {
+                call_id,
+                ok,
+                output_excerpt,
+                ..
+            } => {
+                for r in rows.iter_mut().filter(|r| r.0 == *call_id) {
+                    r.3 = Some((*ok, output_excerpt.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    rows.into_iter().map(|(_, n, i, o)| (n, i, o)).collect()
+}
+
+/// One script makes many calls. Each passes what a direct one passes, and the user sees it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_may_do_what_its_agent_may() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    let code = |code: &str| json!({"name": "Count", "code": code, "wait_seconds": 20});
+    let mode = async |rig: &mut Rig, permission_mode| {
+        let options = Request::SetThreadOptions {
+            thread_id: me.clone(),
+            model: None,
+            permission_mode,
+        };
+        rig.call(options).await;
+    };
+
+    // Only in a turn, so that Stop always reaches it.
+    let said = mcp.say("run_script", code("return 1")).await;
+    assert!(said.contains("only in a turn"), "{said}");
+    rig.prompt("[slow]").await;
+    rig.events.clear();
+
+    // Calls, a failed one that is caught, and the answer.
+    let said = mcp
+        .say(
+            "run_script",
+            code(
+                r#"local all = call("list_threads")
+                   local ok, why = pcall(call, "spawn", {})
+                   local no, script = pcall(call, "run_script", { code = "return 1" })
+                   return { threads = #all.threads, ok = ok, why = why, no = no }"#,
+            ),
+        )
+        .await;
+    let out: serde_json::Value = serde_json::from_str(&said).expect(&said);
+    assert_eq!(
+        (&out["threads"], &out["ok"], &out["no"]),
+        (&json!(1), &json!(false), &json!(false))
+    );
+    assert!(
+        out["why"].as_str().unwrap().contains("no tool spawn"),
+        "{out}"
+    );
+
+    // What the harness would ask about, and a command: the server asks, and "no" is thrown.
+    let answer = async |rig: &mut Rig, decision| {
+        let asked = rig
+            .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+            .await;
+        rig.answer(&approval_id(&asked), decision, None).await;
+        rig.events
+            .retain(|(_, e)| !matches!(e, Event::ApprovalRequested { .. }));
+        asked
+    };
+    let spawn = r#"local ok, why = pcall(call, "spawn_thread", { prompt = "[text]", from_script = "x" })
+                   return ok, why"#;
+    let (said, asked) = tokio::join!(
+        mcp.say("run_script", code(spawn)),
+        answer(&mut rig, ApprovalDecision::Deny)
+    );
+    assert!(said.contains("the user said no"), "{said}");
+    let Event::ApprovalRequested {
+        tool_name,
+        input_json,
+        call_id,
+        ..
+    } = asked
+    else {
+        panic!()
+    };
+    assert_eq!(tool_name, "bunshn__spawn_thread");
+    assert!(call_id.is_some_and(|c| c.starts_with("bunshn-script-") && c.ends_with("/1")));
+    let card: serde_json::Value = serde_json::from_str(&input_json).unwrap();
+    assert_eq!(
+        card["from_script"],
+        "Call 1 of the script \u{201c}Count\u{201d}"
+    );
+
+    let echo = r#"return run("echo one").out"#;
+    let (said, asked) = tokio::join!(
+        mcp.say("run_script", code(echo)),
+        answer(&mut rig, ApprovalDecision::AllowOnce)
+    );
+    assert!(asks_to_run(&asked));
+    assert_eq!(said.trim(), "one");
+
+    // No way around plan mode, and no question where the user wants none.
+    mode(&mut rig, PermissionMode::Plan).await;
+    for (code_of, why) in [(spawn, "plan mode"), (echo, "plan mode")] {
+        let said = mcp.say("run_script", code(code_of)).await;
+        assert!(said.contains(why), "{said}");
+    }
+    mode(&mut rig, PermissionMode::BypassPermissions).await;
+    let said = mcp.say("run_script", code(echo)).await;
+    assert_eq!(said.trim(), "one");
+
+    // Too long an answer is cut, and a later script of this thread reads it.
+    let said = mcp
+        .say("run_script", code(r#"return string.rep("ab", 20000)"#))
+        .await;
+    assert!(
+        said.len() < 11_000 && said.contains("kept(1)"),
+        "{}",
+        said.len()
+    );
+    let said = mcp.say("run_script", code("return #kept(1)")).await;
+    assert_eq!(said, "40000");
+    // "Always" to what the harness asks about is for that tool, in this mode.
+    mode(&mut rig, PermissionMode::Default).await;
+    let archive = r#"return pcall(call, "archive_thread", { thread_id = "gone" })"#;
+    let (said, _) = tokio::join!(
+        mcp.say("run_script", code(archive)),
+        answer(&mut rig, ApprovalDecision::AllowAlways)
+    );
+    assert!(!said.contains("said no"), "{said}");
+    mcp.say("run_script", code(archive)).await;
+    mode(&mut rig, PermissionMode::AcceptEdits).await;
+    tokio::join!(
+        mcp.say("run_script", code(archive)),
+        answer(&mut rig, ApprovalDecision::Deny)
+    );
+
+    // The user sees each call, also one that did not work.
+    rig.call(Request::ListProjects).await;
+    let rows = script_rows(&rig.events);
+    let named = |n: &str| {
+        rows.iter()
+            .filter(|r| r.0 == format!("mcp__bunshn__{n}"))
+            .count()
+    };
+    assert!(named("script") >= 7, "{rows:?}");
+    assert!(
+        named("run_command") >= 2 && named("spawn_thread") >= 2,
+        "{rows:?}"
+    );
+    assert!(rows.iter().all(|r| r.2.is_some()), "{rows:?}");
+
+    // Another thread does not read what this one kept.
+    rig.thread = rig.new_thread("other").await;
+    rig.turn("[text]").await;
+    let mut theirs = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    rig.prompt("[slow]").await;
+    let said = theirs.say("run_script", code("return kept(1)")).await;
+    assert!(said.contains("no answer 1"), "{said}");
+    server.shutdown().await;
+}
+
+/// Stop, and the end of the turn, end a script and what it does; so does its agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_ends_with_its_turn() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let me = rig.thread.clone();
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &me));
+    rig.call(Request::SetThreadOptions {
+        thread_id: me.clone(),
+        model: None,
+        permission_mode: PermissionMode::BypassPermissions,
+    })
+    .await;
+    rig.prompt("[slow]").await;
+    let long = r#"run("sleep 3; echo late > late.txt") run("echo more > more.txt") return 1"#;
+    let said = mcp
+        .say(
+            "run_script",
+            json!({"name": "Long", "code": long, "wait_seconds": 1}),
+        )
+        .await;
+    assert!(said.contains("goes on (run_command)"), "{said}");
+    let id = run_id(&said);
+    // Its agent can end it too.
+    let said = mcp.say("run_script", json!({"id": id, "stop": true})).await;
+    assert!(said.contains("was stopped"), "{said}");
+    let said = mcp
+        .say(
+            "run_script",
+            json!({"name": "Long", "code": long, "wait_seconds": 1}),
+        )
+        .await;
+    let id = run_id(&said);
+    let busy = json!({"code": "while true do end", "wait_seconds": 0});
+    mcp.say("run_script", busy).await;
+    rig.call(Request::Interrupt {
+        thread_id: me.clone(),
+    })
+    .await;
+    rig.wait_idle_after_turn().await;
+    let said = mcp
+        .say("run_script", json!({"id": id, "wait_seconds": 15}))
+        .await;
+    assert!(said.contains("was stopped"), "{said}");
+    let said = mcp.say("run_script", json!({"code": "return 1"})).await;
+    assert!(said.contains("only in a turn"), "{said}");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(!dir.join("late.txt").exists() && !dir.join("more.txt").exists());
+
+    // Switched off, there is none.
+    let has = async |mcp: &mut Mcp| {
+        let all = mcp.rpc("tools/list", json!({})).await;
+        let all = all["result"]["tools"].as_array().unwrap().clone();
+        all.iter().any(|t| t["name"] == "run_script")
+    };
+    assert!(has(&mut mcp).await);
+    rig.call(Request::SetCodeMode { on: false }).await;
+    assert!(!has(&mut mcp).await);
+    let said = mcp.say("run_script", json!({"code": "return 1"})).await;
+    assert!(said.contains("switched off"), "{said}");
+    server.shutdown().await;
+}
+
 /// The user sees what an agent runs, types in it and stops it, and the agent is told.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_user_types_in_an_agents_command_and_stops_it() {

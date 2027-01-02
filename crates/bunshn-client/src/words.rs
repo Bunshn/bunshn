@@ -1197,6 +1197,12 @@ pub fn keys_note(name: &str) -> &'static str {
 
 /// On a card whose yes can last: for what, as [`scope_word`]s. An older app shows it as it stands.
 pub const OFFERS: &str = "newer_apps_offer";
+/// What "always" covers, on a card that offers it.
+pub const ALWAYS: &str = "always_allow";
+/// The field of a card that says from which script the question comes. Only the server sets it.
+pub const FROM_SCRIPT: &str = "from_script";
+/// The tool call that stands for a whole script of an agent; each call in it follows as its own.
+pub const SCRIPT: &str = "script";
 
 pub fn scope_word(scope: AllowScope) -> &'static str {
     match scope {

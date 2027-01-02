@@ -578,6 +578,9 @@ const DEFAULT_AUTO_ARCHIVE_DAYS: u32 = 7;
 const IDLE_MINUTES: RangeInclusive<u32> = 1..=120;
 const WARM: RangeInclusive<u32> = 0..=32;
 
+/// How the numbers of a script's calls begin (`code_mode.rs`).
+pub(crate) const SCRIPT_CALL: &str = "bunshn-script-";
+
 /// Whether the tool `name`, as any harness calls it, changes no file and runs no command.
 pub(crate) fn only_reads(name: &str) -> bool {
     if let Some(own) = bunshn_client::words::own_tool(name) {
@@ -851,6 +854,7 @@ impl Store {
         db.execute_batch(crate::message::SCHEMA)?;
         db.execute_batch(crate::widget_script::SCHEMA)?;
         crate::widget_script::tidy(&db)?;
+        db.execute_batch(crate::code_mode::SCHEMA)?;
         for (table, col, decl) in ADDED_COLUMNS {
             let has = db
                 .prepare(&format!(
@@ -1598,13 +1602,14 @@ impl Store {
     }
 
     /// The thread's latest call of Bunshn's tool `tool` that has not returned yet. Each harness
-    /// puts its own prefix before the name.
+    /// puts its own prefix before the name. What a script calls is known without this.
     pub fn open_call(&self, thread: &ThreadId, tool: &str) -> Option<String> {
         let call = self.db.query_row(
             "SELECT call_id FROM tool_calls
              WHERE thread_id = ?1 AND ok IS NULL AND substr(name, -length(?2)) = ?2
+             AND substr(call_id, 1, length(?3)) <> ?3
              ORDER BY rowid DESC LIMIT 1",
-            [&thread.0, tool],
+            [&thread.0, tool, SCRIPT_CALL],
             |r| r.get(0),
         );
         call.optional().ok().flatten()
@@ -1752,6 +1757,11 @@ impl Store {
             } => self
                 .set_agent_limits(sub_thread_minutes, other_minutes, warm, priority)
                 .map(Response::AgentLimits),
+            Request::SetCodeMode { on } => {
+                self.set_config("code_mode", Some(if on { "on" } else { "off" }))?;
+                self.kept(EphemeralEvent::CodeMode { on });
+                Ok(Response::Ok)
+            }
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
                 Ok(Response::Ok)
@@ -5706,6 +5716,7 @@ impl Store {
                     "helpers",
                     "helper_steps",
                     "helper_runs",
+                    "script_answers",
                 ] {
                     tx.execute(
                         &format!("DELETE FROM {table} WHERE thread_id = ?1"),

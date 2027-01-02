@@ -1187,7 +1187,7 @@ async fn ran(
     let args = vec![job.event.clone(), s.state.clone()];
     let ran = luau::run(
         s.code.clone(),
-        job.function.clone(),
+        Some(job.function.clone()),
         args,
         host,
         LIMITS,

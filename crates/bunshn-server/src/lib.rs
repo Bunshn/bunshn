@@ -14,6 +14,7 @@ mod branches;
 mod checkpoint;
 mod claude;
 mod code;
+mod code_mode;
 mod codex;
 mod commands;
 mod defaults;
@@ -253,6 +254,7 @@ struct Core {
     ruled: std::sync::Mutex<std::collections::HashSet<ThreadId>>,
     lsp: Arc<lsp::Lsps>,
     shared: shared::Shared,
+    scripts: code_mode::Desk,
     timeouts: Timeouts,
     /// Turns whose agent does not have the prompt yet, and whether Stop was pressed on one.
     starting: std::sync::Mutex<std::collections::HashMap<ThreadId, bool>>,
@@ -692,6 +694,8 @@ impl Core {
     }
 
     async fn interrupt(&self, thread_id: &ThreadId, provider: Provider) -> Result<(), ProtoError> {
+        let turn = lock(&self.store).open_turn(thread_id);
+        self.scripts.stop(thread_id, turn);
         match provider {
             Provider::ClaudeCode => self.claude.interrupt(thread_id).await,
             Provider::OpenCode => self.opencode.interrupt(thread_id).await,
@@ -2141,6 +2145,7 @@ impl Core {
         for id in &doomed.ids {
             self.terminals.close(id);
             self.shared.close(id);
+            self.scripts.forget(id);
             ending.extend(self.end_session(id).await);
         }
         job::Ending::gone(ending).await;
@@ -2311,6 +2316,8 @@ impl Core {
     /// `ProviderAdapter::end_session` for what is returned.
     async fn end_session(&self, id: &bunshn_protocol::ThreadId) -> Vec<job::Ending> {
         self.drop_skill_ask(id);
+        let turn = lock(&self.store).open_turn(id);
+        self.scripts.stop(id, turn);
         let ended = [
             self.claude.end_session(id).await,
             self.opencode.end_session(id).await,
@@ -2551,6 +2558,7 @@ impl Server {
                 std::thread::spawn(move || forge::protect(&data));
                 shared::Shared::new(store.clone(), config.data_dir.clone())
             },
+            scripts: Default::default(),
             lsp: lsp::Lsps::new(config.lsp_bin.map(PathBuf::into_os_string)),
             timeouts: config.timeouts,
             starting: Default::default(),
@@ -2904,6 +2912,9 @@ async fn serve_connection(
     write_frame(&mut send, &tracks).await?;
     let layout = ServerMsg::Ephemeral(EphemeralEvent::TakesLayout);
     write_frame(&mut send, &layout).await?;
+    let on = lock(&core.store).code_mode();
+    let code_mode = ServerMsg::Ephemeral(EphemeralEvent::CodeMode { on });
+    write_frame(&mut send, &code_mode).await?;
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));
@@ -3170,6 +3181,7 @@ impl Follows {
             | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::TakesLayout
+            | EphemeralEvent::CodeMode { .. }
             // Sent by the connection it is for (`layout.rs`).
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
