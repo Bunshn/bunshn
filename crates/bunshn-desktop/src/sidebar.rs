@@ -211,8 +211,6 @@ pub fn rel_time(ms: i64) -> String {
 
 /// A button of a row and the space beside it.
 const ACT_W: f32 = 22.;
-/// The slot of the pin at the left edge of a row, which is the row's padding too.
-const PIN_W: f32 = 14.;
 /// What the two icons before a title take, with the space after each.
 const ICONS_W: f32 = 2. * (crate::theme::glyph::MD + 6.);
 
@@ -583,10 +581,10 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
         (passing.iter().copied()).partition(|(t, _)| on_top(t));
     if let Some(o) = orch.and_then(|id| i.threads.iter().find(|t| &t.id == id)) {
         let stand = nav.stand(&o.id).unwrap_or(alone(o));
-        mk(Chip::None, PIN_W, &[(o, stand)], &mut out);
+        mk(Chip::None, 8., &[(o, stand)], &mut out);
         out.push(Row::Gap);
     } else {
-        mk(Chip::None, PIN_W, &top, &mut out);
+        mk(Chip::None, 8., &top, &mut out);
     }
     // Default threads first (each computer has its own), then by recency.
     let of_project = |p: &Project| -> Vec<Entry> {
@@ -621,12 +619,8 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                 .filter(|(t, _)| !defaults.contains(&t.id))
                 .partition(|(t, _)| t.pinned_at.is_some());
             top.extend(pinned);
-            mk(Chip::Name, PIN_W, &top, &mut out);
-            out.extend(
-                unsent(None)
-                    .into_iter()
-                    .map(|u| Row::Unsent(u.clone(), PIN_W)),
-            );
+            mk(Chip::Name, 8., &top, &mut out);
+            out.extend(unsent(None).into_iter().map(|u| Row::Unsent(u.clone(), 8.)));
             // A gap between what is listed, not before the first.
             let gap = |out: &mut Vec<Row>| {
                 if out.len() > above {
@@ -646,7 +640,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                     gap(&mut out);
                     let count = its.len();
                     out.push(Row::Label { text, dot, count });
-                    mk(Chip::Name, PIN_W, &its, &mut out);
+                    mk(Chip::Name, 8., &its, &mut out);
                 }
             }
             if !searches && filter == Filter::All {
@@ -657,7 +651,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                     let (count, open) = (settled.len(), i.settled_open);
                     out.push(Row::Settled { count, open });
                     if open {
-                        mk(Chip::Name, PIN_W, &settled, &mut out);
+                        mk(Chip::Name, 8., &settled, &mut out);
                     }
                 }
             }
@@ -668,7 +662,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
             let lost = listed.iter().copied().filter(|(t, _)| !known(t));
             let lost: Vec<Entry> = lost.collect();
             if !lost.is_empty() {
-                mk(Chip::None, PIN_W, &lost, &mut out);
+                mk(Chip::None, 8., &lost, &mut out);
                 out.push(Row::Gap);
             }
             // Under Environment, each environment heads its own projects.
@@ -715,7 +709,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                 }
             }
         }
-        Group::None => with_unsent(None, Chip::Name, PIN_W, &listed, &mut out),
+        Group::None => with_unsent(None, Chip::Name, 8., &listed, &mut out),
     }
     // Without headings, the projects of a computer that is off and of which no thread is known
     // (the app started while it was) are listed at the end: they do not vanish.
@@ -1602,40 +1596,13 @@ impl BunshnApp {
         let fit = ((room + 2.) / ACT_W).floor().max(0.) as usize;
         let there = [settle.is_some(), archive.is_some(), delete.is_some()];
         let [settle_fits, archive_fits, delete_fits] = acts_kept(there, fit);
-        let pin = acts.pin.map(|pinned| {
-            let pid = t.id.clone();
-            let label = if pinned { "Unpin" } else { "Pin" };
-            let glyph = icon("pin").with_size(Size::Size(px(crate::theme::glyph::SM)));
-            let button = Button::new(("pin", ix))
-                .icon(glyph.text_color(pal.muted_fg))
-                .ghost()
-                .xsmall()
-                .w(px(PIN_W))
-                .accessibility_label(label)
-                .tooltip(label)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    cx.stop_propagation();
-                    app.pin(pid.clone(), !pinned, cx);
-                }));
-            div()
-                .id(("pin-slot", ix))
-                .debug_selector(|| format!("row-pin-{}", t.id.0))
-                .absolute()
-                .left_0()
-                // On the title's line.
-                .top(px(pad))
-                .h(px(18.))
-                .w(px(PIN_W))
-                .flex()
-                .items_center()
-                // Quieter than the icons that say what the row is.
-                .opacity(0.6)
-                .hover(|s| s.opacity(1.))
-                .when(!pinned, |d| {
-                    d.invisible().group_hover("thread-row", |s| s.visible())
-                })
-                .child(button)
-        });
+        // Only an ordinary thread shows its pin: a main thread and the orchestrator have their
+        // place on top.
+        let pin = acts.pin.filter(|_| t.kind() == Kind::Plain);
+        let lead = match pin {
+            None => kind_mark(("kind", ix), t.kind(), &t.project, pal),
+            Some(pinned) => self.pin_mark(pal, ix, &t.id, pinned, cx),
+        };
         let actions = (settle.is_some() || archive.is_some() || delete.is_some()).then(|| {
             div()
                 .absolute()
@@ -1717,10 +1684,7 @@ impl BunshnApp {
             .gap(px(6.))
             .h(px(18.))
             .w_full()
-            .child(
-                kind_mark(("kind", ix), t.kind(), &t.project, pal)
-                    .debug_selector(|| format!("row-kind-{}", t.id.0)),
-            )
+            .child(lead.debug_selector(|| format!("row-kind-{}", t.id.0)))
             .child(
                 host_icon(("host", ix), &t.host, cx)
                     .debug_selector(|| format!("row-host-{}", t.id.0)),
@@ -1845,12 +1809,62 @@ impl BunshnApp {
                 .child(line1)
                 .when(two_lines, |d| d.child(line2)),
         )
-        .children(pin)
         .context_menu({
             let (app, id) = (cx.entity(), t.id.clone());
             move |menu, window, cx| thread_menu(&app, &id, acts, menu, window, cx)
         })
         .into_any_element()
+    }
+
+    /// The first icon of an ordinary thread, which pins and unpins it: a pin while it is pinned or
+    /// the pointer is on the row, else a chat.
+    fn pin_mark(
+        &self,
+        pal: &Palette,
+        ix: usize,
+        id: &ThreadId,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (tid, size) = (id.clone(), crate::theme::glyph::MD);
+        let label = match pinned {
+            true => "Pinned thread. Click to unpin",
+            false => "Thread. Click to pin",
+        };
+        let glyph = icon("pin").with_size(Size::Size(px(size)));
+        let button = Button::new(("pin", ix))
+            // Not its `icon`, which the button would make smaller.
+            .child(glyph.text_color(pal.muted_fg))
+            .ghost()
+            .xsmall()
+            .p_0()
+            .size(px(size))
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(move |app, _, _, cx| {
+                cx.stop_propagation();
+                app.pin(tid.clone(), !pinned, cx);
+            }));
+        let mark = div().id(("kind", ix)).flex_none().relative().size(px(size));
+        if pinned {
+            return mark.child(button);
+        }
+        mark.role(Role::Image)
+            .aria_label(Kind::Plain.says(""))
+            .child(
+                div()
+                    .group_hover("thread-row", |s| s.invisible())
+                    .child(kind_icon(false, pal)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .invisible()
+                    .group_hover("thread-row", |s| s.visible())
+                    .child(button),
+            )
     }
 
     /// Go to a message box: of a thread, or of a new one that is written but not sent.
