@@ -10,7 +10,7 @@ use bunshn_protocol::{CodeFile, CodeSymbol, Request, Response, ThreadId};
 use gpui_kit::component::{
     Sizable as _, Size,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -250,10 +250,7 @@ impl BunshnApp {
     /// The list of names, `width` px wide.
     pub(crate) fn render_names(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let find = div()
-            .flex_none()
-            .p_2()
-            .child(Input::new(&self.code.query).small().cleanable(true));
+        let find = crate::find_file::find_box(&self.code.query, cx);
         let note = |s: String| {
             div()
                 .p_4()

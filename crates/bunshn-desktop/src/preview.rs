@@ -13,7 +13,7 @@ use bunshn_protocol::{Request, Response, Run, ThreadId};
 
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -37,6 +37,9 @@ const BEGINS: i64 = 60_000;
 /// How long a picture may take: a page that hangs gives none.
 const SHOOTS: Duration = Duration::from_secs(20);
 
+/// The size of a phone's page, in its own pixels.
+const PHONE: (f32, f32) = (390., 844.);
+
 /// The Preview tab's part for the user's own app.
 #[derive(Default)]
 pub(crate) struct Web {
@@ -54,6 +57,8 @@ pub(crate) struct Web {
     finds: HashSet<EnvId>,
     /// A picture is being taken.
     shooting: bool,
+    /// The page is as large as on a phone.
+    phone: bool,
 }
 
 /// An address without what may be secret in it, for a message and the name of a picture.
@@ -451,10 +456,9 @@ impl BunshnApp {
                         b.size.width.as_f32(),
                         b.size.height.as_f32(),
                     ];
-                    if last.get() != Some(rect)
+                    if last.replace(Some(rect)) != Some(rect)
                         && let Some(sink) = &sink
                     {
-                        last.set(Some(rect));
                         sink.send(rect);
                     }
                 },
@@ -568,6 +572,14 @@ impl BunshnApp {
             )
             .child(self.address_box())
             .child(
+                button("page-phone", "smartphone", "Size of a phone")
+                    .selected(self.web.phone)
+                    .on_click(cx.listener(|app, _, _, cx| {
+                        app.web.phone = !app.web.phone;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 button(
                     "page-picture",
                     "camera",
@@ -603,6 +615,23 @@ impl BunshnApp {
         let body = match (&seen.failed, shown) {
             (Some(why), _) => says(why.clone()).into_any_element(),
             (None, false) => says("Opening…".into()).into_any_element(),
+            (None, true) if self.web.phone => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .justify_center()
+                .bg(pal.muted)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .w(px(PHONE.0))
+                        .h(px(PHONE.1))
+                        .max_w_full()
+                        .max_h_full()
+                        .child(self.preview_place()),
+                )
+                .into_any_element(),
             (None, true) => self.preview_place().into_any_element(),
         };
         div()
@@ -868,6 +897,33 @@ mod tests {
         app.read_with(cx, |app, cx| {
             assert_eq!(split(&app.typed(&to, cx).text).1, []);
         });
+    }
+
+    /// The web view goes where the last bounds say.
+    #[gpui_kit::test]
+    fn the_page_takes_the_size_of_a_phone_and_gives_it_back(cx: &mut TestAppContext) {
+        let (app, _asked, cx) = window(cx);
+        app.update_in(cx, |app, window, cx| {
+            let shared = Arc::new(Shared::new(vec![]).0);
+            shared.arrived("http://localhost:5173/");
+            app.web.live = Some(shared);
+            app.preview = true;
+            app.set_panel_tab(PanelTab::Preview, window, cx);
+        });
+        let place = |phone: bool, cx: &mut VisualTestContext| {
+            app.update(cx, |app, cx| {
+                app.web.phone = phone;
+                cx.notify();
+            });
+            draw(cx);
+            app.read_with(cx, |app, _| app.preview_rect.get().unwrap())
+        };
+        let all = place(false, cx);
+        let [x, y, w, h] = place(true, cx);
+        assert_eq!((w, h), (PHONE.0.min(all[2]), PHONE.1.min(all[3])));
+        assert!(w < all[2], "the tab is too narrow to tell");
+        assert_eq!((x - all[0], y), ((all[2] - w) / 2., all[1]));
+        assert_eq!(place(false, cx), all);
     }
 
     #[gpui_kit::test]

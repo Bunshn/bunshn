@@ -517,7 +517,7 @@ window closes its tools; "+" opens them again. Sub-threads and Preview stay besi
 | Session | tasks, sub-threads, running commands, changes, context, tools ([more](#compact-clear-and-refresh)), cost, and Details: harness, workspace, branch, Agent tools access |
 | Sub-threads | the open chat's sub-threads in panels, each with its own message box; of a helper, its steps and messages ([more](#thread-panels)) |
 | Changes | changes per turn or for the whole thread (Ctrl+Shift+G) |
-| Files | two lists, **Files** (the tree) and **Names** (the most important files with their definitions, and a search by name), and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
+| Files | two lists, **Files** (the tree; **Find a file** above it searches by name and path, Enter opens the first one) and **Names** (the most important files with their definitions, and a search by name), and a read-only viewer with a tab for each open file, highlighting, language-server problems, hover and an outline; Markdown, Mermaid, SVG and HTML files open rendered (the eye button shows the source) |
 | Terminal | your shell and the commands of agents ([more](#terminal)) |
 | Scratchpad | pages that you and the agents write together ([more](#scratchpad)) |
 | Preview | your own app while it runs, or a live HTML page from the chat or Files ([more](#preview)) |
@@ -528,7 +528,7 @@ The "+" menu also has a Git submenu.
 
 Type the address of your app, such as `localhost:3000`, or press one that the thread's commands
 printed; a dot on the tab says that there is a new one. Above the page are Back, Load again, its
-address, a camera, and a button for your browser.
+address, a button that makes the page as large as on a phone, a camera, and a button for your browser.
 
 - The camera puts a picture of the page in the message box. Errors that the page prints stand under
   it, and **Add to message** puts one there too. Both wait there, each with a ×, until you send the

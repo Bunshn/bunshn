@@ -187,6 +187,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) an unplugged icon says that errors and hints are off; after a click on it a spinner shows beside the wrap button while it checks; squiggles and the problems strip appear for an error; hover shows the type. Without it: an unplugged icon there, with the reason on hover.
 - [ ] Each file opens in its own tab. A tab closes by its x or a middle-click, keeps its place in the file, and is still there after a visit to another thread. Two files of the same name show their folders.
 - [ ] Click a problem row: the cursor jumps to it.
+- [ ] Type in **Find a file**: the files that fit, with their folders. Enter opens the first, Esc brings the tree back.
 - [ ] A Markdown file opens as a page: its links lead to files, lines and headings, project pictures show, and a picture from the web is a link until it is clicked. The eye button shows the source, also for the next Markdown file. The wrap button works in Files and in both Diff views.
 - [ ] **Outline** (list icon above the Files tree): the file's definitions, nested; a click jumps to the line.
 - [ ] **Files** tab, list **Names**: files ranked with importance bars; expand one, click a definition → the file opens beside it at that line with its folders expanded.
