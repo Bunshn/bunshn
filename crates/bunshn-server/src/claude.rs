@@ -561,6 +561,11 @@ impl ClaudeAdapter {
         Ok(parse_tool_servers(&answer["response"]))
     }
 
+    /// Claude's own folder.
+    pub fn home(&self) -> std::path::PathBuf {
+        self.0.home.clone()
+    }
+
     /// Where a Claude in `cwd` finds the project's skills.
     pub fn skill_places(&self, cwd: &str, folders: Vec<String>) -> Places {
         Places {

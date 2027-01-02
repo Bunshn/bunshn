@@ -400,7 +400,8 @@ files cannot change what runs: never for `git` or a build. Plan mode asks all th
 **Many calls in one script.** Claude can write one small script for a job with many steps. The chat
 shows one line for it, which opens to every step. You are asked about each step as you would be
 without the script, and it waits for you; Deny refuses that step only, and Stop ends the script.
-Settings > Computers > your computer has the switch.
+Settings > Computers > your computer has the switch. Where a hook or a company rule in Claude Code
+could block a tool, Claude gets no scripts, as the hook would not see their steps.
 
 **Widgets that keep themselves up to date.** An agent can give a widget a small script, which then
 runs without the agent and with the app closed: when a turn ends, or every few minutes. On its own it

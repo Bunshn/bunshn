@@ -13434,6 +13434,13 @@ async fn a_command_runs_only_as_the_user_allows_it() {
     server.shutdown().await;
 }
 
+/// A server whose Claude has settings of its own, not those of who runs the tests.
+async fn start_scripts(data: &Path) -> Server {
+    let mut config = fake_config(data, Some(env!("CARGO_BIN_EXE_fake-claude").into()));
+    config.claude_home = Some(data.join("claude-home"));
+    Server::start(config).await.unwrap()
+}
+
 type ScriptRow = (String, String, Option<(bool, String)>);
 
 /// The rows of a script's calls: name, input, and how each ended.
@@ -13470,7 +13477,7 @@ fn script_rows(events: &[(u64, Event)]) -> Vec<ScriptRow> {
 async fn a_script_may_do_what_its_agent_may() {
     use serde_json::json;
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start_fake(&data).await;
+    let server = start_scripts(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.turn("[text]").await;
     let me = rig.thread.clone();
@@ -13621,7 +13628,7 @@ async fn a_script_may_do_what_its_agent_may() {
 async fn a_script_ends_with_its_turn() {
     use serde_json::json;
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start_fake(&data).await;
+    let server = start_scripts(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.turn("[text]").await;
     let me = rig.thread.clone();
@@ -13682,12 +13689,75 @@ async fn a_script_ends_with_its_turn() {
     server.shutdown().await;
 }
 
+/// A hook of the user's sees no call of a script, so where one could block a tool there are none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_that_could_block_a_tool_leaves_no_scripts() {
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let (user, project) = (data.join("claude-home"), dir.join(".claude"));
+    let server = start_scripts(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.turn("[text]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    rig.prompt("[slow]").await;
+    let (_tx, mut rx, _) = welcome(server.pairing(), None).await;
+    let mut told = async |want: bool| loop {
+        let next = tokio::time::timeout(Duration::from_secs(60), rx.recv());
+        if let ServerMsg::Ephemeral(EphemeralEvent::CodeMode { on, barred }) =
+            next.await.expect("not told").unwrap()
+            && barred.is_some() == want
+        {
+            assert!(on);
+            return barred;
+        }
+    };
+    let has = async |mcp: &mut Mcp| {
+        let all = mcp.rpc("tools/list", json!({})).await;
+        let all = all["result"]["tools"].as_array().unwrap().clone();
+        let about = mcp.rpc("initialize", json!({})).await["result"]["instructions"].to_string();
+        let has = all.iter().any(|t| t["name"] == "run_script");
+        assert_eq!(all.iter().any(|t| t["name"] == "tool_search"), has);
+        assert_eq!(about.contains("run_script"), has);
+        has
+    };
+    let one = json!({"code": "return 1"});
+    assert!(has(&mut mcp).await);
+    assert_eq!(mcp.say("run_script", one.clone()).await, "1");
+
+    // Of the project: seen as the next script starts, and not said of the whole computer.
+    let hook = r#"{"hooks": {"PreToolUse": [{"matcher": "mcp__.*", "hooks": []}]}}"#;
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("settings.local.json"), hook).unwrap();
+    let said = mcp.say("run_script", one.clone()).await;
+    assert!(
+        said.contains("hook") && said.contains("off in this thread"),
+        "{said}"
+    );
+    assert!(!has(&mut mcp).await);
+    std::fs::remove_file(project.join("settings.local.json")).unwrap();
+    assert!(has(&mut mcp).await);
+
+    // Of the user: the settings say it too, and take it back.
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(user.join("settings.json"), hook).unwrap();
+    let said = mcp.say("run_script", one.clone()).await;
+    assert!(said.contains("hook"), "{said}");
+    assert!(told(true).await.unwrap().contains("hook"));
+    std::fs::write(user.join("settings.json"), "{").unwrap();
+    let said = mcp.say("run_script", one.clone()).await;
+    assert!(said.contains("cannot be read"), "{said}");
+    std::fs::write(user.join("settings.json"), "{}").unwrap();
+    assert_eq!(mcp.say("run_script", one).await, "1");
+    told(false).await;
+    server.shutdown().await;
+}
+
 /// What a script may not get past, also where the user is asked about nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_gets_around_nothing() {
     use serde_json::json;
     let (data, dir) = (temp_dir("data"), temp_dir("project"));
-    let server = start_fake(&data).await;
+    let server = start_scripts(&data).await;
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.turn("[text]").await;
     let me = rig.thread.clone();

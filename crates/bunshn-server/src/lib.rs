@@ -14,6 +14,7 @@ mod automation_log;
 mod branches;
 mod checkpoint;
 mod claude;
+mod claude_rules;
 mod code;
 mod code_mode;
 mod codex;
@@ -1713,6 +1714,9 @@ impl Core {
                 if !on {
                     self.scripts.stop_all();
                 }
+                let barred = lock(&self.scripts.barred).clone();
+                let now = EphemeralEvent::CodeMode { on, barred };
+                lock(&self.store).kept(now);
                 res
             }
             req @ Request::SpawnThread { worktree: true, .. } => self.spawn_in_worktree(req).await,
@@ -2929,8 +2933,12 @@ async fn serve_connection(
     let addresses = ServerMsg::Ephemeral(EphemeralEvent::FindsAddresses);
     write_frame(&mut send, &addresses).await?;
     let on = lock(&core.store).code_mode();
-    let code_mode = ServerMsg::Ephemeral(EphemeralEvent::CodeMode { on });
+    let barred = lock(&core.scripts.barred).clone();
+    let code_mode = ServerMsg::Ephemeral(EphemeralEvent::CodeMode { on, barred });
     write_frame(&mut send, &code_mode).await?;
+    // Tells it if that has changed. It reads files, which nobody waits for here.
+    let look = core.clone();
+    tokio::spawn(async move { code_mode::barred(&look, None).await });
     let links = lock(&core.store).project_links();
     let links = links.map_err(|e| anyhow::anyhow!(e.message))?;
     let links = ServerMsg::Ephemeral(EphemeralEvent::ProjectLinks(links));

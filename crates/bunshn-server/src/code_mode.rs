@@ -10,8 +10,7 @@
 
 use std::{
     collections::HashMap,
-    io::ErrorKind,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -20,13 +19,16 @@ use std::{
 };
 
 use bunshn_client::words::{SCRIPT_CALL, visible};
-use bunshn_protocol::{AgentAccess, Event, PermissionMode, Provider, ThreadId, ToolCall, TurnId};
+use bunshn_protocol::{
+    AgentAccess, EphemeralEvent, Event, PermissionMode, Provider, ThreadId, ToolCall, TurnId,
+};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::{
     Core,
+    claude_rules::{self, AskFirst, Places},
     luau::{self, Answer, Host, Limits},
     mcp::{self, ToolResult},
     store::{Store, lock},
@@ -222,6 +224,8 @@ impl Script {
 /// The scripts of this server.
 pub struct Desk {
     all: Mutex<Scripts>,
+    /// Why no Claude of this computer gets any, as the clients were told last.
+    pub barred: Mutex<Option<String>>,
     last: AtomicU64,
     places: Arc<Semaphore>,
 }
@@ -241,6 +245,7 @@ impl Default for Desk {
     fn default() -> Self {
         Self {
             all: Mutex::default(),
+            barred: Mutex::default(),
             last: AtomicU64::new(0),
             places: Arc::new(Semaphore::new(OF_ALL)),
         }
@@ -405,6 +410,12 @@ pub async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> T
     if !looks && !is_on(&lock(&core.store), caller) {
         return Err("scripts are switched off in the settings".into());
     }
+    // Again as each starts: the settings of Claude Code can have changed since its session began.
+    if !looks && let Some(why) = barred(core, Some(caller)).await {
+        return Err(format!(
+            "scripts are off in this thread: {why}. Call the tools directly"
+        ));
+    }
     if name == SEARCH {
         let query = mcp::arg_str(args, "query")?;
         return Ok(Value::String(search(
@@ -447,8 +458,7 @@ fn start(
     name: String,
     code: String,
 ) -> Result<Arc<Script>, String> {
-    let core = core.me.get().and_then(std::sync::Weak::upgrade);
-    let core = core.ok_or("Bunshn is closing")?;
+    let core = me(core)?;
     let busy = |_| "too many scripts run on this computer; try again soon";
     let place = core
         .scripts
@@ -833,108 +843,51 @@ fn result((shared, v): (bool, Value)) -> Result<Value, String> {
     }
 }
 
-/// The user's settings for Claude Code say that it asks before this tool.
-struct AskFirst;
+/// Where the Claude of `thread` has its settings, or without one that of this computer.
+fn places(core: &Core, thread: Option<&ThreadId>) -> Places {
+    let ctx = thread.and_then(|t| lock(&core.store).ctx(t).ok());
+    let project = ctx.map(|ctx| core.claude.skill_places(&ctx.cwd, ctx.extra_folders()));
+    Places::new(core.claude.home(), project)
+}
 
-/// What those settings say of `tool`, which Claude heeds before a direct call, in bypass too. `Err`
-/// if they deny it.
+/// What the user's settings for Claude Code say of `tool`. `Err` if they deny it.
 async fn rule_of(core: &Core, thread: &ThreadId, tool: &str) -> Result<Option<AskFirst>, String> {
-    let cwd = lock(&core.store).ctx(thread).map_err(|e| e.message)?.cwd;
-    let user = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty());
-    let user = user.map_or_else(|| crate::shared::home().join(".claude"), PathBuf::from);
-    let project = Path::new(&cwd).join(".claude");
-    let managed = if cfg!(windows) {
-        r"C:\Program Files\ClaudeCode"
-    } else if cfg!(target_os = "macos") {
-        "/Library/Application Support/ClaudeCode"
-    } else {
-        "/etc/claude-code"
-    };
-    let managed = Path::new(managed);
-    let mut files = vec![
-        user.join("settings.json"),
-        project.join("settings.json"),
-        project.join("settings.local.json"),
-        managed.join("managed-settings.json"),
-    ];
-    let more = managed.join("managed-settings.d");
-    let tool = tool.to_owned();
-    let read = tokio::task::spawn_blocking(move || {
-        let more = std::fs::read_dir(more).into_iter().flatten().flatten();
-        files.extend(
-            more.map(|f| f.path())
-                .filter(|p| p.extension().is_some_and(|e| e == "json")),
-        );
-        // Elsewhere a worktree has that of its main checkout too.
-        if cfg!(not(windows)) {
-            let main = Path::new(&cwd)
-                .ancestors()
-                .find_map(crate::skill_check::main_checkout);
-            files.extend(main.map(|m| m.join(".claude/settings.local.json")));
-        }
-        rule_in(&files, &tool)
-    });
+    let (core, thread, tool) = (me(core)?, thread.clone(), tool.to_owned());
+    let read = tokio::task::spawn_blocking(move || places(&core, Some(&thread)).rule(&tool));
     read.await.map_err(|e| e.to_string())?
 }
 
-fn rule_in(files: &[PathBuf], tool: &str) -> Result<Option<AskFirst>, String> {
-    let mut ask = None;
-    for file in files {
-        let text = match std::fs::read(file) {
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                continue;
-            }
-            read => read.map_err(|e| e.to_string()),
-        };
-        // What cannot be read may hold a rule.
-        let all = text.and_then(|text| {
-            let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
-            match text.trim_ascii().is_empty() {
-                true => Ok(Value::Null),
-                false => serde_json::from_slice::<Value>(text).map_err(|e| e.to_string()),
-            }
-        });
-        let all = all.map_err(|e| {
-            let name = file.file_name().unwrap_or_default().to_string_lossy();
-            format!("{name} of Claude Code, which may deny {tool}, cannot be read: {e}")
-        })?;
-        let has = |kind: &str| {
-            let rules = all["permissions"][kind].as_array().into_iter().flatten();
-            rules.filter_map(Value::as_str).any(|r| names(r, tool))
-        };
-        if has("deny") {
-            return Err(format!("the settings of Claude Code deny {tool}"));
+/// Why the thread has no scripts though they are switched on: a hook of Claude Code's that could
+/// block a tool would not see what a script calls. Without a thread, why no thread has any. The
+/// clients hear of it when that has changed.
+pub async fn barred(core: &Core, thread: Option<&ThreadId>) -> Option<String> {
+    let core = match me(core) {
+        Ok(core) => core,
+        Err(closing) => return Some(closing),
+    };
+    let thread = thread.cloned();
+    let look = tokio::task::spawn_blocking(move || {
+        let tools = claude_rules::tools(mcp::names(&core));
+        let found = places(&core, thread.as_ref()).barred(&tools);
+        let all = found.as_ref().filter(|b| b.everywhere);
+        let all = all.map(|b| b.why.clone());
+        let store = lock(&core.store);
+        let mut told = lock(&core.scripts.barred);
+        if *told != all {
+            told.clone_from(&all);
+            store.kept(EphemeralEvent::CodeMode {
+                on: store.code_mode(),
+                barred: all,
+            });
         }
-        if has("ask") {
-            ask = Some(AskFirst);
-        }
-    }
-    Ok(ask)
+        found.map(|b| b.why)
+    });
+    look.await.unwrap_or_else(|e| Some(e.to_string()))
 }
 
-/// Whether a rule of Claude Code's settings is about `tool` of Bunshn: by its name, by that of the
-/// server, or with `*` for any part.
-fn names(rule: &str, tool: &str) -> bool {
-    let full = format!("mcp__{}__{tool}", mcp::NAME);
-    let rule = rule.trim();
-    if rule == format!("mcp__{}", mcp::NAME) {
-        return true;
-    }
-    let Some((start, rest)) = rule.split_once('*') else {
-        return rule == full;
-    };
-    let Some(mut left) = full.strip_prefix(start) else {
-        return false;
-    };
-    let mut parts: Vec<&str> = rest.split('*').collect();
-    let end = parts.pop().unwrap_or_default();
-    for part in parts {
-        match left.find(part) {
-            Some(at) => left = &left[at + part.len()..],
-            None => return false,
-        }
-    }
-    left.ends_with(end)
+fn me(core: &Core) -> Result<Arc<Core>, String> {
+    let core = core.me.get().and_then(std::sync::Weak::upgrade);
+    core.ok_or_else(|| "Bunshn is closing".into())
 }
 
 /// Keep a page of a chat with the calls of many scripts small enough for a frame: the oldest of
@@ -1128,37 +1081,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_rule_of_claude_names_its_tools() {
-        for (rule, is) in [
-            ("mcp__bunshn__send_message", true),
-            ("mcp__bunshn", true),
-            ("mcp__bunshn__*", true),
-            ("mcp__*__send_*", true),
-            ("*", true),
-            ("mcp__bunshn__send", false),
-            ("mcp__bunshn__*_thread", false),
-            ("mcp__other__*", false),
-            ("Bash(git push *)", false),
-        ] {
-            assert_eq!(names(rule, "send_message"), is, "{rule}");
-        }
-    }
-
-    #[test]
-    fn settings_that_cannot_be_read_allow_nothing() {
-        let dir = crate::temp::temp_dir("rules");
-        let file = dir.join("settings.json");
-        let rule = |text: &[u8]| {
-            std::fs::write(&file, text).unwrap();
-            rule_in(&[dir.join("none.json"), file.clone()], "send_message")
-        };
-        assert!(matches!(rule(b"{}"), Ok(None)));
-        let deny = br#"{"permissions": {"deny": ["mcp__bunshn__*"]}}"#;
-        assert!(rule(&[b"\xef\xbb\xbf".as_slice(), deny].concat()).is_err());
-        assert!(rule(b"{ // not JSON").is_err());
-    }
 
     #[test]
     fn a_page_with_many_calls_fits_in_a_frame() {

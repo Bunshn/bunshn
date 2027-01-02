@@ -271,9 +271,9 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let on = *self.code_mode.get(id)?;
+        let (on, barred) = self.code_mode.get(id)?;
         let env = id.clone();
-        let switch = Switch::new("code-mode").checked(on).on_click(cx.listener(
+        let switch = Switch::new("code-mode").checked(*on).on_click(cx.listener(
             move |app, on: &bool, _, cx| {
                 let Some(e) = app.env(&env) else { return };
                 // The server tells what it then is.
@@ -281,9 +281,8 @@ impl BunshnApp {
                 cx.notify();
             },
         ));
-        let what = "Claude Code: only the answer fills the context. Each call still asks as it \
-                    does now. For agents that start from now on";
-        Some(row(pal, AGENTS[4], Some(what), switch))
+        let what = code_mode_text(*on, barred.as_deref());
+        Some(row(pal, AGENTS[4], Some(&what), switch))
     }
 
     /// Which harnesses are there, as last heard.
@@ -604,6 +603,16 @@ fn greyed(pal: &Palette, titles: &[&str]) -> Vec<AnyElement> {
         .collect()
 }
 
+/// What the switch for scripts does, or why it does nothing though it is on.
+fn code_mode_text(on: bool, barred: Option<&str>) -> String {
+    match barred.filter(|_| on) {
+        Some(why) => format!("No effect now. {}", bunshn_client::words::visible(why)),
+        None => "Claude Code: only the answer fills the context. Each call still asks as it does \
+                 now. For agents that start from now on"
+            .into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{
@@ -617,6 +626,16 @@ mod tests {
     use crate::prefs::tests::{SHOWN, git, settings};
     use crate::settings::DictationMode;
     use crate::{BunshnApp, drawn};
+
+    #[test]
+    fn the_switch_for_scripts_says_why_it_does_nothing() {
+        let why = Some("A hook may block tools");
+        let text = super::code_mode_text(true, why);
+        assert_eq!(text, "No effect now. A hook may block tools");
+        for (on, barred) in [(true, None), (false, why), (false, None)] {
+            assert!(super::code_mode_text(on, barred).starts_with("Claude Code:"));
+        }
+    }
 
     /// This computer and a paired one, both there and with everything said, and what they are
     /// asked. The Settings window is open.
@@ -659,7 +678,7 @@ mod tests {
                     priority: AgentPriority::BelowNormal,
                 };
                 app.agent_limits.insert(e.cfg.id.clone(), limits);
-                app.code_mode.insert(e.cfg.id.clone(), true);
+                app.code_mode.insert(e.cfg.id.clone(), (true, None));
             }
             app.open_settings(Page::Appearance, cx);
         });
