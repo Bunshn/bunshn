@@ -19087,8 +19087,18 @@ async fn a_parent_does_not_hear_of_a_limit_that_is_waited_for() {
     rig.events.clear();
     rig.call(Request::CancelResume { thread_id: child }).await;
     turn_of(&mut rig, &main).await;
-    assert_eq!(prompts_of(&mut rig, &main).await.len(), 2);
-    assert_eq!(notes(&rig.timeline().await.messages), 1);
+    let prompts = prompts_of(&mut rig, &main).await;
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let why = ChildReport::parse(&prompts[1]).and_then(|r| r.why);
+    let why = why.expect("the report says why");
+    assert!(why.starts_with("5-hour limit reached. It resets "), "{why}");
+    let messages = rig.timeline().await.messages;
+    assert_eq!(notes(&messages), 1);
+    let note = format!("stopped without finishing: {why}");
+    assert!(
+        messages.iter().any(|m| m.text.ends_with(&note)),
+        "{messages:?}"
+    );
     server.shutdown().await;
 }
 

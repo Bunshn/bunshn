@@ -4,10 +4,9 @@ use bunshn_protocol::{
     FoundTool, Request, Response, SharedTool, ToolCheck, ToolNeeds, ToolServerState, ToolSource,
 };
 use gpui_kit::component::{
-    Disableable as _, Sizable as _, Size, WindowExt as _,
+    Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
     menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
     switch::Switch,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -106,7 +105,7 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(Err(e)) = &reply {
-            window.push_notification(Notification::error(e.clone()), cx);
+            crate::fault::failed(e.clone(), window, cx);
         }
         let page = &mut self.prefs.tools;
         if page.env != *env {

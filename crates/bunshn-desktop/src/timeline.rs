@@ -1318,7 +1318,8 @@ impl BunshnApp {
             },
         );
         // The card about it says why.
-        if self.stop_on_screen().is_some() {
+        let card = (self.tl.turn_error.as_deref()).is_some_and(|e| e != "interrupted");
+        if card || self.stop_on_screen().is_some() {
             let last = self.tl.turn_key();
             rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
         }
@@ -1694,6 +1695,9 @@ impl BunshnApp {
     fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(s) = self.stop_on_screen() {
             return self.render_stop(s, cx);
+        }
+        if let Some(e) = self.tl.turn_error.clone().filter(|e| e != "interrupted") {
+            return self.render_error_card(&e, cx);
         }
         // Resend the turn's prompt as it was, or put it in the composer to change first.
         let actions = self

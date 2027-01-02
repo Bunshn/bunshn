@@ -7,7 +7,6 @@ use bunshn_protocol::{Request, Response, Run, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
     text::TextView,
 };
 use gpui_kit::*;
@@ -185,7 +184,7 @@ impl BunshnApp {
                     }
                 }
             }
-            Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+            Some(Err(e)) => crate::fault::failed(e, window, cx),
             other => app.on_reply(other, cx),
         });
     }

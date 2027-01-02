@@ -2706,6 +2706,10 @@ fn finish_turn(
             Err(e) => eprintln!("checkpoint: after snapshot failed: {e:#}"),
         }
     }
+    let error = tail.iter().find_map(|e| match e {
+        Event::TurnCompleted { error, .. } => error.clone(),
+        _ => None,
+    });
     let mut s = lock(store);
     if let Err(e) = s.finish_turn(
         thread_id,
@@ -2722,7 +2726,7 @@ fn finish_turn(
     // After a usage limit it may go on by itself (`Core::turn_ended`); with questions open, it is
     // not over before the user has dealt with them (`Core::declined`).
     if s.limit_stop(thread_id).is_none() && !s.asks(thread_id) {
-        s.report_to_parent(thread_id, ok);
+        s.report_to_parent(thread_id, ok, error.as_deref());
     }
     drop(s);
     crate::workspace::refresh_quiet(store, thread_id);

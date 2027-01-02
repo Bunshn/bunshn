@@ -661,7 +661,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Workers -> WorkerBlock(app, item.rows, online, look.away, look.doc, look.worker)
         is Item.Beside -> BesideLine(app, item, online)
         is Item.Asks -> AskBox(app, item.ask, online)
-        is Item.Again -> Again(app, online)
+        is Item.Again -> if (item.why.isEmpty()) Again(app, online) else Failed(app, item, online)
         is Item.Waiting -> WaitingMessage(app, item)
     }
 }

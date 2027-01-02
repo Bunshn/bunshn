@@ -300,6 +300,7 @@ fun Composer(
         WorkingBar(app, chat, version, asked, onRequest, onWork, onWorker)
         LinkNote(app, link)
         ErrorNote(error)
+        if (chat.signedOut.isNotEmpty()) SignedOut(app, chat.signedOut, chat.signIn, chat.runs, online)
         WritingDown(dictation, chat.hold)
         // While the mic is on, a text that the words will follow stays in sight.
         val box = typing && (!recording || draft.isNotBlank())

@@ -46,6 +46,8 @@ pub enum Diagram {
 
 #[derive(Default)]
 pub struct State {
+    /// The threads whose last turn failed, as far as this phone has heard.
+    pub failed: std::collections::HashSet<ThreadId>,
     pub conn: Link,
     /// Of the computer's Bunshn, "" until it was reached.
     pub version: String,

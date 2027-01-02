@@ -1656,7 +1656,11 @@ pub fn is_report(note: &str, title: &str) -> bool {
     let rest = note.strip_prefix('\u{201c}');
     rest.and_then(|n| n.strip_prefix(title))
         .and_then(|n| n.strip_prefix('\u{201d}'))
-        .is_some_and(|n| n.starts_with(" finished") || n == " stopped without finishing.")
+        .is_some_and(|n| {
+            n.starts_with(" finished")
+                || n == " stopped without finishing."
+                || n.starts_with(" stopped without finishing: ")
+        })
 }
 
 /// Why a turn did not end well, from its error.
@@ -1666,6 +1670,54 @@ pub fn error_text(err: &str) -> String {
         UNFINISHED => "Did not finish".to_owned(),
         _ => format!("Turn failed: {err}"),
     }
+}
+
+/// Whether the error of a turn says that nobody is signed in to the agent.
+pub fn signs_out(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    const SAID: [&str; 7] = [
+        "not signed in",
+        "not logged in",
+        "please run /login",
+        "authentication_error",
+        "authentication_failed",
+        "invalid api key",
+        "401 unauthorized",
+    ];
+    SAID.iter().any(|s| e.contains(s))
+}
+
+/// What became of a turn that failed with `err`, in plain words.
+pub fn plain_error(err: &str) -> String {
+    let e = err.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    let why = if err == UNFINISHED {
+        "it did not finish."
+    } else if signs_out(err) {
+        "it is signed out."
+    } else if has(&["overloaded"]) {
+        "its service is overloaded."
+    } else if has(&["rate limit", "rate_limit", "too many requests"]) {
+        "its service got too many requests."
+    } else if has(&[
+        "internal server error",
+        "server_error",
+        "bad gateway",
+        "unavailable",
+    ]) {
+        "its service had a fault."
+    } else if has(&["connection", "network", "timed out", "could not resolve"]) {
+        "its service could not be reached."
+    } else if has(&["exited", "crashed"]) {
+        "its program ended unexpectedly."
+    } else {
+        let line = err.lines().next().unwrap_or_default().trim();
+        if line.is_empty() || line == "failed" || line == "error" {
+            return "The agent stopped with an error.".to_owned();
+        }
+        return format!("The agent stopped: {}", one_line(line));
+    };
+    format!("The agent stopped: {why}")
 }
 
 /// The exit code that a command's output ends on in words: `Process exited with code 101`, `Exit code 1`.
@@ -1744,6 +1796,12 @@ mod tests {
     use super::*;
 
     /// The step of a skill, as Claude and OpenCode report it.
+    #[test]
+    fn a_report_that_says_why_is_still_the_servers_word() {
+        let note = "\u{201c}Docs\u{201d} stopped without finishing: 5-hour limit reached.";
+        assert!(super::is_report(note, "Docs"));
+    }
+
     #[test]
     fn a_skill_in_use_has_its_own_step() {
         let id = |id: &str| id.to_owned();

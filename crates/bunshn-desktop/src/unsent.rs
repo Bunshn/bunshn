@@ -246,8 +246,7 @@ impl BunshnApp {
                 "" => crate::attach::names(&lost.files),
                 text => text.to_owned(),
             };
-            let note = Notification::error(format!("Prompt not sent: {what}"));
-            window.push_notification(note, cx);
+            crate::fault::failed(format!("Prompt not sent: {what}"), window, cx);
         }
         self.put_back(lost, window, cx);
     }

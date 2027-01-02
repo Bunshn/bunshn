@@ -559,6 +559,12 @@ impl Core {
         let compact = provider::is_compact(&text);
         let text = match &ctx.goal {
             Some(run) => run.prompt(ctx.thread.provider),
+            None if text == resume::GO_ON && ctx.session_id.is_none() => {
+                match lock(&self.store).never_had(&thread_id) {
+                    Some(asked) => format!("{text} What the user asked:\n\n{asked}"),
+                    None => text,
+                }
+            }
             None => text,
         };
         self.snapshot_before(&ctx, &turn_id).await;

@@ -37,6 +37,7 @@ mod drawn;
 mod edits;
 mod env;
 mod facts;
+mod fault;
 mod files;
 mod find;
 mod find_file;
@@ -327,6 +328,7 @@ struct BunshnApp {
     /// Why turns did not end well, of those that ended while the app ran: the server does not
     /// keep it.
     turn_errors: turns::Errors,
+    faults: fault::Faults,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
@@ -494,6 +496,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        fault::watch(window, cx);
         let linked_images = cx.new(|_| linked_image::Cache::default());
         cx.observe(&linked_images, |_, _, cx| cx.notify()).detach();
         let main_box = MsgBox::new(Seat::Main, flow::PLACEHOLDER, String::new(), window, cx);
@@ -852,6 +855,7 @@ impl BunshnApp {
             tl_rows: Vec::new(),
             tl_laid: Default::default(),
             turn_errors: Default::default(),
+            faults: Default::default(),
             asked: Default::default(),
         };
         // Tests have folders of their own.
@@ -1181,6 +1185,7 @@ impl BunshnApp {
         }
         self.selected = Some(id);
         self.draft = None;
+        self.faults.line = None;
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
@@ -1320,6 +1325,7 @@ impl BunshnApp {
                     None => return,
                 }
                 app.loading = false;
+                app.fault_restore();
                 app.stick_bottom();
                 app.seek(cx);
                 cx.notify();
@@ -1437,6 +1443,10 @@ impl BunshnApp {
         if (kept && self.starts_later(to)) || self.attach_blocks(to, window, cx) {
             return;
         }
+        // It stays in the box, and the line above says why.
+        if let (false, Some((env, provider))) = (own, self.signed_out_of(to)) {
+            return self.limits_ask(&env, provider, true, true, cx);
+        }
         if let Some(p) = self.project_of(to).cloned() {
             self.note_used(&p);
         }
@@ -1447,6 +1457,7 @@ impl BunshnApp {
             self.save_unsent(cx);
         }
         self.pad_seen(cx);
+        self.faults.line = None;
         if self.send_settle(&u, window, cx) {
             return;
         }
@@ -1526,7 +1537,7 @@ impl BunshnApp {
                     Some(Ok(_)) => return,
                     Some(Err(e)) if starts => {
                         let note = format!("Could not start the thread: {e}");
-                        window.push_notification(Notification::error(note), cx);
+                        crate::fault::failed(note, window, cx);
                     }
                     other => app.on_reply(other, cx),
                 }
@@ -2109,6 +2120,13 @@ impl BunshnApp {
                     && let Some(error) = error
                 {
                     self.turn_errors.insert(turn_id.clone(), error.clone());
+                    self.fault_heard(&thread_id, error, cx);
+                }
+                if let Event::TurnCompleted { .. } = &ev {
+                    self.faults.trying.remove(&thread_id);
+                }
+                if let Event::TurnStarted { .. } = &ev {
+                    self.faults.failed.remove(&thread_id);
                 }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
@@ -2330,21 +2348,12 @@ impl Render for BunshnApp {
             .chain(self.unsent.note.take())
         {
             cx.defer_at(window, move |_, window, cx| {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(e).autohide(false),
-                    cx,
-                );
+                crate::fault::failed(e, window, cx);
             });
         }
         if std::mem::take(&mut self.reply_lost) {
             cx.defer_at(window, |_, window, cx| {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::error(
-                        "Connection lost, this may not have been done",
-                    )
-                    .autohide(false),
-                    cx,
-                );
+                crate::fault::failed("Connection lost, this may not have been done", window, cx);
             });
         }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
@@ -2424,6 +2433,7 @@ impl Render for BunshnApp {
             self.asked.cards.borrow_mut().hidden();
             self.leave_lines();
         }
+        self.faults.on_show = !(max || in_overview || on_page) && title.is_some() && view.is_some();
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
@@ -2477,7 +2487,10 @@ impl Render for BunshnApp {
                                     .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                                     .children(self.render_active(window, cx))
                                     .children(self.render_arranged(cx))
-                                    .children(self.render_notice(cx))
+                                    .children(self.render_signed_out(&Seat::Main, cx))
+                                    .children(
+                                        self.render_failed(cx).or_else(|| self.render_notice(cx)),
+                                    )
                                     .child(self.render_composer(
                                         &view,
                                         &Seat::Main,

@@ -447,6 +447,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
     ("threads", "unread_at", "INTEGER"),
+    // When a widget's script last made content (Unix ms), and what "Ask an agent" under its
+    // notice is pressed with.
+    ("widget_scripts", "ok_at", "INTEGER"),
+    ("widget_scripts", "ask", "INTEGER"),
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
@@ -2336,8 +2340,44 @@ impl Store {
             .map_err(internal)
     }
 
-    /// When a turn of a spawned child ends, tell its parent.
-    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
+    /// Why a turn of `thread_id` failed, in one line for whoever reads of it above: the usage
+    /// limit that stopped it and when that resets, else what the harness said.
+    pub fn why_stopped(&self, thread_id: &ThreadId, error: Option<&str>) -> Option<String> {
+        if let Some(s) = self.limit_stop(thread_id) {
+            let limit = match s.name.as_str() {
+                "" => "Usage limit".to_owned(),
+                name => format!("{name} limit"),
+            };
+            let reset = s.resets_at.and_then(clock_time);
+            let reset = reset.map_or_else(String::new, |(at, today)| {
+                let on = if today { "at" } else { "on" };
+                format!(" It resets {on} {at}.")
+            });
+            return Some(format!("{limit} reached.{reset}"));
+        }
+        // Said by the user, or with nothing more to say.
+        let error = error.filter(|e| !matches!(*e, "interrupted" | "failed"))?;
+        let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!line.is_empty()).then(|| clip(&line, 200))
+    }
+
+    /// The user's last message of a thread that no agent ever replied in.
+    pub fn never_had(&self, thread_id: &ThreadId) -> Option<String> {
+        let sql = "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
+                   AND text NOT LIKE '[Bunshn%'
+                   AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND role = ?3)
+                   ORDER BY id DESC LIMIT 1";
+        let roles = params![
+            thread_id.0,
+            role_to_i(Role::User),
+            role_to_i(Role::Assistant)
+        ];
+        let found = self.db.query_row(sql, roles, |r| r.get(0));
+        found.optional().ok().flatten()
+    }
+
+    /// When a turn of a spawned child ends, tell its parent. `error`: of one that failed.
+    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool, error: Option<&str>) {
         let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
             return;
         };
@@ -2368,7 +2408,13 @@ impl Store {
                 files_line(files)
             ),
             (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
-            (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+            (false, _) => match self.why_stopped(thread_id, error) {
+                Some(why) => format!(
+                    "\u{201c}{}\u{201d} stopped without finishing: {why}",
+                    child.title
+                ),
+                None => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+            },
         };
         let res = self.mutate(|tx, events| {
             let note = Event::MessageAppended {
@@ -7544,6 +7590,14 @@ fn turn_row(r: &rusqlite::Row<'_>, thread_id: ThreadId) -> rusqlite::Result<Turn
 }
 
 /// Update the tables that mirror `event`, then append it to the log.
+/// `ms` as this computer's clock says it, with the day unless it is today; and whether it is.
+pub(crate) fn clock_time(ms: i64) -> Option<(String, bool)> {
+    let at = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local);
+    let today = at.date_naive() == chrono::Local::now().date_naive();
+    let form = if today { "%H:%M" } else { "%a %H:%M" };
+    Some((at.format(form).to_string(), today))
+}
+
 pub(crate) fn record(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,
@@ -8813,6 +8867,21 @@ mod tests {
             s.db.query_row(sql, [], |r| r.get(0)).unwrap()
         };
         assert_eq!(count(&s), 1, "only of what still waits");
+    }
+
+    #[test]
+    fn only_a_request_that_no_agent_replied_to_was_never_had() {
+        let (mut s, _, [main, ..]) = a_family("never");
+        says(&mut s, &main, Role::User, "Fix it");
+        says(
+            &mut s,
+            &main,
+            Role::User,
+            "[Bunshn] Continue where you left off.",
+        );
+        assert_eq!(s.never_had(&main).as_deref(), Some("Fix it"));
+        says(&mut s, &main, Role::Assistant, "Done");
+        assert_eq!(s.never_had(&main), None);
     }
 
     /// Going back finds the session with the model it had, which it would run.

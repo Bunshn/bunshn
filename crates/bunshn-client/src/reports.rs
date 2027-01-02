@@ -11,7 +11,7 @@ use crate::workers::State;
 /// What the card of a report says. No model writes it: these are words of the reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
-    /// `Done` or `Stopped`. Why one failed is known of its turn, not here.
+    /// `Done` or `Stopped`.
     pub state: State,
     /// The first line of prose, however long. Empty if `question` is all there is.
     pub line: String,
@@ -27,7 +27,7 @@ pub fn outcome(report: &ChildReport) -> Outcome {
     let (line, question) = match (report.ok, report.reply) {
         (true, Some(reply)) => said(reply),
         (true, None) => ("No reply".to_owned(), None),
-        (false, _) => ("Stopped".to_owned(), None),
+        (false, _) => (report.why.unwrap_or("Stopped").to_owned(), None),
     };
     Outcome {
         state,
@@ -248,6 +248,7 @@ mod tests {
             reply: Some("Ready."),
             document: Some(bunshn_protocol::Document::File("what?")),
             answers: answers.as_deref(),
+            why: None,
         };
         let text = report.to_string();
         let o = outcome(&ChildReport::parse(&text).unwrap());

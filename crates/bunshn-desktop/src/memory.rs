@@ -210,7 +210,7 @@ impl BunshnApp {
                 }
                 match reply {
                     Some(Ok(Response::Notes(notes))) => page.list = Some(notes),
-                    Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                    Some(Err(e)) => crate::fault::failed(e, window, cx),
                     _ => {}
                 }
                 app.fill_note(window, cx);
@@ -302,7 +302,7 @@ impl BunshnApp {
         self.request_to(&env, req, window, cx, move |app, reply, window, cx| {
             match reply {
                 Some(Ok(_)) => done(app, window, cx),
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 None => app.on_reply(None, cx),
             }
             app.prefs.memory.asked = false;
@@ -543,7 +543,7 @@ impl BunshnApp {
                         .mt(px(22.))
                         .text_size(px(theme::text::MD))
                         .text_color(pal.muted_fg)
-                        .child("No notes"),
+                        .child("No notes yet. What agents keep for later threads shows here."),
                 )
             })
             .into_any_element()
@@ -1058,7 +1058,7 @@ impl BunshnApp {
         };
         let req = match req {
             Ok(req) => req,
-            Err(e) => return window.push_notification(Notification::error(e), cx),
+            Err(e) => return crate::fault::failed(e, window, cx),
         };
         let sent = page.typed(cx);
         let env = page.env.clone();
@@ -1088,7 +1088,7 @@ impl BunshnApp {
         let text = with_note(&before, &n.title, &n.text);
         if text.chars().count() > MAX_STEERING {
             let e = format!("The steering of {name} would be over {MAX_STEERING} characters");
-            return window.push_notification(Notification::error(e), cx);
+            return crate::fault::failed(e, window, cx);
         }
         let set = |text: &str| Request::SetProjectSteering {
             project_id: project_id.clone(),
@@ -1132,7 +1132,7 @@ impl BunshnApp {
     ) {
         if self.project(project).is_none_or(|p| p.steering != text) {
             let e = "Not undone: the steering has changed since";
-            return window.push_notification(Notification::error(e), cx);
+            return crate::fault::failed(e, window, cx);
         }
         // The note first: were only one of them to work, nothing is lost.
         let note = Request::RestoreNote { id, version: None };

@@ -11,7 +11,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     input::{Input, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
-    notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -144,7 +143,7 @@ impl BunshnApp {
                     }
                 }
                 Some(Err(e)) => {
-                    window.push_notification(Notification::error(e), cx);
+                    crate::fault::failed(e, window, cx);
                     // The repository's file may be another one than was last seen here.
                     app.look_at_brought(&thread_id, cx);
                 }
@@ -373,7 +372,7 @@ impl BunshnApp {
                 Some(Ok(Response::CheckFix { text, files })) => {
                     app.add_typed(&MessageTo::Thread(thread_id), &text, &files, window, cx);
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 other => app.on_reply(other, cx),
             }
             cx.notify();
@@ -497,7 +496,7 @@ impl BunshnApp {
                         app.keep_action(&id, old.as_deref(), action, cx)
                     });
                     if let Err(why) = kept {
-                        window.push_notification(Notification::error(why), cx);
+                        crate::fault::failed(why, window, cx);
                         return false;
                     }
                     true
@@ -635,7 +634,7 @@ impl BunshnApp {
                     .tooltip(a.run.clone())
                     .on_click(cx.listener(move |app, _, window, cx| {
                         if let Err(why) = app.keep_action(&id, None, action.clone(), cx) {
-                            window.push_notification(Notification::error(why), cx);
+                            crate::fault::failed(why, window, cx);
                         }
                     }))
             });

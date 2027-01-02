@@ -65,6 +65,30 @@ pub static HARNESSES: [Harness; 5] = [
     },
 ];
 
+/// The words that sign in to `p`, after its program.
+pub fn sign_in_words(p: Provider) -> &'static [&'static str] {
+    match p {
+        Provider::ClaudeCode => &["auth", "login"],
+        Provider::OpenCode => &["auth", "login"],
+        Provider::Codex | Provider::Grok | Provider::Antigravity => &["login"],
+    }
+}
+
+pub fn program(p: Provider) -> &'static str {
+    match p {
+        Provider::ClaudeCode => "claude",
+        Provider::OpenCode => "opencode",
+        Provider::Codex => "codex",
+        Provider::Grok => "grok",
+        Provider::Antigravity => "agy",
+    }
+}
+
+/// What is typed on the computer to sign in to `p`.
+pub fn sign_in_command(p: Provider) -> String {
+    format!("{} {}", program(p), sign_in_words(p).join(" "))
+}
+
 fn harness(p: Provider) -> Option<&'static Harness> {
     HARNESSES.iter().find(|h| h.provider == p)
 }

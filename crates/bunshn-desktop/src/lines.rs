@@ -2,6 +2,7 @@
 //! the message box, where it covers nothing. Until there is a thread, the empty chat says which
 //! agents are ready and which need the user to sign in.
 
+use bunshn_client::choices::{program, sign_in_command, sign_in_words};
 use bunshn_protocol::{LimitState, Provider};
 use gpui_kit::component::{
     Disableable as _, Sizable as _,
@@ -50,26 +51,7 @@ pub(crate) enum Ready {
     Unsure,
 }
 
-/// The words that sign in to `p`, after its program.
-fn sign_in_words(p: Provider) -> &'static [&'static str] {
-    match p {
-        Provider::ClaudeCode => &["auth", "login"],
-        Provider::OpenCode => &["auth", "login"],
-        Provider::Codex | Provider::Grok | Provider::Antigravity => &["login"],
-    }
-}
-
-fn program(p: Provider) -> &'static str {
-    match p {
-        Provider::ClaudeCode => "claude",
-        Provider::OpenCode => "opencode",
-        Provider::Codex => "codex",
-        Provider::Grok => "grok",
-        Provider::Antigravity => "agy",
-    }
-}
-
-fn ready(env: &Env, p: Provider) -> Ready {
+pub(crate) fn ready(env: &Env, p: Provider) -> Ready {
     match env.reading(p).map(|r| &r.limits.state) {
         None => Ready::Asking,
         Some(LimitState::Unknown(why)) if why.is_empty() => Ready::Asking,
@@ -335,21 +317,24 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
+    pub(crate) fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
         let words = sign_in_words(p);
         #[cfg(windows)]
-        if let Some(env) = self
-            .draft
-            .as_ref()
-            .map(|d| self.env_of_project(&d.project_id))
-            && env.cfg.kind == Kind::Local
-            && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
-            && std::path::Path::new(&h.path).is_absolute()
-            && in_console(&h.path, words).is_ok()
         {
-            return;
+            let project = match &self.draft {
+                Some(d) => Some(&d.project_id),
+                None => self.selected_thread().map(|t| &t.project_id),
+            };
+            if let Some(env) = project.map(|p| self.env_of_project(p))
+                && env.cfg.kind == Kind::Local
+                && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
+                && std::path::Path::new(&h.path).is_absolute()
+                && in_console(&h.path, words).is_ok()
+            {
+                return;
+            }
         }
-        let command = format!("{} {}", program(p), words.join(" "));
+        let command = sign_in_command(p);
         cx.write_to_clipboard(ClipboardItem::new_string(command));
     }
 
@@ -411,7 +396,7 @@ impl BunshnApp {
                         .child(name)
                 }
                 Ready::SignIn => {
-                    let command = format!("{} {}", program(p), sign_in_words(p).join(" "));
+                    let command = sign_in_command(p);
                     let here = local && cfg!(windows);
                     let (label, tip) = match here {
                         true => ("Sign in", format!("Opens a window with `{command}`")),

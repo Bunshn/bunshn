@@ -1485,7 +1485,10 @@ impl BunshnApp {
         let merge = || self.merge_mark(&t.id, t.status, pal);
         let goal = || self.goal_mark(&t.id, pal);
         let stopped = free
-            .then(|| limited().or_else(merge).or_else(goal))
+            .then(|| {
+                let failed = || self.fail_mark(&t.id, pal);
+                limited().or_else(failed).or_else(merge).or_else(goal)
+            })
             .flatten();
         let setup = free.then(|| self.setup_mark(&t.id, pal)).flatten();
         // What stands at the end of the first line, with the space around it.

@@ -1027,9 +1027,7 @@ impl BunshnApp {
             let started = smol::unblock(move || program.start(&t)).await;
             if let Err(why) = started {
                 let text = format!("{name} did not start ({}): {why}", exe.display());
-                let _ = cx.update(|window, cx| {
-                    window.push_notification(Notification::error(text).autohide(false), cx)
-                });
+                let _ = cx.update(|window, cx| crate::fault::failed(text, window, cx));
             }
         })
         .detach();

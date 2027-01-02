@@ -336,7 +336,7 @@ impl BunshnApp {
                 }
                 other => {
                     if let Some(Err(e)) = other {
-                        window.push_notification(Notification::error(e), cx);
+                        crate::fault::failed(e, window, cx);
                     }
                     if app.pull.of.contains_key(&id) {
                         app.pull_look(id, cx);
@@ -678,7 +678,7 @@ impl BunshnApp {
                 Some(Ok(Response::CheckFix { text, files })) => {
                     app.add_typed(&MessageTo::Thread(id), &text, &files, window, cx);
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 other => app.on_reply(other, cx),
             }
             cx.notify();

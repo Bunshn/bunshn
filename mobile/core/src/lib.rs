@@ -68,7 +68,7 @@ use bunshn_client::nav::Nav;
 use bunshn_client::outbox::Outbox;
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
-use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT};
+use bunshn_client::words::{REWRITE_CLEAN, REWRITE_CONCISE, REWRITE_PROMPT, signs_out};
 use bunshn_client::workers::{Load, busy_deeper};
 use bunshn_protocol::{
     AllowScope, Approval, ApprovalDecision, ApprovalId, ChildOf, Effort, EphemeralEvent, ErrorCode,
@@ -225,6 +225,8 @@ pub enum ListItem {
         asking: u32,
         /// It has said something that the user has not looked at.
         unread: bool,
+        /// Its last turn failed.
+        failed: bool,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -448,6 +450,8 @@ struct Inner {
     /// Of the computer, without the port.
     address: String,
     pending: HashMap<u64, Pending>,
+    /// The request of the last `Core::try_again`.
+    tried: u64,
     /// The chats whose text this connection was told to send, and the terminals whose output; `None`
     /// before it was.
     followed: Option<(Vec<ThreadId>, Vec<TerminalOf>)>,
@@ -833,6 +837,13 @@ impl Inner {
     /// the text goes back into its box. It waits for its files, without those shared after `cut`.
     fn send(&mut self, to: &MessageTo, cut: u64) {
         let text = self.state.typed(to).text;
+        // It stays in the box, and the line above says why.
+        if self.state.conn == Link::Online
+            && let Some(p) = self.state.signed_out(to)
+            && !waiting::own_command(&text)
+        {
+            return self.ask_account(p);
+        }
         if self.queues(&text) {
             return self.queue_box(to, cut);
         }
@@ -1417,6 +1428,29 @@ fn on_net(
                 }
             }
             NetMsg::Event(e) => {
+                if let Event::TurnStarted { thread_id, .. } = &e {
+                    me.state.failed.remove(thread_id);
+                }
+                if let Event::TurnCompleted {
+                    thread_id,
+                    ok: false,
+                    error,
+                    ..
+                } = &e
+                    && error.as_deref() != Some("interrupted")
+                {
+                    me.state.failed.insert(thread_id.clone());
+                }
+                if let Event::TurnCompleted {
+                    thread_id,
+                    error: Some(error),
+                    ..
+                } = &e
+                    && signs_out(error)
+                    && let Some(provider) = me.state.thread(thread_id).map(|t| t.provider)
+                {
+                    me.ask_account(provider);
+                }
                 if let Event::ThreadRewound { thread_id, .. } = &e
                     && me.state.logs.contains_key(thread_id)
                 {
@@ -2039,6 +2073,11 @@ impl Core {
     pub fn reading(&self, on: bool) {
         let mut me = lock(&self.inner);
         me.looking = on;
+        // Back at the phone, perhaps after signing in.
+        let open = me.state.open.clone().filter(|_| on);
+        if let Some(p) = open.and_then(|to| me.state.signed_out(&to)) {
+            me.ask_account(p);
+        }
         me.work_open.leave();
         me.read();
         me.ask_helper();
@@ -2204,6 +2243,7 @@ impl Core {
                 archived: t.archived,
                 asking: nav.waiting(&t.id).len() as u32,
                 unread: t.unread_at.is_some(),
+                failed: me.state.failed.contains(&t.id) && !me.state.limits.contains_key(&t.id),
             },
         });
         rows.collect()
@@ -2652,6 +2692,29 @@ impl Core {
             } else {
                 me.post(u);
             }
+        }
+        drop(me);
+        self.listener.changed();
+    }
+
+    /// Go on after the open thread's turn failed, in Bunshn's words: the user's message is not
+    /// sent a second time.
+    pub fn try_again(&self) {
+        let mut me = lock(&self.inner);
+        if let Some(to) = me.state.open.clone()
+            && let Some(thread_id) = to.thread().cloned()
+            && me.state.conn == Link::Online
+            && !me.busy(&to)
+            && !me.pending.contains_key(&me.tried)
+            && let Some(net) = &mut me.net
+        {
+            let req = Request::GoOn {
+                thread_id,
+                provider: None,
+            };
+            me.tried = net.send(req);
+            let sent = me.tried;
+            me.pending.insert(sent, Pending::Other);
         }
         drop(me);
         self.listener.changed();
@@ -6850,7 +6913,7 @@ pub(crate) mod tests {
         };
         phone.hear(NetMsg::Event(end));
         let failed = phone.items().pop();
-        assert!(matches!(failed, Some(Item::Again)));
+        assert!(matches!(failed, Some(Item::Again { .. })));
         core.typed("typed since".into());
         core.save();
         phone.asked();
@@ -6864,6 +6927,73 @@ pub(crate) mod tests {
         // It is on its way: not twice.
         core.retry(false);
         assert!(phone.asked().0.is_empty());
+    }
+
+    #[test]
+    fn a_failed_turn_says_why_and_is_gone_on_with_once() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        phone.talked(vec![]);
+        let end = Event::TurnCompleted {
+            thread_id: tid("a"),
+            turn_id: bunshn_protocol::TurnId("t2".into()),
+            ok: false,
+            error: Some("API Error: overloaded".into()),
+            usage: None,
+        };
+        phone.hear(NetMsg::Event(end));
+        let failed = |i: &ListItem| matches!(i, ListItem::Thread { failed: true, .. });
+        assert!(core.threads(true, false, false).iter().any(failed));
+        let Some(Item::Again { why, said }) = phone.items().pop() else {
+            panic!("no card");
+        };
+        assert_eq!(why, "The agent stopped: its service is overloaded.");
+        assert_eq!(said, "Turn failed: API Error: overloaded");
+        phone.asked();
+        core.try_again();
+        core.try_again();
+        let go = Request::GoOn {
+            thread_id: tid("a"),
+            provider: None,
+        };
+        assert_eq!(phone.asked().0, [go]);
+    }
+
+    #[test]
+    fn a_signed_out_agent_keeps_the_message_in_the_box() {
+        let phone = Phone::new(vec![]);
+        // A computer that takes messages to send later: this one is not to go there either.
+        phone.keeps();
+        let core = &phone.core;
+        phone.talked(vec![]);
+        let end = Event::TurnCompleted {
+            thread_id: tid("a"),
+            turn_id: bunshn_protocol::TurnId("t2".into()),
+            ok: false,
+            error: Some("Not logged in".into()),
+            usage: None,
+        };
+        phone.hear(NetMsg::Event(end));
+        let (asked, id) = phone.asked();
+        let account = |r: &Request| matches!(r, Request::PlanLimits { again: true, .. });
+        assert!(asked.iter().any(account), "{asked:?}");
+        assert_eq!(phone.chat().signed_out, "");
+        let out = Response::PlanLimits(bunshn_protocol::AccountLimits {
+            provider: Provider::ClaudeCode,
+            plan: None,
+            state: bunshn_protocol::LimitState::Unknown("Claude Code is not signed in.".into()),
+            read_at: 1,
+            now: 1,
+            account: None,
+        });
+        phone.hear(NetMsg::Response(id, Ok(out)));
+        assert_eq!(phone.chat().signed_out, "Claude Code");
+        assert_eq!(phone.chat().sign_in, "claude auth login");
+        core.typed("Now the docs".into());
+        core.send();
+        let sent = phone.asked().0;
+        assert!(sent.iter().all(account), "{sent:?}");
+        assert_eq!(core.text(), "Now the docs");
     }
 
     #[test]

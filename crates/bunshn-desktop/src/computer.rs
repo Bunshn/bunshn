@@ -2,7 +2,6 @@
 //! the sharing with other devices.
 
 use bunshn_protocol::{AgentLimits, AgentPriority, ChildEffort, EphemeralEvent, Request, Response};
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{
     Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -442,17 +441,15 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         let id = env.clone();
-        let done = move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| {
-            use gpui_kit::component::notification::Notification;
-            match reply {
+        let done =
+            move |app: &mut Self, reply, window: &mut Window, cx: &mut Context<Self>| match reply {
                 Some(Ok(Response::AgentLimits(limits))) => {
                     app.agent_limits.insert(id, limits);
                     cx.notify();
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 _ => {}
-            }
-        };
+            };
         self.request_to(env, req, window, cx, done);
     }
 

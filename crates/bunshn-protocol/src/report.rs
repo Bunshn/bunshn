@@ -10,6 +10,7 @@ const ID_AT: &str = "\u{201d} (";
 const FINISHED: &str = ") finished.";
 const REPLY: &str = ") finished. Its reply:\n\n";
 const STOPPED: &str = ") stopped without finishing.";
+const WHY: &str = "\n\nWhy: ";
 
 /// What the server adds after the reply, each once and in this order. In the reply itself no line
 /// begins like one of them ([`not_ours`] marks it as a quote), so nobody but the server says
@@ -33,6 +34,8 @@ pub struct ChildReport<'a> {
     pub document: Option<Document<'a>>,
     /// What came of its questions to the user, as [`answers`] writes it and [`answers_in`] reads it.
     pub answers: Option<&'a str>,
+    /// In one line, of one that did not finish: a usage limit and its reset, or the error.
+    pub why: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,9 +57,11 @@ impl<'a> ChildReport<'a> {
             // As the server makes them: a UUID.
             let uuid = id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
             let end = &after[id.len()..];
+            let why = end.strip_prefix(STOPPED).and_then(|r| r.strip_prefix(WHY));
             let (ok, reply) = match end {
                 FINISHED => (true, None),
                 STOPPED => (false, None),
+                _ if why.is_some() => (false, None),
                 _ => (true, Some(end.strip_prefix(REPLY)?)),
             };
             let title = &rest[..at];
@@ -69,6 +74,7 @@ impl<'a> ChildReport<'a> {
                 reply,
                 document,
                 answers,
+                why,
             })
         })
     }
@@ -103,7 +109,11 @@ impl fmt::Display for ChildReport<'_> {
                 self.answers.map_or(Ok(()), |a| write!(f, "\n\n{a}"))
             }
             (true, None) => f.write_str(FINISHED),
-            (false, _) => f.write_str(STOPPED),
+            (false, _) => {
+                f.write_str(STOPPED)?;
+                let line = |w: &str| w.split_whitespace().collect::<Vec<_>>().join(" ");
+                self.why.map_or(Ok(()), |w| write!(f, "{WHY}{}", line(w)))
+            }
         }
     }
 }
@@ -222,6 +232,21 @@ mod tests {
     const ID: &str = "01890a5d-ac96-774b-bcce-b302099a8057";
 
     #[test]
+    fn why_one_stopped_comes_back_in_one_line() {
+        let id = "01890a5d-ac96-774b-bcce-b302099a8057";
+        let report = ChildReport {
+            title: "Work",
+            id,
+            why: Some("5-hour limit reached.\nIt resets at 00:40."),
+            ..Default::default()
+        };
+        let text = report.to_string();
+        let read = ChildReport::parse(&text).unwrap();
+        assert!(!read.ok);
+        assert_eq!(read.why, Some("5-hour limit reached. It resets at 00:40."));
+    }
+
+    #[test]
     fn reads_what_it_writes() {
         for title in ["Review: desktop app", "Say \u{201c}hi\" (twice)", ""] {
             let cases = [
@@ -311,6 +336,7 @@ mod tests {
                     reply: Some(reply),
                     document,
                     answers,
+                    why: None,
                 };
                 assert_eq!(ChildReport::parse(&report.to_string()), Some(report));
             }

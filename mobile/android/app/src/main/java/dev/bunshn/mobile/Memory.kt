@@ -179,7 +179,7 @@ fun MemoryScreen(
             notes("Found by search only", count(all.search.size), all.search) { open = it }
             notes("Deleted", "kept for 30 days", all.deleted) { open = it }
             if (all.check.isEmpty() && all.start.isEmpty() && all.search.isEmpty() && all.deleted.isEmpty())
-                item("none") { Small("No notes", Modifier.padding(top = 20.dp)) }
+                item("none") { Small("No notes yet. What agents keep for later threads shows here.", Modifier.padding(top = 20.dp)) }
         }
     }
     if (pick) Sheet({ pick = false }) { close ->

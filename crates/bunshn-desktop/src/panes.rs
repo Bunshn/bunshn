@@ -1352,6 +1352,7 @@ impl BunshnApp {
         .size_full();
         let rows = key.clone();
         let watch = self.watch_cards(&cards, &list, cx);
+        let signed_out = self.render_signed_out(&seat, cx);
         let composer = view.map(|v| self.render_composer(&v, &seat, width, cx));
         let editor = (!read_only)
             .then(|| self.render_comment_editor(&to, cx))
@@ -1413,6 +1414,7 @@ impl BunshnApp {
                         .child("Read only"),
                 )
             })
+            .children(signed_out.map(|line| div().flex_none().px_3().child(line)))
             .when_some(composer, |d, composer| {
                 d.child(
                     div()

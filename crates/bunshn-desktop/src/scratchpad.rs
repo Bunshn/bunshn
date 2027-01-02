@@ -896,7 +896,9 @@ impl BunshnApp {
                 .flex_col()
                 .size_full()
                 .child(bar)
-                .child(note("No pages yet"))
+                .child(note(
+                    "No pages yet. A plan or notes that you and the agent work on show here.",
+                ))
                 .into_any_element();
         };
         let editor = sheet.editor.as_ref().filter(|_| view != ScratchView::Page);

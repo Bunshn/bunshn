@@ -10,7 +10,6 @@ use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     input::{Textarea, TextareaState},
-    notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -318,7 +317,7 @@ impl BunshnApp {
                         }
                     }
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 other => app.on_reply(other, cx),
             }
         });
@@ -342,7 +341,7 @@ impl BunshnApp {
                 Some(Ok(Response::CheckFix { text, files })) => {
                     app.add_typed(&MessageTo::Thread(id), &text, &files, window, cx);
                 }
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 other => app.on_reply(other, cx),
             }
             cx.notify();
@@ -359,7 +358,7 @@ impl BunshnApp {
         self.request_in(req, window, cx, move |app, reply, window, cx| {
             app.conflicts.busy = false;
             match reply {
-                Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => crate::fault::failed(e, window, cx),
                 Some(Ok(_)) => {}
                 None => app.on_reply(None, cx),
             }
@@ -856,7 +855,7 @@ impl BunshnApp {
                     app.put_conflict(thread, path, Ok(file), cx);
                 }
                 Some(Err(e)) => {
-                    window.push_notification(Notification::error(e), cx);
+                    crate::fault::failed(e, window, cx);
                     // It is another file by now: show that.
                     app.solve_sync(window, cx);
                 }

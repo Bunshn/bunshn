@@ -497,7 +497,7 @@ fun WorkSheet(
                 onDid(it)
                 close()
             }
-            if (list.rows.isEmpty() && widgets.isEmpty()) Text("Nothing works below this chat.", color = muted, style = small)
+            if (list.rows.isEmpty() && widgets.isEmpty()) Text("Nothing works below this chat yet. Sub-threads show here.", color = muted, style = small)
             if (own) list.rows.forEachIndexed { i, row ->
                 key(row.worker.key) {
                     if (i == list.going.toInt()) {

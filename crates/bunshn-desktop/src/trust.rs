@@ -154,13 +154,13 @@ impl BunshnApp {
         self.request_in(req, window, cx, move |app, reply, window, cx| {
             let s = match reply {
                 Some(Ok(Response::SharedActions(s))) => s,
-                Some(Err(e)) => return window.push_notification(Notification::error(e), cx),
+                Some(Err(e)) => return crate::fault::failed(e, window, cx),
                 other => return app.on_reply(other, cx),
             };
             app.keep_brought(thread_id.clone(), s.clone(), cx);
             if let Some(why) = &s.mistake {
                 let why = format!("{SHARED_ACTIONS_FILE}: {why}");
-                return window.push_notification(Notification::error(why), cx);
+                return crate::fault::failed(why, window, cx);
             }
             // Trusted elsewhere meanwhile, or the file is gone: nothing to ask.
             if s.trusted || s.version.is_empty() {
@@ -381,7 +381,7 @@ impl BunshnApp {
                         let done = "Nothing of this project is trusted any more";
                         window.push_notification(Notification::success(done), cx)
                     }
-                    Some(Err(e)) => window.push_notification(Notification::error(e), cx),
+                    Some(Err(e)) => crate::fault::failed(e, window, cx),
                     other => app.on_reply(other, cx),
                 });
             }));
@@ -425,7 +425,7 @@ impl TrustView {
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
-                        window.push_notification(Notification::error(e), cx);
+                        crate::fault::failed(e, window, cx);
                         app.look_at_brought(&thread_id, cx);
                     }
                     other => app.on_reply(other, cx),
