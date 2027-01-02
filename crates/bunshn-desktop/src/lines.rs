@@ -69,7 +69,7 @@ fn program(p: Provider) -> &'static str {
     }
 }
 
-fn ready(env: &Env, p: Provider) -> Ready {
+pub(crate) fn ready(env: &Env, p: Provider) -> Ready {
     match env.reading(p).map(|r| &r.limits.state) {
         None => Ready::Asking,
         Some(LimitState::Unknown(why)) if why.is_empty() => Ready::Asking,
@@ -326,13 +326,14 @@ impl BunshnApp {
         cx.notify();
     }
 
-    fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
+    pub(crate) fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
         let words = sign_in_words(p);
         #[cfg(windows)]
-        if let Some(env) = self
-            .draft
-            .as_ref()
-            .map(|d| self.env_of_project(&d.project_id))
+        let project = match &self.draft {
+            Some(d) => Some(&d.project_id),
+            None => self.selected_thread().map(|t| &t.project_id),
+        };
+        if let Some(env) = project.map(|p| self.env_of_project(p))
             && env.cfg.kind == Kind::Local
             && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
             && std::path::Path::new(&h.path).is_absolute()

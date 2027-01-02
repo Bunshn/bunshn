@@ -35,6 +35,7 @@ mod diff;
 mod drawn;
 mod edits;
 mod env;
+mod fault;
 mod facts;
 mod files;
 mod find;
@@ -324,6 +325,7 @@ struct BunshnApp {
     /// Why turns did not end well, of those that ended while the app ran: the server does not
     /// keep it.
     turn_errors: turns::Errors,
+    faults: fault::Faults,
     asked: ask::Asked,
     view: View,
     overview: overview::OverviewState,
@@ -840,6 +842,7 @@ impl BunshnApp {
             tl_rows: Vec::new(),
             tl_laid: Default::default(),
             turn_errors: Default::default(),
+            faults: Default::default(),
             asked: Default::default(),
         };
         // Tests have folders of their own.
@@ -1423,6 +1426,10 @@ impl BunshnApp {
         let kept = keeps && !own;
         if (kept && self.starts_later(to)) || self.attach_blocks(to, window, cx) {
             return;
+        }
+        // It stays in the box, and the line above says why.
+        if let (false, Some((env, provider))) = (own, self.signed_out_of(to)) {
+            return self.limits_ask(&env, provider, true, true, cx);
         }
         if let Some(p) = self.project_of(to).cloned() {
             self.note_used(&p);
@@ -2087,6 +2094,10 @@ impl BunshnApp {
                     && let Some(error) = error
                 {
                     self.turn_errors.insert(turn_id.clone(), error.clone());
+                    self.fault_heard(&thread_id, error, cx);
+                }
+                if let Event::TurnCompleted { .. } = &ev {
+                    self.faults.trying.remove(&thread_id);
                 }
                 if let Event::TurnCompleted { usage: Some(u), .. } = &ev {
                     self.usage.insert(thread_id.clone(), u.clone());
@@ -2451,7 +2462,10 @@ impl Render for BunshnApp {
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .children(self.render_active(window, cx))
                             .children(self.render_arranged(cx))
-                            .children(self.render_notice(cx))
+                            .children(
+                                self.render_signed_out(cx)
+                                    .or_else(|| self.render_notice(cx)),
+                            )
                             .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )

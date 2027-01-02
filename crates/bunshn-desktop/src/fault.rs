@@ -1,0 +1,310 @@
+//! Trouble where it belongs: a failed turn says why at the end of its work, with the button that
+//! helps, and an agent that is signed out is said above the message box, which keeps the message.
+
+use std::collections::HashSet;
+
+use bunshn_client::words::{error_text, plain_error, signs_out};
+use bunshn_protocol::{MessageTo, Provider, Request, ThreadId};
+use gpui_kit::component::{
+    Disableable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+};
+use gpui_kit::*;
+
+use crate::lines::Ready;
+use crate::sidebar::icon;
+use crate::theme::{glyph, palette, text};
+use crate::{BunshnApp, providers};
+
+#[derive(Default)]
+pub(crate) struct Faults {
+    /// The thread whose error card shows what the harness said.
+    details: Option<ThreadId>,
+    /// "Try again" was pressed, and its turn is not over.
+    pub trying: HashSet<ThreadId>,
+}
+
+impl BunshnApp {
+    /// The agent of `to`, when it is known that nobody is signed in to it.
+    pub(crate) fn signed_out_of(&self, to: &MessageTo) -> Option<(crate::env::EnvId, Provider)> {
+        let (project, provider) = match to {
+            MessageTo::Thread(id) => {
+                let t = self.threads.iter().find(|t| &t.id == id)?;
+                (&t.project_id, t.provider)
+            }
+            _ => {
+                let d = self.draft.as_ref().filter(|d| &d.to() == to)?;
+                (&d.project_id, d.provider)
+            }
+        };
+        let env = self.env_of_project(project);
+        (crate::lines::ready(env, provider) == Ready::SignIn)
+            .then(|| (env.cfg.id.clone(), provider))
+    }
+
+    /// Of the message box on screen.
+    fn signed_out(&self) -> Option<Provider> {
+        Some(self.signed_out_of(self.unsent.to.as_ref()?)?.1)
+    }
+
+    /// A turn failed with `error`: one of a signed-out agent has its account looked at again.
+    pub(crate) fn fault_heard(&mut self, thread: &ThreadId, error: &str, cx: &mut Context<Self>) {
+        if !signs_out(error) {
+            return;
+        }
+        let Some(t) = self.threads.iter().find(|t| &t.id == thread) else {
+            return;
+        };
+        let env = self.env_of_project(&t.project_id).cfg.id.clone();
+        self.limits_ask(&env, t.provider, true, true, cx);
+    }
+
+    /// Above the message box.
+    pub(crate) fn render_signed_out(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = self.signed_out()?;
+        let pal = palette(cx);
+        let other = Button::new("use-another")
+            .debug_selector(|| "use-another".into())
+            .label("Use another agent")
+            .small()
+            .on_click(cx.listener(|app, _, window, cx| app.open_model_pick(window, cx)));
+        let sign_in = Button::new("signed-out-sign-in")
+            .debug_selector(|| "signed-out-sign-in".into())
+            .label("Sign in")
+            .small()
+            .primary()
+            .on_click(cx.listener(move |app, _, _, cx| app.sign_in(p, cx)));
+        Some(
+            div()
+                .debug_selector(|| "signed-out".into())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .mb(px(6.))
+                .px_3()
+                .py(px(6.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(pal.border)
+                .bg(pal.card)
+                .text_size(px(text::MD))
+                .child(
+                    icon("triangle-alert")
+                        .with_size(Size::Size(px(glyph::MD)))
+                        .text_color(pal.warning_fg),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(format!("{} is signed out.", providers::label(p))),
+                )
+                .child(other)
+                .child(sign_in)
+                .into_any_element(),
+        )
+    }
+
+    /// At the end of the work of a turn that failed with `error`.
+    pub(crate) fn render_error_card(&self, error: &str, cx: &mut Context<Self>) -> AnyElement {
+        // The line above the box says it, and has the way out.
+        if self.signed_out().is_some() && signs_out(error) {
+            return div().into_any_element();
+        }
+        let pal = palette(cx);
+        let Some(id) = self.selected.clone() else {
+            return div().into_any_element();
+        };
+        let open = self.faults.details.as_ref() == Some(&id);
+        let ready = self.idle() && self.connected() && !self.faults.trying.contains(&id);
+        let details = {
+            let id = id.clone();
+            Button::new("error-details")
+                .debug_selector(|| "error-details".into())
+                .label(if open { "Hide details" } else { "Details" })
+                .small()
+                .ghost()
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    let d = &mut app.faults.details;
+                    *d = (d.as_ref() != Some(&id)).then(|| id.clone());
+                    cx.notify();
+                }))
+        };
+        let again = Button::new("try-again")
+            .debug_selector(|| "try-again".into())
+            .label("Try again")
+            .small()
+            .disabled(!ready)
+            .on_click(cx.listener(move |app, _, _, cx| app.try_again(id.clone(), cx)));
+        div()
+            .debug_selector(|| "error-card".into())
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(pal.border)
+            .bg(pal.card)
+            .text_size(px(text::MD))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        icon("triangle-alert")
+                            .with_size(Size::Size(px(glyph::MD)))
+                            .text_color(pal.error_fg),
+                    )
+                    .child(div().flex_1().min_w(px(200.)).child(plain_error(error)))
+                    .child(details)
+                    .child(again),
+            )
+            .children(open.then(|| {
+                div()
+                    .debug_selector(|| "error-said".into())
+                    .text_color(pal.muted_fg)
+                    .child(error_text(error))
+            }))
+            .into_any_element()
+    }
+
+    /// Goes on in Bunshn's words, so the user's message is not sent a second time.
+    fn try_again(&mut self, id: ThreadId, cx: &mut Context<Self>) {
+        if self.faults.trying.contains(&id) {
+            return;
+        }
+        let req = Request::GoOn {
+            thread_id: id.clone(),
+            provider: None,
+        };
+        let Some(rx) = self.dispatch(req) else {
+            return;
+        };
+        self.faults.trying.insert(id.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let reply = rx.recv().await.ok();
+            this.update(cx, |app, cx| {
+                // Its turn takes the card away.
+                if !matches!(reply, Some(Ok(_))) {
+                    app.faults.trying.remove(&id);
+                    app.on_reply(reply, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bunshn_protocol::{
+        AccountLimits, Event, LimitState, MessageTo, Provider, Request, ThreadId, ThreadStatus,
+        TurnId,
+    };
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use crate::{BunshnApp, drawn, net::NetEvent, net::Status};
+
+    type Sent = async_channel::Receiver<crate::net::Cmd>;
+
+    /// Thread "t1", whose turn failed with `error`.
+    fn failed<'a>(
+        error: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<BunshnApp>, &'a mut VisualTestContext, Sent) {
+        let (app, cx) = drawn::app(cx);
+        let (cmds, sent) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = Status::Connected;
+            app.put_project(env.clone(), drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.threads[0].status = ThreadStatus::Idle;
+            app.selected = Some(ThreadId("t1".into()));
+            app.write_to(MessageTo::Thread(ThreadId("t1".into())), window, cx);
+            let thread_id = ThreadId("t1".into());
+            let turn_id = TurnId("u".into());
+            let begun = Event::TurnStarted {
+                thread_id: thread_id.clone(),
+                turn_id: turn_id.clone(),
+            };
+            let ended = Event::TurnCompleted {
+                thread_id,
+                turn_id,
+                ok: false,
+                error: Some(error.into()),
+                usage: None,
+            };
+            app.apply(env.clone(), NetEvent::Event(begun), window, cx);
+            app.apply(env, NetEvent::Event(ended), window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        (app, cx, sent)
+    }
+
+    fn goes(sent: &Sent) -> Vec<Request> {
+        let mut all = Vec::new();
+        while let Ok(cmd) = sent.try_recv() {
+            if matches!(cmd.req, Request::GoOn { .. } | Request::SendMessage { .. }) {
+                all.push(cmd.req);
+            }
+            std::mem::forget(cmd.reply);
+        }
+        all
+    }
+
+    #[gpui_kit::test]
+    fn a_failed_turn_is_tried_again_once_and_not_by_a_second_message(cx: &mut TestAppContext) {
+        let (app, cx, sent) = failed("API Error: overloaded", cx);
+        assert!(cx.debug_bounds("error-card").is_some());
+        assert!(cx.debug_bounds("error-said").is_none());
+        app.update(cx, |app, cx| {
+            let id = ThreadId("t1".into());
+            app.try_again(id.clone(), cx);
+            app.try_again(id, cx);
+        });
+        let want = Request::GoOn {
+            thread_id: ThreadId("t1".into()),
+            provider: None,
+        };
+        assert_eq!(goes(&sent), [want]);
+    }
+
+    #[gpui_kit::test]
+    fn a_signed_out_agent_is_said_above_the_box_which_keeps_the_message(cx: &mut TestAppContext) {
+        let (app, cx, sent) = failed("Not logged in \u{b7} Please run /login", cx);
+        assert!(cx.debug_bounds("signed-out").is_none(), "not known yet");
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            let limits = AccountLimits {
+                provider: Provider::ClaudeCode,
+                plan: None,
+                state: LimitState::Unknown("Claude Code is not signed in.".into()),
+                read_at: 1,
+                now: 1,
+                account: None,
+            };
+            app.limits_got(&env, limits, cx);
+            app.input.update(cx, |i, cx| i.set_value("Now the docs", window, cx));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("signed-out").is_some());
+        assert!(cx.debug_bounds("error-card").is_none(), "said once");
+        app.update_in(cx, |app, window, cx| app.send(window, cx));
+        cx.run_until_parked();
+        assert!(goes(&sent).is_empty());
+        app.update(cx, |app, cx| {
+            assert_eq!(app.input.read(cx).value(), "Now the docs");
+        });
+    }
+}
