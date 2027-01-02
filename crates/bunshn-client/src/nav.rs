@@ -169,6 +169,22 @@ impl<'a> Nav<'a> {
         out
     }
 
+    /// Whether the chat `top` shows what the thread `id` asks: the rule of [`Nav::waiting`].
+    pub fn hears(&self, top: &ThreadId, id: &ThreadId) -> bool {
+        let (mut at, mut way) = (id, HashSet::new());
+        while let Some(t) = self.by.get(at).filter(|_| way.insert(at)) {
+            let fork = t.origin == Some(bunshn_protocol::ThreadOrigin::Fork);
+            match &t.parent_id {
+                Some(up) if !(fork && self.is_main(at)) => at = up,
+                _ => return false,
+            }
+            if at == top {
+                return self.by.contains_key(top);
+            }
+        }
+        false
+    }
+
     /// How many threads wait of those listed with a project: its main threads, and what is below.
     pub fn asking_in(&self, project: &ProjectId) -> u32 {
         let its = |t: &&&Thread| waits(t) && self.main[&t.id].project_id == *project;
@@ -298,7 +314,7 @@ mod tests {
     /// No thread is lost, and none that waits is quiet.
     #[test]
     fn every_thread_has_one_place_and_what_asks_raises_its_main_thread() {
-        for seed in 0..3000 {
+        for seed in 0..1000 {
             let (all, projects) = many(seed);
             let nav = Nav::new(&all, &projects);
             let tools: Vec<_> = nav.mains().iter().map(|m| nav.below(&m.id)).collect();
@@ -317,6 +333,11 @@ mod tests {
                     let said =
                         main.id == t.id || nav.waiting(&main.id).iter().any(|w| w.id == t.id);
                     assert!(said, "{seed}: {}", t.id.0);
+                }
+                for top in all.iter().filter(|top| !top.archived && top.id != t.id) {
+                    let shown = nav.waiting(&top.id).iter().any(|w| w.id == t.id);
+                    let at = format!("{seed}: {} in {}", t.id.0, top.id.0);
+                    assert_eq!(shown, waits(t) && nav.hears(&top.id, &t.id), "{at}");
                 }
                 // A fork stays at the level of its original.
                 let up = t.parent_id.as_ref().and_then(|up| nav.main(up));

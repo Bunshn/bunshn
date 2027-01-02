@@ -62,8 +62,9 @@ use std::{
 
 use attach::{At, Picked};
 use bunshn_client::aloud::VOICE;
-use bunshn_client::asks::{Asked, Tree};
+use bunshn_client::asks::Asked;
 use bunshn_client::here::{Here, Opened, Store, Text};
+use bunshn_client::nav::Nav;
 use bunshn_client::outbox::Outbox;
 use bunshn_client::server_update::{self, Act, Agreed, Choice, Known};
 use bunshn_client::unsent::{all, answer as unsent_answer, both, message_request, unattached};
@@ -220,21 +221,10 @@ pub enum ListItem {
         settled: bool,
         /// One of those that end the list.
         archived: bool,
-        /// How many threads it sits under, two at most.
-        depth: u32,
-        /// Sub-threads that are not listed, as none of them has news.
-        folded: u32,
         /// How many threads below it ask something.
         asking: u32,
         /// It has said something that the user has not looked at.
         unread: bool,
-    },
-    /// "139 finished": sub-threads below the thread `of` that are not listed. They are in its Work
-    /// list.
-    Finished {
-        of: String,
-        depth: u32,
-        text: String,
     },
     /// Heads the settled threads, which come after the rest.
     Settled,
@@ -1073,7 +1063,6 @@ fn connect(
     kept::open(inner, listener, dir, me);
     // After it: what was typed here is newer than what the computer had then.
     me.take_here();
-    me.state.off = me.computers.quiet(&me.computer);
     me.state.open_store(attach::store(dir, &me.computer));
     me.mirror_waiting();
     let (inner, listener, dir) = (inner.clone(), listener.clone(), dir.to_owned());
@@ -2179,21 +2168,15 @@ impl Core {
         let now = now_ms();
         let me = lock(&self.inner);
         let rows = me.state.list(by_project, settled, archived);
-        let tree = Tree::new(&me.state.threads);
-        let marks = tree.marks();
+        let nav = Nav::new(&me.state.threads, &me.state.projects);
         let rows = rows.into_iter().map(|row| match row {
             ListRow::Project(p) => ListItem::Project {
                 id: p.id.0.clone(),
                 name: p.name.clone(),
-                asking: tree.asking_in(&p.id),
+                asking: nav.asking_in(&p.id),
             },
             ListRow::Settled => ListItem::Settled,
             ListRow::Archived => ListItem::Archived,
-            ListRow::Finished { of, depth, count } => ListItem::Finished {
-                of: of.id.0.clone(),
-                depth: depth.min(2),
-                text: bunshn_client::listed::row(count as usize),
-            },
             ListRow::Unsent(u) => ListItem::Unsent {
                 key: key(&u.to),
                 text: match u.text.trim().lines().next() {
@@ -2205,22 +2188,21 @@ impl Core {
                     }
                 },
             },
-            ListRow::Thread {
-                thread: t,
-                depth,
-                folded,
-            } => ListItem::Thread {
+            ListRow::Thread(t, stand) => ListItem::Thread {
                 id: t.id.0.clone(),
                 title: t.title.clone(),
-                status: t.status.into(),
+                // What asks below it has its own mark.
+                status: match (t.status, stand.status) {
+                    (ThreadStatus::Idle, ThreadStatus::Working) => stand.status,
+                    _ => t.status,
+                }
+                .into(),
                 age: bunshn_client::reports::age(t.updated_at, now),
                 pinned: list::pin(t).is_some(),
                 // The archived ones are all done.
                 settled: t.settled_at.is_some() && !t.archived,
                 archived: t.archived,
-                depth: depth.min(2),
-                folded,
-                asking: marks.get(&t.id).copied().unwrap_or(0),
+                asking: nav.waiting(&t.id).len() as u32,
                 unread: t.unread_at.is_some(),
             },
         });
@@ -3864,21 +3846,6 @@ pub(crate) mod tests {
             phone.hear(NetMsg::Event(wants_of("x", "1", "make")));
             assert_eq!(phone.lead(), None, "{origin:?}");
         }
-    }
-
-    #[test]
-    fn live_progress_waits_for_what_a_project_does_not_show_above() {
-        use ThreadStatus::{NeedsYou, Working};
-        let phone = rests();
-        phone.core.show_above("p".into(), false);
-        phone.hear(kid("k", "a", NeedsYou));
-        phone.hear(NetMsg::Event(wants_of("k", "1", "make")));
-        phone.later();
-        phone.hear(plans("b", 1, 2));
-        assert_eq!(phone.lead().as_deref(), Some("A sub-thread needs you"));
-        assert_eq!((phone.glance().3, phone.glance().4), (0, 1));
-        phone.hear(kid("k", "a", Working));
-        assert_eq!(phone.lead().as_deref(), Some("1 sub-thread at work"));
     }
 
     #[test]
@@ -8386,43 +8353,6 @@ pub(crate) mod tests {
         }
         let folds: Vec<_> = phone.workers().into_iter().map(|w| w.folds).collect();
         assert_eq!(folds, [false, true, true, false, false, false]);
-    }
-
-    /// The switch of the project is off: as before, only the thread itself and its parent's card.
-    #[test]
-    fn a_project_can_keep_its_requests_down() {
-        let phone = deep();
-        let core = &phone.core;
-        assert!(core.shows_above("p".into()));
-        core.show_above("p".into(), false);
-        assert!(!core.shows_above("p".into()));
-        assert!(core.strip(vec![]).is_none());
-        let cards = phone.workers().into_iter();
-        let cards = cards.map(|w| (w.asking, w.ask.is_some()));
-        assert!(cards.eq([(0, false), (0, true)]));
-        // Marks and notifications stay; only the thread itself holds one back.
-        let marks = core.threads(true, false, false).into_iter();
-        let marks: Vec<_> = marks
-            .filter_map(|i| match i {
-                ListItem::Project { asking, .. } | ListItem::Thread { asking, .. } => Some(asking),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(marks[..2], [2, 2]);
-        assert_eq!(core.reach("emu".into()), Reach::Notify);
-        assert_eq!(core.reach("desk".into()), Reach::Notify);
-        core.open_ask("emu".into(), "1".into());
-        assert_eq!(phone.chat().thread_id, "emu");
-        assert!(core.sheet().is_none());
-        // It is kept.
-        let kept = Computers::load(&core.dir);
-        assert_eq!(kept.quiet(&"aa".repeat(32)).len(), 1);
-        core.show_above("p".into(), true);
-        assert!(
-            Computers::load(&core.dir)
-                .quiet(&"aa".repeat(32))
-                .is_empty()
-        );
     }
 
     #[test]

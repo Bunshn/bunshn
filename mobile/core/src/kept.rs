@@ -1135,7 +1135,7 @@ impl Inner {
         }
         let was = std::mem::take(&mut self.state);
         let now = &mut self.state;
-        (now.store, now.off) = (was.store, was.off);
+        now.store = was.store;
         (now.unsent, now.saved) = (was.unsent, was.saved);
         (now.staged, now.waits) = (was.staged, was.waits);
         now.pads = was.pads;

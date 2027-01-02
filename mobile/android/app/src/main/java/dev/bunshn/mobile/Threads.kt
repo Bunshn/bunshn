@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -47,17 +46,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
@@ -193,21 +188,11 @@ fun ThreadsScreen(
             items(rows) { row ->
                 when (row) {
                     is ListItem.Project -> ProjectRow(row, { folders = row.id }) { go { app.core.newThread(row.id) } }
-                    is ListItem.Unsent -> Line(0, { go { app.core.openUnsent(row.key) } }) {
+                    is ListItem.Unsent -> Line({ go { app.core.openUnsent(row.key) } }) {
                         Title(row.text)
                         Icon(
                             painterResource(R.drawable.pencil), "New, not sent yet", Modifier.size(16.dp), tint = muted,
                         )
-                    }
-
-                    is ListItem.Finished -> Line(row.depth.toInt(), {
-                        go {
-                            app.workOf = row.of
-                            app.core.open(row.of)
-                        }
-                    }) {
-                        Text(row.text, Modifier.weight(1f), muted)
-                        Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
                     }
 
                     ListItem.Settled -> Fold(R.drawable.circle_check, "Settled", settled) {
@@ -223,7 +208,7 @@ fun ThreadsScreen(
 
                     is ListItem.Thread -> Box {
                         val on = held?.id == row.id
-                        Line(row.depth.toInt(), { go { app.core.open(row.id) } }, { held = row }, on) { ThreadLine(row) }
+                        Line({ go { app.core.open(row.id) } }, { held = row }, on) { ThreadLine(row) }
                         if (on) Menu(
                             app, row, link == Link.Online, { held = null }, { rename = row }, { delete = row to it },
                             { settle = row to it },
@@ -232,7 +217,7 @@ fun ThreadsScreen(
                 }
             }
             if (automations) item {
-                Line(0, onAutomations) {
+                Line(onAutomations) {
                     Icon(painterResource(R.drawable.clock), null, Modifier.size(18.dp), tint = muted)
                     Text("Automations", Modifier.weight(1f), muted)
                     Icon(painterResource(R.drawable.chevron_right), null, Modifier.size(16.dp), tint = muted)
@@ -313,12 +298,6 @@ private fun BoxScope.Menu(
                 item(R.drawable.list_tree, "New sub-thread") { app.core.subThread(row.id) }
                 item(R.drawable.git_fork, "Fork thread") { app.core.fork(row.id) }
             }
-            menu.project?.let { id ->
-                val on = app.core.showsAbove(id)
-                item(R.drawable.layers, if (on) "Hide requests from below" else "Show requests from below") {
-                    app.core.showAbove(id, !on)
-                }
-            }
             menu.archived?.let { on ->
                 val icon = if (on) R.drawable.archive_restore else R.drawable.archive
                 item(icon, if (on) "Restore" else "Archive") { app.core.archive(row.id, !on) }
@@ -378,7 +357,7 @@ private fun ProjectRow(row: ListItem.Project, onFolders: () -> Unit, onNew: () -
 
 /** Heads threads at the end of the list, which show when it is tapped. */
 @Composable
-private fun Fold(icon: Int, text: String, open: Boolean, onClick: () -> Unit) = Line(0, onClick) {
+private fun Fold(icon: Int, text: String, open: Boolean, onClick: () -> Unit) = Line(onClick) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     Icon(painterResource(icon), null, Modifier.size(18.dp), tint = muted)
     Text(text, Modifier.weight(1f), muted)
@@ -386,30 +365,22 @@ private fun Fold(icon: Int, text: String, open: Boolean, onClick: () -> Unit) = 
     Icon(painterResource(chevron), null, Modifier.size(16.dp), tint = muted)
 }
 
-/** A row of the list; one under another thread hangs from a line. */
+/** A row of the list. */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun Line(
-    depth: Int, onClick: () -> Unit, onHold: (() -> Unit)? = null, held: Boolean = false,
+    onClick: () -> Unit, onHold: (() -> Unit)? = null, held: Boolean = false,
     content: @Composable RowScope.() -> Unit,
 ) {
-    val rail = MaterialTheme.colorScheme.outlineVariant
     val back = if (held) MaterialTheme.colorScheme.surfaceContainerHigh else Color.Transparent
     Row(
         Modifier.fillMaxWidth().background(back)
-            .combinedClickable(onLongClickLabel = "More", onLongClick = onHold, onClick = onClick).drawBehind {
-            for (level in 1..depth) {
-                val x = (INDENT * level).toPx()
-                drawLine(rail, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
-            }
-        }.height(if (depth == 0) 52.dp else 48.dp)
-            .padding(start = if (depth == 0) 20.dp else INDENT * depth + 16.dp, end = 20.dp),
+            .combinedClickable(onLongClickLabel = "More", onLongClick = onHold, onClick = onClick)
+            .height(52.dp).padding(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically,
         content = content,
     )
 }
-
-private val INDENT = 26.dp
 
 @Composable
 private fun RowScope.Title(text: String, colour: Color = Color.Unspecified, bold: Boolean = false, mark: @Composable () -> Unit = {}) {
@@ -431,15 +402,6 @@ private fun RowScope.ThreadLine(row: ListItem.Thread) {
     Title(row.title, if (row.archived) muted else Color.Unspecified, row.unread) {
         if (row.pinned) Icon(painterResource(R.drawable.pin), "Pinned", Modifier.size(16.dp), tint = muted)
         if (row.settled) Icon(painterResource(R.drawable.circle_check), "Settled", Modifier.size(16.dp), tint = muted)
-    }
-    if (row.folded > 0u) {
-        Text(
-            row.folded.toString(),
-            Modifier.semantics { contentDescription = "${row.folded} more under it" }
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
-                .widthIn(min = 20.dp).padding(horizontal = 5.dp, vertical = 2.dp),
-            color = muted, style = MaterialTheme.typography.labelSmall, textAlign = TextAlign.Center,
-        )
     }
     when {
         row.status == Status.NEEDS_YOU -> Dot()

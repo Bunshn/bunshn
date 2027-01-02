@@ -832,17 +832,17 @@ fn tools(access: AgentAccess) -> Vec<Value> {
         }),
         json!({
             "name": "archive_thread",
-            "description": "Archive a finished thread (and its children) to hide it from the sidebar, or restore it with archived=false. The thread must be idle.",
+            "description": "Archive a finished sub-thread of yours (and its children), or restore it with archived=false. The thread must be idle. Only threads below yours: that a main thread can go is for the user to decide, so suggest it to them in your reply.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id, "archived": {"type": "boolean", "description": "Default true."},
             }, "required": ["thread_id"]},
         }),
         json!({
             "name": "settle_thread",
-            "description": "Mark a thread (and its children) as settled: the work is done and it needs nothing more. Omit thread_id to settle your own thread. settled=false reopens it. A new message also reopens it; settled threads are archived after a few days.",
+            "description": "Mark a sub-thread of yours (and its children) as settled: the work is done and it needs nothing more. Only threads below yours: that your own thread or a main thread is done is for the user to decide, so suggest it to them in your reply. settled=false reopens it. A new message also reopens it; settled threads are archived after a few days.",
             "inputSchema": {"type": "object", "properties": {
                 "thread_id": id, "settled": {"type": "boolean", "description": "Default true."},
-            }},
+            }, "required": ["thread_id"]},
         }),
         json!({
             "name": "send_message",
@@ -1696,6 +1696,25 @@ impl Scope {
         }
     }
 
+    /// The caller may settle or archive `id`: a sub-thread below it. What becomes of a main thread
+    /// is for the user to say.
+    fn puts_away(&self, core: &Core, id: &str) -> Result<ThreadId, String> {
+        const SUGGEST: &str = "suggest it to the user in your reply instead";
+        if id == self.me.id.0 {
+            return Err(format!("that is your own thread: {SUGGEST}"));
+        }
+        let t = self.reach(id)?;
+        if !self.below(t, &self.me.id) {
+            return Err(format!("thread {id} is not below yours: {SUGGEST}"));
+        }
+        let projects = lock(&core.store).projects().map_err(|e| e.message)?;
+        let by = |id: &ThreadId| self.threads.iter().find(|t| t.id == *id);
+        if bunshn_protocol::is_main(t, by, bunshn_protocol::one_main(&projects)) {
+            return Err(format!("thread {id} is a main thread: {SUGGEST}"));
+        }
+        Ok(t.id.clone())
+    }
+
     /// The caller may prompt, interrupt or wait on `id` (never itself).
     pub(crate) fn reach(&self, id: &str) -> Result<&Thread, String> {
         let t = self.get(id)?;
@@ -2175,7 +2194,7 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             Ok(json!({"removed": p.name, "threads": threads, "folder_kept": p.folder()}))
         }
         "archive_thread" => {
-            let t = scope.reach(arg_str(args, "thread_id")?)?.id.clone();
+            let t = scope.puts_away(core, arg_str(args, "thread_id")?)?;
             let archived = args["archived"].as_bool().unwrap_or(true);
             let asks = {
                 let st = lock(&core.store);
@@ -2196,10 +2215,9 @@ async fn call(core: &Core, caller: &ThreadId, name: &str, args: &Value) -> ToolR
             Ok(json!({"thread_id": t.0, "archived": archived}))
         }
         "settle_thread" => {
-            let t = match args["thread_id"].as_str() {
-                None => caller.clone(),
-                Some(id) => scope.reach(id)?.id.clone(),
-            };
+            // It was its own thread once.
+            let t = args["thread_id"].as_str().unwrap_or(&caller.0);
+            let t = scope.puts_away(core, t)?;
             let settled = args["settled"].as_bool().unwrap_or(true);
             Box::pin(core.handle(Request::SettleThread {
                 thread_id: t.clone(),

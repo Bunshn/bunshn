@@ -149,11 +149,6 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var memory by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
     var note by rememberSaveable(chat.key) { mutableStateOf(0L) }
     var automations by rememberSaveable(chat.key) { mutableStateOf(false) }
-    // From the row of the finished ones in the thread list.
-    LaunchedEffect(chat.key) {
-        if (app.workOf == chat.threadId) work = true
-        app.workOf = null
-    }
     // The requests whose cards are all on the screen.
     var sight by remember(chat.key) { mutableStateOf<List<String>?>(null) }
     val doc = { its: Doc ->

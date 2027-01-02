@@ -226,11 +226,9 @@ fn entries<'a>(
 /// Pinned threads keep their place on top, oldest pin first; the rest by recency.
 fn sort(all: &mut [Entry]) {
     all.sort_by_key(|(t, _)| {
-        (
-            t.pinned_at.is_none(),
-            t.pinned_at,
-            std::cmp::Reverse(t.updated_at),
-        )
+        // An archived thread has no place to keep.
+        let pin = t.pinned_at.filter(|_| !t.archived);
+        (pin.is_none(), pin, std::cmp::Reverse(t.updated_at))
     });
 }
 

@@ -4,6 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bunshn_client::asks::{self, Asked, QUIET, Reading, Tree, name, waited};
+use bunshn_client::nav::Nav;
 use bunshn_client::unsent::{answer, answers_in};
 use bunshn_protocol::{
     Approval, ApprovalId, ErrorCode, HalfAnswer, MessageTo, Response, ThreadId, Unsent,
@@ -131,7 +132,7 @@ impl State {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for t in Tree::new(&self.threads).waiting_below(below, &self.off) {
+        for t in Nav::new(&self.threads, &self.projects).waiting(below) {
             match self.asks.get(&t.id) {
                 Some(its) => {
                     let ids = its.ids().filter(|id| !self.answering.contains(id));
@@ -228,29 +229,20 @@ impl State {
         let Some(open) = self.open_thread() else {
             return Reach::Notify;
         };
-        let shown = self
-            .thread(id)
-            .is_some_and(|t| !self.off.contains(&t.project_id));
-        let above = Tree::new(&self.threads).above(id);
-        match shown && above.iter().any(|t| t.id == open.id) {
+        match Nav::new(&self.threads, &self.projects).hears(&open.id, id) {
             true => Reach::Strip,
             false => Reach::Notify,
         }
     }
 
-    /// Open the top thread with a request below it (`wanted`), or the thread that asks.
+    /// Open the main thread with a request below it (`wanted`), or the thread that asks.
     pub fn go(&mut self) {
         let Some((thread, id)) = self.wanted.take() else {
             return;
         };
-        let Some(t) = self.thread(&thread) else {
+        let nav = Nav::new(&self.threads, &self.projects);
+        let Some(top) = nav.main(&thread).map(|t| t.id.clone()) else {
             return;
-        };
-        let top = match self.off.contains(&t.project_id) {
-            true => thread.clone(),
-            false => Tree::new(&self.threads)
-                .top(&thread)
-                .map_or(thread.clone(), |t| t.id.clone()),
         };
         if !self.is_open(&top) {
             self.show(MessageTo::Thread(top.clone()));
@@ -438,13 +430,6 @@ impl Inner {
     }
 }
 
-impl Computer {
-    /// Whether what the threads of a project ask shows in the threads above them.
-    fn above(&self, project: &str) -> bool {
-        !self.quiet.iter().any(|p| p == project)
-    }
-}
-
 #[uniffi::export]
 impl Core {
     /// What waits below the open thread, if anything does, but for the requests `seen`: all of
@@ -546,25 +531,6 @@ impl Core {
             true => Reach::Notify,
             false => me.state.reach(&ThreadId(thread_id)),
         }
-    }
-
-    /// Whether what the threads of a project ask shows in the threads above them.
-    pub fn shows_above(&self, project_id: String) -> bool {
-        let me = lock(&self.inner);
-        let its = me.computers.get(&me.computer);
-        its.is_none_or(|c| c.above(&project_id))
-    }
-
-    /// This phone keeps it, for the computer in use.
-    pub fn show_above(&self, project_id: String, on: bool) {
-        let mut me = lock(&self.inner);
-        let computer = me.computer.clone();
-        if me.computers.keep_quiet(&computer, &project_id, !on) {
-            me.state.off = me.computers.quiet(&computer);
-            me.save_computers(&self.dir);
-        }
-        drop(me);
-        self.listener.changed();
     }
 
     /// "Laptop needs you" for the computers that are not on screen, "" if none does.
