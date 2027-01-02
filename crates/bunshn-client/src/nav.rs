@@ -187,7 +187,9 @@ impl<'a> Nav<'a> {
     /// Whose marks (a failed turn, a limit, a goal that waits) the row of `id` has: its own, and
     /// those of what is below it and not put away.
     pub fn marked(&self, id: &ThreadId) -> Vec<&'a Thread> {
+        // An archived one is in no place, and has its own mark still.
         let own = self.at(id).map(|at| &self.threads[at]);
+        let own = own.or_else(|| self.threads.iter().find(|t| t.id == *id));
         let below = self.below(id).into_iter().map(|(_, t)| t);
         let below = below.filter(|t| t.settled_at.is_none());
         own.into_iter().chain(below).collect()
@@ -367,6 +369,19 @@ mod tests {
         let mut out: Vec<_> = list.iter().map(|t| t.id.0.clone()).collect();
         out.sort();
         out
+    }
+
+    /// An archived thread has a row with what was below it gone, and its own mark.
+    #[test]
+    fn a_row_has_its_own_mark_and_those_below_that_are_not_put_away() {
+        let (_, projects) = many(0);
+        let mut all = tree(0, &[("a", "", None), ("b", "a", None), ("c", "b", None)]);
+        let marks = |all: &[Thread]| names(&Nav::new(all, &projects).marked(&id("a")));
+        assert_eq!(marks(&all), ["a", "b", "c"]);
+        all.iter_mut().find(|t| t.id == id("b")).unwrap().settled_at = Some(1);
+        assert_eq!(marks(&all), ["a", "c"]);
+        all.iter_mut().for_each(|t| t.archived = true);
+        assert_eq!(marks(&all), ["a"]);
     }
 
     /// No thread is lost, and none that waits is quiet.

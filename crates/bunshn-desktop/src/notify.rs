@@ -332,7 +332,12 @@ impl BunshnApp {
             return false;
         };
         let one = bunshn_protocol::one_main(&self.projects);
-        t.origin == Some(ThreadOrigin::Agent) || above.auto_continue || one(&above.id)
+        // The orchestrator always hears, too.
+        let orchestrates = crate::threads::orchestrates(above) && above.parent_id.is_none();
+        t.origin == Some(ThreadOrigin::Agent)
+            || above.auto_continue
+            || one(&above.id)
+            || orchestrates
     }
 
     fn note(
@@ -551,7 +556,7 @@ pub fn listen(app: WeakEntity<BunshnApp>, window: &Window, cx: &App) {
                     if its.is_some_and(bunshn_client::asks::waits) {
                         app.go_to_ask(&id, window, cx)
                     } else {
-                        app.open_thread(id, window, cx)
+                        app.open_sub(&id, window, cx)
                     }
                 })
             })
@@ -852,6 +857,13 @@ mod tests {
         app.update(cx, |app, _| {
             app.threads[1].auto_continue = false;
             app.threads[2].origin = Some(ThreadOrigin::Agent);
+        });
+        assert_eq!(hears(cx), []);
+        // A project's only main thread always hears, and so does the orchestrator.
+        app.update(cx, |app, _| {
+            app.threads[2].origin = Some(ThreadOrigin::Spawn);
+            let root = bunshn_protocol::ORCHESTRATOR_PROJECT;
+            app.threads[1].project_id = bunshn_protocol::ProjectId(root.into());
         });
         assert_eq!(hears(cx), []);
     }

@@ -336,7 +336,7 @@ impl BunshnApp {
     /// A message to this thread is written and not sent, out of the user's sight.
     pub(crate) fn has_unsent(&self, id: &ThreadId, cx: &App) -> bool {
         let to = MessageTo::Thread(id.clone());
-        if self.unsent.to.as_ref() == Some(&to) {
+        if self.unsent.to.as_ref() == Some(&to) || self.kid_beside(id, cx) {
             return false;
         }
         let u = self.typed(&to, cx);

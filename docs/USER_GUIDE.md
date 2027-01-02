@@ -242,16 +242,22 @@ flowchart TD
   most urgent state of all that is below it, with the number of threads that need you. In a project
   with one main thread, and for the global orchestrator, the threads that it starts have rows of their
   own; what those start is in the Sub-threads tool. Search and Ctrl+K find every thread.
-- **In the chat** one line stands where sub-threads were started, with how many work or need you; click
+- **In the chat** one line stands where sub-threads were started, with how many work, failed or need you; click
   it to open the Sub-threads tool. When all are done it opens to one line for each: the result in a
   sentence, and its document.
 - **When a sub-thread asks** its main thread moves to Needs you, and you get a notification. A request
   for permission shows above the main chat's message box with its buttons; the oldest comes first, and
-  once answered it is gone everywhere. The buttons are off for a second after it comes up. A question is
-  one line, or one line with a count; **Open** leads to it in the Sub-threads tool. Nothing opens by
-  itself. Ctrl+Shift+N goes through all that waits.
+  once answered it is gone everywhere. The buttons are off for a second after it comes up, also from
+  behind a page, a dialog or a picture. A question is
+  one line, or one line with a count; **Open** leads to it in the Sub-threads tool. A request that
+  is open in a panel shows only there, unless you scroll away from it. Nothing opens by itself. Ctrl+Shift+N goes through all that waits.
 - **Panels:** the **Threads** tab beside the chat shows several sub-threads at once, each in its
-  own panel ([more](#thread-panels)).
+  own panel ([more](#thread-panels)). "…" on a panel opens the sub-thread in full, and has what a
+  right click in the thread list has, such as Rename, Settle and Merge.
+- **In the thread list** a main thread shows the most urgent mark of itself and its sub-threads: a
+  failed turn, a limit, a merge conflict, a goal that waits. A pencil: a message there is not sent yet.
+- **What failed** is one line above the message box. It stays until you have read it in its own thread
+  or close it; elsewhere it names the thread, and **Open** leads there.
 - **Its message box** is the same as the open chat's: attach, `/`, `@`, `$`, harness, model,
   effort and mode, queue, steer, stop, voice and limits, all on the sub-thread; the open chat's
   box stays as it is. Where to run (machine, worktree and branch), the goal and the suggested
@@ -265,7 +271,7 @@ flowchart TD
 
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
-| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, Bunshn asks first and stops it; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
+| Settle / Reopen | hover tick on a row, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, or a sub-thread waits for you, Bunshn asks first and stops it; the Settled chip and search show them. A new turn reopens it. | default threads, the orchestrator |
 | Pin / Unpin | hover pin on a top-level row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads (not forks of a main thread) from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
@@ -839,7 +845,7 @@ Fit (or double-click the strip) resets. Click a bead to open that turn's diff. E
 - **Tray menu** (Windows, Linux with X11): Open Bunshn, Quit Bunshn (Quit also stops the server the desktop started).
 - **Notifications:** Settings > Notifications has a switch for each kind: an agent needs you, a turn is
   finished (off at first), a turn failed, a goal is met or stops, a limit stops a thread or it goes on again. Sub-threads tell
-  you only when they need you. Click a notification to open its thread; for a request of a
+  you when they need you, and when one fails or stops at a limit that the thread above does not hear of. Click a notification to open its thread; for a request of a
   sub-thread, the main thread with the Sub-threads tool at the request.
 - **While Bunshn is in front** it tells you only about threads other than the open one, or nothing.
 - **Sound** (Windows) and **Mark the taskbar button** (Windows, and Linux with X11) are on the same page.

@@ -36,7 +36,7 @@ pub(crate) struct Asked {
     /// The key that goes down now went to the open thread's own request.
     pub on_card: bool,
     /// What the user saw in the last frame that can hold a request: the chat (`None`), with the
-    /// strip above its box, and the panels of the Sub-threads tool.
+    /// strip above its box, and the panels of the Sub-threads tool, which never leaves this window.
     sight: HashSet<Option<Key>>,
     /// What they saw before, and do not see now.
     unseen: HashSet<Option<Key>>,
@@ -358,7 +358,7 @@ impl BunshnApp {
             };
             if !matches!(reply, Some(Ok(_))) {
                 this.update_at(cx, |app, window, cx| {
-                    app.on_reply(reply, cx);
+                    app.on_reply_in(Some(u.to.clone()), reply, cx);
                     app.restore(u, window, cx);
                 })
                 .ok();

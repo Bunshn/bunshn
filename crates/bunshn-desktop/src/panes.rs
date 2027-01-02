@@ -1378,7 +1378,7 @@ impl BunshnApp {
         .size_full();
         let rows = key.clone();
         let waits = !read_only
-            && (self.kids.tl.get(&thread)).is_some_and(|tl| tl.pending_approval().is_some());
+            && (self.kids.tl.get(&thread)).is_some_and(|tl| tl.first_approval().is_some());
         let watch = self.watch_cards(&cards, &list, waits, cx);
         let signed_out = self.render_signed_out(&seat, cx);
         let composer = view.map(|v| self.render_composer(&v, &seat, width, cx));

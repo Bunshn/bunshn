@@ -1126,9 +1126,15 @@ impl BunshnApp {
         let Some(rx) = self.dispatch(req) else {
             return;
         };
+        let from = self.unsent.to.clone();
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update(cx, |app, cx| done(app, reply, cx)).ok();
+            this.update(cx, |app, cx| {
+                crate::fault::asked_in(from, cx);
+                done(app, reply, cx);
+                crate::fault::asked_in(None, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -1158,13 +1164,18 @@ impl BunshnApp {
             return;
         };
         let (asks, main) = (window.window_handle(), self.main);
+        let from = self.unsent.to.clone();
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
             // A tool's window can close meanwhile.
             let open = cx.update(|cx| cx.windows().contains(&asks));
             let window = if open { asks } else { main };
             let _ = window.update(cx, |_, window, cx| {
-                this.update(cx, |app, cx| done(app, reply, window, cx))
+                this.update(cx, |app, cx| {
+                    crate::fault::asked_in(from, cx);
+                    done(app, reply, window, cx);
+                    crate::fault::asked_in(None, cx);
+                })
             });
         })
         .detach();
@@ -1540,9 +1551,9 @@ impl BunshnApp {
                     Some(Ok(_)) => return,
                     Some(Err(e)) if starts => {
                         let note = format!("Could not start the thread: {e}");
-                        crate::fault::failed(note, window, cx);
+                        app.failed_in(Some(u.to.clone()), note, window, cx);
                     }
-                    other => app.on_reply(other, cx),
+                    other => app.on_reply_in(Some(u.to.clone()), other, cx),
                 }
                 if app.starts_here(&u) {
                     app.tl = TimelineState::default();
@@ -1589,12 +1600,12 @@ impl BunshnApp {
 
     /// Queue a request whose only interesting reply is an error.
     fn fire(&self, req: Request, cx: &mut Context<Self>) {
-        let from = self.unsent.to.clone();
-        self.request(req, cx, |app, reply, cx| app.on_reply_in(from, reply, cx));
+        self.request(req, cx, |app, reply, cx| app.on_reply(reply, cx));
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
-        self.on_reply_in(self.unsent.to.clone(), reply, cx);
+        let from = crate::fault::asked_from(cx).or_else(|| self.unsent.to.clone());
+        self.on_reply_in(from, reply, cx);
     }
 
     /// `from`: what was open as the user asked for it.

@@ -71,10 +71,25 @@ pub(crate) fn watch(window: &Window, cx: &mut Context<BunshnApp>) {
     cx.default_global::<Mains>().0.insert(id, app);
 }
 
+/// What was open as the user asked for something, while its reply is dealt with.
+#[derive(Default)]
+struct AskedIn(Option<MessageTo>);
+
+impl Global for AskedIn {}
+
+/// From now on what fails is about `from`, until this is called with `None`.
+pub(crate) fn asked_in(from: Option<MessageTo>, cx: &mut App) {
+    cx.set_global(AskedIn(from));
+}
+
+pub(crate) fn asked_from(cx: &App) -> Option<MessageTo> {
+    cx.try_global::<AskedIn>()?.0.clone()
+}
+
 /// Say that something failed: above the message box, or in a notification where that line is not
 /// on show, as in the settings' window or behind a dialog.
 pub(crate) fn failed(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
-    let text = text.into();
+    let (text, from) = (text.into(), asked_from(cx));
     // The app may be the caller.
     window.defer(cx, move |window, cx| {
         let mains = cx.try_global::<Mains>();
@@ -83,7 +98,7 @@ pub(crate) fn failed(text: impl Into<SharedString>, window: &mut Window, cx: &mu
             Some(app) => app.update(cx, |app, cx| {
                 let about = app.unsent.to.clone();
                 let open = app.selected.clone().map(MessageTo::Thread);
-                app.faults.add(open.or(about), text);
+                app.faults.add(from.or(open).or(about), text);
                 cx.notify();
             }),
             None => window.push_notification(Notification::error(text), cx),
@@ -163,13 +178,16 @@ impl BunshnApp {
 
     /// On every frame: the user can read the line from now on.
     pub(crate) fn fault_seen(&mut self, window: &Window, cx: &App) {
-        if !self.chat_seen() || !window.is_window_active() {
-            return;
-        }
-        let shown = self.fault_shown(cx);
+        let seen = self.chat_seen() && window.is_window_active();
+        let shown = self.fault_shown(cx).filter(|_| seen);
         let shown = shown.filter(|ix| self.fault_here(&self.faults.lines[*ix], cx));
-        if let Some(ix) = shown {
-            (self.faults.lines[ix].since).get_or_insert_with(Instant::now);
+        for (ix, f) in self.faults.lines.iter_mut().enumerate() {
+            if shown == Some(ix) {
+                f.since.get_or_insert_with(Instant::now);
+            } else {
+                // A glance does not count, and does not add up with the next one.
+                f.since.take_if(|at| at.elapsed() < READ);
+            }
         }
     }
 
@@ -322,6 +340,18 @@ impl BunshnApp {
             Some(name) => format!("{name}: {}", f.text).into(),
             None => f.text.clone(),
         };
+        // Nothing else has what the user wrote.
+        let copy = f.about.is_none().then(|| {
+            let text = f.text.to_string();
+            Button::new("failed-copy")
+                .icon(icon("copy"))
+                .ghost()
+                .xsmall()
+                .tooltip("Copy")
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                })
+        });
         let more = self.faults.lines.len() - 1;
         let (about, words) = (f.about.clone(), f.text.clone());
         let pal = palette(cx);
@@ -364,6 +394,7 @@ impl BunshnApp {
                         .child(format!("{more} more"))
                 }))
                 .children(open)
+                .children(copy)
                 .child(
                     Button::new("failed-close")
                         .debug_selector(|| "failed-close".into())
@@ -641,6 +672,49 @@ mod tests {
         std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
         go(&app, "t2", cx);
         assert!(cx.debug_bounds("failed-line").is_none());
+    }
+
+    /// The reply comes when another thread is open.
+    #[gpui_kit::test]
+    fn what_fails_late_is_about_the_thread_it_was_asked_in(cx: &mut TestAppContext) {
+        let (app, cx) = three(cx);
+        let (cmds, asked) = async_channel::unbounded();
+        app.update_in(cx, |app, window, cx| {
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = crate::net::Status::Connected;
+            app.archive(ThreadId("t3".into()), true, cx);
+            let pin = Request::PinThread {
+                thread_id: ThreadId("t3".into()),
+                pinned: true,
+            };
+            app.request_in(pin, window, cx, |_, _, window, cx| {
+                super::failed("Not pinned", window, cx)
+            });
+        });
+        go(&app, "t2", cx);
+        while asked.try_recv().is_ok() {}
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| {
+            let t1 = Some(MessageTo::Thread(ThreadId("t1".into())));
+            let about = |f: &super::Fault| (f.about.clone(), f.text.to_string());
+            let mut all: Vec<_> = app.faults.lines.iter().map(about).collect();
+            all.sort_by_key(|(_, text)| text.clone());
+            all.retain(|(_, text)| text.contains("may not have") || text == "Not pinned");
+            let lost = "Connection lost, this may not have been done".to_owned();
+            assert_eq!(all, [(t1.clone(), lost), (t1, "Not pinned".to_owned())]);
+        });
+    }
+
+    /// Two glances are not one look.
+    #[gpui_kit::test]
+    fn a_line_seen_for_a_moment_stays(cx: &mut TestAppContext) {
+        let (app, cx) = three(cx);
+        say("Could not merge", cx);
+        go(&app, "t2", cx);
+        std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
+        go(&app, "t1", cx);
+        go(&app, "t2", cx);
+        assert!(says("Thread 1: Could not merge", cx));
     }
 
     #[gpui_kit::test]
