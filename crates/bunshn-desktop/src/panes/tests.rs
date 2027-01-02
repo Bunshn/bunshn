@@ -1146,9 +1146,13 @@ fn the_narrowest_row_of_tools_keeps_clear_of_its_buttons(cx: &mut TestAppContext
             });
             draw(cx);
             let bar = at(cx, "group-bar");
-            let (more, plus) = (at(cx, "more-tabs"), at(cx, "tools-menu"));
+            let plus = at(cx, "tools-menu");
             let (max, hide) = (at(cx, "max-panel"), at(cx, "panel-toggle"));
-            assert!(more.right() <= plus.left() + px(0.5));
+            // On a Mac the window's own buttons are not in this row, and all icons fit.
+            match cx.debug_bounds("more-tabs") {
+                Some(more) => assert!(more.right() <= plus.left() + px(0.5)),
+                None => assert_eq!(crate::chrome::reserved_right(), 0., "{labels:?}"),
+            }
             assert!(plus.right() <= max.left() + px(0.5), "{labels:?}");
             let free = px(crate::chrome::reserved_right());
             assert!(hide.right() <= bar.right() - free, "{labels:?}");
