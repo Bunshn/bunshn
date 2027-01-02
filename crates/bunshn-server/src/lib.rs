@@ -98,11 +98,11 @@ pub mod vault;
 mod widget_script;
 mod widgets;
 mod workspace;
+mod write;
 
 #[cfg(windows)]
 #[doc(hidden)]
 pub use job::share_console;
-mod write;
 
 use rights::Right;
 use std::{

@@ -1,4 +1,4 @@
-//! The time that the guards against a press meant for something else go by. A test moves it
+//! The time by which the app tells whether the user can have seen something. A test moves it
 //! (`pass`), and need not wait.
 
 use std::time::Instant;

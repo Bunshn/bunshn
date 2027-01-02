@@ -875,6 +875,7 @@ pub(crate) mod tests {
                 press("tab", cx);
                 draw(cx);
             }
+            crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
             press("enter", cx);
             assert_eq!(answered(&asked), 0, "after {tabs}");
         }
@@ -951,6 +952,9 @@ pub(crate) mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             let key = ["tab", "enter", "space", "escape", "shift-tab", "enter"]
                 [(seed >> 16) as usize % 6];
+            // Less than `HELD`, as of one who types fast. After ten, only the picture keeps them from
+            // the card, and no longer that it has just been in sight.
+            crate::clock::pass(Duration::from_millis(100));
             press(key, cx);
             assert_eq!(answered(&asked), 0, "{key} at {step}, {}", ask.0);
             let picked = app.read_with(cx, |app, _| match app.tl.items.last() {

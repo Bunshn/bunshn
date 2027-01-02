@@ -1410,7 +1410,7 @@ mod tests {
 
     #[test]
     fn judging_stays_small() {
-        // More than is compared, and no more: this is slow without optimisation.
+        // Just over the limit: this is slow without optimisation.
         let many = |t: &str| {
             vec![from(
                 &format!("{t} ").repeat(MAX_COMPARED + 1_000),
