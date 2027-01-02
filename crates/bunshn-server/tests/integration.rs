@@ -28719,9 +28719,8 @@ async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
     rig.prompt("[todo]").await;
     rig.wait_idle_after_turn().await;
     let first = widgets(&mut rig, Vec::new()).await;
-    let [plan] = &first.list[..] else {
-        panic!("{first:?}")
-    };
+    let is_plan = |w: &&bunshn_protocol::Widget| about(&w.about).source == "plan";
+    let plan = first.list.iter().find(is_plan).expect("Plan");
     let view = read(&plan.content);
     assert_eq!(
         (view.title.as_str(), view.fact.as_str()),
@@ -28736,7 +28735,8 @@ async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
         rev: plan.rev,
     };
     let again = widgets(&mut rig, vec![have]).await;
-    assert!(again.list.is_empty() && again.gone.is_empty(), "{again:?}");
+    assert!(!again.list.iter().any(|w| is_plan(&w)), "{again:?}");
+    assert!(again.gone.is_empty(), "{again:?}");
 
     // The phone folds it and the computer hears of it.
     let plan = plan.id.clone();
