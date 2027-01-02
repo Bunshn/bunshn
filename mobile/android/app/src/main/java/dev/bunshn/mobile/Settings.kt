@@ -41,7 +41,7 @@ fun SettingsScreen(app: App, version: Int, onBack: () -> Unit) {
             page == "projects" -> key(using) { ProjectsPage(app, version, back) }
             page == "memory" -> key(using) {
                 MemoryScreen(app, version, back) {
-                    app.core.open(it)
+                    app.open(it)
                     onBack()
                 }
             }

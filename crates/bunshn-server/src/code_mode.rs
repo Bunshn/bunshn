@@ -62,6 +62,10 @@ const LIMITS: Limits = Limits {
     calls: 500,
     out: 4 << 20,
 };
+/// Calls that the scripts of one turn may make of a tool, whatever comes of them. An agent thinks
+/// before each direct one; a loop does not. The app can take back only its last changes of the
+/// layout.
+const IN_A_TURN: [(&str, u32); 2] = [("spawn_thread", 25), ("layout_change", 10)];
 /// At once, of one thread and of all.
 const OF_THREAD: usize = 4;
 const OF_ALL: usize = 32;
@@ -237,6 +241,8 @@ struct Scripts {
     stopped: HashMap<ThreadId, TurnId>,
     /// What the scripts of its latest turn with one have put in the chat, in bytes.
     told: HashMap<ThreadId, (TurnId, usize)>,
+    /// Their calls of each tool of [`IN_A_TURN`].
+    made: HashMap<ThreadId, (TurnId, [u32; IN_A_TURN.len()])>,
     /// The server ends.
     closed: bool,
 }
@@ -294,6 +300,27 @@ impl Desk {
         told.1 <= TOLD_MAX
     }
 
+    /// Count one more call of `tool`, or say that there were enough.
+    fn count(&self, script: &Script, tool: &str) -> Result<(), String> {
+        let Some(at) = IN_A_TURN.iter().position(|t| t.0 == tool) else {
+            return Ok(());
+        };
+        let mut all = lock(&self.all);
+        let none = || (script.turn.clone(), Default::default());
+        let made = all.made.entry(script.thread.clone()).or_insert_with(none);
+        if made.0 != script.turn {
+            *made = none();
+        }
+        let most = IN_A_TURN[at].1;
+        if made.1[at] >= most {
+            return Err(format!(
+                "scripts call {tool} at most {most} times in one turn; go on without a script"
+            ));
+        }
+        made.1[at] += 1;
+        Ok(())
+    }
+
     pub fn turn_ended(&self, thread: &ThreadId, turn: &TurnId) {
         let all = lock(&self.all);
         let its = all.of.get(thread).into_iter().flatten();
@@ -309,6 +336,7 @@ impl Desk {
         all.of.remove(thread);
         all.stopped.remove(thread);
         all.told.remove(thread);
+        all.made.remove(thread);
     }
 
     fn find(&self, thread: &ThreadId, number: u64) -> Result<Arc<Script>, String> {
@@ -803,6 +831,7 @@ async fn own(
 ) -> Result<Value, String> {
     let thread = &script.thread;
     let may = async {
+        core.scripts.count(script, tool)?;
         let rule = rule_of(&core, thread, tool).await?;
         // About these the harness asks, or refuses them in plan mode, when they are called directly.
         if !mcp::is_free_tool(tool) || rule.is_some() {

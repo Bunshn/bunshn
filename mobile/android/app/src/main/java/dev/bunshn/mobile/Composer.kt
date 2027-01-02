@@ -116,10 +116,14 @@ private fun RoundButton(icon: Int, what: String, enabled: Boolean, quiet: Boolea
     ) { Icon(painterResource(icon), what, Modifier.size(if (quiet) 16.dp else 20.dp)) }
 }
 
-/** The mic is on: what it hears, and the two ways to end. */
+/** The mic is on: what it hears, and the two ways to end. With what the words are for, if that is not the message box. */
 @Composable
 fun Recording(dictation: Dictation, onDrop: () -> Unit = { dictation.stop() }, onDone: () -> Unit) {
     val colours = MaterialTheme.colorScheme
+    if (dictation.name.isNotEmpty()) Text(
+        dictation.name, Modifier.fillMaxWidth(), colours.onSurfaceVariant, textAlign = TextAlign.Center,
+        maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium,
+    )
     Canvas(Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 4.dp).height(34.dp)) {
         val (step, bar) = 8.dp.toPx() to 4.dp.toPx()
         val count = (size.width / step).toInt()
@@ -151,10 +155,10 @@ fun Recording(dictation: Dictation, onDrop: () -> Unit = { dictation.stop() }, o
     }
 }
 
-private val BIG = 72.dp
+val BIG = 72.dp
 
 /** The buttons beside the mic, as wide on both sides. */
-private val SIDE = 92.dp
+val SIDE = 92.dp
 
 /** What the harness has for the `/`, `$` or `@` word at the cursor. `onPick` gets the new text, and
  * where the cursor goes in it. */
@@ -270,23 +274,24 @@ fun Composer(
     var completed by remember { mutableStateOf("" to 0) }
     // Dictated text shows up for a check before it is sent, unless it goes by itself.
     val waits = chat.waits.isNotEmpty()
+    val online = link == Link.Online
+    val copying = app.copying.containsValue(chat.key)
     LaunchedEffect(draft, waits) { if (draft.isNotBlank() && !waits) typing = true }
+    val sends = (online || chat.sendsOffline) && !waits && !copying
     val picker = (LocalContext.current as MainActivity).picker
     var attaching by remember { mutableStateOf(false) }
     if (attaching) AttachSheet(picker) { attaching = false }
-    val copying = app.copying.containsValue(chat.key)
     val plus = @Composable { size: Modifier ->
         IconButton({
             keyboard?.hide()
             attaching = true
         }, size) { Icon(painterResource(R.drawable.plus), "Attach", tint = muted) }
     }
-    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start() }
+    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start(if (chat.title.isEmpty()) "For the new thread" else "For “${chat.title}”") }
     val listen = {
         keyboard?.hide()
         mic.launch(Manifest.permission.RECORD_AUDIO)
     }
-    val online = link == Link.Online
     val working = chat.status != Status.IDLE
     val stop = @Composable {
         // A new thread has no turn to stop until its first message has made it.
@@ -301,6 +306,7 @@ fun Composer(
         LinkNote(app, link)
         ErrorNote(error)
         if (chat.signedOut.isNotEmpty()) SignedOut(app, chat.signedOut, chat.signIn, chat.runs, online)
+        ReadingBar(app)
         WritingDown(dictation, chat.hold)
         // While the mic is on, a text that the words will follow stays in sight.
         val box = typing && (!recording || draft.isNotBlank())
@@ -335,9 +341,10 @@ fun Composer(
                         }) { Icon(painterResource(R.drawable.chevron_down), "Hide the text box", tint = muted) }
                         plus(Modifier)
                         Box(Modifier.weight(1f)) { chat.runs?.let { AgentButton(app, it, online) } }
-                        IconButton(listen) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
+                        AloudSwitch(app, Modifier.size(40.dp))
+                        IconButton(listen, Modifier.size(40.dp)) { Icon(painterResource(R.drawable.mic), "Dictate", tint = muted) }
                         if (working) stop()
-                        val ready = (draft.isNotBlank() || chat.files.isNotEmpty()) && (online || chat.sendsOffline) && !waits && !copying
+                        val ready = (draft.isNotBlank() || chat.files.isNotEmpty() || chat.remarks.isNotEmpty()) && sends
                         if (working) RoundButton(R.drawable.list_end, "Send when it is done", ready, onClick = onSend)
                         else RoundButton(R.drawable.arrow_up, "Send", ready, onClick = onSend)
                     }
@@ -349,8 +356,10 @@ fun Composer(
             }
         }
         if (!box) Files(app, chat.files, copying)
+        // With words or files they go together.
+        if (!recording && !waits) Remarks(app, chat.remarks, sends, onSend)
         if (recording) {
-            Recording(dictation) { dictation.finish(app.prefs.sendDictation) }
+            Recording(dictation) { dictation.done() }
         } else if (!typing) {
             Row(
                 Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
@@ -366,7 +375,10 @@ fun Composer(
                 FilledIconButton(listen, Modifier.size(BIG)) {
                     Icon(painterResource(R.drawable.mic), "Dictate", Modifier.size(32.dp))
                 }
-                Box(Modifier.width(SIDE), Alignment.CenterEnd) { if (working) stop() }
+                Row(Modifier.width(SIDE), if (working) Arrangement.SpaceBetween else Arrangement.Start, Alignment.CenterVertically) {
+                    AloudSwitch(app, Modifier.size(44.dp))
+                    if (working) stop()
+                }
             }
         }
     }

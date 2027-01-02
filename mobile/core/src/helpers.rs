@@ -267,6 +267,7 @@ impl Inner {
             used: None,
             changes: 0,
             files: Vec::new(),
+            remarks: Vec::new(),
             waits: String::new(),
             missing: false,
         })

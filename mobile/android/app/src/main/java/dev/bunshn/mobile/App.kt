@@ -69,12 +69,32 @@ class App : Application(), Listener {
     /** Goes up when a message that waited is put back into its box. */
     var takenBack by mutableIntStateOf(0)
 
-    /** Read finished replies aloud. Without a voice on the computer the user is asked first. */
-    fun readAloud(on: Boolean, failed: (String) -> Unit) {
-        prefs.readAloud = false
+    /** Reads the replies of the open chat. */
+    val reader = Reader(this)
+
+    /** The open chat reads its replies aloud. */
+    var aloud by mutableStateOf(false)
+
+    /** The switch that the question about the voice is for. */
+    var voiceFor: (Boolean) -> Unit = {}
+        private set
+
+    /** There is no voice: ask, for a chat that is to read aloud already. */
+    fun askVoice() {
+        voiceFor = { if (!it) core.readAloud(false) }
+        voiceAsk = true
+    }
+
+    /** `set` the switch of a chat, or the one of the settings, which new chats start with. Without a voice on
+     * the computer the user is asked first. */
+    fun readAloud(on: Boolean, set: (Boolean) -> Unit, failed: (String) -> Unit) {
+        set(false)
         if (on) scope.launch {
             try {
-                if (core.voice() is Voice.Missing) voiceAsk = true else prefs.readAloud = true
+                if (core.voice() is Voice.Missing) {
+                    voiceFor = set
+                    voiceAsk = true
+                } else set(true)
             } catch (e: CoreException) {
                 failed(why(e))
             }
@@ -109,6 +129,33 @@ class App : Application(), Listener {
             field = on
             core.reading(on && chatUp)
         }
+
+    /** The page to turn to (`Pages`), null once it is there. */
+    var turn by mutableStateOf<Turn?>(null)
+        private set
+
+    class Turn(val page: Int)
+
+    fun turnTo(page: Int) {
+        turn = Turn(page)
+    }
+
+    fun turned(its: Turn) {
+        if (turn === its) turn = null
+    }
+
+    /** Open a thread, and turn to its chat also if it was open already. Not while the mic is on. */
+    fun open(thread: String) {
+        if (held()) return
+        core.open(thread)
+        turnTo(CHAT)
+    }
+
+    fun openHelper(under: String, id: String) {
+        if (held()) return
+        core.openHelper(under, id)
+        turnTo(CHAT)
+    }
 
     /** The screen of the open chat is up. */
     var chatUp = false
@@ -207,12 +254,20 @@ class App : Application(), Listener {
     /** A note of the memory is open with changes that are not saved. */
     var noting = false
 
+    /** Words for the agent wait in the scratchpad, for a thread of this computer. */
+    var padding = false
+
+    /** The numbers of such words that went into the message box as the scratchpad was left: it must not have
+     * them again. */
+    val given = mutableSetOf<String>()
+
     /** Another computer must not get what is being dictated or noted: no switch or unpair until it is
      * written. */
     fun busy(): Boolean {
         val why = when {
             dictation.listening || dictation.writing -> "Finish dictating first"
             noting -> "Save or leave your note first"
+            padding -> "Send or clear what you wrote for the scratchpad first"
             else -> return false
         }
         Toast.makeText(this, why, Toast.LENGTH_SHORT).show()
@@ -253,6 +308,7 @@ class App : Application(), Listener {
         }
         if (thread == null || held()) return
         if (ask != null) core.openAsk(thread, ask) else core.open(thread)
+        turnTo(CHAT)
     }
 
     /** Open what a search found, on its computer. */
@@ -260,12 +316,19 @@ class App : Application(), Listener {
         if (busy()) return
         core.switchTo(computer)
         core.openHit(thread, message)
+        turnTo(CHAT)
     }
 
     /** While the mic is on, the open thread must stay: the words go there. */
     fun held(): Boolean {
         if (dictation.listening) Toast.makeText(this, "Finish dictating to change thread", Toast.LENGTH_SHORT).show()
         return dictation.listening
+    }
+
+    /** What is said now goes to a field on its screen, which must stay. */
+    fun tied(): Boolean {
+        if (dictation.tied) Toast.makeText(this, "Finish dictating first", Toast.LENGTH_SHORT).show()
+        return dictation.tied
     }
 
     override fun onCreate() {

@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -22,14 +23,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /** The events of a thread, newest first, to read. A tap shows what went in and came out. */
 @Composable
-fun EventsSheet(app: App, thread: String, version: Int, online: Boolean, onClose: () -> Unit) = Sheet(onClose) { _ ->
+fun Events(app: App, thread: String, version: Int, online: Boolean) {
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
     val context = LocalContext.current
@@ -37,12 +37,11 @@ fun EventsSheet(app: App, thread: String, version: Int, online: Boolean, onClose
     val seen = remember(version) { app.core.observation(thread) }
     val text = remember(version) { app.core.eventText() }
     var open by remember { mutableStateOf("") }
-    Text("Events", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
     if (seen == null) {
         Text("Update Bunshn on your computer to see this.", color = colours.onSurfaceVariant, style = small)
-        return@Sheet
+        return
     }
-    LazyColumn(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+    LazyColumn(Modifier.fillMaxSize()) {
         items(seen.events, key = { it.id + it.threadId }) { e ->
             Column(
                 Modifier.fillMaxWidth().clickable {

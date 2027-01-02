@@ -597,6 +597,7 @@ pub fn open(inner: &Arc<Mutex<Inner>>, listener: &Arc<dyn Listener>, dir: &Path,
     let paired = me.computers.list.iter().map(|c| crate::id_of(&c.pairing));
     let paired = paired.collect();
     me.kept.sweep(paired);
+    me.reader = crate::aloud::Reader::open(dir);
     // Also if chats are not kept: this is nowhere else.
     let typed = fs::read(attach::store(dir, &me.computer).join(attach::PADS)).ok();
     if let Some(json) = typed {

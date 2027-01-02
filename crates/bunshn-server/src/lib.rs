@@ -2977,9 +2977,9 @@ async fn serve_connection(
     let mut follows: Option<Follows> = None;
     let watch = lock(&core.store).watch_widgets();
     let wants = |f: &Option<Follows>, e: &EphemeralEvent| f.as_ref().is_none_or(|f| f.wants(e));
-    loop {
+    'next: loop {
         let (id, result) = tokio::select! {
-            msg = req_rx.recv() => {
+            msg = req_rx.recv() => 'now: {
                 // Reader gone means the client disconnected.
                 let Some(msg) = msg else { return Ok(()) };
                 let ClientMsg::Request { id, req } = msg else {
@@ -2990,7 +2990,7 @@ async fn serve_connection(
                 if let Some(why) = may_not(&core, own, &req) {
                     let result = Err(store::bad(why));
                     write_frame(&mut send, &ServerMsg::Response { id, result }).await?;
-                    continue;
+                    continue 'next;
                 }
                 // Before it is done: the agent that it starts may ask for the app at once.
                 if let Some(thread) = layout::message_for(&req)
@@ -2998,7 +2998,39 @@ async fn serve_connection(
                 {
                     core.apps.sent(thread, n);
                 }
-                let lane = lane(&req);
+                let work = match req {
+                    Request::PressWidget {
+                        id: widget,
+                        part,
+                        act,
+                        values,
+                        confirm,
+                        thread,
+                    } => {
+                        let press = widgets::Pressing {
+                            id: widget,
+                            part,
+                            act,
+                            values,
+                            confirm,
+                            thread,
+                        };
+                        let may = |req: &Request| may_not(&core, own, req);
+                        match core.press_begins(&watch, press, may) {
+                            Ok(pull_widget::Press::Does(pressed)) => Work::Press(pressed),
+                            Ok(pull_widget::Press::Said(said)) => {
+                                break 'now (id, Ok(Response::WidgetPressed(said)));
+                            }
+                            Err(e) => break 'now (id, Err(e)),
+                        }
+                    }
+                    req => Work::Ask(req),
+                };
+                let req = match &work {
+                    Work::Press(pressed) => pressed.req(),
+                    Work::Ask(req) => req,
+                };
+                let lane = lane(req);
                 if lane != Lane::Line {
                     let key = (lane, req.thread_id().cloned());
                     let last = lanes.remove(&key);
@@ -3008,31 +3040,15 @@ async fn serve_connection(
                         if let Some(last) = last {
                             let _ = last.await;
                         }
-                        let mut result = match req {
+                        let mut result = match work {
                             // Not through `handle`, which is deep as it is and comes again below.
-                            Request::SendMessage(m) => {
+                            Work::Ask(Request::SendMessage(m)) => {
                                 layout::FROM.scope(n, Box::pin(core.take_message(m))).await
                             }
-                            Request::PressWidget {
-                                id,
-                                part,
-                                act,
-                                values,
-                                confirm,
-                                thread,
-                            } => {
-                                let press = widgets::Pressing {
-                                    id,
-                                    part,
-                                    act,
-                                    values,
-                                    confirm,
-                                    thread,
-                                };
-                                let may = |req: &Request| may_not(&core, own, req);
-                                layout::FROM.scope(n, core.press(&watch, press, may)).await
+                            Work::Press(pressed) => {
+                                layout::FROM.scope(n, core.press_goes_on(&watch, *pressed)).await
                             }
-                            req => layout::FROM.scope(n, core.client_asks(req)).await,
+                            Work::Ask(req) => layout::FROM.scope(n, core.client_asks(req)).await,
                         };
                         if let Ok(Response::SharedActions(s)) = &mut result {
                             s.may_trust = own;
@@ -3043,8 +3059,15 @@ async fn serve_connection(
                         lanes.retain(|_, t| !t.is_finished());
                         lanes.insert(key, task);
                     }
-                    continue;
+                    continue 'next;
                 }
+                let req = match work {
+                    Work::Ask(req) => req,
+                    Work::Press(pressed) => {
+                        let result = layout::FROM.scope(n, core.press_goes_on(&watch, *pressed));
+                        break 'now (id, result.await);
+                    }
+                };
                 let result = match req {
                     Request::Follow { threads, terminals } => {
                         follows = Some(Follows {
@@ -3063,7 +3086,7 @@ async fn serve_connection(
                     req => layout::FROM.scope(n, core.client_asks(req)).await,
                 };
                 (id, result)
-            }
+            },
             Some(done) = done_rx.recv() => done,
             Some(event) = directed.recv() => {
                 write_frame(&mut send, &ServerMsg::Ephemeral(event)).await?;
@@ -3246,6 +3269,13 @@ enum Lane {
     Forge,
 }
 
+/// What a connection asks for.
+enum Work {
+    Ask(Request),
+    /// Of a widget's button: it waits in the lane of the request behind it.
+    Press(Box<pull_widget::Pressed>),
+}
+
 /// Why a connection may not send this request. `own`: it is this computer's own client.
 fn may_not(core: &Core, own: bool, req: &Request) -> Option<&'static str> {
     match rights::of(req) {
@@ -3317,7 +3347,6 @@ fn lane(req: &Request) -> Lane {
         | Request::SuggestActions { .. }
         | Request::RunAction { .. }
         | Request::RunScript { .. }
-        | Request::PressWidget { .. }
         | Request::PrepareRunFix { .. }
         | Request::SkipSetup { .. }
         | Request::RetrySetup { .. }

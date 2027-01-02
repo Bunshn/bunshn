@@ -163,13 +163,10 @@ fun Fullness(context: Context, style: TextStyle) = Row(
     Text("${context.percent}%", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style, maxLines = 1)
 }
 
-/** About the open thread: what it used, the places that belong to it, and the threads that can come
- * from it. */
+/** About the open thread: what it used, and the threads that can come from it. */
 @Composable
 fun ThreadSheet(
-    app: App, chat: Chat, online: Boolean, version: Int, onChanges: () -> Unit, onCommands: () -> Unit, onPad: () -> Unit, onWork: () -> Unit, onFind: () -> Unit,
-    onEvents: () -> Unit,
-    onClose: () -> Unit,
+    app: App, chat: Chat, online: Boolean, version: Int, onFind: () -> Unit, onClose: () -> Unit,
 ) = Sheet(onClose) { close ->
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodyMedium
@@ -205,37 +202,6 @@ fun ThreadSheet(
     }
     HorizontalDivider(color = colours.outlineVariant)
     LaunchedEffect(online) { app.core.readFigures(chat.threadId) }
-    SheetLine(R.drawable.list_tree, "Events", online, opens = true) {
-        onEvents()
-        close()
-    }
-    // In a repository there is more than what the turns did.
-    if (chat.changes > 0u || chat.branch.isNotEmpty()) {
-        SheetLine(R.drawable.file_diff, "Changes", opens = true) {
-            onChanges()
-            close()
-        }
-    }
-    val work = remember(version) { app.core.work(0u) }
-    val widgets = remember(version) { app.core.widgets() }
-    val shown = widgets.count { !it.hidden }
-    val has = listOf(work.headline, if (shown == 1) "1 widget" else if (shown > 1) "$shown widgets" else "")
-    if (work.rows.isNotEmpty() || widgets.isNotEmpty()) SheetLine(
-        R.drawable.split, "Work", opens = true, note = has.filter { it.isNotEmpty() }.joinToString(" · "),
-    ) {
-        onWork()
-        close()
-    }
-    LaunchedEffect(online) { app.core.readCommands(chat.threadId) }
-    val running = remember(version) { app.core.commands(chat.threadId).running }
-    SheetLine(R.drawable.terminal, "Commands", opens = true, note = if (running > 0u) "$running running" else "") {
-        onCommands()
-        close()
-    }
-    SheetLine(R.drawable.sticky_note, "Scratchpad", opens = true) {
-        onPad()
-        close()
-    }
     SheetLine(R.drawable.search, "Find in this chat", online, opens = true) {
         if (!app.held()) onFind()
         close()

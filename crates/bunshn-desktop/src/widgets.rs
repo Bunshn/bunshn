@@ -59,8 +59,8 @@ pub(crate) struct Widgets {
     /// What the user picked in an input that acts at once: the revision, its id and the value. It
     /// shows until the server sends the next one, or the press fails.
     acted: HashMap<At, (u64, String, String)>,
-    /// The press under way: widget and part.
-    pressed: Option<(At, String)>,
+    /// The presses under way: widget and part. One can wait for other work of its chat.
+    pressed: HashSet<(At, String)>,
     /// A time on show will be counted again.
     counts: Cell<bool>,
 }
@@ -603,8 +603,8 @@ impl BunshnApp {
         let row = || div().flex().items_center().gap(px(8.)).min_h(px(26.));
         let button = |press: &Press| {
             let (env, widget, thread) = (env.clone(), w.id.clone(), t.id.clone());
-            let busy = self.widgets.pressed.as_ref();
-            let busy = busy.is_some_and(|(w, p)| *w == at(&env, &widget) && *p == press.part);
+            let busy = (at(&env, &widget), press.part.clone());
+            let busy = self.widgets.pressed.contains(&busy);
             // One press of Bunshn's own can take long, such as a push.
             let label = match busy && press.command {
                 true => format!("{}\u{2026}", press.label),
@@ -1030,7 +1030,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.widgets.pressed.is_some() || !self.env(env).is_some_and(|e| e.connected()) {
+        let pressed = (at(env, id), press.part.clone());
+        if self.widgets.pressed.contains(&pressed) || !self.env(env).is_some_and(|e| e.connected())
+        {
             return false;
         }
         let none = Picks::new();
@@ -1053,12 +1055,12 @@ impl BunshnApp {
             confirm,
             thread: Some(thread.clone()),
         };
-        self.widgets.pressed = Some((at(env, id), press.part.clone()));
+        self.widgets.pressed.insert(pressed.clone());
         cx.notify();
         let (here, id, press, thread) =
             (env.to_owned(), id.to_owned(), press.clone(), thread.clone());
         self.request_to(env, req, window, cx, move |app, reply, window, cx| {
-            app.widgets.pressed = None;
+            app.widgets.pressed.remove(&pressed);
             cx.notify();
             if press.command {
                 // It can have changed the branch and the files, also where it failed.

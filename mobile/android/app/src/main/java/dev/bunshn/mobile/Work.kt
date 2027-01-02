@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -49,7 +50,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Branch
@@ -58,10 +60,11 @@ import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineIs
 import uniffi.bunshn_mobile_core.LineMark
-import uniffi.bunshn_mobile_core.WidgetMark
+import uniffi.bunshn_mobile_core.Spot
 import uniffi.bunshn_mobile_core.Status
 import uniffi.bunshn_mobile_core.Widget
 import uniffi.bunshn_mobile_core.WidgetDid
+import uniffi.bunshn_mobile_core.WidgetMark
 import uniffi.bunshn_mobile_core.WorkRow
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
@@ -260,7 +263,7 @@ fun BesideLine(app: App, item: Item.Beside, online: Boolean) = Column {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     Row(
-        Modifier.fillMaxWidth().clickable(role = Role.Button) { if (!app.held()) app.core.open(item.threadId) }.heightIn(min = 32.dp),
+        Modifier.fillMaxWidth().clickable(role = Role.Button) { app.open(item.threadId) }.heightIn(min = 32.dp),
         Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
     ) {
         Icon(painterResource(item.`is`.icon()), null, Modifier.size(16.dp), tint = muted)
@@ -461,17 +464,66 @@ private fun Plan(app: App, plan: Widget) {
     }
 }
 
-/** The widgets of the open chat, then everything that works below it, each under the thread it works for, and what did. */
+/** The widgets of the open chat. */
 @Composable
-fun WorkSheet(
-    app: App, thread: String, version: Int, online: Boolean, onOpen: (Worker) -> Unit, onDid: (WidgetDid) -> Unit, onClose: () -> Unit,
-) {
+fun Session(app: App, chat: Chat, desk: Desk, version: Int, online: Boolean) {
+    // What a widget opens: the memory of a project, at a note or at none (0).
+    var memory by rememberSaveable { mutableStateOf<String?>(null) }
+    var note by rememberSaveable { mutableStateOf(0L) }
+    var step by rememberSaveable { mutableStateOf<String?>(null) }
     val widgets by produceState(app.core.widgets(), version) {
         value = app.core.widgets()
         // Their times are in minutes.
         while (value.isNotEmpty()) {
             delay(30_000)
             value = app.core.widgets()
+        }
+    }
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        WidgetCards(app, chat.threadId, widgets, online) {
+            when (it) {
+                is WidgetDid.Place -> when (val spot = it.spot) {
+                    is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
+                    is Spot.Change -> desk.changes(spot.turnId, spot.title, spot.path)
+                    is Spot.Page -> desk.scratchpad(spot.id)
+                    is Spot.Command -> desk.commands(spot.run.toLong())
+                }
+                is WidgetDid.Thread -> app.open(it.id)
+                is WidgetDid.Changes -> desk.changes()
+                is WidgetDid.Commit -> desk.changes(file = COMMIT)
+                is WidgetDid.Commands -> desk.commands()
+                is WidgetDid.Scratchpad -> desk.scratchpad()
+                is WidgetDid.Helper -> if (!it.opens) step = it.id else app.openHelper(chat.threadId, it.id)
+                is WidgetDid.Memory -> {
+                    memory = it.project
+                    note = it.note ?: 0L
+                }
+                is WidgetDid.Automations -> desk.open(Tool.AUTOMATIONS)
+                else -> {}
+            }
+        }
+        if (widgets.isEmpty()) Text("No cards", color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    step?.let { StepSheet(app, it, version, online) { step = null } }
+    memory?.let { project ->
+        Dialog({ memory = null }, DialogProperties(usePlatformDefaultWidth = false)) {
+            MemoryScreen(app, version, { memory = null }, project, note.takeIf { it != 0L }) {
+                memory = null
+                app.open(it)
+            }
+        }
+    }
+}
+
+/** Everything that works below the open chat, each under the thread it works for, and what did. */
+@Composable
+fun SubThreads(app: App, desk: Desk, version: Int, online: Boolean) {
+    var step by rememberSaveable { mutableStateOf<String?>(null) }
+    val open = { worker: Worker ->
+        when (worker.kind) {
+            WorkerKind.SUB_THREAD -> app.open(worker.id)
+            WorkerKind.HELPER -> if (!worker.opens) step = worker.id else app.openHelper(worker.under, worker.id)
+            WorkerKind.COMMAND -> desk.commands(worker.id.toLong())
         }
     }
     var more by rememberSaveable { mutableIntStateOf(0) }
@@ -483,44 +535,30 @@ fun WorkSheet(
             value = app.core.work(more.toUInt())
         }
     }
-    // Bunshn's own widget of the work takes the place of the list, which an older computer leaves to the phone.
-    val own = widgets.none { it.work }
-    Sheet(onClose) { close ->
-        val muted = MaterialTheme.colorScheme.onSurfaceVariant
-        val small = MaterialTheme.typography.bodySmall
-        Row(Modifier.padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("Work", Modifier.weight(1f), fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Text(list.headline, color = muted, style = small)
-        }
-        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-            WidgetCards(app, thread, widgets, online) {
-                onDid(it)
-                close()
-            }
-            if (list.rows.isEmpty() && widgets.isEmpty()) Text("Nothing works below this chat yet. Sub-threads show here.", color = muted, style = small)
-            if (own) list.rows.forEachIndexed { i, row ->
-                key(row.worker.key) {
-                    if (i == list.going.toInt()) {
-                        if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                        Text("Finished", Modifier.padding(vertical = 4.dp), color = muted, fontWeight = FontWeight.Medium, style = small)
-                    }
-                    Row(Modifier.height(IntrinsicSize.Min)) {
-                        repeat(row.depth.toInt().coerceAtMost(6)) {
-                            Box(Modifier.width(24.dp).fillMaxHeight().padding(start = 9.dp)) {
-                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                            }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val small = MaterialTheme.typography.bodySmall
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+        Text(list.headline.ifEmpty { "Nothing works below this chat yet. Sub-threads show here." }, Modifier.padding(vertical = 8.dp), muted, style = small)
+        list.rows.forEachIndexed { i, row ->
+            key(row.worker.key) {
+                if (i == list.going.toInt()) {
+                    if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Text("Finished", Modifier.padding(vertical = 4.dp), color = muted, fontWeight = FontWeight.Medium, style = small)
+                }
+                Row(Modifier.height(IntrinsicSize.Min)) {
+                    repeat(row.depth.toInt().coerceAtMost(6)) {
+                        Box(Modifier.width(24.dp).fillMaxHeight().padding(start = 9.dp)) {
+                            VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         }
-                        WorkerLine(row.worker, Modifier.weight(1f).clickable(role = Role.Button) {
-                            onOpen(row.worker)
-                            close()
-                        }.padding(vertical = 9.dp))
                     }
+                    WorkerLine(row.worker, Modifier.weight(1f).clickable(role = Role.Button) { open(row.worker) }.padding(vertical = 9.dp))
                 }
             }
-            // Each row is drawn, on screen or not.
-            if (own && list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
-                Text("${list.more} more finished", style = small)
-            }
+        }
+        // Each row is drawn, on screen or not.
+        if (list.more > 0u) TextButton({ more += 200 }, contentPadding = PaddingValues(0.dp)) {
+            Text("${list.more} more finished", style = small)
         }
     }
+    step?.let { StepSheet(app, it, version, online) { step = null } }
 }

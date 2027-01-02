@@ -412,9 +412,12 @@ switch scripts off.
 **Widgets that keep themselves up to date.** An agent can give a widget a small script, which then
 runs without the agent and with the app closed: when a turn ends, or every few minutes. On its own it
 can only compute. Before it may fetch from a website, run a command or use a key, Bunshn asks you
-once; you type the key on the card, and neither the agent nor the script sees it. Settings > Allowed
+once; you type the key on the card, and neither the agent nor the script sees it. The agent can
+change the script later without asking you, as long as it stays within what you allowed; if the
+script uses a key, Bunshn asks you again each time its code changes. Settings > Allowed
 lists these too: press the x and the script stops. If it fails, the widget keeps its last content and
-says so, and after three failures in a row it stops until you press "Try again".
+says so, and after three failures in a row it stops until you press "Try again". A widget of the whole
+project also stops when you lower what its agent can use to less than the project.
 
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and

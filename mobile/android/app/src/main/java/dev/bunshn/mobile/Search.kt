@@ -65,6 +65,7 @@ import uniffi.bunshn_mobile_core.Polish
 fun SearchScreen(app: App, version: Int, onClose: () -> Unit) {
     val core = app.core
     val dictation = app.dictation
+    val me = remember { Any() }
     var query by rememberSaveable { mutableStateOf("") }
     // What the results are of, once all computers have answered.
     var done by rememberSaveable { mutableStateOf("") }
@@ -82,13 +83,13 @@ fun SearchScreen(app: App, version: Int, onClose: () -> Unit) {
     LocalView.current.keepScreenOn = dictation.listening
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
         // The words as they are: no agent is asked to tidy them.
-        if (ok) dictation.start({ pcm, _, _ ->
+        if (ok) dictation.start("For the search", me, { pcm, _, _ ->
             val said = core.writeDown(pcm, Polish.VERBATIM, "").trimEnd('.', '?', '!', ',')
             if (said.isNotBlank()) query = said
         }) {}
     }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
-    BackHandler { onClose() }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
+    Back { onClose() }
     val open = { hit: Hit, message: Long? ->
         keyboard?.hide()
         app.openHit(hit.computer, hit.threadId, message)
@@ -107,7 +108,7 @@ fun SearchScreen(app: App, version: Int, onClose: () -> Unit) {
                 }
                 ErrorNote(dictation.error)
                 WritingDown(dictation, null)
-                if (dictation.listening) Recording(dictation) { dictation.finish(send = false) }
+                if (dictation.listening) Recording(dictation) { dictation.done() }
                 else SearchField(query, { query = it }, "Search", results.waiting, Modifier.focusRequester(focus)) {
                     if (query.isNotEmpty()) IconButton({
                         query = ""

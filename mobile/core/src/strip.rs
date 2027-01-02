@@ -20,6 +20,10 @@ use crate::{Core, Inner, Link, Pending, Reply, lock, now_ms, watch};
 pub struct Strip {
     /// From the open thread down to the one that asks, which is last.
     pub path: Vec<String>,
+    /// The last one, which asks.
+    pub thread_id: String,
+    /// It asks a question, which is best answered in its chat; not a permission.
+    pub question: bool,
     /// What the last one is.
     pub is: Branch,
     /// The first line of what it asks. A row has no room for all of it, so nothing can be allowed
@@ -173,6 +177,8 @@ impl State {
         };
         Some(Strip {
             path: self.way(thread, open),
+            thread_id: thread.0.clone(),
+            question: ask.is_some_and(|a| !a.questions.is_empty()),
             is: self.thread(thread).map_or(Branch::SubThread, Branch::of),
             what,
             count: line.len() as u32,

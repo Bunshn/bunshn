@@ -3,6 +3,8 @@
      top: the apps count them to tell which ones you have seen. -->
 
 - A sub-thread that failed now shows on its main thread's row, the "…" on its panel opens it in full, and what went wrong stays in a line above the message box until you have read it.
+- List, chat and tools are now side by side: swipe between them, tap the big mic in the list to speak a new thread, or tap a line in Changes and say what is wrong with it; each chat has its own switch for reading aloud. (phone)
+- When an agent changes the script of a widget that uses one of your keys, Bunshn asks you again; and a widget of the whole project stops when you no longer let its agent use the project.
 - When something goes wrong it says so where it happens, with the button that helps: a signed-out agent above the message box, a failed turn at the end of its work with "Try again", a failing widget with the age of its data and "Ask an agent", and no more pop-ups over the chat for failures.
 - The thread list shows your main threads only, and a main thread moves to Needs you when one of its sub-threads asks; on the computer you read and answer sub-threads in the Sub-threads tool.
 - The Session tab is now a panel of the chat: the speech bubble at the top right, or Ctrl+Shift+S, shows it beside the text where there is room, with this thread's automations as a new card, and a dot says when something in it wants a look. (computer)

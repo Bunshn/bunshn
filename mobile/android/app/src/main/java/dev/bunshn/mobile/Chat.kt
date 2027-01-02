@@ -1,7 +1,6 @@
 package dev.bunshn.mobile
 
 import android.graphics.BitmapFactory
-import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -74,8 +73,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
@@ -86,11 +83,7 @@ import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.State
 import com.mikepenz.markdown.model.markdownAnimations
 import com.mikepenz.markdown.model.parseMarkdownFlow
-import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -102,138 +95,98 @@ import uniffi.bunshn_mobile_core.Answer
 import uniffi.bunshn_mobile_core.Ask
 import uniffi.bunshn_mobile_core.Over
 import uniffi.bunshn_mobile_core.AskLine
-import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Doc
 import uniffi.bunshn_mobile_core.Item
 import uniffi.bunshn_mobile_core.LineKind
 import uniffi.bunshn_mobile_core.Link
 import uniffi.bunshn_mobile_core.Picture
+import uniffi.bunshn_mobile_core.Remark
 import uniffi.bunshn_mobile_core.Said
 import uniffi.bunshn_mobile_core.Spot
-import uniffi.bunshn_mobile_core.Status
-import uniffi.bunshn_mobile_core.Voice
-import uniffi.bunshn_mobile_core.WidgetDid
 import uniffi.bunshn_mobile_core.Worker
 import uniffi.bunshn_mobile_core.WorkerKind
 import uniffi.bunshn_mobile_core.WorkerState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
+fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
     Peek.thread = chat.threadId
     Peeks(app)
     val core = app.core
-    // While this screen is up, its thread is read.
-    DisposableEffect(Unit) {
-        app.chatUp = true
+    // While this page is up, its thread is read.
+    val here = LocalHere.current
+    DisposableEffect(here) {
+        app.chatUp = here
         onDispose { app.chatUp = false }
     }
     val online = link == Link.Online
     // The core keeps what is typed, as it may change elsewhere too.
     var draft by remember(chat.key, chat.refilled) { mutableStateOf(core.text()) }
-    var error by remember(chat.key) { mutableStateOf("") }
     var sent by remember { mutableIntStateOf(0) }
-    // The turn whose changes are open ("" for all of them) with their title and the file to begin at,
-    // and the open step.
-    var diff by rememberSaveable(chat.key) { mutableStateOf<Triple<String, String, String?>?>(null) }
+    // The open step.
     var step by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
-    // The command and the page that are open, or `ANY`.
-    var commands by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
-    // Another thread than this chat's, when a script of its report was run.
-    var commandsOf by rememberSaveable(chat.key) { mutableStateOf("") }
-    var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
-    var work by rememberSaveable(chat.key) { mutableStateOf(false) }
-    var events by rememberSaveable(chat.key) { mutableStateOf(false) }
-    // What a widget opens: the memory of a project, at a note or at none (0), and the automations.
-    var memory by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
-    var note by rememberSaveable(chat.key) { mutableStateOf(0L) }
-    var automations by rememberSaveable(chat.key) { mutableStateOf(false) }
+    // What was told to `desk` comes on the screen.
+    val beside = { app.turnTo(TOOLS) }
     // The requests whose cards are all on the screen.
     var sight by remember(chat.key) { mutableStateOf<List<String>?>(null) }
     val doc = { its: Doc ->
         core.saw(its.threadId)
         when (val spot = its.spot) {
             is Spot.File -> Peek.at(spot.path, null, its.threadId)
-            is Spot.Page -> pad = spot.id
+            is Spot.Page -> if (!app.tied()) {
+                desk.scratchpad(spot.id)
+                beside()
+            }
             else -> {}
         }
     }
     val ran = { thread: String, run: Long ->
-        commandsOf = thread
-        commands = run
+        if (!app.tied()) {
+            desk.commands(run, thread)
+            beside()
+        }
     }
     // What the play buttons say of the last runs.
-    LaunchedEffect(chat.threadId, link, commands == null) {
-        if (commands == null && chat.threadId.isNotEmpty()) core.readCommands(chat.threadId)
+    LaunchedEffect(chat.threadId, link, here) {
+        if (here && chat.threadId.isNotEmpty()) core.readCommands(chat.threadId)
     }
     val go = { spot: Spot ->
-        when (spot) {
+        if (spot is Spot.File || !app.tied()) when (spot) {
             is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
-            is Spot.Change -> diff = Triple(spot.turnId, spot.title, spot.path)
-            is Spot.Page -> pad = spot.id
-            is Spot.Command -> commands = spot.run.toLong()
+            is Spot.Change -> desk.changes(spot.turnId, spot.title, spot.path)
+            is Spot.Page -> desk.scratchpad(spot.id)
+            is Spot.Command -> desk.commands(spot.run.toLong())
         }
+        if (spot !is Spot.File && !app.dictation.tied) beside()
     }
     val open = { worker: Worker ->
         when (worker.kind) {
-            WorkerKind.SUB_THREAD -> if (!app.held()) core.open(worker.id)
+            WorkerKind.SUB_THREAD -> app.open(worker.id)
             // Without steps to read, what went in and came back.
-            WorkerKind.HELPER -> if (!worker.opens) step = worker.id else if (!app.held()) core.openHelper(worker.under, worker.id)
-            WorkerKind.COMMAND -> commands = worker.id.toLong()
+            WorkerKind.HELPER -> if (!worker.opens) step = worker.id else app.openHelper(worker.under, worker.id)
+            WorkerKind.COMMAND -> if (!app.tied()) {
+                desk.commands(worker.id.toLong())
+                beside()
+            }
         }
     }
-    val prefs = app.prefs
-    val speakOn = prefs.readAloud
-    // The mic is live: speech would be heard as dictation.
-    val listening = app.dictation.listening
     val leave = {
         if (!app.held()) {
             core.leave()
             app.changed()
         }
     }
-    BackHandler(onBack = leave)
+    Back(onBack = leave)
     // A helper's chat is only read.
     val helper = chat.helper
-
-    // Read each finished reply aloud. A new turn (or leaving) cancels the reading.
-    var before by remember(chat.key) { mutableStateOf(chat.status) }
-    LaunchedEffect(chat.status, speakOn, listening) {
-        val finished = before != Status.IDLE && chat.status == Status.IDLE
-        before = chat.status
-        if (finished && speakOn && !listening) {
-            app.speaking++
-            try {
-                val voice = core.voice()
-                // Not downloaded unasked; while it arrives, nothing is read.
-                if (voice is Voice.Missing) app.voiceAsk = true
-                if (voice != Voice.Ready) return@LaunchedEffect
-                coroutineScope {
-                    // One sentence ahead of the one that is heard.
-                    val spoken = Channel<Audio>()
-                    launch {
-                        for (text in core.speakable()) spoken.send(core.speak(text))
-                        spoken.close()
-                    }
-                    ducked(app) { for (audio in spoken) play(audio) }
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                error = why(e)
-            } finally {
-                app.speaking--
-                app.update.later()
-            }
-        }
-    }
 
     var sheet by remember(chat.key) { mutableStateOf(false) }
     var finding by rememberSaveable(chat.key) { mutableStateOf(false) }
     if (app.voiceAsk) VoiceDialog(app, version)
-    if (sheet) ThreadSheet(app, chat, online, version, { diff = ALL }, { commands = ANY }, { pad = ANY }, { work = true }, { finding = true }, { events = true }) { sheet = false }
-    if (events) EventsSheet(app, chat.threadId, version, online) { events = false }
+    var tools by remember(chat.key) { mutableStateOf(false) }
+    if (sheet) ThreadSheet(app, chat, online, version, { finding = true }) { sheet = false }
+    if (tools) ToolSheet(app, chat, online, version, null, desk) { tools = false }
     // While it connects, what is opened waits for that.
     val away = remember(link) { if (online || link == Link.Connecting) "" else app.computerName() }
     Scaffold(
@@ -246,19 +199,8 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                     if (helper != null) HelperTitle(helper) else if (chat.title.isNotEmpty()) Title(chat) { sheet = true }
                 },
                 actions = {
-                    if (helper != null) return@TopAppBar
-                    if (chat.changes > 0u) IconButton({ diff = ALL }) {
-                        Icon(
-                            painterResource(R.drawable.file_diff), "All changes",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    IconButton({ app.readAloud(!speakOn) { error = it } }) {
-                        Icon(
-                            painterResource(if (speakOn) R.drawable.volume_2 else R.drawable.volume_x), "Read replies aloud",
-                            tint = if (speakOn) MaterialTheme.colorScheme.primary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    if (chat.threadId.isNotEmpty()) IconButton({ tools = true }) {
+                        Icon(painterResource(R.drawable.layers), "Tools", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 },
             )
@@ -275,7 +217,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                 PointStrip(app, version, online, go)
                 Composer(
                     app, chat, version, asked, draft, link,
-                    app.dictation.error.ifEmpty { error.ifEmpty { chat.error } },
+                    app.dictation.error.ifEmpty { app.reader.error.ifEmpty { chat.error } },
                     onDraft = {
                         draft = it
                         core.typed(it)
@@ -289,7 +231,12 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
                         if (chat.part > 0u) core.latest()
                         sent += 1
                     },
-                    onWork = { work = true },
+                    onWork = {
+                        if (!app.tied()) {
+                            desk.open(Tool.THREADS)
+                            beside()
+                        }
+                    },
                     onWorker = open,
                 )
             }
@@ -309,53 +256,17 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             )
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
-            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc, chat.threadId, ran) { diff = Triple(it.turnId, it.title, null) }, { sight = it }, Modifier.padding(inner))
+            Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc, chat.threadId, ran) {
+                if (!app.tied()) {
+                    desk.changes(it.turnId, it.title)
+                    beside()
+                }
+            }, { sight = it }, Modifier.padding(inner))
         }
     }
-    diff?.let { (turn, title, file) -> Changes(app, chat, turn, title, file, online, version, { error = it }) { diff = null } }
-    LaunchedEffect(diff) { if (diff != null) error = "" }
-    commands?.let {
-        val of = if (commandsOf.isEmpty()) chat else chat.copy(threadId = commandsOf)
-        Commands(app, of, it, online, version) {
-            commands = null
-            commandsOf = ""
-        }
-    }
-    pad?.let { ScratchpadScreen(app, chat, it, online, version) { pad = null } }
-    if (work) WorkSheet(app, chat.threadId, version, online, open, {
-        when (it) {
-            is WidgetDid.Place -> go(it.spot)
-            is WidgetDid.Thread -> if (!app.held()) core.open(it.id)
-            is WidgetDid.Changes -> diff = ALL
-            is WidgetDid.Commit -> diff = Triple(ALL.first, ALL.second, COMMIT)
-            is WidgetDid.Commands -> commands = ANY
-            is WidgetDid.Scratchpad -> pad = ANY
-            is WidgetDid.Helper -> if (!it.opens) step = it.id else if (!app.held()) core.openHelper(chat.threadId, it.id)
-            is WidgetDid.Memory -> {
-                memory = it.project
-                note = it.note ?: 0L
-            }
-            is WidgetDid.Automations -> automations = true
-            else -> {}
-        }
-    }) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
-    memory?.let { project ->
-        Dialog({ memory = null }, DialogProperties(usePlatformDefaultWidth = false)) {
-            MemoryScreen(app, version, { memory = null }, project, note.takeIf { it != 0L }) {
-                memory = null
-                if (!app.held()) core.open(it)
-            }
-        }
-    }
-    if (automations) Dialog({ automations = false }, DialogProperties(usePlatformDefaultWidth = false)) {
-        AutomationsScreen(app, link, version) { automations = false }
-    }
     AskSheet(app, version)
 }
-
-/** All that the thread changed, from the first file on. */
-private val ALL = Triple("", "Changes", null)
 
 /** Opens what the agent did: a step by its id, a place, or the files of a turn, unless the computer is
  * `away`. */
@@ -620,6 +531,7 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
                     Column {
                         SentFiles(app, item.files)
                         if (item.text.isNotBlank()) Text(item.text, Modifier.padding(horizontal = 14.dp, vertical = 9.dp))
+                        for (its in item.remarks) Said(its)
                     }
                 }
             }
@@ -664,6 +576,15 @@ private fun ItemRow(app: App, item: Item, online: Boolean, version: Int, look: L
         is Item.Again -> if (item.why.isEmpty()) Again(app, online) else Failed(app, item, online)
         is Item.Waiting -> WaitingMessage(app, item)
     }
+}
+
+/** A comment that was sent: the line, and what was said about it. */
+@Composable
+private fun Said(its: Remark) = Column(Modifier.padding(horizontal = 14.dp, vertical = 9.dp), Arrangement.spacedBy(4.dp)) {
+    val code = MaterialTheme.typography.bodySmall.copy(fontFamily = LocalCodeFont.current)
+    Text(its.place, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+    if (its.code.isNotEmpty()) Text(its.code.joinToString("\n"), style = code, maxLines = 6, overflow = TextOverflow.Ellipsis)
+    if (its.text.isNotEmpty()) Text(its.text)
 }
 
 /** A Mermaid or SVG drawing; a tap zooms it. */
