@@ -13894,6 +13894,8 @@ async fn what_does_not_fit_on_a_card_is_not_asked() {
             "run_command",
             json!({"command": format!("echo {}", "x".repeat(1_100_000)), "wait_seconds": 1}),
         ),
+        // About this one the harness has asked, with a card that was cut.
+        ("spawn_thread", json!({"prompt": "x".repeat(1_100_000)})),
     ] {
         let said = tokio::time::timeout(quick, mcp.say(tool, args)).await;
         let said = said.expect("no question");
@@ -30450,20 +30452,28 @@ async fn a_press_keeps_the_order_of_its_request() {
         to: SwitchTo::Local("other".into()),
         stash: false,
     };
-    for (id, req) in [(901, switch), (902, access), (903, goes_on)] {
+    let less = press("access", serde_json::json!({"access": "tree"}));
+    // Another choice waits behind the first; the same press again is one too many.
+    for (id, req) in [
+        (901, switch),
+        (902, access.clone()),
+        (904, less),
+        (905, access),
+        (903, goes_on),
+    ] {
         rig.tx.send(&ClientMsg::Request { id, req }).await.unwrap();
     }
     let mut order = Vec::new();
-    while order.len() < 3 {
+    while order.len() < 5 {
         match rig.next_msg().await {
             ServerMsg::Response { id, result } => {
-                result.unwrap();
+                assert_eq!(result.is_ok(), id != 905, "{id}: {result:?}");
                 order.push(id);
             }
             other => rig.absorb(other),
         }
     }
-    assert_eq!(order, [903, 901, 902]);
+    assert_eq!(order, [905, 903, 901, 902, 904]);
     server.shutdown().await;
 }
 

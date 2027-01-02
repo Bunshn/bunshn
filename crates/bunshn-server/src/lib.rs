@@ -3018,7 +3018,9 @@ async fn serve_connection(
                         let may = |req: &Request| may_not(&core, own, req);
                         match core.press_begins(&watch, press, may) {
                             Ok(pull_widget::Press::Does(pressed)) => Work::Press(pressed),
-                            Ok(pull_widget::Press::Said(said)) => break 'now (id, Ok(said)),
+                            Ok(pull_widget::Press::Said(said)) => {
+                                break 'now (id, Ok(Response::WidgetPressed(said)));
+                            }
                             Err(e) => break 'now (id, Err(e)),
                         }
                     }

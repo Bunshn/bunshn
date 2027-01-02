@@ -219,7 +219,10 @@ pub async fn put(core: &Core, me: &Scope, args: &Value) -> ToolResult {
             let same = kept.is_some_and(|s| s.code == given.code);
             new.retain(|r| r.kind == "key" && !same || !st.has_right(id, thread, r));
         }
-        st.room_for(new.len()).map_err(why)?;
+        // A key that is asked about again has its line already.
+        let id = put.id.as_deref().unwrap_or_default();
+        let more = new.iter().filter(|r| !st.has_right(id, thread, r));
+        st.room_for(more.count()).map_err(why)?;
         let keys = given.wants.keys.iter();
         let no_value: Vec<String> = keys
             .filter(|(name, host)| st.key_value(name, host).is_none())
@@ -322,8 +325,8 @@ fn card(
             .into();
     }
     card["later"] = match given.wants.keys.is_empty() {
-        true => "its agent can change the code without asking you, within what is allowed here",
-        false => "its agent can change the code, and as it uses a key you are asked again",
+        true => "its agent can change the code within this, without asking you",
+        false => "its agent can change the code within this; with the key only after asking you",
     }
     .into();
     if !uses.is_empty() {
@@ -468,6 +471,15 @@ impl Store {
         let mut all = all.unwrap_or_default();
         all.iter_mut().for_each(crate::vault::open);
         all.iter().flat_map(|k| reach::forms(k)).collect()
+    }
+
+    /// Whether the access of a script's maker still goes to its widget.
+    fn script_reaches(&self, widget: &str, maker: &ThreadId) -> bool {
+        // What is gone altogether is told elsewhere.
+        let Ok(w) = self.widget_about(widget) else {
+            return true;
+        };
+        Scope::of(self, maker).map_or(true, |me| widgets::reaches(&me, &w.scope))
     }
 
     /// Put a script to its widget. `new`: what the user has just allowed. What it no longer wants
@@ -956,6 +968,11 @@ impl Store {
         let Some(now) = now.filter(|s| s.generation == script.generation) else {
             return Err("it was replaced meanwhile".into());
         };
+        // Also where it was lost in the middle, whatever the script made of that.
+        let ran = match self.script_reaches(id, &script.maker) {
+            true => ran,
+            false => Err(Ended::NoAccess),
+        };
         let (why, stop, again) = match ran {
             Ok(out) => match self.script_made(script, out) {
                 Ok(()) => return Ok(()),
@@ -1099,6 +1116,9 @@ impl Gate for Mine {
         if now.is_none_or(|s| s.generation != self.generation) {
             return Err("this script was replaced".into());
         }
+        if !st.script_reaches(&self.widget, &self.maker) {
+            return Err(NO_ACCESS.into());
+        }
         let kind = ["fetch", "run", "key"].into_iter().find(|k| *k == kind);
         let right = Right {
             kind: kind.ok_or("there is no such right")?,
@@ -1154,10 +1174,10 @@ impl Mine {
     fn threads(&self) -> Result<Value, String> {
         let st = lock(&self.store);
         let w = st.widget_about(&self.widget).map_err(|e| e.message)?;
-        let me = Scope::of(&st, &self.maker)?;
-        if !widgets::reaches(&me, &w.scope) {
+        if !st.script_reaches(&self.widget, &self.maker) {
             return Err(NO_ACCESS.into());
         }
+        let me = Scope::of(&st, &self.maker)?;
         let mut all = st.threads().map_err(|e| e.message)?;
         all.retain(|t| match &*w.scope.kind {
             "thread" => t.id.0 == w.scope.id,
@@ -1230,12 +1250,7 @@ async fn ran(
     let s = &job.script;
     let gone: Vec<String> = {
         let st = lock(store);
-        let scope = st.widget_about(&s.widget).map(|w| w.scope);
-        let me = Scope::of(&st, &s.maker);
-        // What is gone altogether is told further on.
-        if let (Ok(scope), Ok(me)) = (scope, me)
-            && !widgets::reaches(&me, &scope)
-        {
+        if !st.script_reaches(&s.widget, &s.maker) {
             return Err(Ended::NoAccess);
         }
         let all = s.wants.rights(&s.folder).into_iter();

@@ -415,6 +415,9 @@ pub(crate) fn may(
     Ok((ctx, call, free))
 }
 
+pub const TOO_LONG: &str = "this is too long to show the user all of it, so nothing was done: make it \
+shorter";
+
 /// Ask the user whether the thread's agent may use one of Bunshn's own tools. They say yes to all
 /// of `input`, so what a card cannot hold is refused.
 pub fn ask_user(
@@ -427,10 +430,7 @@ pub fn ask_user(
 ) -> Result<(), ProtoError> {
     let input_json = input.to_string();
     if input_json.len() > APPROVAL_JSON_MAX {
-        return Err(bad(
-            "this is too long to show the user all of it, so they were not asked and nothing was \
-             done: make it shorter",
-        ));
+        return Err(bad(TOO_LONG));
     }
     let mut st = lock(store);
     let summary = input["command"].as_str().map(str::to_owned);

@@ -730,6 +730,12 @@ impl Store {
             (Body::Source(_), None) => unreachable!("named above"),
         };
         if let Some(me) = me {
+            // It can be another one than when the agent asked.
+            if put.id.is_none() && !reaches(me, &put.scope) {
+                return Err(bad(
+                    "scope: your access does not reach this project any more",
+                ));
+            }
             self.may_press(me, &content)?;
         }
         let there = of(&self.db, &put.scope)?;

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
-    Core, Lane,
+    Core,
     store::{Store, bad, internal, lock},
     widgets::{Next, Pressing, Step, Watch},
 };
@@ -51,8 +51,8 @@ pub(crate) struct Pulls {
     of: HashMap<ThreadId, Seen>,
     /// The number of the last look.
     looks: u64,
-    /// Threads in which a button is at work, and whether on what has an order there.
-    busy: HashSet<(ThreadId, bool)>,
+    /// The buttons at work, by thread and [`Doing::what`].
+    busy: HashSet<(ThreadId, String)>,
     /// There may be one to look at.
     news: Arc<Notify>,
 }
@@ -756,19 +756,18 @@ fn merge_words(
     out
 }
 
-/// One button of a thread is at work, or waits for its turn; over when this is dropped. One that
-/// waits holds up only those that would wait too.
+/// One button of a thread is at work, or waits for its turn; over when this is dropped. Until then
+/// the same press again is refused. Any other has the lane of its request to keep the order.
 struct Busy {
     store: Arc<Mutex<Store>>,
-    of: (ThreadId, bool),
+    of: (ThreadId, String),
 }
 
 impl Busy {
     fn new(store: &Arc<Mutex<Store>>, doing: &Doing) -> Result<Self, ProtoError> {
-        let ordered = matches!(crate::lane(&doing.req), Lane::Git | Lane::Work);
-        let of = (doing.thread.clone(), ordered);
+        let of = (doing.thread.clone(), doing.what.clone());
         if !lock(store).pulls.busy.insert(of.clone()) {
-            return Err(bad("another button of this thread is still at work"));
+            return Err(bad("this button is still at work"));
         }
         Ok(Busy {
             store: store.clone(),
@@ -814,7 +813,7 @@ impl Pressed {
 }
 
 pub(crate) enum Press {
-    Said(Response),
+    Said(WidgetPressed),
     Does(Box<Pressed>),
 }
 
@@ -828,7 +827,7 @@ impl Core {
         may: impl Fn(&Request) -> Option<&'static str>,
     ) -> Result<Response, ProtoError> {
         match self.press_begins(watch, press, may)? {
-            Press::Said(said) => Ok(said),
+            Press::Said(said) => Ok(Response::WidgetPressed(said)),
             Press::Does(pressed) => self.press_goes_on(watch, *pressed).await,
         }
     }
@@ -843,7 +842,7 @@ impl Core {
     ) -> Result<Press, ProtoError> {
         let step = lock(&self.store).press_widget(watch, press)?;
         let doing = match step {
-            Step::Say(said) => return Ok(Press::Said(Response::WidgetPressed(said))),
+            Step::Say(said) => return Ok(Press::Said(said)),
             Step::Do(doing) => *doing,
         };
         // Before a question too: nobody is asked about what they may not do.
@@ -853,7 +852,7 @@ impl Core {
         if let Some(text) = doing.ask {
             let confirm = watch.ask(doing.what);
             let ask = WidgetPressed::Ask { text, confirm };
-            return Ok(Press::Said(Response::WidgetPressed(ask)));
+            return Ok(Press::Said(ask));
         }
         let _busy = match doing.folder {
             Some(_) => None,

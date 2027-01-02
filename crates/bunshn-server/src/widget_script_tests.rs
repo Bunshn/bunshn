@@ -498,7 +498,7 @@ fn what_an_agent_gives_is_checked_and_shown() {
             "Watch out: Also whatever the project's files make it do by then, which agents can change",
             "It sees: title, state and pull request of this thread",
             "When: every minute; when a turn ends",
-            "Later: its agent can change the code, and as it uses a key you are asked again",
+            "Later: its agent can change the code within this; with the key only after asking you",
             "Until: you take it back in Settings > Allowed",
         ]
     );
@@ -827,15 +827,43 @@ async fn a_project_widget_stops_when_its_maker_may_not_reach_the_project() {
         rig.step().await;
         let now = rig.view(project.clone());
         assert_eq!(now.title, "Run 1", "{less:?}");
+        let said: Vec<_> = now.lines.iter().map(|l| &*l.title).collect();
+        assert!(
+            said[0].starts_with(&format!("Stopped: {NO_ACCESS}")),
+            "{said:?}"
+        );
+        // So it is for a run that had begun before, and for one that had yet to be put in.
+        let mine = Mine {
+            store: rig.store.clone(),
+            widget: id.clone(),
+            generation: rig.st().script(&id).unwrap().unwrap().generation,
+            maker: rig.thread.clone(),
+            folder: rig.folder.clone(),
+        };
+        assert_eq!(mine.may("run", "echo", None).unwrap_err(), NO_ACCESS);
+        assert_eq!(mine.threads().unwrap_err(), NO_ACCESS);
+        let late = {
+            let mut st = rig.st();
+            let me = Scope::of(&st, &rig.thread).unwrap();
+            let put = Put {
+                id: None,
+                place: form::SIDE.into(),
+                scope: project.clone(),
+                body: Body::Content(json!({"title": {"text": "Late"}, "parts": []})),
+            };
+            st.put_by(&me, put, None)
+        };
+        assert!(late.is_err());
         // One of the chat's own goes on.
         assert_eq!(rig.here().title, "Run 2");
         // Nor does the agent itself write there any more.
-        let mut st = rig.st();
-        let me = Scope::of(&st, &rig.thread).unwrap();
-        let gone = widgets::call(&mut st, &me, "widget_remove", &json!({"id": id}));
-        assert!(gone.is_err());
-        assert!(widgets::call(&mut st, &me, "widget_remove", &json!({"id": own})).is_ok());
-        drop(st);
+        let remove = |id: &str| {
+            let mut st = rig.st();
+            let me = Scope::of(&st, &rig.thread).unwrap();
+            widgets::call(&mut st, &me, "widget_remove", &json!({"id": id}))
+        };
+        assert!(remove(&id).is_err());
+        assert!(remove(&own).is_ok());
         // The user gives it back, and starts it again.
         access(&rig, AgentAccess::Project);
         let mut all = now.lines.into_iter().filter_map(|l| l.press);
