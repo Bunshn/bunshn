@@ -964,13 +964,15 @@ impl Store {
         let ok_at = (self.db()).query_row(sql, [id], |r| r.get::<_, Option<i64>>(0));
         // How old what it still shows is.
         let since = ok_at.ok().flatten().and_then(crate::store::clock_time);
-        let age = since.map(|(at, _)| format!("Not updated since {at}. "));
+        let at = since.map(|(at, _)| at);
+        let after = at.as_ref().map(|at| format!(" (not updated since {at})"));
+        let age = at.map(|at| format!("Not updated since {at}. "));
         let text = match (stop, again) {
             (true, true) => format!(
                 "Stopped after {failures} failures in a row. {}{why}",
                 age.unwrap_or_default()
             ),
-            (true, false) => format!("Stopped: {why}"),
+            (true, false) => format!("Stopped: {why}{}", after.unwrap_or_default()),
             _ => match age {
                 Some(age) => format!("{age}{why}"),
                 None => format!("Not up to date: {why}"),

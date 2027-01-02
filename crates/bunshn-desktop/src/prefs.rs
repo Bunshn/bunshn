@@ -2040,7 +2040,8 @@ pub(crate) mod tests {
         there.update(windows::close);
         refuse(cx);
         assert!(cx.update(|_, cx| windows::find(SETTINGS, cx).is_none()));
-        assert!(app.update(cx, |app, _| app.faults.line.is_some()));
+        // No message box is drawn there for the line to stand above.
+        assert_eq!(said(cx), 1);
     }
 
     /// Nor when Bunshn quits.

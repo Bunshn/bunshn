@@ -14,9 +14,10 @@ use gpui_kit::component::{
 use gpui_kit::*;
 
 use crate::lines::Ready;
+use crate::msgbox::Seat;
 use crate::sidebar::icon;
 use crate::theme::{Palette, glyph, palette, text};
-use crate::{BunshnApp, View, providers};
+use crate::{BunshnApp, providers};
 
 #[derive(Default)]
 pub(crate) struct Faults {
@@ -26,6 +27,8 @@ pub(crate) struct Faults {
     pub failed: HashSet<ThreadId>,
     /// "Try again" was pressed, and its turn is not over.
     pub trying: HashSet<ThreadId>,
+    /// The main message box is drawn, with the line above it.
+    pub on_show: bool,
     /// The last thing that failed, until it is put away.
     pub line: Option<SharedString>,
 }
@@ -50,7 +53,7 @@ pub(crate) fn failed(text: impl Into<SharedString>, window: &mut Window, cx: &mu
     window.defer(cx, move |window, cx| {
         let mains = cx.try_global::<Mains>();
         let app = mains.and_then(|m| m.0.get(&window.window_handle().window_id())?.upgrade());
-        match app.filter(|a| a.read(cx).view == View::Chat && !window.has_active_dialog(cx)) {
+        match app.filter(|a| a.read(cx).faults.on_show && !window.has_active_dialog(cx)) {
             Some(app) => app.update(cx, |app, cx| {
                 app.faults.line = Some(text);
                 cx.notify();
@@ -78,9 +81,23 @@ impl BunshnApp {
             .then(|| (env.cfg.id.clone(), provider))
     }
 
-    /// Of the message box on screen.
-    fn signed_out(&self) -> Option<Provider> {
-        Some(self.signed_out_of(self.unsent.to.as_ref()?)?.1)
+    /// Of the message box of `seat`.
+    fn signed_out(&self, seat: &Seat) -> Option<Provider> {
+        let to = match seat {
+            Seat::Main => self.unsent.to.clone()?,
+            Seat::Panel(id) => MessageTo::Thread(id.clone()),
+        };
+        Some(self.signed_out_of(&to)?.1)
+    }
+
+    /// The open thread was read anew: the card of a failure that this app heard of comes back.
+    pub(crate) fn fault_restore(&mut self) {
+        if self.tl.turn_error.is_some() || self.loading {
+            return;
+        }
+        let failed = self.turns.last().filter(|t| t.ok == Some(false));
+        let known = failed.and_then(|t| self.turn_errors.get(&t.turn_id));
+        self.tl.turn_error = known.cloned();
     }
 
     /// In place of the age on the thread's row.
@@ -114,15 +131,22 @@ impl BunshnApp {
         self.limits_ask(&env, t.provider, true, true, cx);
     }
 
-    /// Above the message box.
-    pub(crate) fn render_signed_out(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let p = self.signed_out()?;
+    /// Above the message box of `seat`.
+    pub(crate) fn render_signed_out(
+        &self,
+        seat: &Seat,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = self.signed_out(seat)?;
+        let of = seat.clone();
         let pal = palette(cx);
         let other = Button::new("use-another")
             .debug_selector(|| "use-another".into())
             .label("Use another agent")
             .small()
-            .on_click(cx.listener(|app, _, window, cx| app.open_model_pick(window, cx)));
+            .on_click(cx.listener(move |app, _, window, cx| {
+                app.open_model_pick_of(of.clone(), window, cx);
+            }));
         let sign_in = Button::new("signed-out-sign-in")
             .debug_selector(|| "signed-out-sign-in".into())
             .label("Sign in")
@@ -205,7 +229,7 @@ impl BunshnApp {
     /// At the end of the work of a turn that failed with `error`.
     pub(crate) fn render_error_card(&self, error: &str, cx: &mut Context<Self>) -> AnyElement {
         // The line above the box says it, and has the way out.
-        if self.signed_out().is_some() && signs_out(error) {
+        if self.signed_out(&Seat::Main).is_some() && signs_out(error) {
             return div().into_any_element();
         }
         let pal = palette(cx);

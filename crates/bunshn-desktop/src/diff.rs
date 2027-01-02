@@ -438,6 +438,7 @@ impl BunshnApp {
                 }
                 if let Some(Ok(Response::Turns(t))) = reply {
                     app.turns = t;
+                    app.fault_restore();
                     app.sync_turn_sel(window, cx);
                     app.refresh_diff(cx);
                     app.refresh_latest(cx);

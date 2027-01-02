@@ -640,15 +640,16 @@ fn a_turn_that_did_not_end_well_says_why() {
             .on_log(&tid("a"), |log, _| log.turns(&[info(Some(false))]));
     };
     over("no credit");
+    // Why is on the card below, not on the head too.
     let folded = [
-        "! Failed after 6m 12s > no credit",
+        "! Failed after 6m 12s >",
         "[kid]",
         "[5 files]",
         "again",
     ];
     assert_eq!(phone.draws(Detail::Minimal)[1..], folded);
     let open = phone.draws(Detail::Summarised);
-    assert_eq!(open[1], "! Failed after 6m 12s v no credit");
+    assert_eq!(open[1], "! Failed after 6m 12s v");
     // What it did not finish shows, and is not red.
     assert!(open.contains(&"- terminal cargo test --features net >".to_owned()));
     over("interrupted");

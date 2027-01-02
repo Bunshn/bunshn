@@ -847,6 +847,13 @@ impl Inner {
     /// the text goes back into its box. It waits for its files, without those shared after `cut`.
     fn send(&mut self, to: &MessageTo, cut: u64) {
         let text = self.state.typed(to).text;
+        // It stays in the box, and the line above says why.
+        if self.state.conn == Link::Online
+            && let Some(p) = self.state.signed_out(to)
+            && !waiting::own_command(&text)
+        {
+            return self.ask_account(p);
+        }
         if self.queues(&text) {
             return self.queue_box(to, cut);
         }
@@ -860,14 +867,6 @@ impl Inner {
         }
         if self.starting(to).is_some() || self.first_waits(to) {
             return;
-        }
-        // It stays in the box, and the line above says why.
-        if let Some(p) = self
-            .state
-            .signed_out(to)
-            .filter(|_| !waiting::own_command(&text))
-        {
-            return self.ask_account(p);
         }
         self.state.waits.remove(to);
         match self.state.ready(to, cut) {
@@ -2085,6 +2084,11 @@ impl Core {
     pub fn reading(&self, on: bool) {
         let mut me = lock(&self.inner);
         me.looking = on;
+        // Back at the phone, perhaps after signing in.
+        let open = me.state.open.clone().filter(|_| on);
+        if let Some(p) = open.and_then(|to| me.state.signed_out(&to)) {
+            me.ask_account(p);
+        }
         me.work_open.leave();
         me.read();
         me.ask_helper();
@@ -2257,7 +2261,7 @@ impl Core {
                 folded,
                 asking: marks.get(&t.id).copied().unwrap_or(0),
                 unread: t.unread_at.is_some(),
-                failed: me.state.failed.contains(&t.id),
+                failed: me.state.failed.contains(&t.id) && !me.state.limits.contains_key(&t.id),
             },
         });
         rows.collect()
@@ -6991,6 +6995,8 @@ pub(crate) mod tests {
     #[test]
     fn a_signed_out_agent_keeps_the_message_in_the_box() {
         let phone = Phone::new(vec![]);
+        // A computer that takes messages to send later: this one is not to go there either.
+        phone.keeps();
         let core = &phone.core;
         phone.talked(vec![]);
         let end = Event::TurnCompleted {

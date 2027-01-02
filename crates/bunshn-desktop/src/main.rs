@@ -1312,6 +1312,7 @@ impl BunshnApp {
                     None => return,
                 }
                 app.loading = false;
+                app.fault_restore();
                 app.stick_bottom();
                 app.seek(cx);
                 cx.notify();
@@ -2413,6 +2414,7 @@ impl Render for BunshnApp {
             self.asked.cards.borrow_mut().hidden();
             self.leave_lines();
         }
+        self.faults.on_show = !(max || in_overview || on_page) && title.is_some() && view.is_some();
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
@@ -2459,11 +2461,8 @@ impl Render for BunshnApp {
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .children(self.render_active(window, cx))
                             .children(self.render_arranged(cx))
-                            .children(
-                                self.render_signed_out(cx)
-                                    .or_else(|| self.render_failed(cx))
-                                    .or_else(|| self.render_notice(cx)),
-                            )
+                            .children(self.render_signed_out(&Seat::Main, cx))
+                            .children(self.render_failed(cx).or_else(|| self.render_notice(cx)))
                             .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )

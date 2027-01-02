@@ -311,17 +311,19 @@ impl BunshnApp {
     pub(crate) fn sign_in(&mut self, p: Provider, cx: &mut Context<Self>) {
         let words = sign_in_words(p);
         #[cfg(windows)]
-        let project = match &self.draft {
-            Some(d) => Some(&d.project_id),
-            None => self.selected_thread().map(|t| &t.project_id),
-        };
-        if let Some(env) = project.map(|p| self.env_of_project(p))
-            && env.cfg.kind == Kind::Local
-            && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
-            && std::path::Path::new(&h.path).is_absolute()
-            && in_console(&h.path, words).is_ok()
         {
-            return;
+            let project = match &self.draft {
+                Some(d) => Some(&d.project_id),
+                None => self.selected_thread().map(|t| &t.project_id),
+            };
+            if let Some(env) = project.map(|p| self.env_of_project(p))
+                && env.cfg.kind == Kind::Local
+                && let Some(h) = env.harnesses.iter().flatten().find(|h| h.provider == p)
+                && std::path::Path::new(&h.path).is_absolute()
+                && in_console(&h.path, words).is_ok()
+            {
+                return;
+            }
         }
         let command = sign_in_command(p);
         cx.write_to_clipboard(ClipboardItem::new_string(command));

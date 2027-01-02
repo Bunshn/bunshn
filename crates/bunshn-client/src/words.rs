@@ -1599,7 +1599,11 @@ pub fn is_report(note: &str, title: &str) -> bool {
     let rest = note.strip_prefix('\u{201c}');
     rest.and_then(|n| n.strip_prefix(title))
         .and_then(|n| n.strip_prefix('\u{201d}'))
-        .is_some_and(|n| n.starts_with(" finished") || n == " stopped without finishing.")
+        .is_some_and(|n| {
+            n.starts_with(" finished")
+                || n == " stopped without finishing."
+                || n.starts_with(" stopped without finishing: ")
+        })
 }
 
 /// Why a turn did not end well, from its error.
@@ -1735,6 +1739,12 @@ mod tests {
     use super::*;
 
     /// The step of a skill, as Claude and OpenCode report it.
+    #[test]
+    fn a_report_that_says_why_is_still_the_servers_word() {
+        let note = "\u{201c}Docs\u{201d} stopped without finishing: 5-hour limit reached.";
+        assert!(super::is_report(note, "Docs"));
+    }
+
     #[test]
     fn a_skill_in_use_has_its_own_step() {
         let id = |id: &str| id.to_owned();

@@ -2351,6 +2351,21 @@ impl Store {
         (!line.is_empty()).then(|| clip(&line, 200))
     }
 
+    /// The user's last message of a thread that no agent ever replied in.
+    pub fn never_had(&self, thread_id: &ThreadId) -> Option<String> {
+        let sql = "SELECT text FROM messages WHERE thread_id = ?1 AND role = ?2
+                   AND text NOT LIKE '[Bunshn%'
+                   AND NOT EXISTS(SELECT 1 FROM messages WHERE thread_id = ?1 AND role = ?3)
+                   ORDER BY id DESC LIMIT 1";
+        let roles = params![
+            thread_id.0,
+            role_to_i(Role::User),
+            role_to_i(Role::Assistant)
+        ];
+        let found = self.db.query_row(sql, roles, |r| r.get(0));
+        found.optional().ok().flatten()
+    }
+
     /// When a turn of a spawned child ends, tell its parent. `error`: of one that failed.
     pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool, error: Option<&str>) {
         let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
@@ -8831,6 +8846,21 @@ mod tests {
             s.db.query_row(sql, [], |r| r.get(0)).unwrap()
         };
         assert_eq!(count(&s), 1, "only of what still waits");
+    }
+
+    #[test]
+    fn only_a_request_that_no_agent_replied_to_was_never_had() {
+        let (mut s, _, [main, ..]) = a_family("never");
+        says(&mut s, &main, Role::User, "Fix it");
+        says(
+            &mut s,
+            &main,
+            Role::User,
+            "[Bunshn] Continue where you left off.",
+        );
+        assert_eq!(s.never_had(&main).as_deref(), Some("Fix it"));
+        says(&mut s, &main, Role::Assistant, "Done");
+        assert_eq!(s.never_had(&main), None);
     }
 
     /// Going back finds the session with the model it had, which it would run.

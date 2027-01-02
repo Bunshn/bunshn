@@ -363,6 +363,10 @@ impl BunshnApp {
             self.limits_look(cx);
             // Back from signing in, perhaps.
             self.ready_look(true, cx);
+            let open = self.unsent.to.clone();
+            if let Some((env, p)) = open.and_then(|to| self.signed_out_of(&to)) {
+                self.limits_ask(&env, p, true, true, cx);
+            }
         }
     }
 

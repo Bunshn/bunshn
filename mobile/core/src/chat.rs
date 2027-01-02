@@ -484,7 +484,10 @@ impl Inner {
         if !part {
             waiting.into_iter().for_each(|w| last(w.key, w.item));
         }
+        // A usage limit has a card of its own, and may go on by itself.
+        let limited = (to.thread()).is_some_and(|id| self.state.limits.contains_key(id));
         if let Some(e) = &log.failed
+            && !limited
             && idle
             && log.last_said().is_some()
         {

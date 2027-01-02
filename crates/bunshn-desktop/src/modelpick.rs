@@ -475,6 +475,16 @@ impl BunshnApp {
     /// Open the picker of the box that has the keyboard.
     pub(crate) fn open_model_pick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let seat = self.keyboard_seat(window, cx);
+        self.open_model_pick_of(seat, window, cx);
+    }
+
+    /// Open the picker of the box of `seat`.
+    pub(crate) fn open_model_pick_of(
+        &mut self,
+        seat: Seat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.cview_of(&seat).is_none() || !self.connected() {
             return;
         }
