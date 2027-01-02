@@ -126,7 +126,7 @@ folders. Add one with "Add computer…" in the composer's computer menu or the c
 the sidebar lists the threads of every computer (group it by Computer to keep them apart), and
 the composer's computer menu switches where a new thread starts. Each computer has an icon and a
 colour, which its threads carry in the list and the open thread at the top; change them on its page
-in Settings, and all your computers show the same. A repository that is on
+in Settings, and all your computers get the choice. A repository that is on
 several of them shows once ([One project on several computers](#one-project-on-several-computers)).
 
 | Kind | How it connects | What you need |

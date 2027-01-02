@@ -18,7 +18,7 @@ The navigation lists **main threads** only. Every thread has exactly one place.
 - Groupings: Inbox (by state, the default), Projects, Computer, None. With groups, the states are inside each group.
 - Filter chips: All, Working, Needs you, Idle, Settled.
 - **Each row begins with what the thread is:** the orchestrator and every project's main thread have the same icon, any other thread has a chat's. Its computer's icon, in that computer's colour, stands before the age; the name is its tooltip. **Why on every row:** a name on some rows only left the others to be guessed.
-- **A computer's icon and colour** come from its certificate until the user picks others in Settings; its own server keeps the choice, so every client shows the same. Two computers never have the same icon (until there are more than 12), so colour is never all that tells them apart.
+- **A computer's icon and colour** come from its certificate until the user picks others in Settings; its own server keeps the choice, so every client gets it. Defaults are the same in clients that have the same computers; another computer can move one. Two computers never have the same icon (until there are more than 12), so colour is never all that tells them apart.
 - The open thread's header names its computer, with a dot for the connection. With no thread open, the status bar says what is wrong.
 - Row marks: failed turn, limit, merge conflict, goal, pull request; a pencil for an unsent message. Project headers keep their menu and +.
 
