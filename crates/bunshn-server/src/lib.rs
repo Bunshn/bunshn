@@ -2683,6 +2683,7 @@ impl Server {
 
     /// Stop accepting and close all connections.
     pub async fn shutdown(self) {
+        lock(&self.core.store).stopping();
         self.core.scripts.close();
         self.core.auto.stop();
         let voices = self.core.voices.clone();
@@ -2918,6 +2919,11 @@ async fn serve_connection(
     for (seq, event) in attach.replay {
         write_frame(&mut send, &ServerMsg::Event { seq, event }).await?;
     }
+    // After what was missed: a turn that began in it takes no mark away from this.
+    let failed = lock(&core.store).failed_turns();
+    let failed = failed.map_err(|e| anyhow::anyhow!(e.message))?;
+    let failed = ServerMsg::Ephemeral(EphemeralEvent::FailedTurns(failed));
+    write_frame(&mut send, &failed).await?;
     let limits = lock(&core.store).agent_limits();
     let limits = ServerMsg::Ephemeral(EphemeralEvent::AgentLimits(limits));
     write_frame(&mut send, &limits).await?;
@@ -3246,6 +3252,7 @@ impl Follows {
             // Sent by the connection it is for (`layout.rs`).
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
+            | EphemeralEvent::FailedTurns(_)
             | EphemeralEvent::RunDefaults(_) => true,
         }
     }

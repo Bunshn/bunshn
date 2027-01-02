@@ -577,6 +577,7 @@ EphemeralEvent::TakesLayout 20
 EphemeralEvent::ArrangeLayout 21929f0b097468726561645f6964066368616e6765
 EphemeralEvent::FindsAddresses 22
 EphemeralEvent::CodeMode 23000106626172726564
+EphemeralEvent::FailedTurns 2401097468726561645f6964077475726e5f6964056572726f72
 EphemeralEvent::Shown>ShownPlace::Diff 07097468726561645f696401077475726e5f6964010470617468
 EphemeralEvent::Shown>ShownPlace::Page 07097468726561645f696402ebf32f
 EphemeralEvent::Shown>ShownPlace::Run 07097468726561645f696403aacd39

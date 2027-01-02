@@ -638,6 +638,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `WidgetChanged{scope, id, rev}` | A widget of a watched scope is new or changed: ask with `GetWidgets`. At most one each half second for a widget, and never dropped: the last one always comes. |
 | `WidgetGone{scope, id}` | It was removed. |
 | `CodeMode{on, barred?}` | Sent once on each connection, and after each change: the server answers `SetCodeMode`, and this is what it is set to. `barred` says why it has no effect on this computer though it is on, in words for the user. An older client skips it. |
+| `FailedTurns(Vec<{thread_id, turn_id, error}>)` | Sent once on each connection, after the replayed events: each thread whose last turn failed, and the error (keys of shared tools removed, not kept if another key is in it; at most 1000 characters). The newest 200, no archived thread. Not one the user stopped, or one a restart or the server's own stop cut off. A client drops its other marks for that server's threads. An older client skips it. |
 
 ### Widgets
 

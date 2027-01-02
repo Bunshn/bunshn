@@ -20,13 +20,13 @@ use bunshn_client::{
 use bunshn_protocol::{
     AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
     CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, FileAt, GitStatus, LINKED, LINKED_ID, LimitReading, LimitWindow, MAX_FRAME,
-    MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message,
-    MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState, Project,
-    ProjectAction, ProjectId, ProjectLink, ProjectSetup, ProtoError, Provider, QueuedPrompt,
-    Rebased, Request, Response, Role, RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace,
-    Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline,
-    ToolCall, TurnId, TurnInfo, TurnTimes, Unsent, UnsentFile, UpdateMethod, Usage, Wait,
+    ErrorCode, Event, FailedTurn, FileAt, GitStatus, LINKED, LINKED_ID, LimitReading, LimitWindow,
+    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
+    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState,
+    Project, ProjectAction, ProjectId, ProjectLink, ProjectSetup, ProtoError, Provider,
+    QueuedPrompt, Rebased, Request, Response, Role, RunDefaults, RunsWith, STEERED, ScratchPage,
+    ShownPlace, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
+    Timeline, ToolCall, TurnId, TurnInfo, TurnTimes, Unsent, UnsentFile, UpdateMethod, Usage, Wait,
     Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -524,6 +524,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("threads", "reads_begun", "TEXT"),
     // 0 when the user switched memory off for the project.
     ("projects", "memory", "INTEGER NOT NULL DEFAULT 1"),
+    // What `TurnCompleted` said of a turn that failed; NULL for one the user stopped.
+    ("turns", "error", "TEXT"),
 ];
 
 /// A message box's key in `unsent`.
@@ -3721,6 +3723,10 @@ impl Store {
                 }
                 Event::ToolCallStarted { input_summary, .. }
                 | Event::ApprovalRequested { input_summary, .. } => (input_summary, SUMMARY_MAX),
+                // It is kept, and told to whoever connects later.
+                Event::TurnCompleted {
+                    error: Some(error), ..
+                } => (error, OUTPUT_EXCERPT_MAX),
                 _ => continue,
             };
             if !text.is_empty() {
@@ -3935,6 +3941,39 @@ impl Store {
             )
             .map_err(internal)?
             .query_map([&thread_id.0], |r| turn_row(r, thread_id.clone()))
+            .map_err(internal)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(internal)
+    }
+
+    /// The server is stopping: an agent that ends with it has not failed.
+    pub(crate) fn stopping(&self) {
+        let sql = "CREATE TEMP TRIGGER IF NOT EXISTS stopping AFTER UPDATE OF error ON turns
+                   BEGIN UPDATE turns SET error = NULL WHERE rowid = new.rowid; END";
+        if let Err(e) = self.db.execute_batch(sql) {
+            eprintln!("store: stopping: {e}");
+        }
+    }
+
+    /// The threads whose last turn failed, and why: the newest, and not those that are archived.
+    pub(crate) fn failed_turns(&self) -> Result<Vec<FailedTurn>, ProtoError> {
+        // A turn that runs has no `ok` yet. Rewound ones are left out after the last one is
+        // picked, so that an older failure does not come back. The limits keep it in one frame.
+        let sql = "SELECT t.thread_id, t.turn_id, substr(t.error, 1, 1000)
+                   FROM turns t JOIN threads h ON h.id = t.thread_id
+                   WHERE t.rowid IN (SELECT MAX(rowid) FROM turns GROUP BY thread_id)
+                     AND t.reverted = 0 AND t.ok = 0 AND t.error IS NOT NULL AND h.archived = 0
+                   ORDER BY t.rowid DESC LIMIT 200";
+        self.db
+            .prepare(sql)
+            .map_err(internal)?
+            .query_map([], |r| {
+                Ok(FailedTurn {
+                    thread_id: ThreadId(r.get(0)?),
+                    turn_id: TurnId(r.get(1)?),
+                    error: r.get(2)?,
+                })
+            })
             .map_err(internal)?
             .collect::<rusqlite::Result<_>>()
             .map_err(internal)
@@ -7734,6 +7773,18 @@ pub(crate) fn record(
             crate::handoff::turn_ended(tx, thread_id, turn_id, *ok, error.as_deref(), usage)
                 .map_err(internal)?;
             if !ok {
+                let why = error.as_deref().filter(|e| *e != "interrupted").map(|e| {
+                    // Shared keys are masked by now; any other is not kept at all.
+                    match crate::shared::written_key(e) {
+                        true => "The reason held a key, so it was not kept.",
+                        false => e,
+                    }
+                });
+                tx.execute(
+                    "UPDATE turns SET error = ?2 WHERE turn_id = ?1",
+                    params![turn_id.0, why],
+                )
+                .map_err(internal)?;
                 crate::notes::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
                 crate::message::turn_failed(tx, thread_id, turn_id).map_err(internal)?;
             }
@@ -8224,6 +8275,65 @@ mod tests {
         assert_eq!(pages, MAX_SCRATCH_PAGES);
         let all = Response::Scratch(s.scratch(&t).unwrap());
         assert!(bunshn_protocol::encode(&all).unwrap().len() < MAX_FRAME);
+    }
+
+    #[test]
+    fn why_a_turn_failed_is_kept_over_a_restart_until_the_next_one() {
+        let dir = crate::temp::temp_dir("store");
+        let db = dir.join("t.db");
+        let mut s = Store::open(&db).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Response::Project(p) = s.handle(Request::AddProject { path }).unwrap() else {
+            panic!("project")
+        };
+        let t = p.default_thread_id;
+        let key = "INSERT INTO script_keys(name, host, value) VALUES ('k', 'h', 'sk-made-up-1234')";
+        s.db.execute(key, []).unwrap();
+        let fail = |s: &mut Store, error: &str| {
+            let (_, turn) = s.begin_turn(&t, "a").unwrap();
+            let ended = Event::TurnCompleted {
+                thread_id: t.clone(),
+                turn_id: turn.clone(),
+                ok: false,
+                error: Some(error.into()),
+                usage: None,
+            };
+            let idle = Some(ThreadStatus::Idle);
+            s.finish_turn(&t, &turn, false, None, (0, 0, 0), None, idle, vec![ended])
+                .unwrap();
+            turn
+        };
+        let turn = fail(&mut s, "401 for sk-made-up-1234");
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        let kept = FailedTurn {
+            thread_id: t.clone(),
+            turn_id: turn,
+            error: "401 for [secret]".into(),
+        };
+        assert_eq!(s.failed_turns().unwrap(), [kept]);
+        // A new turn clears it, also while it runs.
+        s.begin_turn(&t, "b").unwrap();
+        assert_eq!(s.failed_turns().unwrap(), []);
+        // One that a restart cuts off has no reason, as before.
+        drop(s);
+        let mut s = Store::open(&db).unwrap();
+        assert_eq!(s.failed_turns().unwrap(), []);
+        // The user's stop is not a failure.
+        fail(&mut s, "interrupted");
+        assert_eq!(s.failed_turns().unwrap(), []);
+        // Rewinding a later turn brings back no older failure.
+        fail(&mut s, "old");
+        let later = fail(&mut s, "new");
+        let away = "UPDATE turns SET reverted = 1 WHERE turn_id = ?1";
+        s.db.execute(away, [&later.0]).unwrap();
+        assert_eq!(s.failed_turns().unwrap(), []);
+        // A key that is no shared tool's is not kept either.
+        fail(&mut s, "401 for sk-ant-made-up-0123456789");
+        assert!(!s.failed_turns().unwrap()[0].error.contains("made-up"));
+        // An archived thread is not in the lists, so nothing is told of it.
+        s.db.execute("UPDATE threads SET archived = 1", []).unwrap();
+        assert_eq!(s.failed_turns().unwrap(), []);
     }
 
     /// Turns from before this was measured, and one that a restart cut off, are not recorded; that

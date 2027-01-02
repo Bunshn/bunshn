@@ -501,11 +501,24 @@ impl Log {
             }
         }
         self.turns = turns.to_vec();
-        if self.turns.last().is_none_or(|t| t.ok != Some(false)) {
+        let last = self.turns.last().filter(|t| t.ok == Some(false));
+        let Some(last) = last else {
             self.failed = None;
-        } else if self.failed.is_none() {
-            self.failed = Some(UNFINISHED.to_owned());
+            return;
+        };
+        match self.errors.get(&last.turn_id) {
+            Some(why) => self.failed = Some(why.clone()),
+            None if self.failed.is_none() => self.failed = Some(UNFINISHED.to_owned()),
+            None => {}
         }
+    }
+
+    /// The computer said why `turn` failed; the turns may be here or still to come.
+    pub fn told_failure(&mut self, turn: TurnId, why: String) {
+        if self.turns.last().is_some_and(|t| t.turn_id == turn) {
+            self.failed = Some(why.clone());
+        }
+        self.errors.insert(turn, why);
     }
 
     /// Something happened in this thread.

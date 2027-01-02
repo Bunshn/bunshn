@@ -1882,6 +1882,9 @@ impl BunshnApp {
                 self.observe_load(cx);
                 cx.notify();
             }
+            NetEvent::Ephemeral(EphemeralEvent::FailedTurns(failed)) => {
+                self.faults_told(&env_id, failed, cx);
+            }
             NetEvent::Ephemeral(EphemeralEvent::RunsScripts) => {
                 self.script_servers.insert(env_id);
                 cx.notify();

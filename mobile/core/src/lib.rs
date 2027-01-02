@@ -635,6 +635,41 @@ impl Inner {
         }
     }
 
+    fn turn_failed(&mut self, thread_id: &ThreadId, error: Option<&str>) {
+        self.state.failed.insert(thread_id.clone());
+        if error.is_some_and(signs_out)
+            && let Some(provider) = self.state.thread(thread_id).map(|t| t.provider)
+        {
+            self.ask_account(provider);
+        }
+    }
+
+    /// Which threads' last turn failed, all of them: what a new connection says.
+    fn failed_turns(&mut self, all: Vec<bunshn_protocol::FailedTurn>) {
+        self.state.failed.clear();
+        self.state.why_failed.clear();
+        // Whether an agent is signed out is asked once, however many of its threads say so.
+        let mut signed_out = Vec::new();
+        for f in all {
+            self.state.failed.insert(f.thread_id.clone());
+            if signs_out(&f.error)
+                && let Some(provider) = self.state.thread(&f.thread_id).map(|t| t.provider)
+                && !signed_out.contains(&provider)
+            {
+                signed_out.push(provider);
+            }
+            let (turn, why) = (f.turn_id.clone(), f.error.clone());
+            self.state
+                .on_log(&f.thread_id, |log, _| log.told_failure(turn, why));
+            self.state
+                .why_failed
+                .insert(f.thread_id, (f.turn_id, f.error));
+        }
+        for provider in signed_out {
+            self.ask_account(provider);
+        }
+    }
+
     fn ask_turns(&mut self, thread_id: ThreadId) {
         let turns = Request::GetTurns {
             thread_id: thread_id.clone(),
@@ -1439,17 +1474,7 @@ fn on_net(
                 } = &e
                     && error.as_deref() != Some("interrupted")
                 {
-                    me.state.failed.insert(thread_id.clone());
-                }
-                if let Event::TurnCompleted {
-                    thread_id,
-                    error: Some(error),
-                    ..
-                } = &e
-                    && signs_out(error)
-                    && let Some(provider) = me.state.thread(thread_id).map(|t| t.provider)
-                {
-                    me.ask_account(provider);
+                    me.turn_failed(thread_id, error.as_deref());
                 }
                 if let Event::ThreadRewound { thread_id, .. } = &e
                     && me.state.logs.contains_key(thread_id)
@@ -1505,6 +1530,7 @@ fn on_net(
                 me.state.keeps_allowed = true;
                 me.state.allowed_news += 1;
             }
+            NetMsg::Ephemeral(EphemeralEvent::FailedTurns(all)) => me.failed_turns(all),
             NetMsg::Ephemeral(EphemeralEvent::RunsScripts) => me.runs_scripts = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::ShowsFigures) => me.observed.shows = Some(conn),
             NetMsg::Ephemeral(EphemeralEvent::TracksAutomations) => {
@@ -1659,7 +1685,13 @@ fn on_net(
                     (Pending::Event, reply) => me.came_event(reply),
                     (Pending::Turns(thread), Ok(Response::Turns(turns))) => {
                         me.state.part_turns(&thread, &turns);
-                        me.state.on_log(&thread, |log, _| log.turns(&turns));
+                        let why = me.state.why_failed.get(&thread).cloned();
+                        me.state.on_log(&thread, |log, _| {
+                            if let Some((turn, why)) = why {
+                                log.told_failure(turn, why);
+                            }
+                            log.turns(&turns);
+                        });
                     }
                     (Pending::Asks(id), Ok(Response::TimelinePage { timeline, .. })) => {
                         news.extend(me.state.asked(id, Some(&timeline.approvals)));
@@ -7012,6 +7044,51 @@ pub(crate) mod tests {
             provider: None,
         };
         assert_eq!(phone.asked().0, [go]);
+    }
+
+    /// As after a restart of the app: the failure was not heard, only what the computer says on
+    /// a new connection, before the chat is opened.
+    #[test]
+    fn a_new_connection_shows_the_mark_and_the_card_of_a_failed_turn() {
+        let phone = Phone::new(vec![]);
+        let core = &phone.core;
+        let failed = bunshn_protocol::FailedTurn {
+            thread_id: tid("a"),
+            turn_id: bunshn_protocol::TurnId("t2".into()),
+            error: "API Error: overloaded".into(),
+        };
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::FailedTurns(vec![failed])));
+        phone.talked(vec![bunshn_protocol::TurnInfo {
+            turn_id: bunshn_protocol::TurnId("t2".into()),
+            thread_id: tid("a"),
+            started_at: 0,
+            finished_at: Some(1),
+            ok: Some(false),
+            has_checkpoint: false,
+            reverted: false,
+            files_changed: 0,
+            additions: 0,
+            deletions: 0,
+            usage: None,
+        }]);
+        let marked = |i: &ListItem| matches!(i, ListItem::Thread { failed: true, .. });
+        assert!(core.threads(true, false, false).iter().any(marked));
+        let Some(Item::Again { why, said }) = phone.items().pop() else {
+            panic!("no card");
+        };
+        assert_eq!(why, "The agent stopped: its service is overloaded.");
+        assert_eq!(said, "Turn failed: API Error: overloaded");
+        phone.asked();
+        core.try_again();
+        core.try_again();
+        let go = Request::GoOn {
+            thread_id: tid("a"),
+            provider: None,
+        };
+        assert_eq!(phone.asked().0, [go]);
+        // The computer has none any more: the mark is out of date.
+        phone.hear(NetMsg::Ephemeral(EphemeralEvent::FailedTurns(Vec::new())));
+        assert!(!core.threads(true, false, false).iter().any(marked));
     }
 
     #[test]
