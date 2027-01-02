@@ -2,6 +2,9 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- The panel of a sub-thread now shows its chat as the main one does: "Agent's work" and timestamps hold there too, a failed turn has its button, and a pencil on a tab says that you have left a message there unsent. (computer)
+- Tabs that do not fit are now in a list behind "3 more" at the end of the row, for the tools and the sub-threads alike, and a dot there says that one of them has something for you. (computer)
+- The sub-threads of a chat are now tabs like those of the tools, and a new one opens behind the one you are in; "+" after the last tab opens the others, and puts them side by side again. (computer)
 - A sub-thread that failed now shows on its main thread's row, the "…" on its panel opens it in full, and what went wrong stays in a line above the message box until you have read it.
 - List, chat and tools are now side by side: swipe between them, tap the big mic in the list to speak a new thread, or tap a line in Changes and say what is wrong with it; each chat has its own switch for reading aloud. (phone)
 - When an agent changes the script of a widget that uses one of your keys, Bunshn asks you again; and a widget of the whole project stops when you no longer let its agent use the project.

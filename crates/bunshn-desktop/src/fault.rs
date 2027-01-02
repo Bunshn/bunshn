@@ -6,7 +6,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use bunshn_client::words::{error_text, plain_error, signs_out};
-use bunshn_protocol::{ChildOf, FailedTurn, MessageTo, Provider, Request, Thread, ThreadId};
+use bunshn_protocol::{
+    ChildOf, FailedTurn, MessageTo, Provider, Request, Thread, ThreadId, ThreadStatus,
+};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -433,18 +435,27 @@ impl BunshnApp {
         )
     }
 
-    /// At the end of the work of a turn that failed with `error`.
-    pub(crate) fn render_error_card(&self, error: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// Its agent has nothing to do, and its server hears of more.
+    pub(crate) fn takes_more(&self, t: &Thread) -> bool {
+        t.status == ThreadStatus::Idle && self.env_of_project(&t.project_id).connected()
+    }
+
+    /// At the end of the work of a turn of `thread` that failed with `error`. `seat`: where its
+    /// chat is.
+    pub(crate) fn render_error_card(
+        &self,
+        thread: &Thread,
+        seat: &Seat,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // The line above the box says it, and has the way out.
-        if self.signed_out(&Seat::Main).is_some() && signs_out(error) {
+        if self.signed_out(seat).is_some() && signs_out(error) {
             return div().into_any_element();
         }
-        let pal = palette(cx);
-        let Some(id) = self.selected.clone() else {
-            return div().into_any_element();
-        };
+        let (pal, id) = (palette(cx), thread.id.clone());
         let open = self.faults.details.as_ref() == Some(&id);
-        let ready = self.idle() && self.connected() && !self.faults.trying.contains(&id);
+        let ready = self.takes_more(thread) && !self.faults.trying.contains(&id);
         let details = {
             let id = id.clone();
             Button::new("error-details")

@@ -14,8 +14,11 @@ use gpui_kit::*;
 
 use crate::keymap::{Cmd, hint, with_hint};
 use crate::place::{Opens, Spot, Strip};
-use crate::settings::PanelTab;
+use crate::settings::{PanelTab, TabLabels};
 use crate::sidebar::icon;
+use crate::tab_list::TabOf;
+use crate::tab_row::{TabRow, tab_row};
+use crate::tabs::{self, Tab};
 use crate::theme::{Palette, palette};
 use crate::{BunshnApp, View};
 
@@ -302,6 +305,7 @@ impl BunshnApp {
             }));
         let dot = news.then(|| dot(&pal).absolute().top(px(3.)).right(px(3.)));
         div()
+            .debug_selector(|| "panel-toggle".into())
             .relative()
             .child(button)
             .children(dot)
@@ -421,7 +425,8 @@ impl BunshnApp {
         self.settings.places.show_dock(false);
     }
 
-    /// "+": the tools, checked when open, and git. A closed one opens in the group of `beside`.
+    /// "+": git, and the tools but for those whose tabs stand beside it; checked when open
+    /// elsewhere. A closed one opens in the group of `beside`.
     pub(crate) fn render_tools_menu(
         &self,
         beside: Option<PanelTab>,
@@ -436,22 +441,23 @@ impl BunshnApp {
             .collect();
         // An open tool has the dot at its own place.
         let news = dots.iter().any(|t| places.place(*t).is_none());
+        let row = beside.and_then(|t| self.row_of(&TabOf::Tool(t)));
+        let here = move |t: PanelTab| {
+            let tab = TabOf::Tool(t);
+            row.as_ref().is_some_and(|(all, _)| all.contains(&tab))
+        };
         // With tools set to open in windows, they do so from here too.
         let beside = beside.filter(|t| places.opens() == Opens::Dock || !places.is_docked(*t));
         let anchor = match beside {
             Some(_) => Anchor::TopLeft,
             None => Anchor::TopRight,
         };
-        let button = Button::new("tools-menu")
-            .debug_selector(|| "tools-menu".into())
-            .icon(icon("plus"))
-            .ghost()
-            .disabled(off)
-            .tooltip("Open a tool")
+        let button = tabs::plus("tools-menu", "Open a tool")
+            .disabled(off || git_off && PanelTab::ALL.into_iter().all(&here))
             .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
                 let git = app.clone();
                 let mut menu = menu.min_w(px(220.));
-                for t in PanelTab::ALL {
+                for t in PanelTab::ALL.into_iter().filter(|t| !here(*t)) {
                     let key = match t {
                         PanelTab::Diff => hint(Cmd::ToggleDiff, cx),
                         PanelTab::Terminal => hint(Cmd::ToggleTerminal, cx),
@@ -628,7 +634,7 @@ impl BunshnApp {
         tab.label()
     }
 
-    /// The tabs of `strip`, with `tab` in front.
+    /// The tabs of `strip`, with `tab` in front, and "+".
     pub(crate) fn render_tabs(
         &self,
         strip: Strip,
@@ -636,92 +642,46 @@ impl BunshnApp {
         tab: PanelTab,
         compact: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> TabRow {
         let pal = palette(cx);
-        // Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to
-        // the line, so they sat below the header's centre. These fill the header height, centre
-        // their labels on it and draw the underline on its border.
         let labels = self.settings.tab_labels;
-        div()
-            .flex()
-            .h_full()
-            .min_w_0()
-            .children(shown.iter().map(|&t| {
-                let on = t == tab;
+        let mut tabs = Vec::new();
+        for &t in shown {
+            let on = t == tab;
+            let mark = icon(t.glyph())
+                .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::MD)));
+            let its = Tab {
+                id: t.label().into(),
+                name: t.label().into(),
+                mark: (labels != TabLabels::Text).then(|| mark.into_any_element()),
                 // A narrow panel names only the open tab, so the strip clears the caption buttons.
-                let named = match labels {
-                    crate::settings::TabLabels::Text => true,
-                    crate::settings::TabLabels::Icons => false,
-                    crate::settings::TabLabels::Both => on || !compact,
-                };
-                let name = SharedString::from(t.label());
-                let group = SharedString::from(format!("panel-tab-{}", t.label()));
-                let close =
-                    div()
-                        .id(SharedString::from(format!("close-tab-{}", t.label())))
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .rounded(px(4.))
-                        .text_color(pal.muted_fg)
-                        .hover(|s| s.bg(pal.border).text_color(pal.foreground))
-                        .tooltip(tip(format!("Close {name}")))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            cx.stop_propagation();
-                            app.close_panel_tab(t, window, cx)
-                        }))
-                        .child(icon("x").with_size(gpui_kit::component::Size::Size(px(
-                            crate::theme::glyph::SM,
-                        ))));
-                // Only the main window takes a tab in.
-                let drags = strip.is_main();
-                let row = div()
-                    .id(group)
-                    .debug_selector(move || format!("tab-{}", t.label()));
-                let row = match drags {
-                    true => self.drag_tab(row, t, cx),
-                    false => row,
-                };
-                row.flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h_full()
-                    .px(px(if compact { 10. } else { 8. }))
-                    .border_b_2()
-                    .border_color(if on { pal.primary } else { transparent_black() })
-                    .text_size(px(crate::theme::text::MD))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if on { pal.foreground } else { pal.muted_fg })
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(pal.foreground))
-                    .when(labels != crate::settings::TabLabels::Text, |d| {
-                        d.child(
-                            icon(t.glyph()).with_size(gpui_kit::component::Size::Size(px(
-                                crate::theme::glyph::MD,
-                            ))),
-                        )
-                    })
-                    .when(named, |d| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("tab-name-{}", t.label())))
-                                .max_w(px(180.))
-                                .min_w_0()
-                                .truncate()
-                                .child(name.clone()),
-                        )
-                    })
-                    .when(!named, |d| d.tooltip(tip(name.to_string())))
-                    .when(self.has_dot(t), |d| d.child(dot(&pal)))
-                    // Only the selected tab carries a close button; middle-click closes any tab.
-                    .when(on, |d| d.child(close))
-                    .on_mouse_down(
-                        MouseButton::Middle,
-                        cx.listener(move |app, _, window, cx| app.close_panel_tab(t, window, cx)),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| app.pick_tab(t, window, cx)))
-            }))
-            .into_any_element()
+                named: match labels {
+                    TabLabels::Text => true,
+                    TabLabels::Icons => false,
+                    TabLabels::Both => on || !compact,
+                },
+                on,
+                dot: self.has_dot(t),
+                unsent: false,
+                compact,
+            };
+            let of = its.of(compact && labels == TabLabels::Both);
+            let row = tabs::tab(
+                its,
+                move |app, window, cx| app.pick_tab(t, window, cx),
+                move |app, window, cx| app.close_panel_tab(t, window, cx),
+                &pal,
+                cx,
+            );
+            // Only the main window takes a tab in.
+            let row = match strip.is_main() {
+                true => self.drag_tab(row, t, cx),
+                false => row,
+            };
+            tabs.push((of, row));
+        }
+        let plus = self.render_tools_menu(Some(tab), cx);
+        tab_row(tabs, plus, self.more_tabs(TabOf::Tool(tab), cx))
     }
 
     /// What `tab` shows, `width` px wide.

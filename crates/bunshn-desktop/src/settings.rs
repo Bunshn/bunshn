@@ -422,6 +422,9 @@ pub struct Settings {
     /// The panels of the Threads tab, of the chats used last.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) thread_panels: Vec<crate::panes::Saved>,
+    /// Those of a chat that was not arranged by hand stand side by side, and not as tabs.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub panels_beside: bool,
     /// Remote environments (Local is implicit).
     pub environments: Vec<crate::env::EnvConfig>,
     /// Terminal drawer height in px.
@@ -552,6 +555,7 @@ impl Default for Settings {
             default_extras: HashSet::new(),
             draft_extras: Vec::new(),
             thread_panels: Vec::new(),
+            panels_beside: false,
             environments: Vec::new(),
             // Default drawer height, header included (the user can drag it).
             terminal_height: 300.,
@@ -920,7 +924,7 @@ mod tests {
             tools_window own_windows sidebar_open \
             ui_font_size reduce_motion show_timestamps steer_by_default density inbox_mode \
             disabled_harnesses default_models default_efforts default_extras draft_extras \
-            thread_panels terminal_height diff_split wrap_code markup_source scratch_view \
+            thread_panels panels_beside terminal_height diff_split wrap_code markup_source scratch_view \
             palette code_font syntax_theme panel_width panel_max dictation aloud chat_width \
             chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
             chat_line_height reply_font code_block_size zoom auto_archive_days \

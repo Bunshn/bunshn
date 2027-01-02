@@ -9,7 +9,7 @@ use std::{
 };
 
 use bunshn_client::limits::{self, Model, Ring};
-use bunshn_protocol::{Effort, LimitStop, Provider, Request, RunsWith, ThreadId};
+use bunshn_protocol::{Effort, LimitStop, Provider, Request, RunsWith, Thread, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size,
     button::{Button, ButtonVariants as _},
@@ -37,8 +37,8 @@ const TRIES: u32 = 3;
 #[derive(Default)]
 pub struct Stops {
     by: HashMap<ThreadId, LimitStop>,
-    /// The thread whose card had the other harnesses asked how much room they have.
-    asked: RefCell<Option<ThreadId>>,
+    /// The threads whose card had the other harnesses asked how much room they have.
+    asked: RefCell<HashSet<ThreadId>>,
     /// A redraw is due for the minutes on the card.
     ticking: Cell<bool>,
     /// What the card's picker has picked.
@@ -214,8 +214,10 @@ impl BunshnApp {
     /// Once for each card: how much room the other harnesses have, and a redraw each minute, for
     /// "in 47 minutes", while it is on screen.
     fn stop_seen(&self, id: &ThreadId, env: &EnvId, others: &[Provider], cx: &mut Context<Self>) {
-        if self.stops.asked.borrow().as_ref() != Some(id) {
-            *self.stops.asked.borrow_mut() = Some(id.clone());
+        let mut asked = self.stops.asked.borrow_mut();
+        if !asked.contains(id) {
+            asked.retain(|id| self.stops.by.contains_key(id));
+            asked.insert(id.clone());
             let (this, env, others) = (cx.entity(), env.clone(), others.to_vec());
             cx.defer(move |cx| {
                 this.update(cx, |app, cx| {
@@ -231,7 +233,10 @@ impl BunshnApp {
                 timer.timer(Duration::from_secs(60)).await;
                 this.update(cx, |app, cx| {
                     app.stops.ticking.set(false);
-                    if app.stop_on_screen().is_some() {
+                    let mut panes = app.kids.panes.open.iter();
+                    if app.stop_on_screen().is_some()
+                        || panes.any(|p| app.stop_of(&p.thread).is_some())
+                    {
                         cx.notify();
                     }
                 })
@@ -241,11 +246,15 @@ impl BunshnApp {
         }
     }
 
-    pub(crate) fn render_stop(&self, s: &LimitStop, cx: &mut Context<Self>) -> AnyElement {
+    /// The card of the limit that stops `t`, in the open chat or a panel.
+    pub(crate) fn render_stop(
+        &self,
+        t: &Thread,
+        s: &LimitStop,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let Some(t) = self.selected_thread() else {
-            return div().into_any_element();
-        };
+        let open = self.selected.as_ref() == Some(&t.id);
         let env = self.env_of_project(&t.project_id);
         let (env_id, live) = (env.cfg.id.clone(), env.connected());
         let others: Vec<Provider> = providers::HARNESSES
@@ -299,8 +308,8 @@ impl BunshnApp {
                 None => button("go-on-now", "Go on now".into(), go_on),
             };
             acts.push(first.primary().into_any_element());
-            // An older server is told only which harness.
-            if env.runs.get().is_some() {
+            // An older server is told only which harness, and the picker is the open chat's.
+            if open && env.runs.get().is_some() {
                 acts.push(self.go_on_with(live && !going, cx));
             } else if !others.is_empty() {
                 acts.push(self.other_harness(id, &env_id, others, live && !going, cx));
@@ -368,7 +377,7 @@ impl BunshnApp {
                             .text_color(pal.muted_fg)
                             .child(line),
                     )
-                    .children(self.go_error().map(|why| {
+                    .children(self.go_error(id).map(|why| {
                         div()
                             .debug_selector(|| "stop-error".into())
                             .text_size(px(text::SM))
@@ -592,9 +601,8 @@ impl BunshnApp {
         stop.is_some_and(|s| self.stops.going.contains(&s.thread_id))
     }
 
-    /// Why the thread on screen did not go on.
-    pub(crate) fn go_error(&self) -> Option<&str> {
-        let id = &self.stop_on_screen()?.thread_id;
+    /// Why the stopped thread did not go on.
+    fn go_error(&self, id: &ThreadId) -> Option<&str> {
         let failed = self.stops.failed.iter().find(|(x, _)| x == id);
         failed.map(|(_, why)| why.as_str())
     }
@@ -872,7 +880,7 @@ mod tests {
         app.update(cx, |app, cx| app.go_on_picked(cx));
         assert_eq!(goes(&sent, cx, Some(Err("no such model".into()))).len(), 1);
         app.update(cx, |app, _| {
-            assert_eq!(app.go_error(), Some("no such model"))
+            assert_eq!(app.go_error(&ThreadId("t1".into())), Some("no such model"))
         });
         assert!(cx.debug_bounds("stop-card").is_some());
         assert!(cx.debug_bounds("stop-error").is_some());

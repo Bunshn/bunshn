@@ -1,8 +1,6 @@
 //! A harness's own sub-agents (`bunshn_client::helpers`): what is asked about them, and the steps
 //! and messages of the one the side panel shows.
 
-use std::collections::HashMap;
-
 use bunshn_client::helpers::Open;
 use bunshn_client::workers::{self, Call, Worker, is_helper};
 use bunshn_protocol::{HelperNow, Request, Response, Thread, ThreadId, ThreadStatus, ToolCall};
@@ -45,24 +43,6 @@ fn step<'a>(tl: &'a TimelineState, call: &str) -> Option<(usize, &'a ToolItem)> 
         Item::Tool(t) if t.call_id == call => Some((ix, t)),
         _ => None,
     })
-}
-
-/// How many rows of `old` after the first are gone from the front of `new`.
-fn went(old: &[Item], new: &[Item]) -> usize {
-    let id = |i: &Item| match i {
-        Item::Msg { id, .. } => id.map(Ok),
-        Item::Tool(t) => Some(Err(t.call_id.clone())),
-        _ => None,
-    };
-    let now: HashMap<_, _> = new
-        .iter()
-        .enumerate()
-        .skip(1)
-        .filter_map(|(n, i)| Some((id(i)?, n)))
-        .collect();
-    let mut kept = old.iter().enumerate().skip(1);
-    let first = kept.find_map(|(o, i)| Some(o.saturating_sub(*now.get(&id(i)?)?)));
-    first.unwrap_or(0)
 }
 
 /// The row of a helper, for its call `c`. `open`: the turn it is in still goes on.
@@ -264,13 +244,9 @@ impl BunshnApp {
                 return o.lost();
             };
             let next = o.take(new);
-            let tl = TimelineState::from_page(p.open.timeline.clone(), false, 0);
-            // Old steps go behind the prompt: those rows go there, so a reader stays put.
-            let went = went(&p.tl.items, &tl.items);
+            let mut tl = TimelineState::from_page(p.open.timeline.clone(), false, 0);
+            tl.follows(std::mem::take(&mut p.tl));
             p.tl = tl;
-            if let Some(pane) = app.kids.panes.get(&Key::Agent(n)) {
-                pane.list.splice(1..1 + went, 0);
-            }
             app.sync_kid_list();
             cx.notify();
             if let Some(req) = next {
@@ -409,6 +385,7 @@ mod tests {
     use crate::drawn::{app, project, working};
     use crate::net::{Cmd, NetEvent};
     use crate::settings::PanelTab;
+    use crate::timeline::{Row, TimelineState, TlRow, hash};
 
     fn t1() -> ThreadId {
         ThreadId("t1".into())
@@ -644,20 +621,93 @@ mod tests {
             finished_at: None,
         };
         let full = (0..KEPT).map(step).collect();
+        app.update(cx, |app, _| {
+            app.settings.chat_detail = crate::settings::ChatDetail::Summarised;
+        });
         answer(cx, &asked(&sent)[0].1, "On it", full);
+        // The user opens the line of its steps.
+        let line = app.read_with(cx, |app, _| shown(app).laid.lines[0][0]);
+        app.update(cx, |app, cx| {
+            let key = shown(app).key.clone();
+            let tl = app.chat_mut(Some(&key)).unwrap();
+            tl.line_open.insert(crate::turns::step_key(line), true);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let at = |app: &BunshnApp, call: &str| {
+            let its = |r: &TlRow| matches!(r.row, Row::Step(a) if a.key == hash(call));
+            shown(app).rows.iter().position(its)
+        };
         app.update(cx, |app, _| {
             shown(app).list.set_follow_mode(FollowMode::Normal);
             shown(app).list.scroll_to(ListOffset {
-                item_ix: 50,
+                item_ix: at(app, "c49").expect("the line is open"),
                 offset_in_item: px(0.),
             });
         });
         changed(&app, cx, "h", "Reading", 9);
         answer(cx, &asked(&sent)[0].1, "On it", vec![step(KEPT)]);
         app.read_with(cx, |app, _| {
-            assert_eq!(texts(app)[49], "c49");
-            assert_eq!(shown(app).list.logical_scroll_top().item_ix, 49);
+            assert_eq!(at(app, "c0"), None);
+            let top = shown(app).list.logical_scroll_top().item_ix;
+            assert_eq!(at(app, "c49"), Some(top));
         });
+    }
+
+    /// In Minimal its steps are folded away, unless there is nothing else of it.
+    #[gpui_kit::test]
+    fn a_helper_without_a_reply_shows_its_steps(cx: &mut TestAppContext) {
+        let (app, cx, sent) = chat(cx, true);
+        app.update(cx, |app, _| {
+            app.settings.chat_detail = crate::settings::ChatDetail::Minimal;
+        });
+        changed(&app, cx, "h", "Reading", 1);
+        click(cx, "worker-Look");
+        done(&app, cx, "h", true);
+        let steps = |app: &BunshnApp| {
+            let rows = shown(app).rows.iter();
+            rows.filter(|r| matches!(r.row, Row::Step(_))).count()
+        };
+        for (reply, want) in [(Some("Found it"), 0), (None, 2)] {
+            let say = |id, role, text: &str| Message {
+                id,
+                thread_id: t1(),
+                role,
+                text: text.into(),
+                created_at: 0,
+                message_id: None,
+            };
+            let call = |n: i32| ToolCall {
+                thread_id: t1(),
+                call_id: format!("c{n}"),
+                name: "Read".into(),
+                input_summary: "a.txt".into(),
+                input_json: String::new(),
+                ok: Some(true),
+                output_excerpt: None,
+                after_message_id: 1,
+                started_at: 0,
+                finished_at: None,
+            };
+            let mut messages = vec![say(1, Role::User, "Look")];
+            messages.extend(reply.map(|text| say(2, Role::Assistant, text)));
+            let timeline = bunshn_protocol::Timeline {
+                messages,
+                tool_calls: vec![call(1), call(2)],
+                ..Default::default()
+            };
+            app.update(cx, |app, cx| {
+                let key = shown(app).key.clone();
+                *app.chat_mut(Some(&key)).unwrap() = TimelineState::from_page(timeline, false, 0);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                assert_eq!(steps(app), want, "{reply:?}");
+                assert_eq!(shown(app).steps_only, reply.is_none());
+            });
+        }
+        drop(sent);
     }
 
     #[gpui_kit::test]
@@ -687,7 +737,7 @@ mod tests {
         };
         answer(cx, &read[0].1, "from Read", vec![inner(None)]);
         app.read_with(cx, |app, _| assert_eq!(texts(app), ["from Read", "in"]));
-        click(cx, "helper-step");
+        click(cx, "worker-deeper");
         let both = asked(&sent);
         assert_eq!(names(&both), ["in", "g"]);
         answer(cx, &both[0].1, "from in", Vec::new());

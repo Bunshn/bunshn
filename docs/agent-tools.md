@@ -85,6 +85,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 - It goes before a prompt (`[Bunshn: …]`, not stored in the chat), and only when it differs from what the session was told (`threads.reads_told`). After a failed turn, or a steered message that the harness refused, nobody knows whether it was told, so it is told again.
 - A new session, a lost one and a compaction begin from nothing, so it is told again. It is also in the instructions that a session starts with (`threads.reads_begun`), and is taken back after a compaction if it no longer holds. Grok does not say when it compacts.
+- A sub-thread that nobody has written to takes whether steps show from the nearest thread above it that has a value, not whether replies are read aloud: only the open chat is read.
 
 ### Questions
 

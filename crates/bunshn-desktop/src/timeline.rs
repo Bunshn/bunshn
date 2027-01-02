@@ -21,10 +21,11 @@ use crate::BunshnApp;
 use crate::cards::Ask;
 use crate::image_gallery::{MessageCache, Visibility};
 use crate::keymap::{Cmd, hint};
+use crate::msgbox::Seat;
 use crate::reports::{Passed, Report, latest};
 use crate::sidebar::icon;
 use crate::theme::{self, palette};
-use crate::turns::lay;
+use crate::turns::{Chat, lay};
 use crate::unsent::message;
 
 pub fn now_ms() -> i64 {
@@ -307,6 +308,8 @@ pub enum Row {
     Merge,
     /// The branch was rebased, which can be undone or must be pushed.
     Rebased,
+    /// At the end of a panel's chat: what its agent is at.
+    Working,
 }
 
 /// Where a row is in the frame it shares with those next to it.
@@ -359,6 +362,65 @@ fn moved_top(
     })
 }
 
+/// Bring `list` from the rows `old` to `new` in one splice. `hold` as in [`moved_top`].
+pub(crate) fn bring(list: &ListState, old: &[TlRow], new: &[TlRow], hold: bool) {
+    let Some((range, count)) = splice(old, new) else {
+        return;
+    };
+    // A card that moved takes the rows between with it in the splice, and the list
+    // would jump to the first of them: stay on the row that was at the top.
+    let top = list.logical_scroll_top();
+    let keep = (!list.is_following_tail())
+        .then(|| moved_top(old, new, &range, top.item_ix, hold))
+        .flatten();
+    list.splice(range, count);
+    if let Some((item_ix, same)) = keep {
+        let offset_in_item = if same { top.offset_in_item } else { px(0.) };
+        list.scroll_to(ListOffset {
+            item_ix,
+            offset_in_item,
+        });
+    }
+}
+
+/// The room between two rows of a chat.
+pub(crate) fn gap(above: Option<Row>, row: Row) -> Pixels {
+    px(match (above, row) {
+        // It goes on the frame above it, or the line.
+        (None, _) | (_, Row::Worker(_, Edge { first: false, .. })) => 0.,
+        (_, Row::Step(_) | Row::Thinking(_)) => 0.,
+        // It belongs to that text or head.
+        (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why(_)) => 4.,
+        _ => 14.,
+    })
+}
+
+/// A line of Bunshn's own in a chat.
+pub(crate) fn told_row(text: &str, goal: bool, pal: &theme::Palette) -> AnyElement {
+    if goal {
+        return crate::goal::render_note(text, pal);
+    }
+    let quiet = |d: Div| {
+        d.flex()
+            .text_size(px(crate::theme::text::SM))
+            .text_color(pal.muted_fg)
+    };
+    if text == CONTEXT_CLEARED {
+        let line = || div().flex_1().h(px(1.)).bg(pal.border);
+        return quiet(div())
+            .items_center()
+            .gap(px(10.))
+            .child(line())
+            .child(CONTEXT_CLEARED)
+            .child(line())
+            .into_any_element();
+    }
+    quiet(div())
+        .justify_center()
+        .child(text.to_owned())
+        .into_any_element()
+}
+
 /// A thread under this one, with a row in the chat.
 pub struct Kid<'a> {
     pub id: &'a str,
@@ -395,7 +457,7 @@ pub fn with_workers(
 
 /// Workers one after another share a frame. In it the older ones that `may` fold do, unless the
 /// user opened them.
-fn blocks(
+pub(crate) fn blocks(
     rows: Vec<TlRow>,
     may: impl Fn(u64) -> bool,
     open: &std::collections::HashSet<u64>,
@@ -490,7 +552,7 @@ pub fn with_cards(rows: Vec<TlRow>, tl: &TimelineState, kids: &[Kid]) -> Vec<TlR
 }
 
 /// The cards about notes go below the reply of a turn that has ended.
-fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow> {
+pub(crate) fn notes_last(rows: Vec<TlRow>, tl: &TimelineState, working: bool) -> Vec<TlRow> {
     let is_note =
         |r: &TlRow| matches!(r.row, Row::Item(a) if matches!(tl.items[a.ix], Item::Note { .. }));
     if !rows.iter().any(is_note) {
@@ -574,7 +636,7 @@ pub struct TimelineState {
     new_note: Option<NoteCard>,
 }
 
-fn is_cleared(i: &Item) -> bool {
+pub(crate) fn is_cleared(i: &Item) -> bool {
     matches!(i, Item::Msg { role: Role::System, text, .. } if text == CONTEXT_CLEARED)
 }
 
@@ -675,6 +737,51 @@ impl TimelineState {
         }
         st.plan = t.plan;
         st
+    }
+
+    /// It is the chat `old`, asked for again: what the user opened stays open, and a message is
+    /// the same one.
+    pub(crate) fn follows(&mut self, mut old: Self) {
+        // A line is known by its first step, and the oldest steps may be gone.
+        let there = |i: &Item| self.items.iter().any(|n| n.key() == i.key());
+        let mut line = None;
+        for i in &old.items {
+            match i {
+                Item::Tool(_) if there(i) => {
+                    if let Some(open) = line {
+                        old.line_open.entry(i.key()).or_insert(open);
+                    }
+                    break;
+                }
+                Item::Tool(_) => line = old.line_open.get(&i.key()).copied().or(line),
+                _ => line = None,
+            }
+        }
+        let mut keys = std::collections::HashMap::new();
+        let mut open = std::collections::HashSet::new();
+        for i in old.items {
+            match i {
+                Item::Msg {
+                    id: Some(id), key, ..
+                } => drop(keys.insert(id, key)),
+                Item::Tool(t) if t.expanded => drop(open.insert(t.call_id)),
+                _ => {}
+            }
+        }
+        for i in &mut self.items {
+            match i {
+                Item::Msg {
+                    id: Some(id), key, ..
+                } => *key = keys.get(id).copied().unwrap_or(*key),
+                Item::Tool(t) => t.expanded = open.contains(&t.call_id),
+                _ => {}
+            }
+        }
+        self.line_open = old.line_open;
+        self.turn_open = old.turn_open;
+        self.older_open = old.older_open;
+        self.layouts = old.layouts;
+        self.words = old.words;
     }
 
     /// The newest page of a thread (or an older one, for [`Self::prepend`]).
@@ -1358,26 +1465,11 @@ impl BunshnApp {
             row: Row::Unsent(key, mark),
             muted: false,
         }));
-        if let Some((range, count)) = splice(&self.tl_rows, &rows) {
-            let hold = self.tl.shown.is_some();
-            // A card that moved takes the rows between with it in the splice, and the list
-            // would jump to the first of them: stay on the row that was at the top.
-            let top = self.tl_list.logical_scroll_top();
-            let keep = (!self.tl_list.is_following_tail())
-                .then(|| moved_top(&self.tl_rows, &rows, &range, top.item_ix, hold))
-                .flatten();
-            self.tl_list.splice(range, count);
-            if let Some((item_ix, same)) = keep {
-                let offset_in_item = if same { top.offset_in_item } else { px(0.) };
-                self.tl_list.scroll_to(ListOffset {
-                    item_ix,
-                    offset_in_item,
-                });
-            }
-        }
+        let hold = self.tl.shown.is_some();
+        bring(&self.tl_list, &self.tl_rows, &rows, hold);
         self.tl_rows = rows;
         self.kids.batches = batches;
-        laid.names = self.names();
+        laid.names = self.names(&root);
         laid.reported = reported;
         self.tl_laid = laid;
     }
@@ -1431,6 +1523,7 @@ impl BunshnApp {
             return div().into_any_element();
         };
         let pal = palette(cx);
+        let chat = self.open_chat();
         let items = &self.tl.items;
         let image_workspace = || self.image_workspace().map(Rc::<Path>::from);
         let el = match row {
@@ -1445,18 +1538,14 @@ impl BunshnApp {
                         .on_click(cx.listener(|app, _, _, cx| app.load_earlier(cx))),
                 )
                 .into_any_element(),
-            Row::Step(_) | Row::Thinking(_) => self.render_step(row, cx),
-            Row::Line(a, _, open) => self.render_step_line(a, open, cx),
+            Row::Step(_) | Row::Thinking(_) => self.render_step(&chat, row, cx),
+            Row::Line(a, _, open) => self.render_step_line(&chat, a, open, cx),
             Row::Plan => match self.tl.plan.as_deref() {
                 Some(p) => self.render_plan(p, working, cx),
                 None => div().into_any_element(),
             },
-            Row::Turn(a, _) => self.render_turn_head(a, cx),
-            Row::Why(a) => div()
-                .text_size(px(theme::text::MD))
-                .text_color(pal.error_fg)
-                .children(self.tl_laid.whys.get(a.ix).cloned())
-                .into_any_element(),
+            Row::Turn(a, _) => self.render_turn_head(&chat, a, cx),
+            Row::Why(a) => crate::turns::why_row(&chat, a, &pal),
             Row::Links(a, b, changed) => {
                 let changed = changed.and_then(|t| self.turns.get(t));
                 self.render_links(a.ix..b.ix + 1, changed, &self.thread_root(), cx)
@@ -1547,33 +1636,9 @@ impl BunshnApp {
                     Some(id) => self.render_note(id, card, cx),
                     None => div().into_any_element(),
                 },
-                Some(item) if is_cleared(item) => {
-                    let line = || div().flex_1().h(px(1.)).bg(pal.border);
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .text_size(px(crate::theme::text::SM))
-                        .text_color(pal.muted_fg)
-                        .child(line())
-                        .child(CONTEXT_CLEARED)
-                        .child(line())
-                        .into_any_element()
-                }
                 Some(Item::Msg {
-                    goal: true, text, ..
-                }) => crate::goal::render_note(text, &pal),
-                Some(Item::Msg {
-                    role: Role::System,
-                    text,
-                    ..
-                }) => div()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(crate::theme::text::SM))
-                    .text_color(pal.muted_fg)
-                    .child(text.clone())
-                    .into_any_element(),
+                    role, text, goal, ..
+                }) if *goal || *role == Role::System => told_row(text, *goal, &pal),
                 Some(Item::Msg {
                     text, at, prepared, ..
                 }) => {
@@ -1644,11 +1709,11 @@ impl BunshnApp {
                     .into_any_element(),
                 None => div().into_any_element(),
             },
-            Row::Error => self.render_turn_error(cx),
+            Row::Error => self.render_turn_error(&chat, cx),
             Row::Settle => self.render_settle(cx),
             Row::Worker(key, edge) => self.render_worker(key, edge, cx),
             Row::Subs(key, open) => self.render_subs(key, open, cx),
-            Row::Older(key, n, open) => self.render_older(key, n, open, cx),
+            Row::Older(key, n, open) => self.render_older(None, key, n, open, cx),
             Row::Beside(key) => self.render_beside(key, cx),
             Row::Failed(run) => self.render_failed_action(run, cx),
             Row::Unsent(key, mark) => self.render_unsent(key, mark, cx),
@@ -1662,18 +1727,12 @@ impl BunshnApp {
                 Some(r) => self.render_rebased(r, cx),
                 None => div().into_any_element(),
             },
+            // The line above the message box says it.
+            Row::Working => div().into_any_element(),
         };
         let above = ix.checked_sub(1).and_then(|i| self.tl_rows.get(i));
-        let gap = match (above.map(|r| r.row), row) {
-            // It goes on the frame above it, or the line.
-            (None, _) | (_, Row::Worker(_, Edge { first: false, .. })) => 0.,
-            (_, Row::Step(_) | Row::Thinking(_)) => 0.,
-            // It belongs to that text or head.
-            (Some(Row::Item(_)), Row::Line(..)) | (Some(Row::Turn(..)), Row::Why(_)) => 4.,
-            _ => 14.,
-        };
         self.chat_row()
-            .pt(px(gap))
+            .pt(gap(above.map(|r| r.row), row))
             .when(muted, |d| d.opacity(0.5))
             .child(el)
             .into_any_element()
@@ -1692,20 +1751,29 @@ impl BunshnApp {
             .line_height(relative(self.settings.chat_line_height.factor()))
     }
 
-    fn render_turn_error(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(s) = self.stop_on_screen() {
-            return self.render_stop(s, cx);
+    pub(crate) fn render_turn_error(&self, chat: &Chat, cx: &mut Context<Self>) -> AnyElement {
+        let Some(t) = chat.thread else {
+            return div().into_any_element();
+        };
+        if let Some(s) = self.stop_of(&t.id) {
+            return self.render_stop(t, s, cx);
         }
-        if let Some(e) = self.tl.turn_error.clone().filter(|e| e != "interrupted") {
-            return self.render_error_card(&e, cx);
+        let seat = match chat.of {
+            Some(_) => Seat::Panel(t.id.clone()),
+            None => Seat::Main,
+        };
+        let error = chat.tl.turn_error.as_deref();
+        if let Some(e) = error.filter(|e| *e != "interrupted") {
+            return self.render_error_card(t, &seat, e, cx);
         }
         // Resend the turn's prompt as it was, or put it in the composer to change first.
-        let actions = self
+        let actions = chat
             .tl
             .last_prompt()
-            .filter(|_| self.tl.turn_error.is_some() && self.idle() && self.connected())
+            .filter(|_| error.is_some() && self.takes_more(t))
             .map(|p| {
                 let (retry, edit) = (p.to_owned(), p.to_owned());
+                let (to, back) = (t.id.clone(), t.id.clone());
                 [
                     Button::new("turn-retry")
                         .ghost()
@@ -1713,9 +1781,7 @@ impl BunshnApp {
                         .icon(icon("rotate-ccw"))
                         .label("Retry")
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            if let Some(id) = app.selected.clone() {
-                                app.send_message(message(id, retry.clone()), window, cx);
-                            }
+                            app.send_message(message(to.clone(), retry.clone()), window, cx);
                         })),
                     Button::new("turn-edit")
                         .ghost()
@@ -1723,10 +1789,10 @@ impl BunshnApp {
                         .icon(icon("pencil"))
                         .label("Edit and resend")
                         .on_click(cx.listener(move |app, _, window, cx| {
-                            if let Some(id) = app.selected.clone() {
-                                app.restore(message(id, edit.clone()), window, cx);
+                            app.restore(message(back.clone(), edit.clone()), window, cx);
+                            if let Some(b) = app.msg_box(&seat) {
+                                b.input.clone().update(cx, |i, cx| i.focus(window, cx));
                             }
-                            app.input.update(cx, |i, cx| i.focus(window, cx));
                         })),
                 ]
             });
@@ -2235,6 +2301,7 @@ mod tests {
                     Row::Older(_, n, _) => format!("older{n}"),
                     Row::Merge => "merge".to_owned(),
                     Row::Rebased => "rebased".to_owned(),
+                    Row::Working => "working".to_owned(),
                 };
                 if r.muted { format!("~{s}") } else { s }
             })

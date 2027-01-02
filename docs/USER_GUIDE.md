@@ -251,7 +251,7 @@ flowchart TD
   behind a page, a dialog or a picture. A question is
   one line, or one line with a count; **Open** leads to it in the Sub-threads tool. A request that
   is open in a panel shows only there, unless you scroll away from it. Nothing opens by itself. Ctrl+Shift+N goes through all that waits.
-- **Panels:** the **Threads** tab beside the chat shows several sub-threads at once, each in its
+- **Panels:** the **Sub-threads** tool beside the chat has a tab for each open sub-thread, with its
   own panel ([more](#thread-panels)). "…" on a panel opens the sub-thread in full, and has what a
   right click in the thread list has, such as Rename, Settle and Merge.
 - **In the thread list** a main thread shows the most urgent mark of itself and its sub-threads: a
@@ -488,7 +488,8 @@ git answer.
   - Minimal: only the final reply of each turn.
 
   What needs you, questions, errors, changed files and sub-thread cards always show, as do the
-  buttons at the end of a turn for what the agent showed, wrote on a page or started.
+  buttons at the end of a turn for what the agent showed, wrote on a page or started. The panels of
+  sub-threads follow it too.
 - **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
@@ -506,6 +507,10 @@ git answer.
 
 Open one from the "+" menu at the end of the tabs. The selected tab has a ×; middle-click closes
 any tab. The maximise button lets the tools take the chat's place.
+
+Where not all tabs fit, those that do are shown whole, always with the selected one, and **3 more**
+after them opens a list of all: click one, or use the arrows, Enter and Esc. The keyboard stays where
+you were typing. A dot on the button means that a tab you do not see has something for you.
 
 **Arrange them** by dragging a tab: into another group, to an edge of a group for a new one, below
 the chat, or out of the window for a window of its own. Ctrl+K has the same moves: type "move" and
@@ -582,20 +587,32 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
 
 ### Thread panels
 
-- A sub-thread that the open chat starts opens its panel by itself. That never switches tabs, opens
-  hidden tools or takes the keyboard. Helpers and sub-threads of sub-threads open when you
-  click them.
-- **Threads** lists the sub-threads below the chat: those that need you first, then the working ones,
-  then the last 5 that finished and those with a panel. Settled and older ones are under **Finished**.
-  The button says how many need you or work. Pick a thread to open or show its panel. **Tidy** puts
-  the even grid back.
-- Drag a panel's title to another edge to split, or to the middle to make tabs; drag the dividers to
-  resize. No panel gets smaller than 360 by 280: where there is no room it becomes a tab, and in a
-  narrower group only the one you used last shows.
+- The sub-threads of a chat are tabs, which work as those of the [tools](#tools). The mark before
+  the name says how the thread stands: a yellow dot when it needs you, and signs for working,
+  finished and failed. A small dot after the name: there is something you have not seen. A pencil:
+  a message there is not sent yet.
+- A panel shows its chat as the main chat does: "Agent's work", fonts, sizes, timestamps, and
+  **Retry** or **Try again** after a turn that failed. Its text is as wide as the panel. A helper that
+  gave no reply shows its steps whatever you chose. **View diff** opens the sub-thread in full.
+- A sub-thread that the open chat starts opens its tab by itself, last and behind the one in front.
+  It never switches tabs, opens hidden tools or takes the keyboard. Helpers and sub-threads of
+  sub-threads open when you click them.
+- "+" after the last tab lists the sub-threads below the chat that have no tab beside it: those that
+  need you first, then the working ones, then the last 5 that finished. Settled and older ones are
+  under **Finished**. Beside "+" is how many need you or work. Pick a thread to open its panel, or
+  start one with **New sub-thread**.
+- With more tabs than fit, the list behind **3 more** has them all, each with its full name, how long
+  it has worked or when it ended. A dot or a pencil beside the button is for a tab you do not see.
+- **As tabs** and **Side by side**, in the same menu, arrange the open chat that way at once. The one
+  you pick also holds for every chat that you have not arranged yourself, on this computer.
+- Drag a tab along its row to move it, to an edge to split, or to the middle of another panel to join
+  it; drag the dividers to resize. Side by side, each panel has a button to enlarge it. No panel gets
+  smaller than 360 by 280: where there is no room it becomes a tab, and in a narrower group only the
+  one you used last shows, with the others as tabs above it.
 - The message box is full in the panel you type in, and one line in the others.
 - A panel stays when its thread ends, until you close it. Closing does not stop the thread.
   Archiving or deleting the thread removes its panel.
-- Each chat keeps its own arrangement, also after a restart.
+- A chat that you arranged yourself keeps its arrangement, also after a restart.
 
 ### What an agent shows you
 
@@ -980,7 +997,7 @@ In context:
 | Terminal | Ctrl+Shift+C or Ctrl+C with a selection / Ctrl+Shift+V | copy / paste |
 | Overview, diagram viewer | Ctrl+wheel | zoom |
 | Tools | middle-click a tab | close it |
-| Thread panels | middle-click a title | close it |
+| Thread panels | middle-click a tab | close it |
 
 ## Platform support
 

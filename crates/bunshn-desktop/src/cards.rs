@@ -275,13 +275,12 @@ impl BunshnApp {
         &self,
         ix: usize,
         q: Quoted,
+        reader: Option<&bunshn_protocol::Thread>,
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> Div {
         let id = bunshn_protocol::ThreadId(q.thread);
-        let agent = self
-            .selected_thread()
-            .map_or("the agent", |t| t.provider.agent());
+        let agent = reader.map_or("the agent", |t| t.provider.agent());
         let known = self.threads.iter().any(|t| t.id == id);
         let said = q.said.into_iter().map(|(who, text)| {
             div()
@@ -373,11 +372,11 @@ impl BunshnApp {
         d
     }
 
-    /// All that went into a step of the open chat and came back.
-    pub(crate) fn step_body(&self, t: &ToolItem, pal: &Palette) -> Div {
+    /// All that went into a step of an agent at work in `root`, and came back.
+    pub(crate) fn step_body(&self, t: &ToolItem, root: &str, pal: &Palette) -> Div {
         let shown = t.shown.get_or_init(|| {
             let thread = |id: &str| self.thread_label(id);
-            Box::new(Ask::step(t, &self.thread_root(), &thread))
+            Box::new(Ask::step(t, root, &thread))
         });
         shown
             .render(&t.call_id, pal)

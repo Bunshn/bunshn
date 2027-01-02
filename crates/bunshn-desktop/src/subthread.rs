@@ -4,20 +4,26 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
-use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
-use bunshn_client::workers::{Load, State, Worker, busy_deeper, is_helper, is_worker};
+use bunshn_client::turn::Detail;
+use bunshn_client::words::{UNFINISHED, error_text, one_line};
+use bunshn_client::workers::{Load, State, busy_deeper, is_worker};
 use bunshn_protocol::{
     MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::cards::{glyph, mono};
+use crate::diff::Bubble;
 use crate::msgbox::{MsgBox, Seat};
 use crate::panes::{Key, Open, Panes};
-use crate::sidebar::spinner;
-use crate::theme::{Palette, palette};
-use crate::timeline::{Item, Kid, Row, TimelineState, ToolItem, hash};
+use crate::reports::latest;
+use crate::theme::palette;
+use crate::timeline::{
+    At, Item, Kid, Row, TimelineState, TlRow, ToolItem, blocks, bring, gap, hash, hover_time,
+    notes_last, told_row, with_cards, with_workers,
+};
+use crate::turns::{Chat, Laid, lay};
+use crate::workers::helper_key;
 use crate::{BunshnApp, TIMELINE_PAGE};
 
 /// The sub-threads that were started together, by the key of the first ([`hash`] of its id).
@@ -118,6 +124,15 @@ pub(crate) fn result_line(
         })
     };
     (running.or_else(latest).unwrap_or_default(), String::new())
+}
+
+/// The line that says which chat a thread was started from.
+fn is_origin(i: &Item) -> bool {
+    let says = |text: &str| {
+        let all = ["Started from \u{201c}", "Side chat about \u{201c}"];
+        all.iter().any(|s| text.starts_with(s))
+    };
+    matches!(i, Item::Msg { role: Role::System, text, .. } if says(text))
 }
 
 impl BunshnApp {
@@ -242,13 +257,15 @@ impl BunshnApp {
                     users_before,
                 })) => {
                     let mut tl = TimelineState::from_page(timeline, more, users_before);
-                    let old = app.kids.tl.remove(&id);
-                    // The page does not say it, and its turns are known already.
-                    tl.turn_error = old.and_then(|old| old.turn_error);
+                    if let Some(mut old) = app.kids.tl.remove(&id) {
+                        // The page does not say it, and its turns are known already.
+                        tl.turn_error = old.turn_error.take();
+                        tl.follows(old);
+                    }
                     app.kids.tl.insert(id.clone(), tl);
-                    if let Some(p) = app.kids.panes.of(&id) {
+                    if let Some(p) = app.kids.panes.get_mut(&Key::Thread(id.clone())) {
                         // Its rows are not those of the reply alone.
-                        p.list.reset(0);
+                        p.clear_rows();
                     }
                     app.sync_kid_list();
                     app.load_kid_turns(id, cx);
@@ -292,38 +309,138 @@ impl BunshnApp {
         self.pane_in_sight(&Key::Thread(id.clone()), cx)
     }
 
-    /// The rows of a panel's chat, without those that wait for the server.
-    fn kid_chat_rows(&self, p: &Open) -> usize {
-        match &p.agent {
-            Some(a) => {
-                let ended = |w: Worker| w.state == State::Done;
-                let end = !self.helper_state(a.n).is_some_and(ended);
-                a.tl.items.len() + usize::from(end)
-            }
-            None => self.kids.tl.get(&p.thread).map_or(0, |tl| {
-                let mut all = self.threads.iter();
-                let working = all.any(|t| t.id == p.thread && t.status == ThreadStatus::Working);
-                let last = working || tl.turn_error.is_some();
-                tl.items.len() + usize::from(tl.live.is_some()) + usize::from(last)
-            }),
+    /// Bring each panel's list in line with its rows. A panel in sight does so as it draws.
+    pub(crate) fn sync_kid_list(&mut self) {
+        let keys: Vec<Key> = self.kids.panes.open.iter().map(|p| p.key.clone()).collect();
+        for key in keys {
+            self.sync_pane(&key);
         }
     }
 
-    /// Bring each panel's list in line with its rows.
-    pub(crate) fn sync_kid_list(&self) {
-        for p in &self.kids.panes.open {
-            let rows = self.kid_chat_rows(p);
-            // After them, those that wait for the server.
-            let waiting = match p.agent {
-                Some(_) => 0,
-                None => self.waiting_in(&MessageTo::Thread(p.thread.clone())).len(),
-            };
-            let (old, new) = (p.list.item_count(), rows + waiting);
-            let keep = old.min(new);
-            if old != new {
-                p.list.splice(keep..old, new - keep);
-            }
+    /// The same for one.
+    pub(crate) fn sync_pane(&mut self, key: &Key) {
+        let working = self.pane_works(key);
+        let Some(p) = self.kids.panes.get_mut(key) else {
+            return;
+        };
+        if let Some(a) = &mut p.agent
+            && p.working
+            && !working
+        {
+            // As at the end of a thread's turn: it folds.
+            a.tl.turn_open.remove(&a.tl.turn_key());
         }
+        p.working = working;
+        let (rows, laid, steps_only) = self.pane_rows(key).unwrap_or_default();
+        if let Some(p) = self.kids.panes.get_mut(key) {
+            bring(&p.list, &p.rows, &rows, true);
+            (p.rows, p.laid, p.steps_only) = (rows, laid, steps_only);
+        }
+    }
+
+    /// Whether the agent of a panel is at work. Of a helper its chat learns how it ended.
+    fn pane_works(&mut self, key: &Key) -> bool {
+        let n = match key {
+            Key::Agent(n) => *n,
+            Key::Thread(id) => {
+                let t = self.threads.iter().find(|t| t.id == *id);
+                return t.is_some_and(|t| t.status == ThreadStatus::Working);
+            }
+        };
+        let Some(w) = self.helper_state(n) else {
+            return false;
+        };
+        let agent = self.kids.panes.get_mut(key).and_then(|p| p.agent.as_mut());
+        if let Some(a) = agent {
+            a.tl.turn_error = match w.state {
+                State::Failed => Some(w.line),
+                State::Stopped => Some("interrupted".into()),
+                _ => None,
+            };
+        }
+        w.state == State::Working
+    }
+
+    /// The chat of a panel.
+    pub(crate) fn pane_chat<'a>(&'a self, p: &'a Open) -> Option<Chat<'a>> {
+        let thread = self.threads.iter().find(|t| t.id == p.thread)?;
+        let tl = match &p.agent {
+            Some(a) => &a.tl,
+            None => self.kids.tl.get(&p.thread)?,
+        };
+        Some(Chat {
+            of: Some(&p.key),
+            tl,
+            laid: &p.laid,
+            thread: Some(thread),
+            root: self.thread_dir(thread),
+        })
+    }
+
+    /// The room for the text of a panel.
+    pub(crate) fn pane_text_w(&self, p: &Open) -> f32 {
+        let width = match p.width {
+            0. => self.panel_w,
+            w => w,
+        };
+        width - 32.
+    }
+
+    /// The rows of a panel, laid out as those of the open chat, and whether a helper gave no
+    /// reply, so that its steps show whatever is chosen.
+    fn pane_rows(&self, key: &Key) -> Option<(Vec<TlRow>, Laid, bool)> {
+        let p = self.kids.panes.get(key)?;
+        let chat = self.pane_chat(p)?;
+        let (tl, working, helper) = (chat.tl, p.working, p.agent.is_some());
+        let none = Vec::new();
+        let turns = self.kids.turns.get(&p.thread).filter(|_| !helper);
+        let turns = turns.unwrap_or(&none);
+        let line = |row| TlRow { row, muted: false };
+        // A card at the end says what can be done; of these there is nothing to do.
+        let error = tl.turn_error.as_deref();
+        let no_card = helper || error == Some(UNFINISHED);
+        let stop = !helper && self.stop_of(&p.thread).is_some();
+        let mut rows = tl.rows(turns);
+        rows.retain(|r| match r.row {
+            // The line above the chat says it.
+            Row::LoadEarlier => false,
+            Row::Error => stop || !no_card,
+            // The chat it was started from is beside this one.
+            Row::Item(a) => !is_origin(&tl.items[a.ix]),
+            _ => true,
+        });
+        if stop && !rows.iter().any(|r| r.row == Row::Error) {
+            rows.push(line(Row::Error));
+        }
+        let rows = with_workers(rows, tl, helper_key);
+        let rows = notes_last(with_cards(rows, tl, &[]), tl, working);
+        let turn = &tl.items[tl.turn_start(tl.items.len())..];
+        let reply = |i: &Item| matches!(i, Item::Msg { role, .. } if *role == Role::Assistant);
+        let steps_only = helper && !working && turn.len() > 1 && !turn.iter().any(reply);
+        let detail = match steps_only {
+            true => Detail::ShowAll,
+            false => self.settings.chat_detail.into(),
+        };
+        let errors = &self.turn_errors;
+        let (mut rows, mut laid) = lay(rows, tl, detail, working, turns, errors, |_| false);
+        // The card about it says why.
+        if stop || !no_card && error.is_some_and(|e| e != "interrupted") {
+            let last = tl.turn_key();
+            rows.retain(|r| !matches!(r.row, Row::Why(a) if a.key == last));
+        }
+        let folds = self.pane_folds(&chat);
+        let mut rows = blocks(rows, |key| folds.contains(&key), &tl.older_open);
+        if working {
+            rows.push(line(Row::Working));
+        }
+        if !helper {
+            let waiting = self.waiting_in(&MessageTo::Thread(p.thread.clone()));
+            let waiting = waiting.into_iter();
+            rows.extend(waiting.map(|(key, mark)| line(Row::Unsent(key, mark))));
+        }
+        laid.names = self.names(&chat.root);
+        laid.reported = latest(tl);
+        Some((rows, laid, steps_only))
     }
 
     /// The box of a sub-thread's panel, made once: its draft stays with its sub-thread.
@@ -359,31 +476,6 @@ impl BunshnApp {
         self.show_pane(id, window, cx);
     }
 
-    /// The last row of a helper: the spinner while its call runs, why it ended if not well.
-    fn render_helper_end(&self, n: u64, pal: &Palette) -> AnyElement {
-        let small = px(crate::theme::text::SM);
-        match self.helper_state(n) {
-            Some(w) if w.state == State::Working => {
-                div().flex().child(spinner(pal, 14.)).into_any_element()
-            }
-            Some(w) if w.state == State::Stopped => div()
-                .text_size(small)
-                .text_color(pal.muted_fg)
-                .child(w.line)
-                .into_any_element(),
-            Some(w) if w.state == State::Failed => div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .text_size(small)
-                .text_color(pal.error_fg)
-                .child(glyph("circle-x", 13., pal.error_fg))
-                .child(div().min_w_0().child(w.line))
-                .into_any_element(),
-            _ => div().into_any_element(),
-        }
-    }
-
     /// One row of a panel's chat.
     pub(crate) fn render_kid_row(
         &self,
@@ -392,187 +484,153 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
+        let nothing = || div().into_any_element();
         let Some(p) = self.kids.panes.get(key) else {
-            return div().into_any_element();
+            return nothing();
         };
-        let helper = p.agent.as_ref();
-        let t = self.threads.iter().find(|t| t.id == p.thread);
-        let tl = match helper {
-            Some(a) => Some(&a.tl),
-            None => self.kids.tl.get(&p.thread),
+        let (Some(chat), Some(&TlRow { row, muted })) = (self.pane_chat(p), p.rows.get(ix)) else {
+            return nothing();
         };
-        let (Some(t), Some(tl)) = (t, tl) else {
-            return div().into_any_element();
-        };
-        // The chat it was started from is beside this one, and an allowed step is right here.
-        let implied = match tl.items.get(ix) {
-            Some(Item::Msg {
-                role: Role::System,
-                text,
-                ..
-            }) => ["Started from \u{201c}", "Side chat about \u{201c}"]
-                .iter()
-                .any(|s| text.starts_with(s)),
-            _ => tl.asked(ix) || tl.allowed(ix),
-        };
-        if implied {
-            return div().into_any_element();
-        }
-        if helper.is_none() {
-            let waiting = self.waiting_in(&MessageTo::Thread(t.id.clone()));
-            // Not asked of the list, which is drawing.
-            let first = self.kid_chat_rows(p);
-            if let Some(&(unsent, mark)) = ix.checked_sub(first).and_then(|i| waiting.get(i)) {
-                let el = self.render_unsent(unsent, mark, cx);
-                return self.chat_row().pb(px(8.)).child(el).into_any_element();
-            }
-        }
-        let small = px(crate::theme::text::SM);
-        let row = match (tl.items.get(ix), &tl.live) {
-            (None, Some(live)) if ix == tl.items.len() => self
-                .chat_markdown(&format!("kidp-live-{}", t.id.0), &live.text, None, &pal, cx)
-                .into_any_element(),
-            (None, _) if let Some(a) = helper => self.render_helper_end(a.n, &pal),
-            (None, _) => match &tl.turn_error {
-                Some(e) => div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_size(small)
-                    .text_color(pal.error_fg)
-                    .child(glyph("circle-x", 13., pal.error_fg))
-                    .child(div().min_w_0().child(error_text(e)))
-                    .into_any_element(),
-                None => div().flex().child(spinner(&pal, 14.)).into_any_element(),
+        let (tl, turns) = (chat.tl, self.kids.turns.get(&p.thread));
+        let turn = |n: usize| turns?.get(n);
+        let el = match row {
+            Row::Step(_) | Row::Thinking(_) => self.render_step(&chat, row, cx),
+            Row::Line(a, _, open) => self.render_step_line(&chat, a, open, cx),
+            Row::Turn(a, _) => self.render_turn_head(&chat, a, cx),
+            Row::Why(a) => crate::turns::why_row(&chat, a, &pal),
+            Row::Plan => match tl.plan.as_deref() {
+                Some(plan) => self.render_plan(plan, p.working, cx),
+                None => nothing(),
             },
-            (
-                Some(Item::Msg {
-                    role, text, key, ..
-                }),
-                _,
-            ) if *role == Role::User => {
-                // A helper's words are text: no report card, no files.
-                if let Some(item) = tl.items.get(ix).filter(|_| helper.is_none())
-                    && let Some(report) = item.report()
-                {
-                    let mut all = tl.items.iter().rev();
-                    let last = all.find(|i| i.report().is_some_and(|r| r.kid == report.kid));
-                    let last = last.is_some_and(|i| i.key() == *key);
-                    let card = self.render_report(item, report, last, Some(t.id.clone()), cx);
-                    return self.chat_row().pb(px(10.)).child(card).into_any_element();
-                }
-                let (files, text) = match helper {
-                    Some(_) => (Vec::new(), text.as_str().into()),
-                    None => bunshn_protocol::split_attachments(text),
-                };
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(4.))
-                    .when(!files.is_empty(), |d| {
-                        d.child(self.render_sent_files(&t.id, &files, cx))
-                    })
-                    .when(!text.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .max_w(relative(0.85))
-                                .px_3()
-                                .py(px(6.))
-                                .rounded(px(12.))
-                                .bg(pal.message_surface)
-                                .children(crate::review::said(&text, &pal, |parts| {
-                                    parts.iter().map(|p| p.clone().into_any_element()).collect()
-                                })),
-                        )
-                    })
-                    .into_any_element()
+            Row::Changed(n) => match turn(n) {
+                Some(t) => self.render_changed_row(t, cx),
+                None => nothing(),
+            },
+            Row::User(a, n) => {
+                let reverted = p.agent.is_none() && turn(n).is_some_and(|t| t.reverted);
+                self.render_pane_item(p, &chat, a, reverted, false, cx)
             }
-            (
-                Some(Item::Msg {
-                    role,
-                    text,
-                    key,
-                    id,
-                    ..
-                }),
-                _,
-            ) if *role == Role::Assistant => {
-                // A helper's rows are built anew with each answer, so not by their keys.
-                let md = match helper {
-                    Some(p) => format!(
-                        "helper-{}-{}-{}",
-                        t.id.0,
-                        p.open.call_id,
-                        id.unwrap_or_default()
-                    ),
-                    None => format!("kidp-{key}"),
-                };
-                self.chat_markdown(&md, text, Some(&t.id), &pal, cx)
-                    .into_any_element()
+            Row::Item(a) => {
+                let next = p.rows.get(ix + 1);
+                let lined = next.is_some_and(|r| matches!(r.row, Row::Line(..)));
+                self.render_pane_item(p, &chat, a, false, lined, cx)
             }
-            (
-                Some(Item::Msg {
-                    passed: Some(p),
-                    key,
-                    ..
-                }),
-                _,
-            ) => p.render(*key, &pal),
-            (Some(Item::Msg { text, .. }), _) => div()
-                .text_size(small)
-                .text_color(pal.muted_fg)
-                .child(text.clone())
-                .into_any_element(),
-            (Some(Item::HandedOver { info, .. }), _) => self.render_handed_over(&t.id, info, cx),
-            (Some(Item::Note { card, .. }), _) => self.render_note(&t.id, card, cx),
-            (Some(Item::Tool(tool)), _) => {
-                let d = describe(
-                    &tool.name,
-                    &tool.summary,
-                    &tool.input_json,
-                    &self.thread_dir(t),
-                    &|id| self.thread_label(id),
-                );
-                let failed = tool.ok == Some(false);
-                let line = div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(22.))
-                    .text_size(small)
-                    .text_color(pal.muted_fg)
-                    .child(glyph(
-                        if failed { "circle-x" } else { d.icon },
-                        13.,
-                        if failed { pal.error_fg } else { pal.muted_fg },
-                    ))
-                    .child(
-                        div()
-                            .flex_none()
-                            .child(tool.ok.map_or(d.verb_run, |ok| ended_verb(d.verb, ok))),
-                    )
-                    .child(mono(d.target, 12.).min_w_0().truncate());
-                if is_helper(&tool.name) && self.helpers.opens(&t.id, &tool.call_id) {
-                    let (thread, call) = (t.id.clone(), tool.call_id.clone());
-                    line.id(("helper-step", ix))
-                        .debug_selector(|| "helper-step".into())
-                        .cursor_pointer()
-                        .hover(|s| s.bg(pal.card))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.open_helper(thread.clone(), call.clone(), window, cx)
-                        }))
+            Row::Live => match &tl.live {
+                Some(live) => {
+                    let id = format!("kidp-live-{}", p.thread.0);
+                    self.chat_markdown(&id, &live.text, None, &pal, cx)
+                        .stream_fade(!crate::theme::reduce_motion())
                         .into_any_element()
-                } else {
-                    line.into_any_element()
                 }
-            }
-            (Some(Item::Approval(a)), _) => {
-                let card = self.render_approval(a, Some(t), cx);
-                crate::ask::noted(card, a, &p.cards).into_any_element()
-            }
+                None => nothing(),
+            },
+            Row::Error => self.render_turn_error(&chat, cx),
+            Row::Worker(row, edge) => self.render_pane_worker(&chat, row, edge, cx),
+            Row::Older(row, n, open) => self.render_older(chat.of, row, n, open, cx),
+            Row::Unsent(unsent, mark) => self.render_unsent(unsent, mark, cx),
+            Row::Working => self.render_pane_line(&chat, cx),
+            // Those of the open chat alone.
+            Row::LoadEarlier
+            | Row::Links(..)
+            | Row::Settle
+            | Row::Subs(..)
+            | Row::Beside(_)
+            | Row::Failed(_)
+            | Row::Waiting
+            | Row::Setup
+            | Row::Merge
+            | Row::Rebased => nothing(),
         };
-        self.chat_row().pb(px(8.)).child(row).into_any_element()
+        let above = ix.checked_sub(1).and_then(|i| p.rows.get(i));
+        self.chat_row()
+            .pt(gap(above.map(|r| r.row), row))
+            .when(muted, |d| d.opacity(0.5))
+            .child(el)
+            .into_any_element()
+    }
+
+    /// A message, a request or a note in a panel's chat. `lined`: the line of what was done for it
+    /// stands right below.
+    fn render_pane_item(
+        &self,
+        p: &Open,
+        chat: &Chat,
+        a: At,
+        reverted: bool,
+        lined: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        let (Some(item), Some(t)) = (chat.tl.items.get(a.ix), chat.thread) else {
+            return div().into_any_element();
+        };
+        match item {
+            // A helper's words are text: no report card, no files.
+            Item::Msg {
+                role: Role::User,
+                text,
+                at,
+                ..
+            } if p.agent.is_some() => {
+                let bubble = Bubble {
+                    files: Vec::new(),
+                    said: text.as_str().into(),
+                    ..Bubble::new(a, None, text, *at)
+                };
+                self.user_bubble(bubble, cx)
+            }
+            _ if let Some(report) = item.report() => {
+                let last = chat.laid.reported.get(&report.kid);
+                let last = last.is_some_and(|(key, _)| *key == a.key);
+                self.render_report(item, report, last, Some(t.id.clone()), cx)
+            }
+            Item::Msg {
+                role: Role::User,
+                text,
+                at,
+                ..
+            } => {
+                let bubble = Bubble {
+                    reverted,
+                    ..Bubble::new(a, Some(&t.id), text, *at)
+                };
+                self.user_bubble(bubble, cx)
+            }
+            Item::Msg {
+                role: Role::Assistant,
+                text,
+                at,
+                ..
+            } => {
+                let group = SharedString::from(format!("kidp-msg-{}", a.key));
+                let id = format!("kidp-{}", a.key);
+                let width = self.pane_text_w(p);
+                let shown = self.rich_text_in(width, id, text, Some(&t.id), &pal, cx);
+                let past = chat.laid.past.contains(&a.key);
+                div()
+                    .group(group.clone())
+                    .relative()
+                    // Grey when said along the way. Markdown has its own text colour.
+                    .child(div().when(past, |d| d.opacity(0.65)).child(shown))
+                    .when(self.settings.show_timestamps, |d| {
+                        let time = hover_time(*at, group, &pal);
+                        d.child(time.when(lined, |d| d.absolute().right_0().bottom_0()))
+                    })
+                    .into_any_element()
+            }
+            Item::Msg {
+                passed: Some(passed),
+                ..
+            } => passed.render(a.key, &pal),
+            Item::Msg { text, goal, .. } => told_row(text, *goal, &pal),
+            Item::HandedOver { info, .. } => self.render_handed_over(&t.id, info, cx),
+            Item::Note { card, .. } => self.render_note(&t.id, card, cx),
+            Item::Approval(ask) => {
+                let card = self.render_approval(ask, Some(t), cx);
+                crate::ask::noted(card, ask, &p.cards).into_any_element()
+            }
+            Item::Tool(_) => div().into_any_element(),
+        }
     }
 }
 

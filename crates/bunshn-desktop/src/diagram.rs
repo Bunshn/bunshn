@@ -466,6 +466,19 @@ impl BunshnApp {
         pal: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.rich_text_in(self.chat_w - 24., id, text, play, pal, cx)
+    }
+
+    /// The same in a room of this `width`.
+    pub(crate) fn rich_text_in(
+        &self,
+        width: f32,
+        id: String,
+        text: &str,
+        play: Option<&bunshn_protocol::ThreadId>,
+        pal: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let segments = split(text);
         if !segments
             .iter()
@@ -483,7 +496,7 @@ impl BunshnApp {
                     .into_any_element(),
                 Segment::Diagram { kind, lang, src } => {
                     let id = format!("{id}-{i}");
-                    self.render_diagram(id, kind, lang, src, self.chat_w - 24., pal, cx)
+                    self.render_diagram(id, kind, lang, src, width, pal, cx)
                 }
             });
         }
