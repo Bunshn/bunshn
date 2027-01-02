@@ -166,6 +166,7 @@ impl BunshnApp {
                         .child(title)
                         .into_any_element()
                 })
+                .children(open.then(|| self.header_host(cx)).flatten())
                 // Same chip as project and branch, so the header row reads as one set.
                 .when(default_tag, |d| d.child(chip(None, "default".into())))
                 .when_some(project, |d, p| d.child(chip(Some("folder-git-2"), p)));
@@ -258,6 +259,36 @@ impl BunshnApp {
                             crate::tokens(window)
                         )),
                 )
+                .into_any_element(),
+        )
+    }
+
+    /// The computer of the open thread: its connection, its icon and its name.
+    fn header_host(&self, cx: &App) -> Option<AnyElement> {
+        let pal = palette(cx);
+        let host = self.host(&self.current_env().cfg.id)?;
+        let (dot, state) = self.conn_state(&pal);
+        Some(
+            div()
+                .id("header-host")
+                .debug_selector(|| "header-host".into())
+                .role(Role::Status)
+                .aria_label(state.clone())
+                .tooltip(crate::panel::tip(state))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(crate::theme::text::SM))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.muted_fg)
+                .child(div().flex_none().size(px(7.)).rounded_full().bg(dot))
+                .child(crate::looks::look_icon(
+                    host.look,
+                    crate::theme::glyph::MD,
+                    cx,
+                ))
+                .child(div().max_w(px(120.)).truncate().child(host.name))
                 .into_any_element(),
         )
     }

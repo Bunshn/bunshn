@@ -19,15 +19,15 @@ use bunshn_client::{
 };
 use bunshn_protocol::{
     AgentAccess, AgentLimits, AgentPriority, Approval, ApprovalId, Automation, COMPACTED,
-    CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, DiffScope, Effort, EphemeralEvent,
-    ErrorCode, Event, FailedTurn, FileAt, GitStatus, LINKED, LINKED_ID, LimitReading, LimitWindow,
-    MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES, MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES,
-    MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT, OpenMerge, PermissionMode, PrInfo, PrState,
-    Project, ProjectAction, ProjectId, ProjectLink, ProjectSetup, ProtoError, Provider,
-    QueuedPrompt, Rebased, Request, Response, Role, RunDefaults, RunsWith, STEERED, ScratchPage,
-    ShownPlace, Snapshot, Stash, Thread, ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus,
-    Timeline, ToolCall, TurnId, TurnInfo, TurnTimes, Unsent, UnsentFile, UpdateMethod, Usage, Wait,
-    Workspace,
+    CONTEXT_CLEARED, CheckCounts, ChildEffort, ChildOf, ComputerLook, DiffScope, Effort,
+    EphemeralEvent, ErrorCode, Event, FailedTurn, FileAt, GitStatus, LINKED, LINKED_ID,
+    LOOK_NAME_MAX, LimitReading, LimitWindow, MAX_FRAME, MAX_SCRATCH, MAX_SCRATCH_PAGES,
+    MAX_STEERING, MAX_UNSENT, MAX_UNSENT_FILES, MergeHow, Message, MessageTo, ORCHESTRATOR_PROJECT,
+    OpenMerge, PermissionMode, PrInfo, PrState, Project, ProjectAction, ProjectId, ProjectLink,
+    ProjectSetup, ProtoError, Provider, QueuedPrompt, Rebased, Request, Response, Role,
+    RunDefaults, RunsWith, STEERED, ScratchPage, ShownPlace, Snapshot, Stash, Thread,
+    ThreadActivity, ThreadId, ThreadOrigin, ThreadStatus, Timeline, ToolCall, TurnId, TurnInfo,
+    TurnTimes, Unsent, UnsentFile, UpdateMethod, Usage, Wait, Workspace,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use tokio::sync::{broadcast, mpsc};
@@ -112,6 +112,8 @@ pub struct Store {
     pub(crate) copying: HashSet<ThreadId>,
     /// `Timeouts::stop_grace`, here because every harness has the store.
     pub(crate) stop_grace: std::time::Duration,
+    /// The server's fingerprint, once it has started.
+    pub(crate) cert_sha256: String,
     /// Here for the same reason: whether Claude may load a project's settings.
     pub(crate) project_answers: crate::project_trust::Answers,
     /// `skill_check::Places::own` of this server's Claude.
@@ -920,6 +922,7 @@ impl Store {
             setup_news: Default::default(),
             copying: HashSet::new(),
             stop_grace: crate::acp_adapter::CANCEL_GRACE,
+            cert_sha256: String::new(),
             project_answers: Default::default(),
             own_claude: Vec::new(),
             held_projects: Default::default(),
@@ -1767,6 +1770,7 @@ impl Store {
                 self.set_config("code_mode", Some(if on { "on" } else { "off" }))?;
                 Ok(Response::Ok)
             }
+            Request::SetComputerLook(look) => self.set_computer_look(look).map(|()| Response::Ok),
             Request::ResumeAtReset { thread_id } => {
                 self.plan_resume(&thread_id)?;
                 Ok(Response::Ok)
@@ -6596,6 +6600,40 @@ impl Store {
         }
         .map(|_| ())
         .map_err(internal)
+    }
+
+    /// The icon and colour of this computer, as every client is told.
+    pub(crate) fn computer_look(&self) -> EphemeralEvent {
+        EphemeralEvent::ComputerLook {
+            look: self.kept_look(),
+            seed: self.cert_sha256.clone(),
+        }
+    }
+
+    fn kept_look(&self) -> ComputerLook {
+        let kept = self.config("computer_look");
+        kept.and_then(|l| serde_json::from_str(&l).ok())
+            .unwrap_or_default()
+    }
+
+    fn set_computer_look(&mut self, look: ComputerLook) -> Result<(), ProtoError> {
+        let fine = |name: &String| {
+            (1..=LOOK_NAME_MAX).contains(&name.len())
+                && (name.bytes()).all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        };
+        if ![&look.icon, &look.colour].into_iter().flatten().all(fine) {
+            return Err(bad("not the name of an icon or a colour"));
+        }
+        // Each on its own: another client may have changed the other one.
+        let was = self.kept_look();
+        let look = ComputerLook {
+            icon: look.icon.or(was.icon),
+            colour: look.colour.or(was.colour),
+        };
+        let json = serde_json::to_string(&look).map_err(internal)?;
+        self.set_config("computer_look", Some(&json))?;
+        self.kept(self.computer_look());
+        Ok(())
     }
 
     /// The folder new worktrees go in, one sub-folder per project.

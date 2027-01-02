@@ -84,14 +84,14 @@ is not signed with an Apple certificate:
 
 ```
 ┌───────────────┬──────────────────────────────────┬─────────────────────────┐
-│ New thread    │ Header: title · project · branch │ Tool tabs +       ⤢ hide│
+│ New thread    │ Title · computer · project       │ Tool tabs +       ⤢ hide│
 │ Search        ├──────────────────────────────────┼─────────────────────────┤
 │ Observability │                                  │ Changes | Files |       │
 │ Automations   │  Chat timeline        (chat's    │ Terminal | Sub-threads |│
 │ threads       │                        panel)    │ Scratchpad | Preview    │
 │               ├──────────────────────────────────┤ or another group below  │
 │               │  Composer                        │                         │
-│ computer  + ⚙ ├──────────────────────────────────┤                         │
+│           + ⚙ ├──────────────────────────────────┤                         │
 │               │  Tools below the chat, if any    │                         │
 ├───────────────┴──────────────────────────────────┴─────────────────────────┤
 │ Status bar (only while something is wrong)                                 │
@@ -124,7 +124,9 @@ folders. Add one with "Add computer…" in the composer's computer menu or the c
 **Add computer** in Settings. Each has its own page in Settings, under **Computers** (your own is
 **This computer**), where you also rename and remove the others. All of them are connected at once:
 the sidebar lists the threads of every computer (group it by Computer to keep them apart), and
-the composer's computer menu switches where a new thread starts. A repository that is on
+the composer's computer menu switches where a new thread starts. Each computer has an icon and a
+colour, which its threads carry in the list and the open thread at the top; change them on its page
+in Settings, and all your computers get the choice. A repository that is on
 several of them shows once ([One project on several computers](#one-project-on-several-computers)).
 
 | Kind | How it connects | What you need |
@@ -197,7 +199,7 @@ files and settings; only what you see is joined, and no computer gets a right it
   branch, and in words only what is not normal, such as commits not pushed or files not committed.
   "Not pushed" counts commits of any local branch that no known remote branch has; nothing is
   fetched. A folder that holds several repositories shows each of them.
-- **Threads** of the entry carry their computer's name, and it has one main thread per computer.
+- **Threads** of the entry carry their computer's icon, and it has one main thread per computer.
   Grouped by Computer, the computers stay apart.
 - **New thread:** pick the computer in the message box's computer menu; the project and what you
   typed stay. The first choice is the computer you last sent something to for this project, else

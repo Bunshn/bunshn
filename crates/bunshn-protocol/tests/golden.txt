@@ -297,6 +297,7 @@ Request::LastLayout da01
 Request::LayoutDone db01929f0b00024f6b
 Request::GetAddresses dc01097468726561645f6964
 Request::SetCodeMode dd0100
+Request::SetComputerLook de01010469636f6e0106636f6c6f7572
 Request::AnswerApproval>ApprovalDecision::AllowAlways 060b617070726f76616c5f69640101076d657373616765
 Request::AnswerApproval>ApprovalDecision::Deny 060b617070726f76616c5f69640201076d657373616765
 Request::GetDiff>DiffScope::Thread 0c097468726561645f696401
@@ -578,6 +579,7 @@ EphemeralEvent::ArrangeLayout 21929f0b097468726561645f6964066368616e6765
 EphemeralEvent::FindsAddresses 22
 EphemeralEvent::CodeMode 23000106626172726564
 EphemeralEvent::FailedTurns 2401097468726561645f6964077475726e5f6964056572726f72
+EphemeralEvent::ComputerLook 25010469636f6e0106636f6c6f75720473656564
 EphemeralEvent::Shown>ShownPlace::Diff 07097468726561645f696401077475726e5f6964010470617468
 EphemeralEvent::Shown>ShownPlace::Page 07097468726561645f696402ebf32f
 EphemeralEvent::Shown>ShownPlace::Run 07097468726561645f696403aacd39

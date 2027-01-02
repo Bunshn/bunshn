@@ -205,6 +205,7 @@ impl BunshnApp {
             rows.push(row(pal, "Name", None, name));
             rows.push(row(pal, "Address", None, mono(pal, e.cfg.describe())));
         }
+        rows.extend(self.look_rows(id, pal, cx));
         let version = match (&e.version, e.connected()) {
             (Some(v), true) => v.to_string(),
             (Some(v), false) => format!("{v} (offline)"),
@@ -799,6 +800,7 @@ mod tests {
             super::AGENTS.as_slice(),
             &super::GIT[1..],
             &super::IDLE,
+            &crate::looks::ROWS,
             &["State", "Server version", "Certificate", "Claude Code"],
         ]
         .concat();

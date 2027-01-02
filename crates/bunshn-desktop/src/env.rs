@@ -65,14 +65,6 @@ impl EnvConfig {
             Kind::Ssh { host, .. } => format!("SSH · {host}"),
         }
     }
-
-    pub fn icon(&self) -> &'static str {
-        match self.kind {
-            Kind::Local => "laptop",
-            Kind::Quic { .. } => "server",
-            Kind::Ssh { .. } => "terminal",
-        }
-    }
 }
 
 impl Kind {

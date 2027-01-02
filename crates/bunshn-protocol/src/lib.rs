@@ -2880,7 +2880,22 @@ pub enum Request {
     SetCodeMode {
         on: bool,
     },
+    /// The icon and the colour by which every client shows this server's computer; `None` leaves
+    /// that one as it is. Send only to a server that sent `EphemeralEvent::ComputerLook`, which
+    /// also tells the change. Responds `Ok` (appended, v40).
+    SetComputerLook(ComputerLook),
 }
+
+/// How a computer is shown: names out of `bunshn_client::look`. What is `None` was never chosen: a
+/// client shows a default, as it does for a name that it does not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ComputerLook {
+    pub icon: Option<String>,
+    pub colour: Option<String>,
+}
+
+/// The most bytes of a name in `ComputerLook`.
+pub const LOOK_NAME_MAX: usize = 32;
 
 /// The most bytes of each part of `Request::TellLayout`.
 pub const LAYOUT_MAX: usize = 64 * 1024;
@@ -3994,6 +4009,7 @@ impl Request {
             | Request::LastLayout
             | Request::LayoutDone { .. }
             | Request::SetCodeMode { .. }
+            | Request::SetComputerLook(_)
             | Request::PolishText { .. }
             | Request::BrowseFolders { .. }
             | Request::Orchestrator
@@ -4852,6 +4868,14 @@ pub enum EphemeralEvent {
     /// and why. It is all of them, so a mark the client has for another thread of this server is
     /// out of date. Older clients skip it (appended, v40).
     FailedTurns(Vec<FailedTurn>),
+    /// What `Request::SetComputerLook` set. Sent once on each connection, which also says that this
+    /// server takes the request, and after each change. `seed`, the server's certificate
+    /// fingerprint, decides the default, so that it is the same in every client. Older clients skip
+    /// it. Never dropped (appended, v40).
+    ComputerLook {
+        look: ComputerLook,
+        seed: String,
+    },
 }
 
 /// A turn that did not end well, as `Event::TurnCompleted` said it. Not one the user stopped.

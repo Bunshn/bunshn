@@ -292,10 +292,13 @@ impl BunshnApp {
         let pick = part.filter(|_| joined).map(|part| {
             let buttons = self.joined.members(&p.id).iter().enumerate().map(|(i, m)| {
                 let env = self.env_of_project(m);
+                let look = self.host_of_project(m).map(|h| h.look);
                 let m = m.clone();
                 Button::new(("project-computer", i))
                     .label(env.cfg.name.clone())
-                    .icon(icon(env.cfg.icon()))
+                    .when_some(look, |b, l| {
+                        b.icon(crate::looks::look_icon(l, theme::glyph::MD, cx))
+                    })
                     .small()
                     .ghost()
                     .selected(m == part.id)

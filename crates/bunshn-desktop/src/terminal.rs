@@ -784,6 +784,7 @@ impl BunshnApp {
             | EphemeralEvent::TakesLayout
             | EphemeralEvent::FindsAddresses
             | EphemeralEvent::CodeMode { .. }
+            | EphemeralEvent::ComputerLook { .. }
             | EphemeralEvent::FailedTurns(_)
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)

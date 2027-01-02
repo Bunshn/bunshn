@@ -139,7 +139,7 @@ sequenceDiagram
 | Kind | Logged | `seq` | Replayed | Dropped when slow |
 |---|---|---|---|---|
 | `Event` | Yes, in the `events` table, in the same transaction as the change | Yes | Yes | Never: the connection closes with `LAGGED` instead |
-| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback. Except `UnsentChanged`, `ScratchChanged`, `ScratchDeleted` and `RunDefaults`: the connection closes with `LAGGED`; the next `Welcome` has every unsent text, `RunDefaults` is sent on each connection, and the client asks again for the pages it holds (`GetScratch`) |
+| `EphemeralEvent` | No | No | No | Yes, silently. For text a logged event covers it (`MessageAppended` supersedes `TextDelta`). Terminal output has no logged copy; the `offset` lets a client see a gap and reopen the terminal for its scrollback. Except `UnsentChanged`, `ScratchChanged`, `ScratchDeleted`, `RunDefaults` and `ComputerLook`: the connection closes with `LAGGED`; the next `Welcome` has every unsent text, `RunDefaults` and `ComputerLook` are sent on each connection, and the client asks again for the pages it holds (`GetScratch`) |
 
 Every mutation appends events and broadcasts them to every connection. The server skips events with a `seq` it has already sent, so replay and live broadcast never duplicate. The client stores the last `seq` it applied (or the `Welcome.seq` after a snapshot) and sends it as `last_seq` on reconnect.
 
@@ -553,6 +553,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `GoOnWith{thread_id, provider, model?, effort?, extra}` | `Ok` | As `GoOn`, on the harness, model, effort and extra switch picked, in one step: if it cannot begin, the thread is as it was. Send it only after `RunDefaults` (v40) |
 | `SetAutoResume{on}` | `Ok` | `AutoResumeChanged`. Every thread that a usage limit stops from now on, and every one stopped now whose plan was not taken back, goes on after the reset if that is less than a day away (v20) |
 | `SetCodeMode{on}` | `Ok` | `CodeMode`. Whether agents get `tool_search` and `run_script` (`docs/agent-tools.md` "Scripts of agents"). A server setting, on until the user switches it off; for agents that start from then on |
+| `SetComputerLook{icon?, colour?}` | `Ok` | `ComputerLook`. By which icon and colour every client shows this computer: names out of `bunshn_client::look`; `None` leaves that one as it is. At most 32 bytes of `a-z`, `0-9` and `-` each, else `BadRequest`. Kept in `config` |
 | `SetGoal{thread_id, text, cap, anyway}` | `Ok`, or `GoalWouldEnd(names)` when it would end what Claude runs in the background (send it again with `anyway`) | `GoalChanged`, then those of `SendPrompt`. Without `cap`: a new goal for an idle thread, with the machine's caps, which starts at once. With `cap`: the one it has gets this text and these caps; the counts go on, and a round that runs starts again. Not in Plan mode or a side chat (v31) |
 | `PauseGoal{thread_id}` | `Ok` | `GoalChanged` and the end of the turn. The goal stays, also one that waits for a usage limit: it no longer goes on with its thread (v31) |
 | `ResumeGoal{thread_id, cap}` | `Ok`; an error when it is at its cap and `cap` is no higher | `GoalChanged` and those of `SendPrompt`. `cap` is the new total, not extra (v31) |
@@ -638,6 +639,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `WidgetChanged{scope, id, rev}` | A widget of a watched scope is new or changed: ask with `GetWidgets`. At most one each half second for a widget, and never dropped: the last one always comes. |
 | `WidgetGone{scope, id}` | It was removed. |
 | `CodeMode{on, barred?}` | Sent once on each connection, and after each change: the server answers `SetCodeMode`, and this is what it is set to. `barred` says why it has no effect on this computer though it is on, in words for the user. An older client skips it. |
+| `ComputerLook{look, seed}` | Sent once on each connection, and after each `SetComputerLook`. Without a choice, and for a name it does not know, a client takes a default that follows from `seed`, the certificate's fingerprint; with the same computers, all clients show the same. An older client skips it. |
 | `FailedTurns(Vec<{thread_id, turn_id, error}>)` | Sent once on each connection, after the replayed events: each thread whose last turn failed, and the error (keys of shared tools removed, not kept if another key is in it; at most 1000 characters). The newest 200, no archived thread. Not one the user stopped, or one a restart or the server's own stop cut off. A client drops its other marks for that server's threads. An older client skips it. |
 
 ### Widgets

@@ -245,6 +245,22 @@ pub const SYNTAX_THEMES: [(&str, Syntax, Syntax); 7] = [
      [0x7847BD, 0x587539, 0x848CB5, 0x2E7DE9, 0x007197, 0xB15C00, 0x006A83, 0x387068, 0x6172B0, 0x006A83, 0xF52A65, 0x007197, 0x387068, 0x3760BF]),
 ];
 
+/// The tone of a computer's colour (`bunshn_client::look::COLOURS`): that of the Ai syntax theme,
+/// which is made to be read on a panel, in every palette.
+pub fn computer_tone(colour: &str, dark: bool) -> Hsla {
+    let (_, on_dark, on_light) = &SYNTAX_THEMES[0];
+    let at = match colour {
+        "red" => 0,
+        "green" => 1,
+        "yellow" => 4,
+        "violet" => 5,
+        "teal" => 7,
+        "pink" => 9,
+        _ => 3,
+    };
+    rgb(if dark { on_dark[at] } else { on_light[at] }).into()
+}
+
 /// Label of the empty syntax-theme setting.
 pub const SYNTAX_MATCH: &str = "Match palette";
 
@@ -583,4 +599,41 @@ pub fn highlight_theme() -> Arc<HighlightTheme> {
         .ok()
         .and_then(|h| h.clone())
         .unwrap_or_else(HighlightTheme::default_dark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A computer's icon can be seen on every surface it is on: 3 to 1, as for any graphic.
+    #[core::prelude::v1::test]
+    fn the_tone_of_a_computer_stands_out_in_every_palette() {
+        fn light(c: Hsla) -> f32 {
+            let c = c.to_rgb();
+            let part = |v: f32| match v <= 0.04045 {
+                true => v / 12.92,
+                false => ((v + 0.055) / 1.055).powf(2.4),
+            };
+            0.2126 * part(c.r) + 0.7152 * part(c.g) + 0.0722 * part(c.b)
+        }
+        let all = [
+            (&LATTE, false),
+            (&MOCHA, true),
+            (&SUMI_LIGHT, false),
+            (&SUMI_DARK, true),
+            (&AI_LIGHT, false),
+            (&AI_DARK, true),
+        ];
+        for (i, (roles, dark)) in all.into_iter().enumerate() {
+            let pal = palette_of(roles);
+            for colour in bunshn_client::look::COLOURS {
+                let tone = light(computer_tone(colour, dark));
+                for on in [pal.sidebar, pal.accent, pal.background] {
+                    let on = light(on);
+                    let ratio = (tone.max(on) + 0.05) / (tone.min(on) + 0.05);
+                    assert!(ratio >= 3., "{colour} in palette {i}: {ratio}");
+                }
+            }
+        }
+    }
 }
