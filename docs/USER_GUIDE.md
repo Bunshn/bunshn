@@ -401,7 +401,10 @@ files cannot change what runs: never for `git` or a build. Plan mode asks all th
 shows one line for it, which opens to every step. You are asked about each step as you would be
 without the script, and it waits for you; Deny refuses that step only, and Stop ends the script.
 Settings > Computers > your computer has the switch. Where a hook or a company rule in Claude Code
-could block a tool, Claude gets no scripts, as the hook would not see their steps.
+could block a tool, Claude gets no scripts, as the hook would not see their steps. Bunshn does not
+see every such rule: hooks of skills in folders below the project, hooks in a plugin's own skill or
+agent folders, and Windows company rules when the server runs in WSL. If you rely on one of those,
+switch scripts off.
 
 **Widgets that keep themselves up to date.** An agent can give a widget a small script, which then
 runs without the agent and with the app closed: when a turn ends, or every few minutes. On its own it
