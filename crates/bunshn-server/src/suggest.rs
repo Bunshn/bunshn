@@ -66,6 +66,7 @@ impl Store {
     pub fn limits_were_read(&mut self, l: &AccountLimits) {
         self.limits_read.retain(|x| x.provider != l.provider);
         self.limits_read.push(l.clone());
+        self.sides_limits(l.provider);
     }
 
     /// Tell the clients what the harness suggests after the thread's last reply.

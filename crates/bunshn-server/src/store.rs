@@ -130,6 +130,8 @@ pub struct Store {
     pub(crate) widget_watches: crate::widgets::Watches,
     /// What the git hosts said of the pull requests (`pull_widget.rs`).
     pub(crate) pulls: crate::pull_widget::Pulls,
+    /// What the widgets beside a chat say that is not in the database (`side_widgets.rs`).
+    pub(crate) sides: crate::side_widgets::Sides,
     /// What waits for an answer that can last (`allowed.rs`).
     pub(crate) open_calls: Vec<crate::allowed::Open>,
 }
@@ -917,6 +919,7 @@ impl Store {
             cut_off: Vec::new(),
             widget_watches: Default::default(),
             pulls: Default::default(),
+            sides: Default::default(),
             open_calls: Vec::new(),
         };
         store.recover()?;

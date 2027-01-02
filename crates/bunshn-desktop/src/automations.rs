@@ -8,6 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bunshn_client::automations::{DAYS, trigger_text};
 use bunshn_client::choices::{harness_name, mode_label};
 use bunshn_protocol::{
     AgentAccess, Automation, AutomationLog, AutomationOptions, AutomationTarget, ProjectId,
@@ -32,7 +33,6 @@ use crate::{BunshnApp, View, env};
 /// Narrower than this, the page shows the list or what is picked from it, not both.
 const TWO_PANES: f32 = 700.;
 const DETAIL: f32 = 340.;
-const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 const AGENTS: [Provider; 5] = [
     Provider::ClaudeCode,
     Provider::Codex,
@@ -78,47 +78,6 @@ pub(crate) fn access_label(a: AgentAccess) -> &'static str {
         AgentAccess::Tree => "Its sub-threads, and reads its project",
         AgentAccess::Project => "Threads in this project",
         AgentAccess::All => "All threads",
-    }
-}
-
-fn trigger_text(t: &Trigger, title_of: impl Fn(&ThreadId) -> String) -> String {
-    match t {
-        Trigger::Every { minutes } if minutes % 60 == 0 => match minutes / 60 {
-            1 => "Every hour".into(),
-            h => format!("Every {h} hours"),
-        },
-        Trigger::Every { minutes } => format!("Every {minutes} min"),
-        Trigger::Daily { minute, days } => {
-            let on = match *days {
-                0 | 0x7f => "Daily".to_owned(),
-                0x1f => "Weekdays".to_owned(),
-                days => (0..7)
-                    .filter(|d| days & (1 << d) != 0)
-                    .map(|d| DAYS[d])
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            };
-            format!("{on} at {:02}:{:02}", minute / 60, minute % 60)
-        }
-        Trigger::TurnEnded {
-            source,
-            children,
-            ok,
-        } => format!(
-            "When {}{} {}",
-            title_of(source),
-            if *children { " or a sub-thread" } else { "" },
-            match ok {
-                Some(true) => "finishes a turn",
-                Some(false) => "fails a turn",
-                None => "ends a turn",
-            }
-        ),
-        Trigger::NeedsApproval { source, children } => format!(
-            "When {}{} needs approval",
-            title_of(source),
-            if *children { " or a sub-thread" } else { "" }
-        ),
     }
 }
 
