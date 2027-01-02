@@ -1256,6 +1256,8 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             app.put_project(env, drawn::project("p", "t1"));
             let mut t = working(1);
+            // While it works, the window is drawn for each of the seconds that pass here.
+            t.status = bunshn_protocol::ThreadStatus::Idle;
             t.pr = Some(info(&runs));
             app.selected = Some(t.id.clone());
             app.threads = vec![t].into();

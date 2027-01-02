@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use crate::windows::UpdateAt as _;
 use crate::{
-    BunshnApp,
+    BunshnApp, clock,
     panes::Key,
     timeline::{Item, Row, hash},
 };
@@ -263,7 +263,7 @@ impl BunshnApp {
         canvas(
             move |_, window, cx| {
                 let key = ask.filter(|(row, _)| shows(&list, *row)).map(|(_, k)| k);
-                card.set(note(card.get(), key, Instant::now()));
+                card.set(note(card.get(), key, clock::now()));
                 let mut cards = cards.borrow_mut();
                 let slid = cards.laid(list.viewport_bounds(), window.mouse_position());
                 if slid {
@@ -286,14 +286,14 @@ impl BunshnApp {
     /// that can come with the keyboard still in the message box, and the key is meant for it.
     pub(crate) fn ask_seen(&self, window: &mut Window, cx: &mut App) -> bool {
         self.ask_row().is_some_and(|(row, key)| {
-            shows(&self.tl_list, row) && seen(self.asked.card.get(), key, Instant::now())
+            shows(&self.tl_list, row) && seen(self.asked.card.get(), key, clock::now())
         }) && !self.covered(window, cx)
     }
 
     /// Enter in the message box. It allows the approval that waits (or goes on to the next question
     /// and submits the answers on the last one), denies it with what is typed, or sends that as a message.
     pub(crate) fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
+        let now = clock::now();
         let last = self.asked.enter.replace(now);
         // A side question and `/settle` answer nothing here.
         let typed = self.input.read(cx).value();
@@ -548,7 +548,7 @@ pub(crate) mod tests {
             let early = sent();
             assert_eq!(early.0, 0);
             let wait =
-                || std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+                || crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
             wait();
             app.submit_question(approval_id.clone(), cx);
             let part = sent();
@@ -722,7 +722,7 @@ pub(crate) mod tests {
     #[gpui_kit::test]
     fn no_key_reaches_the_card_behind_a_picture(cx: &mut TestAppContext) {
         let (app, asked, cx) = waiting(("Bash", r#"{"command":"ls"}"#), cx);
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         app.update_in(cx, |app, window, cx| {
             app.input.update(cx, |i, cx| i.focus(window, cx));
         });
@@ -735,7 +735,7 @@ pub(crate) mod tests {
         draw(cx);
         assert_eq!(answered(&asked), 0);
         assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         press("escape", cx);
         assert_eq!(answered(&asked), 1);
     }
@@ -761,7 +761,7 @@ pub(crate) mod tests {
             });
             draw(cx);
             draw(cx);
-            std::thread::sleep(
+            crate::clock::pass(
                 super::SEEN.max(bunshn_client::asks::QUIET) + Duration::from_millis(20),
             );
             press("escape", cx);
@@ -811,14 +811,15 @@ pub(crate) mod tests {
         }
     }
 
-    /// A picture, larger than the window, shown over the main one.
+    /// A picture, wider than the window, shown over the main one. It is low, as "Copy" makes a PNG
+    /// of it, which takes half a second for a large one without optimisation.
     pub(crate) fn picture(app: &Entity<crate::BunshnApp>, cx: &mut VisualTestContext) {
         app.update_in(cx, |app, window, cx| {
             app.note_press(window, cx);
             let source = crate::linked_image::Source::Web("https://a.test/a.png".parse().unwrap());
             app.linked_images.update(cx, |cache, _| {
                 if cache.state(&source).is_none() {
-                    cache.put(source.clone(), 3000, 2000)
+                    cache.put(source.clone(), 3000, 20)
                 }
             });
             app.open_picture(source, window, cx);
@@ -920,7 +921,7 @@ pub(crate) mod tests {
             });
             draw(cx);
         }
-        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        crate::clock::pass(bunshn_client::asks::QUIET + Duration::from_millis(20));
         // The same presses each time, in no order.
         let mut seed = 7_u32;
         for step in 0..240 {

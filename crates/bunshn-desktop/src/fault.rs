@@ -20,7 +20,7 @@ use crate::lines::Ready;
 use crate::msgbox::Seat;
 use crate::sidebar::icon;
 use crate::theme::{Palette, glyph, palette, text};
-use crate::{BunshnApp, providers};
+use crate::{BunshnApp, clock, providers};
 
 #[derive(Default)]
 pub(crate) struct Faults {
@@ -185,17 +185,17 @@ impl BunshnApp {
         let shown = shown.filter(|ix| self.fault_here(&self.faults.lines[*ix], cx));
         for (ix, f) in self.faults.lines.iter_mut().enumerate() {
             if shown == Some(ix) {
-                f.since.get_or_insert_with(Instant::now);
+                f.since.get_or_insert_with(clock::now);
             } else {
                 // A glance does not count, and does not add up with the next one.
-                f.since.take_if(|at| at.elapsed() < READ);
+                f.since.take_if(|at| clock::now().duration_since(*at) < READ);
             }
         }
     }
 
     /// The user goes on, to another thread or with a message: what they have read goes.
     pub(crate) fn fault_leave(&mut self, cx: &App) {
-        let read = |f: &Fault| f.since.is_some_and(|at| at.elapsed() >= READ);
+        let read = |f: &Fault| f.since.is_some_and(|at| clock::now().duration_since(at) >= READ);
         let keep = |f: &Fault| !(read(f) && self.fault_here(f, cx));
         let keep: Vec<bool> = self.faults.lines.iter().map(keep).collect();
         let mut keep = keep.into_iter();
@@ -755,10 +755,10 @@ mod tests {
         go(&app, "t2", cx);
         assert!(says("Thread 1: Could not merge", cx));
         // There it is not seen in its own thread, however long it stands.
-        std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
+        crate::clock::pass(super::READ + std::time::Duration::from_millis(20));
         go(&app, "t1", cx);
         assert!(says("Could not merge", cx));
-        std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
+        crate::clock::pass(super::READ + std::time::Duration::from_millis(20));
         go(&app, "t2", cx);
         assert!(cx.debug_bounds("failed-line").is_none());
     }
@@ -800,7 +800,7 @@ mod tests {
         let (app, cx) = three(cx);
         say("Could not merge", cx);
         go(&app, "t2", cx);
-        std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
+        crate::clock::pass(super::READ + std::time::Duration::from_millis(20));
         go(&app, "t1", cx);
         go(&app, "t2", cx);
         assert!(says("Thread 1: Could not merge", cx));
@@ -820,7 +820,7 @@ mod tests {
             says("This may not have been done", cx)
         };
         assert!(send(cx));
-        std::thread::sleep(super::READ + std::time::Duration::from_millis(20));
+        crate::clock::pass(super::READ + std::time::Duration::from_millis(20));
         assert!(!send(cx));
     }
 

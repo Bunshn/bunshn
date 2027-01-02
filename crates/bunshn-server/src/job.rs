@@ -60,10 +60,33 @@ pub struct Tree {
 unsafe impl Send for Tree {}
 unsafe impl Sync for Tree {}
 
+/// A console program gets a console of its own, without a window.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+static SHARED_CONSOLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// For the tests: git runs on the console of this process, which must have one. A console of its own
+/// is a second process to start for each git, and they start tens of thousands.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn share_console() {
+    SHARED_CONSOLE.store(true, Ordering::Relaxed);
+}
+
+/// The flags to start `program` with.
+#[cfg(windows)]
+pub(crate) fn console_flags(program: &std::ffi::OsStr) -> u32 {
+    match program == "git" && SHARED_CONSOLE.load(Ordering::Relaxed) {
+        true => 0,
+        false => CREATE_NO_WINDOW,
+    }
+}
+
 /// Let `cmd` start without a window, ready for [`contain`].
 pub fn prepare(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd.creation_flags(CREATE_NO_WINDOW);
     #[cfg(unix)]
     cmd.process_group(0);
 }

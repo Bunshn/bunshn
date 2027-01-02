@@ -15,6 +15,8 @@ use bunshn_protocol::{
     ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin,
     ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace, Written,
 };
+#[cfg(windows)]
+use bunshn_server::share_console;
 use bunshn_server::{Config, Server, Timeouts};
 
 #[path = "support/direct_git.rs"]
