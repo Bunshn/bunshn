@@ -517,10 +517,14 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pick_diff_turn(turn);
+        self.set_panel_tab(PanelTab::Diff, window, cx);
+    }
+
+    pub(crate) fn pick_diff_turn(&mut self, turn: Option<TurnId>) {
         self.diff.view = View::Turn;
         self.diff.forget_reverts();
         self.diff.picked = turn;
-        self.set_panel_tab(PanelTab::Diff, window, cx);
     }
 
     pub(crate) fn set_diff_view(
@@ -544,12 +548,16 @@ impl BunshnApp {
 
     /// Show what a stash holds.
     pub(crate) fn show_stash(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_stash(id);
+        self.set_panel_tab(PanelTab::Diff, window, cx);
+        self.refresh_diff(cx);
+    }
+
+    pub(crate) fn pick_stash(&mut self, id: String) {
         self.diff.view = View::Stash;
         self.diff.stash = Some(id);
         self.diff.forget_reverts();
         self.clear_diff();
-        self.set_panel_tab(PanelTab::Diff, window, cx);
-        self.refresh_diff(cx);
     }
 
     /// The stash that was shown is gone.
@@ -670,7 +678,9 @@ impl BunshnApp {
             self.latest = None;
             return;
         };
-        if !self.settings.places.any_on_show() {
+        // Only the cards for an older server show it.
+        let old = self.selected_thread().is_some_and(|t| self.old_cards(t));
+        if !old || !self.in_sight(PanelTab::Side) {
             return;
         }
         if self
@@ -1755,7 +1765,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The latest turn's changes for the Context tab's Changes card: up to 5 files and a "View diff" button.
+    /// The latest turn's changes for the Changes card: up to 5 files and a "View diff" button.
     pub(crate) fn render_changes_block(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let pal = palette(cx);
         let latest = self

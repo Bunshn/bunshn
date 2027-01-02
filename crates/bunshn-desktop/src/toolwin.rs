@@ -20,7 +20,7 @@ use crate::{BunshnApp, PANEL_LABELS, chrome, windows};
 /// Those of the tools that can have one, and the one with tabs.
 const WINDOWS: [Strip; 7] = [
     Strip::Tabs,
-    Strip::Own(PanelTab::Context),
+    Strip::Own(PanelTab::Side),
     Strip::Own(PanelTab::Scratch),
     Strip::Own(PanelTab::Diff),
     Strip::Own(PanelTab::Files),
@@ -32,7 +32,7 @@ const WINDOWS: [Strip; 7] = [
 fn name(strip: Strip) -> Option<windows::Name> {
     Some(match strip {
         Strip::Tabs => "tools",
-        Strip::Own(PanelTab::Context) => "session",
+        Strip::Own(PanelTab::Side) => "session",
         Strip::Own(PanelTab::Scratch) => "scratchpad",
         Strip::Own(PanelTab::Diff) => "diff",
         Strip::Own(PanelTab::Files) => "files",
@@ -222,7 +222,9 @@ impl BunshnApp {
     fn tool_window_closed(&mut self, strip: Strip, window: &Window, cx: &mut Context<Self>) {
         let here = window.window_handle();
         self.close_viewer_in(here, cx);
-        if !self.settings.places.close_window(strip).is_empty() {
+        let closed = self.settings.places.close_window(strip);
+        self.settings.side_open &= !closed.contains(&PanelTab::Side);
+        if !closed.is_empty() {
             self.save_settings();
         }
         cx.notify();
@@ -275,6 +277,10 @@ impl BunshnApp {
 
     /// The setting: every open tool moves at once. No window takes the keyboard.
     pub(crate) fn set_opens(&mut self, opens: Opens, cx: &mut Context<Self>) {
+        // Hidden, or in the chat's margin, the chat's panel gets no window for this.
+        if !self.fills(PanelTab::Side) {
+            self.settings.places.close(PanelTab::Side);
+        }
         self.settings.places.set_opens(opens);
         self.settings.panel_max &= self.settings.places.dock_open();
         self.save_settings();
@@ -319,10 +325,6 @@ impl BunshnApp {
         let pal = palette(cx);
         let width = window.viewport_size().width.as_f32();
         let thread = self.selected_thread().cloned();
-        if tab == PanelTab::Context {
-            // Drawn with it, this window draws again each second.
-            self.clock.read(cx);
-        }
         let title = match (&thread, &self.draft) {
             (Some(t), _) => t.title.clone(),
             (None, Some(d)) => self.draft_title(d),
@@ -451,7 +453,7 @@ pub(crate) mod tests {
     use crate::drawn;
     use crate::settings::ScratchView;
 
-    use PanelTab::{Code, Context as Session, Diff, Files, Scratch};
+    use PanelTab::{Code, Diff, Files, Scratch, Side};
 
     fn id(n: usize) -> ThreadId {
         ThreadId(format!("t{n}"))
@@ -741,10 +743,10 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn a_new_setting_moves_the_windows_and_takes_no_keyboard(cx: &mut TestAppContext) {
-        let mut b = Bunshn::with(Places::docked(&[Diff, Files, Session]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Diff, Files, Code]), cx);
         assert_eq!(b.there(), []);
         b.opens(Opens::Windows);
-        let own = [Session, Diff, Files].map(Strip::Own);
+        let own = [Diff, Files, Code].map(Strip::Own);
         assert_eq!(b.there(), own);
         assert_eq!(b.front(), Some(b.main));
         b.opens(Opens::Tabs);
@@ -972,11 +974,11 @@ pub(crate) mod tests {
     fn a_closed_window_closes_its_tools(cx: &mut TestAppContext) {
         let mut b = Bunshn::new(cx);
         b.opens(Opens::Tabs);
-        for tool in [Diff, Code, Session] {
+        for tool in [Diff, Code, Side] {
             b.act(|app, window, cx| app.pick_tab(tool, window, cx));
         }
         b.act_in(Strip::Tabs, |app, window, cx| {
-            app.close_panel_tab(Session, window, cx)
+            app.close_panel_tab(Side, window, cx)
         });
         assert_eq!(b.there(), [Strip::Tabs]);
         b.act_in(Strip::Tabs, windows_close);
@@ -1051,7 +1053,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn idle_windows_are_not_drawn(cx: &mut TestAppContext) {
-        let mut b = Bunshn::with(Places::docked(&[Files, Diff, Session]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Files, Diff, Code]), cx);
         b.opens(Opens::Windows);
         b.act(|app, window, cx| app.open_file_at("a.rs".into(), 0, 0, window, cx));
         // Back in the chat, with the cursor still in the file.
@@ -1127,7 +1129,7 @@ pub(crate) mod tests {
     fn streamed_text_does_not_draw_the_windows(cx: &mut TestAppContext) {
         use crate::net::NetEvent;
         use bunshn_protocol::{EphemeralEvent as Now, Event};
-        let mut b = Bunshn::with(Places::docked(&[Session, Code, Files]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Diff, Code, Files]), cx);
         b.opens(Opens::Windows);
         b.act(|app, _, _| {
             app.loading = false;
@@ -1198,7 +1200,7 @@ pub(crate) mod tests {
             DRAWN.get() - was
         };
         assert_eq!(five(&mut b), 0);
-        b.act(|app, window, cx| app.pick_tab(Session, window, cx));
+        b.act(|app, window, cx| app.send_tool(Side, Spot::Window, window, cx));
         b.serve();
         b.second();
         assert_eq!(five(&mut b), 5, "its clock runs");

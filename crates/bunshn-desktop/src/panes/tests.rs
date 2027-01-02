@@ -116,7 +116,7 @@ fn a_chat_opens_its_working_threads_and_a_new_one_by_itself(cx: &mut TestAppCont
     let (app, _asked, cx) = rig(cx, 2, 800.);
     app.update(cx, |app, _| assert_eq!(open(app), [key(2), key(3)]));
     app.update_in(cx, |app, window, cx| {
-        app.set_panel_tab(PanelTab::Context, window, cx);
+        app.set_panel_tab(PanelTab::Diff, window, cx);
         app.input.update(cx, |i, cx| i.focus(window, cx));
     });
     draw(cx);
@@ -132,7 +132,7 @@ fn a_chat_opens_its_working_threads_and_a_new_one_by_itself(cx: &mut TestAppCont
     app.update_in(cx, |app, window, cx| {
         assert_eq!(open(app), [key(2), key(3), key(4)]);
         // Neither the tab nor the keyboard moved; a dot says that it is there.
-        assert!(app.settings.places.on_show(PanelTab::Context));
+        assert!(app.settings.places.on_show(PanelTab::Diff));
         assert!(app.has_dot(PanelTab::Thread));
         assert!(app.input.focus_handle(cx).is_focused(window));
     });
@@ -377,7 +377,7 @@ fn a_request_shows_in_the_panel_while_it_is_in_sight(cx: &mut TestAppContext) {
         assert!(app.kid_beside(&tid(2), cx), "so the strip leaves it out");
     });
     app.update_in(cx, |app, window, cx| {
-        app.set_panel_tab(PanelTab::Context, window, cx);
+        app.set_panel_tab(PanelTab::Diff, window, cx);
     });
     app.update(cx, |app, cx| {
         assert!(

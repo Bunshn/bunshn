@@ -1463,12 +1463,17 @@ pub struct Held {
 impl Held {
     /// The agent's plan, made by Bunshn.
     pub fn is_plan(&self) -> bool {
-        self.about.maker.is_empty() && self.about.source == "plan"
+        self.is_own("plan")
     }
 
     /// The thread's pull request, made by Bunshn.
     pub fn is_pull(&self) -> bool {
-        self.about.maker.is_empty() && self.about.source == "pull-request"
+        self.is_own("pull-request")
+    }
+
+    /// Bunshn's own widget of this source.
+    pub fn is_own(&self, source: &str) -> bool {
+        self.about.maker.is_empty() && self.about.source == source
     }
 }
 

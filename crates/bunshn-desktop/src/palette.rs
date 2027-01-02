@@ -564,6 +564,14 @@ impl BunshnApp {
                     key(Cmd::ToggleDetails),
                     Act::Run(Cmd::ToggleDetails),
                 );
+                if view.as_ref().is_some_and(|v| !v.draft) {
+                    cmd(
+                        "Show or hide the chat's panel",
+                        PanelTab::Side.glyph(),
+                        key(Cmd::ToggleSide),
+                        Act::Run(Cmd::ToggleSide),
+                    );
+                }
                 if view.is_some() {
                     cmd(
                         "Show or hide Changes",
@@ -982,7 +990,9 @@ impl BunshnApp {
             (Edge::Above, "above"),
             (Edge::Under, "under"),
         ];
-        for tool in PanelTab::ALL {
+        // The chat's panel can be moved while it stands among the tools; a line of its own opens it.
+        let side = Some(PanelTab::Side).filter(|t| self.side.margin.is_none() && self.in_sight(*t));
+        for tool in PanelTab::ALL.into_iter().chain(side) {
             let name = tool.label();
             let glyph = tool.glyph();
             let mut add = |label: String, act: Act| out.push((label, glyph, act));

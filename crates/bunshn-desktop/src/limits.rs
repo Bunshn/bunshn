@@ -49,7 +49,7 @@ pub struct Limits {
     pub front: bool,
     /// The card to bring into view, for a moment: the cards above it are still being filled.
     reveal: Cell<Option<(&'static str, Instant)>>,
-    /// Of the Session tool.
+    /// Of the chat's panel.
     pub scroll: ScrollHandle,
 }
 
@@ -364,13 +364,14 @@ impl BunshnApp {
         }
     }
 
-    /// Open the Session tab with the card `key` unfolded and in sight.
+    /// Open the chat's panel with the card `key` unfolded and in sight.
     pub(crate) fn open_card(
         &mut self,
         key: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.unfold_widget(key, cx);
         // The Usage card is folded unless the user opened it, the others are the other way round.
         let flipped = &mut self.settings.cards_flipped;
         match (key == "usage", flipped.iter().position(|k| k == key)) {
@@ -379,7 +380,7 @@ impl BunshnApp {
             _ => {}
         }
         self.limits.reveal.set(Some((key, Instant::now())));
-        self.set_panel_tab(PanelTab::Context, window, cx);
+        self.set_panel_tab(PanelTab::Side, window, cx);
         self.limits_look(cx);
     }
 
@@ -470,7 +471,7 @@ impl BunshnApp {
                     .hover(|s| s.bg(pal.accent.opacity(0.5)))
                     .tooltip(crate::panel::tip(tip))
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        // The Session tab is the open thread's.
+                        // The chat's panel is the open thread's.
                         if main {
                             app.open_card("context", window, cx)
                         }
@@ -516,7 +517,7 @@ impl BunshnApp {
             .text_color(tone)
             .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
             .hover(|s| s.bg(pal.accent.opacity(0.5)))
-            // A new thread has no Session tab yet.
+            // A new thread has no panel yet.
             .when(main && !view.draft, |d| {
                 d.cursor_pointer()
                     .on_click(cx.listener(|app, _, window, cx| app.open_card("usage", window, cx)))
@@ -883,7 +884,7 @@ mod tests {
             app.open_card("context", window, cx);
             app.open_card("usage", window, cx);
             assert_eq!(app.settings.cards_flipped, ["usage"], "both unfolded");
-            assert!(app.settings.places.on_show(PanelTab::Context));
+            assert!(app.in_sight(PanelTab::Side));
         });
     }
 

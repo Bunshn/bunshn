@@ -589,12 +589,13 @@ impl Store {
         let Some((began, ended, ok)) = found else {
             return Ok(Turn::default());
         };
+        // Why one failed is not known from before the server started.
         let error = self.sides.errors.get(thread).cloned();
+        let error = error.or_else(|| Some(bunshn_client::words::UNFINISHED.to_owned()));
         Ok(Turn {
             began: Some(began),
             ended,
-            // One that failed before the server started does not say why.
-            known: ok == Some(true) || error.is_some(),
+            known: ok.is_some(),
             error: error.filter(|_| ok == Some(false)),
             line: String::new(),
         })
@@ -692,7 +693,7 @@ impl Store {
                 _ => "none",
             };
             fact = format!("{} of {}", tokens(used), tokens(window));
-            parts.push(json!({"part": "progress", "title": "Full", "note": fact,
+            parts.push(json!({"part": "progress", "title": "Used", "note": fact,
                 "value": (share * 10.).round() / 10., "state": state}));
         }
         let notes = match self.thread_notes(&t.id)? {

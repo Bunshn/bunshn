@@ -84,7 +84,7 @@ struct Tabs {
 
 impl Default for Tabs {
     fn default() -> Self {
-        Self::of(&[PanelTab::default()])
+        Self::of(&[])
     }
 }
 
@@ -166,7 +166,7 @@ impl Area {
         groups.map(|(all, front)| all[front]).collect()
     }
 
-    /// The front of the group used last. An empty one stands for the Session tab.
+    /// The front of the group used last. An empty one stands for the first tool of the menu.
     fn shown(&self) -> PanelTab {
         let group = self.tree.as_ref().and_then(|t| t.group(&self.last));
         let front = group.map(|(all, front)| all[front]);
@@ -472,8 +472,8 @@ impl Places {
         self.area(strip)?.tree.as_ref()
     }
 
-    /// The tab in front; of several groups, that of the one used last. A dock without tabs shows
-    /// the Session tab.
+    /// The tab in front; of several groups, that of the one used last. A dock without tabs has
+    /// the first tool of the menu.
     pub fn front(&self, strip: Strip) -> PanelTab {
         match strip {
             Strip::Dock => self.dock.shown(),
@@ -514,11 +514,12 @@ impl Places {
         self.own.contains(&tool)
             || self.tabs.as_ref().is_some_and(|t| t.front == tool)
             || chat && (front(&self.dock) || front(&self.below))
-            // An empty dock shows the Session tab.
+            // An empty dock has the first tool of the menu.
             || chat && self.dock.open && self.dock.tree.is_none() && tool == PanelTab::default()
     }
 
     /// Any tool is on show.
+    #[cfg(test)]
     pub fn any_on_show(&self) -> bool {
         self.dock.open || self.below.open || self.tabs.is_some() || !self.own.is_empty()
     }
@@ -575,6 +576,20 @@ impl Places {
         to
     }
 
+    /// Open the chat's panel as a tool: beside the chat at first in a group of its own, above the
+    /// others.
+    pub fn open_side(&mut self) {
+        let side = PanelTab::Side;
+        let of = self.dock.shown();
+        if self.place(side).is_none()
+            && self.goes_to(side) == Strip::Dock
+            && self.arrange(side, Spot::Split(Edge::Above, of)).is_ok()
+        {
+            return;
+        }
+        self.open(side);
+    }
+
     /// The strip that `tool` is in, or that it would open in.
     pub fn goes_to(&self, tool: PanelTab) -> Strip {
         match self.place(tool) {
@@ -585,17 +600,17 @@ impl Places {
         }
     }
 
-    /// `tool` may open without the user's asking: nothing is on show, or the Session tab alone. A
+    /// `tool` may open without the user's asking: nothing is on show, or the chat's panel alone. A
     /// new window comes only while Bunshn is `in_front`, or it would cover another program. What
     /// stands under the chat takes no room from it.
     pub fn may_bring(&self, tool: PanelTab, in_front: bool) -> bool {
         let dock = self.dock.open.then(|| match self.dock.fronts() {
-            fronts if fronts.is_empty() => vec![PanelTab::Context],
+            fronts if fronts.is_empty() => vec![PanelTab::Side],
             fronts => fronts,
         });
         let windows = self.windows().into_iter().map(|s| self.front(s));
         let mut on_show = dock.into_iter().flatten().chain(windows);
-        let free = on_show.all(|t| t == PanelTab::Context);
+        let free = on_show.all(|t| t == PanelTab::Side);
         let to = self.goes_to(tool);
         free && (in_front || to.is_main() || self.windows().contains(&to))
     }
@@ -675,8 +690,8 @@ impl Places {
 impl Places {
     /// `tool` may be in a window. The others stay docked in every mode.
     pub fn can_leave(tool: PanelTab) -> bool {
-        use PanelTab::{Code, Context, Diff, Files, Scratch, Terminal};
-        matches!(tool, Context | Scratch | Diff | Files | Code | Terminal)
+        use PanelTab::{Code, Diff, Files, Scratch, Side, Terminal};
+        matches!(tool, Side | Scratch | Diff | Files | Code | Terminal)
     }
 
     pub fn opens(&self) -> Opens {
@@ -919,7 +934,7 @@ impl Places {
 
 #[cfg(test)]
 mod tests {
-    use super::PanelTab::{Context, Diff, Files, Log, Preview, Scratch, Terminal};
+    use super::PanelTab::{Diff, Files, Log, Preview, Scratch, Side, Terminal};
     use super::*;
 
     /// The dock is open with `tabs`, the first in front; without any it is hidden.
@@ -964,7 +979,6 @@ mod tests {
                 opens,
                 ..Places::default()
             };
-            p.close(Context);
             p.open(Diff);
             p.open(Files);
             assert_eq!(seen(&p), both);
@@ -1028,19 +1042,19 @@ mod tests {
     #[test]
     fn a_document_opens_by_itself_only_where_nothing_else_is_on_show() {
         let may = |p: &Places| [true, false].map(|front| p.may_bring(Files, front));
-        // Closed, or with the Session tab in front.
+        // Closed, or with the chat's panel in front.
         assert_eq!(may(&dock(Opens::Dock, &[])), [true, true]);
-        assert_eq!(may(&dock(Opens::Dock, &[Context])), [true, true]);
-        assert_eq!(may(&dock(Opens::Dock, &[Context, Diff])), [true, true]);
+        assert_eq!(may(&dock(Opens::Dock, &[Side])), [true, true]);
+        assert_eq!(may(&dock(Opens::Dock, &[Side, Diff])), [true, true]);
         // A hidden dock shows nothing, whatever its tabs.
         let mut hidden = dock(Opens::Dock, &[Diff, Files]);
         hidden.show_dock(false);
         assert_eq!(may(&hidden), [true, true]);
         // Another tool, or the tool itself with what the user has there.
-        assert_eq!(may(&dock(Opens::Dock, &[Diff, Context])), [false, false]);
+        assert_eq!(may(&dock(Opens::Dock, &[Diff, Side])), [false, false]);
         assert_eq!(may(&dock(Opens::Dock, &[Files])), [false, false]);
         // One in a window counts too.
-        let mut out = dock(Opens::Dock, &[Context, Diff]);
+        let mut out = dock(Opens::Dock, &[Side, Diff]);
         out.take_out(Diff);
         assert_eq!(may(&out), [false, false]);
         // A new window only while Bunshn is in front.
@@ -1048,7 +1062,7 @@ mod tests {
             assert_eq!(may(&dock(opens, &[])), [true, false], "{opens:?}");
         }
         let mut tabs = dock(Opens::Tabs, &[]);
-        tabs.open(Context);
+        tabs.open(Side);
         assert_eq!(may(&tabs), [true, true], "the window is there");
         tabs.open(Diff);
         assert_eq!(may(&tabs), [false, false]);
@@ -1073,15 +1087,15 @@ mod tests {
 
     #[test]
     fn the_next_tab_takes_the_dock_slot() {
-        let mut p = dock(Opens::Dock, &[Context, Diff, Files]);
+        let mut p = dock(Opens::Dock, &[Side, Diff, Files]);
         // One behind leaves the front as it is.
         assert_eq!(p.take_out(Files).unwrap().1, Left::Same);
         p.open(Diff);
         // The one before it comes to the front, as when a tab is closed.
-        assert_eq!(p.take_out(Diff).unwrap().1, Left::Front(Context));
-        assert_eq!(seen(&p), "dock [Context], own [Files], own [Diff]");
+        assert_eq!(p.take_out(Diff).unwrap().1, Left::Front(Side));
+        assert_eq!(seen(&p), "dock [Side], own [Files], own [Diff]");
         // The last one: the chat gets the room.
-        assert_eq!(p.take_out(Context).unwrap().1, Left::Nothing);
+        assert_eq!(p.take_out(Side).unwrap().1, Left::Nothing);
         assert!(!p.dock_open());
     }
 
@@ -1141,22 +1155,22 @@ mod tests {
     fn a_closed_front_tab_gives_way_to_the_one_before_it() {
         for opens in [Opens::Dock, Opens::Tabs] {
             let mut p = dock(opens, &[]);
-            for tool in [Context, Diff, Files] {
+            for tool in [Side, Diff, Files] {
                 p.open(tool);
             }
             p.open(Diff);
             assert_eq!(p.close(Files).unwrap().1, Left::Same);
-            assert_eq!(p.close(Diff).unwrap().1, Left::Front(Context));
+            assert_eq!(p.close(Diff).unwrap().1, Left::Front(Side));
             p.open(Files);
-            p.open(Context);
-            assert_eq!(p.close(Context).unwrap().1, Left::Front(Files));
+            p.open(Side);
+            assert_eq!(p.close(Side).unwrap().1, Left::Front(Files));
         }
     }
 
     #[test]
     fn the_next_tab_is_known_before_the_front_one_closes() {
-        let mut p = dock(Opens::Dock, &[Context, Diff, Files]);
-        assert_eq!(p.next_after(Context), Some(Diff));
+        let mut p = dock(Opens::Dock, &[Side, Diff, Files]);
+        assert_eq!(p.next_after(Side), Some(Diff));
         assert_eq!(p.next_after(Files), None, "behind");
         p.open(Files);
         assert_eq!(p.next_after(Files), Some(Diff));
@@ -1178,10 +1192,10 @@ mod tests {
             p.close(Files);
             p
         };
-        // An empty dock draws the Session tab.
+        // An empty dock has the first of the menu.
         let mut p = closed();
         p.show_dock(true);
-        assert_eq!([Files, Context].map(|t| p.on_show(t)), [false, true]);
+        assert_eq!([Files, Diff].map(|t| p.on_show(t)), [false, true]);
         // The next one takes its place.
         let mut p = closed();
         p.open(Scratch);
@@ -1196,11 +1210,11 @@ mod tests {
 
     #[test]
     fn a_closed_window_closes_all_its_tools() {
-        let mut p = dock(Opens::Tabs, &[Context]);
+        let mut p = dock(Opens::Tabs, &[Side]);
         p.open(Diff);
         p.open(Files);
         assert_eq!(p.close_window(Strip::Tabs), [Diff, Files]);
-        assert_eq!(seen(&p), "dock [Context]");
+        assert_eq!(seen(&p), "dock [Side]");
 
         let mut p = dock(Opens::Windows, &[]);
         p.open(Diff);
@@ -1215,24 +1229,24 @@ mod tests {
 
     #[test]
     fn a_new_setting_moves_every_open_tool() {
-        let mut p = dock(Opens::Dock, &[Context, Diff, Files]);
+        let mut p = dock(Opens::Dock, &[Side, Diff, Files]);
         p.open(Diff);
         p.take_out(Files);
         p.set_opens(Opens::Tabs);
-        assert_eq!(seen(&p), "tabs Context [Diff] Files");
+        assert_eq!(seen(&p), "tabs Side [Diff] Files");
         p.set_opens(Opens::Windows);
-        assert_eq!(seen(&p), "own [Context], own [Diff], own [Files]");
+        assert_eq!(seen(&p), "own [Side], own [Diff], own [Files]");
         p.set_opens(Opens::Tabs);
-        assert_eq!(seen(&p), "tabs [Context] Diff Files");
+        assert_eq!(seen(&p), "tabs [Side] Diff Files");
         p.open(Files);
         p.take_back(Diff);
         p.set_opens(Opens::Dock);
-        assert_eq!(seen(&p), "dock [Diff] Context Files");
+        assert_eq!(seen(&p), "dock [Diff] Side Files");
         // Without a dock, the front of the window stays in front.
         p.set_opens(Opens::Tabs);
         p.open(Files);
         p.set_opens(Opens::Dock);
-        assert_eq!(seen(&p), "dock Diff Context [Files]");
+        assert_eq!(seen(&p), "dock Diff Side [Files]");
     }
 
     #[test]
@@ -1287,7 +1301,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&p).unwrap(), old);
         let p: Places = serde_json::from_str("{}").unwrap();
         assert_eq!(p, Places::default());
-        assert_eq!((p.tabs(Strip::Dock), p.dock_open()), (vec![Context], false));
+        assert_eq!((p.tabs(Strip::Dock), p.dock_open()), (vec![], false));
     }
 
     #[test]
@@ -1298,7 +1312,7 @@ mod tests {
             seen(&p)
         };
         assert_eq!(restored(&[Preview, Diff, Log, Files]), "dock [Diff] Files");
-        assert_eq!(restored(&[Log]), "dock [Context]");
+        assert_eq!(restored(&[Log]), "dock [Diff]");
         // The front tab is always in the strip.
         let file = r#"{"details_open":true,"panel_tab":"files","panel_tabs":["diff"]}"#;
         let mut p: Places = serde_json::from_str(file).unwrap();
@@ -1314,14 +1328,11 @@ mod tests {
             p
         };
         let mut p = dock(Opens::Tabs, &[Files]);
-        for tool in [Diff, Scratch, Context] {
+        for tool in [Diff, Scratch, Side] {
             p.open(tool);
         }
         p.open(Scratch);
-        assert_eq!(
-            seen(&again(&p)),
-            "dock [Files], tabs Diff [Scratch] Context"
-        );
+        assert_eq!(seen(&again(&p)), "dock [Files], tabs Diff [Scratch] Side");
         assert_eq!(again(&p), p);
         // The last one of the dock went out: the dock stays closed and empty.
         let mut p = dock(Opens::Dock, &[Diff]);
@@ -1384,24 +1395,24 @@ mod tests {
     #[test]
     fn a_tool_goes_into_a_group_to_an_edge_and_under_the_chat() {
         use Edge::{Above, Left, Right, Under};
-        let mut p = Places::docked(&[Context, Diff, Files]);
+        let mut p = Places::docked(&[Side, Diff, Files]);
         p.arrange(Terminal, Spot::Below).unwrap();
-        assert_eq!(groups(&p), both("[Context] Diff Files", "Terminal"));
+        assert_eq!(groups(&p), both("[Side] Diff Files", "Terminal"));
         p.arrange(Files, Spot::Split(Under, Diff)).unwrap();
-        assert_eq!(side(&p, Strip::Dock), "[Context] Diff / Files");
-        assert!([Context, Files, Terminal].iter().all(|t| p.on_show(*t)));
+        assert_eq!(side(&p, Strip::Dock), "[Side] Diff / Files");
+        assert!([Side, Files, Terminal].iter().all(|t| p.on_show(*t)));
         assert!(!p.on_show(Diff));
         p.arrange(Diff, Spot::Split(Right, Terminal)).unwrap();
-        assert_eq!(groups(&p), both("Context / Files", "Terminal | Diff"));
-        p.arrange(Context, Spot::Split(Left, Files)).unwrap();
-        assert_eq!(side(&p, Strip::Dock), "Context | Files");
+        assert_eq!(groups(&p), both("Side / Files", "Terminal | Diff"));
+        p.arrange(Side, Spot::Split(Left, Files)).unwrap();
+        assert_eq!(side(&p, Strip::Dock), "Side | Files");
         p.arrange(Terminal, Spot::With(Files)).unwrap();
-        assert_eq!(groups(&p), both("Context | Files [Terminal]", "Diff"));
+        assert_eq!(groups(&p), both("Side | Files [Terminal]", "Diff"));
         // Out of its own group, and nothing where it is alone.
         p.arrange(Terminal, Spot::Split(Above, Terminal)).unwrap();
-        assert_eq!(side(&p, Strip::Dock), "Context | (Terminal / Files)");
+        assert_eq!(side(&p, Strip::Dock), "Side | (Terminal / Files)");
         p.arrange(Terminal, Spot::Split(Left, Terminal)).unwrap();
-        assert_eq!(side(&p, Strip::Dock), "Context | (Terminal / Files)");
+        assert_eq!(side(&p, Strip::Dock), "Side | (Terminal / Files)");
         // The last one under the chat leaves, and the group goes with it.
         p.arrange(Diff, Spot::Beside).unwrap();
         assert_eq!(groups(&p).1, "");
@@ -1437,6 +1448,24 @@ mod tests {
         p.arrange(Terminal, Spot::Beside).unwrap();
         p.close(Terminal);
         assert_eq!(p.open(Terminal), Strip::Dock);
+    }
+
+    #[test]
+    fn the_chats_panel_gets_a_group_above_the_others_and_keeps_its_place() {
+        let mut p = Places::docked(&[Diff, Files]);
+        p.open_side();
+        assert_eq!(side(&p, Strip::Dock), "Side / [Diff] Files");
+        p.arrange(Side, Spot::With(Files)).unwrap();
+        p.open(Files);
+        p.open_side();
+        assert_eq!(side(&p, Strip::Dock), "Diff Files [Side]");
+        // Alone, and where tools open in windows.
+        let mut p = dock(Opens::Dock, &[]);
+        p.open_side();
+        assert_eq!(side(&p, Strip::Dock), "Side");
+        let mut p = dock(Opens::Windows, &[Preview]);
+        p.open_side();
+        assert_eq!(p.place(Side), Some(Strip::Own(Side)));
     }
 
     #[test]
@@ -1520,21 +1549,21 @@ mod tests {
 
     #[test]
     fn undo_leaves_what_somebody_has_changed_since() {
-        let mut p = Places::docked(&[Context, Diff, Terminal]);
-        p.arrange(Diff, Spot::Split(Edge::Under, Context)).unwrap();
+        let mut p = Places::docked(&[Side, Diff, Terminal]);
+        p.arrange(Diff, Spot::Split(Edge::Under, Side)).unwrap();
         let before = p.clone();
         p.arrange(Terminal, Spot::Below).unwrap();
         p.arrange(Diff, Spot::Below).unwrap();
         p.open(Files);
         let after = p.clone();
-        assert_eq!(groups(&p), both("Context [Files]", "Terminal [Diff]"));
+        assert_eq!(groups(&p), both("Side [Files]", "Terminal [Diff]"));
         // The user opens the scratchpad and puts Changes beside the chat again.
         p.open(Scratch);
         p.arrange(Diff, Spot::Beside).unwrap();
         assert_eq!(p.back(&before, &after), [Files, Terminal]);
         let (beside, below) = groups(&p);
         assert_eq!(below, "");
-        assert_eq!(beside, "Context Scratch [Diff] Terminal");
+        assert_eq!(beside, "Side Scratch [Diff] Terminal");
     }
 
     #[test]

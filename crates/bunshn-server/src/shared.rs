@@ -1541,7 +1541,7 @@ impl Shared {
             }
             _ => format!(
                 "{server} works and has {} tools, named {server}__*. If you do not see them, ask \
-                 the user to press Refresh in the Session tab.",
+                 the user to press Refresh on the Tools card in the chat's panel.",
                 now.tools.unwrap_or_default()
             ),
         })

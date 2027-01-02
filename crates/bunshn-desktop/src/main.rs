@@ -103,6 +103,7 @@ mod settings_window;
 mod settle;
 mod setup;
 mod shell;
+mod side;
 mod sidebar;
 mod skills;
 mod subthread;
@@ -443,6 +444,7 @@ struct BunshnApp {
     dictation: dictate::Dictation,
     aloud: aloud::Aloud,
     widgets: widgets::Widgets,
+    side: side::Side,
     updates: updater::Updates,
     news: whatsnew::News,
     /// Whether Bunshn may quit is being asked.
@@ -736,6 +738,7 @@ impl BunshnApp {
             agent_limits: Default::default(),
             skill_servers: Default::default(),
             widgets: Default::default(),
+            side: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
             reply_lost: false,
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
@@ -2344,6 +2347,7 @@ impl Render for BunshnApp {
         // A page of its own: neither chat nor tool panel.
         let on_page = self.view == View::Automations;
         let in_overview = self.view == View::Overview;
+        self.sync_side(win_w, cx);
         self.sync_narrow(win_w);
         self.sync_ring(window, cx);
         // The Overview has its own inspector instead of the tools.
@@ -2355,11 +2359,7 @@ impl Render for BunshnApp {
         self.sidebar_shown = plan.sidebar;
         self.remember_panel_width(plan.dock_max, cx);
         let dock_w = match dock_kind {
-            Some(d) if open && !max => self
-                .settings
-                .panel_width
-                .min(plan.dock_max)
-                .max(d.min.min(plan.dock_max)),
+            Some(d) if open && !max => plan.dock_w(d, self.settings.panel_width),
             _ => 0.,
         };
         self.panel_w = if max {
@@ -2425,34 +2425,49 @@ impl Render for BunshnApp {
                     div()
                         .relative()
                         .flex()
+                        .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .justify_center()
                         .child(
                             div()
+                                .relative()
                                 .flex()
-                                .flex_col()
-                                .size_full()
-                                .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
-                                .track_focus(&self.chat_focus)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    click_focus(|app| &app.chat_focus, cx),
-                                )
+                                .flex_1()
+                                .min_h_0()
+                                .justify_center()
                                 .child(
-                                    self.render_timeline(view.status == ThreadStatus::Working, cx),
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .size_full()
+                                        .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                                        .track_focus(&self.chat_focus)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            click_focus(|app| &app.chat_focus, cx),
+                                        )
+                                        .child(self.render_timeline(
+                                            view.status == ThreadStatus::Working,
+                                            cx,
+                                        )),
                                 ),
-                        ),
-                )
-                .child(
-                    div().flex().justify_center().px_3().pb_3().child(
-                        div()
-                            .w_full()
-                            .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
-                            .children(self.render_active(window, cx))
-                            .children(self.render_arranged(cx))
-                            .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
-                    ),
+                        )
+                        .child(
+                            div().flex().justify_center().px_3().pb_3().child(
+                                div()
+                                    .w_full()
+                                    .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
+                                    .children(self.render_active(window, cx))
+                                    .children(self.render_arranged(cx))
+                                    .child(self.render_composer(
+                                        &view,
+                                        &Seat::Main,
+                                        self.chat_w,
+                                        cx,
+                                    )),
+                            ),
+                        )
+                        .children(self.render_side(cx)),
                 )
                 .children(self.render_below(window, cx))
                 .relative()
@@ -2613,6 +2628,15 @@ impl Render for BunshnApp {
     }
 }
 
+/// The room that the groups of `tree` need beside the chat.
+fn dock_of(tree: &places_grid::Node<PanelTab>) -> layout::Dock {
+    let min = PANEL_MIN + layout::GROUP_MIN * (tree.columns() - 1) as f32;
+    layout::Dock {
+        min,
+        max: PANEL_MAX.max(min),
+    }
+}
+
 impl BunshnApp {
     /// The tools beside the chat and the room that their groups need; the Overview has none.
     fn tools_dock(&self) -> Option<layout::Dock> {
@@ -2620,11 +2644,7 @@ impl BunshnApp {
         let tree = there
             .then(|| self.seen_tree(place::Strip::Dock))
             .flatten()?;
-        let min = PANEL_MIN + layout::GROUP_MIN * (tree.columns() - 1) as f32;
-        Some(layout::Dock {
-            min,
-            max: PANEL_MAX.max(min),
-        })
+        Some(dock_of(&tree))
     }
 
     /// Maximised, they take the chat's place, and need no room beside it.
@@ -2781,6 +2801,7 @@ impl BunshnApp {
                     tab => self.pick_tab(tab, window, cx),
                 }
             }
+            Key::ToggleSide => self.toggle_side(window, cx),
             Key::ToggleDiff => self.toggle_diff(window, cx),
             Key::MoveTool => self.move_front(window, cx),
             Key::ToggleTerminal => self.toggle_terminal(window, cx),

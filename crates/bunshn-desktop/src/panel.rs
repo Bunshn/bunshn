@@ -12,12 +12,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::BunshnApp;
 use crate::keymap::{Cmd, hint, with_hint};
-use crate::place::{Left, Opens, Spot, Strip};
+use crate::place::{Opens, Spot, Strip};
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::theme::{Palette, palette};
+use crate::{BunshnApp, View};
 
 /// A tab's toolbar row (actions for that tool), under the tab strip.
 pub(crate) fn toolbar(pal: &Palette) -> Div {
@@ -140,20 +140,19 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    /// Those of the "+" menu; the last three stand apart.
-    pub(crate) const ALL: [PanelTab; 8] = [
+    /// Those of the "+" menu; the last stands apart.
+    pub(crate) const ALL: [PanelTab; 7] = [
         PanelTab::Diff,
         PanelTab::Files,
         PanelTab::Terminal,
         PanelTab::Thread,
         PanelTab::Scratch,
         PanelTab::Preview,
-        PanelTab::Context,
         PanelTab::Code,
     ];
 
     pub(crate) const EVERY: [PanelTab; 11] = [
-        PanelTab::Context,
+        PanelTab::Side,
         PanelTab::Scratch,
         PanelTab::Diff,
         PanelTab::Files,
@@ -168,7 +167,7 @@ impl PanelTab {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            PanelTab::Context => "Session",
+            PanelTab::Side => "This chat",
             PanelTab::Activity => "Activity",
             PanelTab::Diff => "Changes",
             PanelTab::Files => "Files",
@@ -185,7 +184,7 @@ impl PanelTab {
 
     pub(crate) fn glyph(self) -> &'static str {
         match self {
-            PanelTab::Context => "info",
+            PanelTab::Side => "message-square",
             PanelTab::Activity => "activity",
             PanelTab::Diff => "diff",
             PanelTab::Files => "folder-tree",
@@ -229,6 +228,11 @@ impl BunshnApp {
 
     /// The user sees `tab`: it is in front of a group that is on screen.
     pub(crate) fn in_sight(&self, tab: PanelTab) -> bool {
+        if tab == PanelTab::Side && self.side.margin.is_some() {
+            // It goes with the chat.
+            let covers = self.settings.panel_max || self.boards.narrow;
+            return self.view == View::Chat && !(covers && self.side_seen(Strip::Dock));
+        }
         match self.settings.places.place(tab) {
             Some(s) if s.is_main() => self.side_seen(s) && self.front_tools(s).contains(&tab),
             Some(_) => self.settings.places.on_show(tab),
@@ -459,7 +463,7 @@ impl BunshnApp {
                     let place = places.place(t);
                     let out = place.is_some_and(|s| !s.is_main());
                     let new = dots.contains(&t);
-                    if t == PanelTab::Context {
+                    if t == PanelTab::Code {
                         menu = menu.separator();
                     }
                     menu = menu.item(
@@ -512,6 +516,10 @@ impl BunshnApp {
 
     /// Make `tab` the front one of its strip, opening it if it is closed, and load what it needs.
     pub(crate) fn show_tab(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
+        if tab == PanelTab::Side {
+            return self.show_side(window, cx);
+        }
+        self.side.brought = false;
         self.settings.places.open(tab);
         self.turn_to(tab);
         self.load_tool(tab, window, cx);
@@ -535,7 +543,7 @@ impl BunshnApp {
             }
             PanelTab::Files => self.in_tool(tab, window, cx, Self::files_sync),
             PanelTab::Code => self.code_sync(cx),
-            PanelTab::Context => self.refresh_latest(cx),
+            PanelTab::Side => self.refresh_latest(cx),
             PanelTab::Scratch => self.in_tool(tab, window, cx, Self::pad_show),
             PanelTab::Automations
             | PanelTab::Activity
@@ -552,7 +560,15 @@ impl BunshnApp {
     pub(crate) fn pick_next(&mut self, tab: PanelTab, window: &mut Window, cx: &mut Context<Self>) {
         let places = &self.settings.places;
         let seen = places.on_show(tab);
-        match places.next_after(tab).filter(|_| seen) {
+        let next = places.next_after(tab).filter(|_| seen);
+        // One that has nothing to show stays behind, if the group has another.
+        let next = next.and_then(|next| {
+            let tree = places.place(tab).and_then(|s| places.tree(s));
+            let group = tree.and_then(|t| t.group(&tab)).map_or(&[][..], |g| g.0);
+            let mut all = [next].into_iter().chain(group.iter().copied());
+            all.find(|t| *t != tab && self.fills(*t))
+        });
+        match next {
             Some(PanelTab::Terminal) => self.show_tab(PanelTab::Terminal, window, cx),
             Some(next) => self.pick_tab(next, window, cx),
             None => {}
@@ -566,6 +582,9 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if tab == PanelTab::Side {
+            return self.hide_side(window, cx);
+        }
         if tab == PanelTab::Preview {
             self.clear_preview();
         }
@@ -582,7 +601,8 @@ impl BunshnApp {
                 cx.notify();
                 return;
             }
-            Some((Strip::Dock, Left::Nothing)) => {
+            Some(_) if self.seen_tree(Strip::Dock).is_none() => {
+                self.settings.places.show_dock(false);
                 self.settings.panel_max = false;
                 self.boards.turned = false;
             }
@@ -739,7 +759,7 @@ impl BunshnApp {
                 PanelTab::Automations | PanelTab::Activity => Empty.into_any_element(),
                 PanelTab::Scratch => self.render_scratch(width, cx),
                 PanelTab::Terminal => self.render_terminal(window, cx),
-                PanelTab::Context
+                PanelTab::Side
                 | PanelTab::Preview
                 | PanelTab::Thread
                 | PanelTab::Handoff
@@ -748,7 +768,7 @@ impl BunshnApp {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.limits.scroll)
-                    .children((tab == PanelTab::Context).then(|| self.render_context(t, width, cx)))
+                    .children((tab == PanelTab::Side).then(|| self.render_context(t, width, cx)))
                     .into_any_element(),
             },
         }

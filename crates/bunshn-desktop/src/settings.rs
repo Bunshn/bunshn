@@ -152,9 +152,11 @@ impl TabLabels {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PanelTab {
-    #[default]
-    Context,
+    /// The chat's side panel (`side.rs`), which was the Session tab.
+    #[serde(rename = "context")]
+    Side,
     Activity,
+    #[default]
     Diff,
     Files,
     Automations,
@@ -420,6 +422,8 @@ pub struct Settings {
     /// The tool panel: what is open, and where.
     #[serde(flatten)]
     pub places: Places,
+    /// The chat's side panel is open, in the chat's margin or as a tool.
+    pub side_open: bool,
     pub sidebar_open: bool,
     /// Base UI font size in px.
     pub ui_font_size: f32,
@@ -553,7 +557,8 @@ pub struct Settings {
 
 /// Bumped when a release must change saved settings; `Settings::load` migrates older files.
 /// 1: the calm UI (Ai, flat sidebar, one-line rows). 2: the Inbox instead of the flat list.
-pub const SETTINGS_VERSION: u32 = 2;
+/// 3: the chat's side panel instead of the Session tab.
+pub const SETTINGS_VERSION: u32 = 3;
 /// There once this data folder's settings were saved by a build that has made the move from the
 /// plain list.
 const LIST_MOVED: &str = "desktop.list-moved";
@@ -565,6 +570,7 @@ impl Default for Settings {
             group: Group::default(),
             global_thread: false,
             places: Places::default(),
+            side_open: false,
             sidebar_open: true,
             ui_font_size: 14.,
             reduce_motion: false,
@@ -732,6 +738,10 @@ impl Settings {
         // an older build saves version 1 again.
         if s.version < 2 && s.group == Group::None && !dir.join(LIST_MOVED).exists() {
             s.group = Group::Inbox;
+        }
+        // 2 -> 3: who had the Session tab on show has the panel open.
+        if s.version < 3 {
+            s.side_open = s.places.is_open(PanelTab::Side);
         }
         s.version = SETTINGS_VERSION;
         if let Some(old) = s.notifications.take() {
@@ -928,7 +938,7 @@ mod tests {
             palette code_font syntax_theme panel_width panel_max dictation aloud chat_width \
             chat_detail close_to_tray ui_font diagram_font chat_font chat_font_size \
             chat_line_height reply_font code_block_size zoom auto_archive_days \
-            files_tree_right notify sub_threads cards_flipped tab_labels activity_alone \
+            files_tree_right notify sub_threads side_open cards_flipped tab_labels activity_alone \
             delete_branch auto_update own_editor last_editor memory_told";
         let kept: Vec<&str> = KEPT.split_whitespace().collect();
         let cleared: Vec<&str> = CLEARED.split_whitespace().collect();
@@ -986,8 +996,38 @@ mod tests {
         let loaded = serde_json::to_value(Settings::load(&dir)).unwrap();
         let mut before: serde_json::Value = serde_json::from_str(BEFORE).unwrap();
         before["version"] = SETTINGS_VERSION.into();
+        before["side_open"] = false.into();
         assert_eq!(loaded, before);
         assert!(!dir.join("desktop.json.bad").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[core::prelude::v1::test]
+    fn who_had_the_session_tab_on_show_has_the_side_panel_open() {
+        let dir = std::env::temp_dir().join(format!("bunshn-side-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let load = |rest: &str| {
+            let file = format!(r#"{{"zoom":1.5,{rest}}}"#);
+            std::fs::write(dir.join("desktop.json"), file).unwrap();
+            let s = Settings::load(&dir);
+            assert!(s.zoom == 1.5 && !dir.join("desktop.json.bad").exists());
+            s
+        };
+        let tabs = r#""panel_tab":"context","panel_tabs":["files","context"]"#;
+        for (rest, open) in [
+            (format!(r#""version":2,"details_open":true,{tabs}"#), true),
+            (format!(r#""version":2,"details_open":false,{tabs}"#), false),
+            (r#""version":2,"own_windows":["context"]"#.into(), true),
+            (
+                r#""version":2,"details_open":true,"panel_tabs":["diff"]"#.into(),
+                false,
+            ),
+            // From now on the file says so itself.
+            (format!(r#""version":3,"details_open":true,{tabs}"#), false),
+            (r#""version":3,"side_open":true"#.into(), true),
+        ] {
+            assert_eq!(load(&rest).side_open, open, "{rest}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 

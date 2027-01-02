@@ -1,5 +1,5 @@
 //! What the user does with the agent's session: compact or clear its conversation, and start its
-//! MCP servers again. The Session tab has the buttons (`context.rs`), the palette the commands.
+//! MCP servers again. The chat's panel has the buttons (`context.rs`), the palette the commands.
 
 use bunshn_protocol::{
     COMPACT, Provider, Request, Response, Thread, ThreadId, ThreadStatus, ToolServer,

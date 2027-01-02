@@ -26,6 +26,13 @@ pub struct Plan {
     pub narrow: bool,
 }
 
+impl Plan {
+    /// How wide `dock` is, of the width that the user gave it.
+    pub fn dock_w(&self, dock: Dock, wanted: f32) -> f32 {
+        wanted.min(self.dock_max).max(dock.min.min(self.dock_max))
+    }
+}
+
 /// The chat and a dock of at least `dock_min` do not fit beside each other.
 pub fn narrow(window_w: f32, dock_min: f32) -> bool {
     window_w - MIN_CHAT < dock_min
@@ -75,6 +82,17 @@ pub fn plan(window_w: f32, sidebar_w: f32, sidebar_open: bool, dock: Option<Dock
         dock_max: room.min(d.max),
         narrow: false,
     }
+}
+
+/// The side panel in the chat's margin, with the space around its cards.
+const SIDE_MIN: f32 = 287.;
+const SIDE_MAX: f32 = 364.;
+
+/// How wide the side panel is in the margin beside a text of at most `chat_max`, in a chat of
+/// `chat_w`. Without room for it there, it is a tool.
+pub fn side_width(chat_w: f32, chat_max: f32) -> Option<f32> {
+    let margin = (chat_w - chat_max) / 2.;
+    (margin >= SIDE_MIN).then(|| margin.min(SIDE_MAX))
 }
 
 /// Width of the chat column given what is shown beside it (the chat itself caps at `chat_max`).
@@ -142,6 +160,15 @@ mod tests {
         min: 380.,
         max: 960.,
     };
+
+    #[core::prelude::v1::test]
+    fn the_side_panel_takes_only_an_empty_margin() {
+        assert_eq!(side_width(736. + 2. * 286., 736.), None);
+        assert_eq!(side_width(736. + 2. * 287., 736.), Some(287.));
+        assert_eq!(side_width(2400., 736.), Some(SIDE_MAX));
+        // Text as wide as the window leaves none.
+        assert_eq!(side_width(2400., f32::INFINITY), None);
+    }
 
     #[core::prelude::v1::test]
     fn dock_shrinks_before_the_sidebar_collapses() {

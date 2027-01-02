@@ -1,6 +1,6 @@
 //! The branch menu (under the message box and in the header): pull, update, push, switch and
 //! create, with what to do about changed files in the way; and the stashes, in the menu, in the
-//! Session tab, and as a card over the message box when one cannot come back.
+//! chat's panel, and as a card over the message box when one cannot come back.
 
 use bunshn_protocol::{
     BranchHolder, BranchInfo, BranchList, InTheWay, MergeOf, ProjectId, Request, Response, Stash,
@@ -1122,7 +1122,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The Session tab's stashes: a one-line summary and the rows.
+    /// The stashes for the chat's panel, from an older server: a one-line summary and the rows.
     pub(crate) fn render_stashes(
         &self,
         t: &Thread,

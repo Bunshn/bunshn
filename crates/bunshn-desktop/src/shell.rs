@@ -193,6 +193,7 @@ impl BunshnApp {
                     .children(branch)
                     .child(rest.flex_1().h_full())
             })
+            .children((open && thread.is_some()).then(|| self.render_side_button(cx)))
             // With the tool panel shown, "+" and its toggle live in the panel's tab row.
             .when(rightmost && open, |d| {
                 d.child(self.render_tools_menu(None, cx))

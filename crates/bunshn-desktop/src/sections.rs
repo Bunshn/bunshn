@@ -38,6 +38,9 @@ impl BunshnApp {
         let mut all = Vec::new();
         if !self.settings.panel_max || !self.side_seen(Strip::Dock) {
             all.push(Section::Chat);
+            if self.side.margin.is_some() {
+                all.push(Section::Tool(PanelTab::Side));
+            }
         }
         if self.side_seen(Strip::Below) {
             all.extend(
@@ -121,7 +124,7 @@ impl BunshnApp {
             }
             Section::Tool(tool) => {
                 let beside = self.settings.places.place(tool) == Some(Strip::Dock);
-                self.boards.turned = beside;
+                self.boards.turned = beside && self.fills(tool);
                 let focus = match tool {
                     PanelTab::Terminal => self.term_focus.clone(),
                     _ => self.boards.focus(tool).clone(),

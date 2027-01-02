@@ -1,5 +1,5 @@
 //! What works below the open chat (`bunshn_client::workers`): the rows in the chat, the working
-//! line above the message box, and the Work card of the Session tab.
+//! line above the message box, and the Work card of the chat's panel.
 
 use bunshn_client::asks::asked_at;
 use bunshn_client::helpers::Known;
@@ -457,7 +457,7 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| match asks {
                 true => app.show_request(cx),
                 false if has => app.toggle_lines(cx),
-                false => app.set_panel_tab(PanelTab::Context, window, cx),
+                false => app.set_panel_tab(PanelTab::Side, window, cx),
             }))
             .child(
                 div()
@@ -489,13 +489,13 @@ impl BunshnApp {
                         app.toggle_lines(cx)
                     }));
                 let panel = Button::new("working-panel")
-                    .icon(icon("panel-right"))
+                    .icon(icon(PanelTab::Side.glyph()))
                     .ghost()
                     .xsmall()
-                    .tooltip("Show in the panel")
+                    .tooltip("Show in the chat's panel")
                     .on_click(cx.listener(|app, _, window, cx| {
                         cx.stop_propagation();
-                        app.set_panel_tab(PanelTab::Context, window, cx)
+                        app.set_panel_tab(PanelTab::Side, window, cx)
                     }));
                 let panel = div()
                     .debug_selector(|| "working-panel".into())
@@ -768,7 +768,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The Work list, for the Session tab: in one line, and its rows.
+    /// The Work list, for the chat's panel, from an older server: in one line, and its rows.
     pub(crate) fn render_work(&self, cx: &mut Context<Self>) -> Option<(String, AnyElement)> {
         if self.work.rows.is_empty() {
             return None;
@@ -1090,7 +1090,7 @@ mod tests {
         assert!(cx.debug_bounds("line-Thread 2").is_some());
         assert_eq!(cx.debug_bounds("working").unwrap(), row, "it stays put");
         app.update_in(cx, |app, window, cx| {
-            assert!(!app.settings.places.on_show(PanelTab::Context));
+            assert!(!app.in_sight(PanelTab::Side));
             assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
             // All but one end: the room of the others goes.
             app.threads.truncate(3);
@@ -1114,7 +1114,7 @@ mod tests {
         click(cx, "working-panel");
         assert!(height(cx).is_some(), "the row stays as it is");
         app.update(cx, |app, _| {
-            assert!(app.settings.places.on_show(PanelTab::Context));
+            assert!(app.in_sight(PanelTab::Side));
         });
         click(cx, "line-Thread 2");
         app.update(cx, |app, _| {
