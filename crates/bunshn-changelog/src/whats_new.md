@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- When an agent changes the script of a widget that uses one of your keys, Bunshn asks you again; and a widget of the whole project stops when you no longer let its agent use the project.
 - When something goes wrong it says so where it happens, with the button that helps: a signed-out agent above the message box, a failed turn at the end of its work with "Try again", a failing widget with the age of its data and "Ask an agent", and no more pop-ups over the chat for failures.
 - The thread list shows your main threads only, and a main thread moves to Needs you when one of its sub-threads asks; on the computer you read and answer sub-threads in the Sub-threads tool.
 - The Session tab is now a panel of the chat: the speech bubble at the top right, or Ctrl+Shift+S, shows it beside the text where there is room, with this thread's automations as a new card, and a dot says when something in it wants a look. (computer)

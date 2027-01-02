@@ -560,7 +560,7 @@ pub struct Pressing {
 /// What a press comes to.
 pub(crate) enum Step {
     Say(WidgetPressed),
-    /// Something of Bunshn's own, which `Core::press` does.
+    /// Something of Bunshn's own, which `Core::press_goes_on` does.
     Do(Box<Doing>),
 }
 
@@ -692,8 +692,10 @@ impl Store {
     }
 
     /// What the server itself says in it is another one now.
-    pub(crate) fn widget_changed(&mut self, id: &str) -> Result<(), ProtoError> {
+    /// `web`: that can hold what others wrote.
+    pub(crate) fn widget_changed(&mut self, id: &str, web: bool) -> Result<(), ProtoError> {
         let mut w = self.widget(id)?;
+        w.web |= web;
         w.save(&self.db)?;
         self.widget_watches.tell(&w.scope, &w.id, Some(w.rev));
         Ok(())
@@ -728,6 +730,12 @@ impl Store {
             (Body::Source(_), None) => unreachable!("named above"),
         };
         if let Some(me) = me {
+            // It can be another one than when the agent asked.
+            if put.id.is_none() && !reaches(me, &put.scope) {
+                return Err(bad(
+                    "scope: your access does not reach this project any more",
+                ));
+            }
             self.may_press(me, &content)?;
         }
         let there = of(&self.db, &put.scope)?;
@@ -813,12 +821,16 @@ impl Store {
         found.ok_or_else(|| bad("this widget is no longer there"))
     }
 
-    /// The widget `id`, if `me` may change it: an agent its own, Bunshn its own.
+    /// The widget `id`, if `me` may change it: an agent its own, as far as its access goes now,
+    /// Bunshn its own.
     pub(crate) fn mine(&self, me: Option<&Scope>, id: &str) -> Result<Kept, ProtoError> {
         let w = self.widget(id)?;
         let scope_ok = me.is_none_or(|me| sees(me, &w));
         match w.maker.as_ref() == me.map(|s| &s.me.id) {
-            true => Ok(w),
+            true if scope_ok => Ok(w),
+            true => Err(bad(
+                "this widget is the project's, which your access does not reach any more",
+            )),
             // One that it cannot see is not there for it.
             false if !scope_ok => Err(bad("this widget is no longer there")),
             false => Err(bad(
@@ -1166,7 +1178,7 @@ impl Store {
         Ok(Response::Ok)
     }
 
-    /// `Request::PressWidget`, up to what `Core::press` has to do.
+    /// `Request::PressWidget`, up to what `Core::press_goes_on` has to do.
     pub(crate) fn press_widget(&mut self, watch: &Watch, p: Pressing) -> Result<Step, ProtoError> {
         let w = self.widget(&p.id)?;
         let thread = match (&p.thread, &*w.scope.kind) {
@@ -1496,9 +1508,13 @@ fn plan(entries: &[PlanEntry], working: bool) -> Value {
 
 /// Whether the agent can see the widget: in its thread, or in its project if its access goes as far.
 fn sees(me: &Scope, w: &Kept) -> bool {
-    match &*w.scope.kind {
-        "thread" => w.scope.id == me.me.id.0,
-        _ => w.scope.id == me.me.project_id.0 && me.has_project(),
+    reaches(me, &w.scope)
+}
+
+pub(crate) fn reaches(me: &Scope, scope: &WidgetScope) -> bool {
+    match &*scope.kind {
+        "thread" => scope.id == me.me.id.0,
+        _ => scope.id == me.me.project_id.0 && me.has_project(),
     }
 }
 

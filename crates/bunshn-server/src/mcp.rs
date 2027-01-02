@@ -503,6 +503,12 @@ pub(crate) async fn invoke(
     if !may_use(&line, name) {
         return Err(format!("this thread was started without {name}"));
     }
+    // Of a direct call the harness asks, and its card is cut. With room for what else is on it.
+    let bypass = line.first().map(|t| t.permission_mode) == Some(PermissionMode::BypassPermissions);
+    let most = crate::acp_adapter::APPROVAL_JSON_MAX - 1000;
+    if !bypass && !is_free_tool(name) && args.to_string().len() > most {
+        return Err(crate::runs::TOO_LONG.into());
+    }
     if !shared || access == AgentAccess::Off {
         // On the heap: some tools go deep, and a worker has a stack of 2 MB.
         let own = Box::pin(self::call(core, caller, name, args)).await?;
