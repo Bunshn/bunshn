@@ -55,7 +55,8 @@ class Reader(private val app: App) {
     /** Something has changed: there may be a new reply, or nothing to read any more. */
     fun look() {
         now = app.core.aloud(app.prefs.readAloud)
-        if (now != null && job == null) job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run() }
+        // It may have ended before it was put into `job`.
+        if (now != null && job?.isActive != true) job = scope.launch(start = CoroutineStart.UNDISPATCHED) { run() }
     }
 
     fun skip() {
@@ -85,7 +86,6 @@ class Reader(private val app: App) {
             app.core.aloudStop()
             now = null
             paused = false
-            job = null
             app.speaking--
             app.update.later()
         }

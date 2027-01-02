@@ -1447,7 +1447,11 @@ fn on_net(
                 if let Some(live) = me.live.get_mut(computer) {
                     live.note(&e, &me.state);
                 }
+                let turned = matches!(e, Event::ThreadUpdated(_));
                 news.extend(me.state.hear(e));
+                if turned {
+                    me.aloud_turned();
+                }
                 // What went on before the app was started is not news.
                 if !me.state.listed {
                     news.clear();
@@ -2291,6 +2295,16 @@ impl Core {
     /// There is a project to start a thread in.
     pub fn can_start(&self) -> bool {
         lock(&self.inner).state.project_for_new(None).is_some()
+    }
+
+    /// The thread that `new_thread` made last is still on its way to the computer: until it is
+    /// there, what is said for another one would become its next message.
+    pub fn still_starting(&self) -> bool {
+        let me = lock(&self.inner);
+        me.state.project_for_new(None).is_some_and(|p| {
+            let to = MessageTo::New(p.id.clone());
+            me.starting(&to).is_some() || me.first_waits(&to)
+        })
     }
 
     /// Go on with a new thread that is written but not sent (`ListItem::Unsent`).
@@ -5481,6 +5495,21 @@ pub(crate) mod tests {
         let chat = phone.chat();
         assert_eq!(chat.thread_id, "");
         assert!(chat.setup.is_some());
+    }
+
+    #[test]
+    fn another_new_thread_is_spoken_once_the_last_one_is_there() {
+        let phone = Phone::new(vec![]);
+        phone.core.new_thread(None);
+        assert!(!phone.core.still_starting());
+        phone.core.typed("The first one".into());
+        phone.asked();
+        phone.core.send();
+        let (_, id) = phone.asked();
+        assert!(phone.core.still_starting());
+        let made = Response::Thread(thread("n", "p", 9));
+        phone.hear(NetMsg::Response(id, Ok(made)));
+        assert!(!phone.core.still_starting());
     }
 
     #[test]

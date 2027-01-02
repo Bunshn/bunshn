@@ -1,8 +1,8 @@
 package dev.bunshn.mobile
 
-import androidx.compose.ui.window.DialogProperties
 import android.Manifest
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
@@ -115,7 +116,9 @@ fun ThreadsScreen(
     }
     val dictation = app.dictation
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-        if (ok) go {
+        if (ok && (app.dictation.starts || app.core.stillStarting())) {
+            Toast.makeText(app, "Your last new thread is still on its way", Toast.LENGTH_SHORT).show()
+        } else if (ok) go {
             app.core.newThread(null)
             dictation.start("For the new thread")
         }

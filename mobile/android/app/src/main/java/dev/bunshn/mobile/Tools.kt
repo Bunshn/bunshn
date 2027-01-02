@@ -99,7 +99,7 @@ fun ToolsPage(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
         }
     }
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        key(tool, desk.start) {
+        key(chat.key, tool, desk.start) {
             when (tool) {
                 Tool.CHANGES -> ChangesTool(app, chat, desk, online, version, bar, back)
                 Tool.THREADS -> Spoken(app, chat, bar, "the sub-threads") { SubThreads(app, desk, version, online) }
@@ -116,7 +116,8 @@ fun ToolsPage(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
 /** All tools, to open one. */
 @Composable
 fun ToolSheet(app: App, chat: Chat, online: Boolean, version: Int, on: Tool?, desk: Desk, onClose: () -> Unit) = Sheet(onClose) { close ->
-    LaunchedEffect(online) { app.core.readCommands(chat.threadId) }
+    // Not while the output of another thread's command is on the screen.
+    LaunchedEffect(online) { if (on != Tool.TERMINAL || desk.of.isEmpty()) app.core.readCommands(chat.threadId) }
     val work = remember(version) { app.core.work(0u) }
     val cards = remember(version) { app.core.widgets().count { !it.hidden } }
     val running = remember(version) { app.core.commands(chat.threadId).running }
@@ -130,6 +131,7 @@ fun ToolSheet(app: App, chat: Chat, online: Boolean, version: Int, on: Tool?, de
                 else -> ""
             }
             SheetLine(tool.icon, tool.title, opens = tool != on, note = note) {
+                if (app.tied()) return@SheetLine
                 if (tool != on) desk.open(tool)
                 app.turnTo(TOOLS)
                 close()
@@ -149,7 +151,6 @@ private fun Spoken(app: App, chat: Chat, bar: ToolBar, what: String, content: @C
 @Composable
 private fun ChangesTool(app: App, chat: Chat, desk: Desk, online: Boolean, version: Int, bar: ToolBar, onChat: () -> Unit) = Column {
     var line by remember { mutableStateOf<About.Line?>(null) }
-    var lost by remember { mutableStateOf("") }
     // It stays marked while it is spoken about.
     val listening = app.dictation.listening
     var spoken by remember { mutableStateOf(false) }
@@ -159,9 +160,8 @@ private fun ChangesTool(app: App, chat: Chat, desk: Desk, online: Boolean, versi
         spoken = false
     }
     bar(if (desk.turn.isEmpty()) "" else desk.title) {}
-    if (lost.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(lost) }
     Box(Modifier.weight(1f)) {
-        Changes(app, chat, desk.turn, desk.file, online, version, { lost = it }, Marks(line) { if (!listening) line = if (line == it) null else it }, onChat)
+        Changes(app, chat, desk.turn, desk.file, online, version, Marks(line) { if (!listening) line = if (line == it) null else it }, onChat)
     }
     val about = line ?: About.Thing(if (desk.turn.isEmpty()) "the changes" else "the changes of “${desk.title}”")
     SpeakBar(app, chat, about, line?.let { "For ${it.place()}" } ?: "Tap a line to comment on it") { spoken = true }
@@ -193,7 +193,7 @@ fun SpeakBar(app: App, chat: Chat, about: About, hint: String, onStart: () -> Un
         if (ok) {
             val thread = chat.threadId
             val into = if (about is About.Line) about.place() else "“${chat.title}”"
-            dictation.start("For $into", { pcm, mode, send ->
+            dictation.start("For $into", said = { pcm, mode, send ->
                 app.core.dictateAbout(thread, about, pcm, mode, app.prefs.polishCustom, send)
             })
             if (dictation.listening) onStart()
@@ -207,7 +207,7 @@ fun SpeakBar(app: App, chat: Chat, about: About, hint: String, onStart: () -> Un
         ReadingBar(app)
         ErrorNote(dictation.error.ifEmpty { app.reader.error })
         WritingDown(dictation, chat.hold)
-        Remarks(app, chat.remarks, app.core.link() == Link.Online || chat.sendsOffline)
+        if (chat.waits.isEmpty()) Remarks(app, chat.remarks, (app.core.link() == Link.Online || chat.sendsOffline) && !app.copying.containsValue(chat.key))
         if (dictation.listening) Recording(dictation) { dictation.done() }
         else Row(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
             Text(hint, Modifier.weight(1f), muted, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -87,6 +87,7 @@ import uniffi.bunshn_mobile_core.Link
 fun AutomationsScreen(app: App, link: Link, version: Int, bar: ToolBar?, onClose: () -> Unit) {
     val core = app.core
     val dictation = app.dictation
+    val me = remember { Any() }
     val online = link == Link.Online
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val rows = remember(version) { core.automations() }
@@ -115,8 +116,8 @@ fun AutomationsScreen(app: App, link: Link, version: Int, bar: ToolBar?, onClose
         if (said.isNotBlank()) words = listOf(words.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")
         form = ""
     }
-    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start("For a new automation") { said -> add(said) } }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start("For a new automation", me) { said -> add(said) } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
     Scaffold(
         topBar = {
             val add = @Composable { if (canAdd) IconButton({ form = "" }) { Icon(painterResource(R.drawable.plus), "New automation") } }
@@ -331,6 +332,7 @@ private fun AutomationForm(
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
     val dictation = app.dictation
+    val me = remember { Any() }
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val isNew = start.isNew
@@ -379,9 +381,9 @@ private fun AutomationForm(
     )
     val says = remember(version, form) { core.automationSays(form) }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-        if (ok) dictation.start("For the automation") { said -> type(listOf(text.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")) }
+        if (ok) dictation.start("For the automation", me) { said -> type(listOf(text.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")) }
     }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
     val save = { run: Boolean ->
         saving = true
         error = ""

@@ -134,7 +134,7 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
         core.saw(its.threadId)
         when (val spot = its.spot) {
             is Spot.File -> Peek.at(spot.path, null, its.threadId)
-            is Spot.Page -> {
+            is Spot.Page -> if (!app.tied()) {
                 desk.scratchpad(spot.id)
                 beside()
             }
@@ -142,28 +142,30 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
         }
     }
     val ran = { thread: String, run: Long ->
-        desk.commands(run, thread)
-        beside()
+        if (!app.tied()) {
+            desk.commands(run, thread)
+            beside()
+        }
     }
     // What the play buttons say of the last runs.
     LaunchedEffect(chat.threadId, link, here) {
         if (here && chat.threadId.isNotEmpty()) core.readCommands(chat.threadId)
     }
     val go = { spot: Spot ->
-        when (spot) {
+        if (spot is Spot.File || !app.tied()) when (spot) {
             is Spot.File -> Peek.at(spot.path, spot.line?.toInt())
             is Spot.Change -> desk.changes(spot.turnId, spot.title, spot.path)
             is Spot.Page -> desk.scratchpad(spot.id)
             is Spot.Command -> desk.commands(spot.run.toLong())
         }
-        if (spot !is Spot.File) beside()
+        if (spot !is Spot.File && !app.dictation.tied) beside()
     }
     val open = { worker: Worker ->
         when (worker.kind) {
             WorkerKind.SUB_THREAD -> app.open(worker.id)
             // Without steps to read, what went in and came back.
             WorkerKind.HELPER -> if (!worker.opens) step = worker.id else app.openHelper(worker.under, worker.id)
-            WorkerKind.COMMAND -> {
+            WorkerKind.COMMAND -> if (!app.tied()) {
                 desk.commands(worker.id.toLong())
                 beside()
             }
@@ -197,7 +199,6 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
                     if (helper != null) HelperTitle(helper) else if (chat.title.isNotEmpty()) Title(chat) { sheet = true }
                 },
                 actions = {
-                    if (helper != null) return@TopAppBar
                     if (chat.threadId.isNotEmpty()) IconButton({ tools = true }) {
                         Icon(painterResource(R.drawable.layers), "Tools", tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -231,8 +232,10 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
                         sent += 1
                     },
                     onWork = {
-                        desk.open(Tool.THREADS)
-                        beside()
+                        if (!app.tied()) {
+                            desk.open(Tool.THREADS)
+                            beside()
+                        }
                     },
                     onWorker = open,
                 )
@@ -254,8 +257,10 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int, desk: Desk) {
         }
         else rememberSaveableStateHolder().SaveableStateProvider(chat.key) {
             Messages(app, chat, online, version, sent, Look(away, { step = it }, go, open, doc, chat.threadId, ran) {
-                desk.changes(it.turnId, it.title)
-                beside()
+                if (!app.tied()) {
+                    desk.changes(it.turnId, it.title)
+                    beside()
+                }
             }, { sight = it }, Modifier.padding(inner))
         }
     }

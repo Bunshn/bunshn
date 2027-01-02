@@ -25,7 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.Velocity
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Link
@@ -115,10 +115,10 @@ class Desk(tool: Tool?, turn: String, title: String, file: String?, command: Lon
     }
 }
 
-/** How many pages there are: a chat that is still to be made, or a helper's, has no tools. */
+/** How many pages there are: a chat that is still to be made has no tools. */
 fun pages(chat: Chat?) = when {
     chat == null -> 1
-    chat.threadId.isEmpty() || chat.helper != null -> 2
+    chat.threadId.isEmpty() -> 2
     else -> 3
 }
 
@@ -141,16 +141,17 @@ fun Pages(app: App, pager: PagerState, chat: Chat?, link: Link, version: Int, li
     LaunchedEffect(turn) {
         if (turn == null) return@LaunchedEffect
         try {
-            if (turn < pages(chat)) pager.animateScrollToPage(turn)
+            if (turn.page < pages(chat)) pager.animateScrollToPage(turn.page)
         } finally {
             // Also when a finger on the screen stopped it.
-            app.turned()
+            app.turned(turn)
         }
     }
-    val keyboard = LocalSoftwareKeyboardController.current
+    val focus = LocalFocusManager.current
     var was by remember { mutableIntStateOf(pager.currentPage) }
     LaunchedEffect(pager.currentPage) {
-        if (pager.currentPage != was) keyboard?.hide()
+        // With the keyboard. A field that keeps the focus would pull its page back.
+        if (pager.currentPage != was) focus.clearFocus()
         was = pager.currentPage
     }
     HorizontalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 2, key = { it }) { page ->

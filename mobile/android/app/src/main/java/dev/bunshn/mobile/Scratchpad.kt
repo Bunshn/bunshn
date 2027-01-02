@@ -94,15 +94,21 @@ fun ScratchpadTool(app: App, chat: Chat, start: Long, online: Boolean, version: 
     var editing by rememberSaveable { mutableStateOf(false) }
     // What is typed for the agent, while that has its field.
     var draft by rememberSaveable { mutableStateOf<String?>(null) }
+    remember { if (app.given.remove(id)) draft = null }
     val here = pad.pages.find { it.id == pick } ?: pad.pages.firstOrNull()
     val said by rememberUpdatedState(draft to here?.id)
     // What was not sent is not lost: it goes on in the message box.
     DisposableEffect(Unit) {
         onDispose {
             val (words, page) = said
-            if (!activity.isChangingConfigurations && words != null && page != null) core.sayAboutPage(id, page, words, false)
+            if (!activity.isChangingConfigurations && !words.isNullOrBlank() && page != null) {
+                core.sayAboutPage(id, page, words, false)
+                app.given += id
+            }
+            app.padding = false
         }
     }
+    LaunchedEffect(draft.isNullOrBlank()) { app.padding = !draft.isNullOrBlank() }
     val colours = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     var error by remember { mutableStateOf("") }
@@ -306,7 +312,9 @@ private fun PageText(app: App, id: String, here: PadTab) {
         cursor.text = text
     }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    // Not from beside the chat, where something else may be typed.
+    val on = LocalHere.current
+    LaunchedEffect(Unit) { if (on) focus.requestFocus() }
     Typing(
         text, {
             cursor.text = it
@@ -372,7 +380,8 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
         }
         if (draft != null) {
             val focus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { focus.requestFocus() }
+            val on = LocalHere.current
+            LaunchedEffect(Unit) { if (on) focus.requestFocus() }
             Surface(
                 Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), colours.surfaceContainer, border = BorderStroke(1.dp, colours.outline),
             ) {

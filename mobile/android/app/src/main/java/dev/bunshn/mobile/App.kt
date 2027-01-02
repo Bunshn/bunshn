@@ -131,15 +131,17 @@ class App : Application(), Listener {
         }
 
     /** The page to turn to (`Pages`), null once it is there. */
-    var turn by mutableStateOf<Int?>(null)
+    var turn by mutableStateOf<Turn?>(null)
         private set
 
+    class Turn(val page: Int)
+
     fun turnTo(page: Int) {
-        turn = page
+        turn = Turn(page)
     }
 
-    fun turned() {
-        turn = null
+    fun turned(its: Turn) {
+        if (turn === its) turn = null
     }
 
     /** Open a thread, and turn to its chat also if it was open already. Not while the mic is on. */
@@ -252,12 +254,19 @@ class App : Application(), Listener {
     /** A note of the memory is open with changes that are not saved. */
     var noting = false
 
+    /** Words for the agent wait in the scratchpad, for a thread of this computer. */
+    var padding = false
+
+    /** Such words that went into the message box as the scratchpad was left: it must not have them again. */
+    val given = mutableSetOf<String>()
+
     /** Another computer must not get what is being dictated or noted: no switch or unpair until it is
      * written. */
     fun busy(): Boolean {
         val why = when {
             dictation.listening || dictation.writing -> "Finish dictating first"
             noting -> "Save or leave your note first"
+            padding -> "Send or clear what you wrote for the scratchpad first"
             else -> return false
         }
         Toast.makeText(this, why, Toast.LENGTH_SHORT).show()
@@ -313,6 +322,12 @@ class App : Application(), Listener {
     fun held(): Boolean {
         if (dictation.listening) Toast.makeText(this, "Finish dictating to change thread", Toast.LENGTH_SHORT).show()
         return dictation.listening
+    }
+
+    /** What is said now goes to a field on its screen, which must stay. */
+    fun tied(): Boolean {
+        if (dictation.tied) Toast.makeText(this, "Finish dictating first", Toast.LENGTH_SHORT).show()
+        return dictation.tied
     }
 
     override fun onCreate() {

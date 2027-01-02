@@ -2,10 +2,10 @@ package dev.bunshn.mobile
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +23,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -116,12 +117,12 @@ const val COMMIT = "commit:"
  * The files that a turn changed, or, with `turn` "", those of the thread and its repository, and what
  * git can do with them. Each opens to its lines, which wrap: a phone shows about 45 characters, so
  * with a sideways scroll most lines would have to be dragged to be read, and the list already scrolls
- * the other way. It begins at `file`, if there is one. `onLost` says what no longer happens as this was left, and
- * `onChat` that the agent was told something. A tap marks a line.
+ * the other way. It begins at `file`, if there is one. `onChat`: the agent was told something.
+ * A tap marks a line.
  */
 @Composable
 fun Changes(
-    app: App, chat: Chat, turn: String, file: String?, online: Boolean, version: Int, onLost: (String) -> Unit, marks: Marks, onChat: () -> Unit,
+    app: App, chat: Chat, turn: String, file: String?, online: Boolean, version: Int, marks: Marks, onChat: () -> Unit,
 ) {
     if (turn.isNotEmpty()) {
         FileList(app, Scope.Turn(turn), online, 0, marks, file)
@@ -206,7 +207,7 @@ fun Changes(
             try {
                 app.core.commit(id, message.value, paths)
             } catch (e: CancellationException) {
-                if (on) onLost("Changes was left before the commit was done, so nothing was pushed. Push from there.")
+                if (on) Toast.makeText(app, "Not pushed: Changes was closed before the commit was done", Toast.LENGTH_LONG).show()
                 throw e
             }
             message.value = ""

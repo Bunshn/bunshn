@@ -207,8 +207,10 @@ private fun Terminal(
     val list = rememberLazyListState()
     var out by remember { mutableStateOf<Output?>(null) }
     val life = LocalLifecycleOwner.current
-    LaunchedEffect(look) {
-        life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+    val shown = LocalShown.current
+    // The chat beside it asks for its own commands when it is turned to.
+    LaunchedEffect(look, shown, LocalHere.current) {
+        if (shown) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
             app.core.watchCommand(id, command?.run)
             var seen = 0u
             while (true) {

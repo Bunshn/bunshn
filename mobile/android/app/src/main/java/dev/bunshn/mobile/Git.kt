@@ -261,6 +261,7 @@ fun CommitSheet(
     val muted = colours.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     val dictation = app.dictation
+    val me = remember { Any() }
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     var files by remember { mutableStateOf<List<FileChange>?>(null) }
@@ -305,9 +306,9 @@ fun CommitSheet(
 
     LocalView.current.keepScreenOn = dictation.listening
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-        if (ok) dictation.start { said -> text.value = listOf(text.value.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ") }
+        if (ok) dictation.start(by = me) { said -> text.value = listOf(text.value.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ") }
     }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
 
     Row(
         Modifier.fillMaxWidth().padding(bottom = 12.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically,

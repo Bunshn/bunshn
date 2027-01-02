@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- List, chat and tools are now side by side: swipe between them, tap the big mic in the list to speak a new thread, or tap a line in Changes and say what is wrong with it; each chat has its own switch for reading aloud. (phone)
 - The thread list shows your main threads only, and a main thread moves to Needs you when one of its sub-threads asks; on the computer you read and answer sub-threads in the Sub-threads tool.
 - The Session tab is now a panel of the chat: the speech bubble at the top right, or Ctrl+Shift+S, shows it beside the text where there is room, with this thread's automations as a new card, and a dot says when something in it wants a look. (computer)
 - HTML cards in the chat no longer stay empty while several previews are opened one after another. (computer)

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the Android app: the Rust core for each ABI, its Kotlin bindings and licences, then the APK.
 # Needs ANDROID_HOME, ANDROID_NDK_HOME and JAVA_HOME (17); see the README.
-# Output: android/app/build/outputs/apk/debug/app-debug.apk (pass "release" for a release APK).
+# Output: android/app/build/outputs/apk/debug/app-<abi>-debug.apk (pass "release" for a release APK).
 set -e
 cd "$(dirname "$0")/.."
 # The repo's root: the core builds crates/ there.

@@ -36,6 +36,8 @@ pub struct Reader {
     replies: VecDeque<VecDeque<String>>,
     /// Counts the sentences.
     id: u64,
+    /// What the settings say, as the app said it last.
+    usual: bool,
 }
 
 impl Reader {
@@ -130,6 +132,13 @@ impl Inner {
         }
     }
 
+    /// A turn has begun or ended. The next one may begin before the app looks.
+    pub fn aloud_turned(&mut self) {
+        if self.reader.at.is_some() {
+            self.listen(self.reader.usual);
+        }
+    }
+
     /// Look whether the open chat has a new reply to read. Another chat ends what is read.
     fn listen(&mut self, usual: bool) {
         let open = self
@@ -184,6 +193,7 @@ impl Core {
     /// a reply that has just ended is heard of.
     pub fn aloud(&self, usual: bool) -> Option<Aloud> {
         let mut me = lock(&self.inner);
+        me.reader.usual = usual;
         me.listen(usual);
         me.reader.now()
     }
@@ -258,6 +268,24 @@ mod tests {
         );
         phone.core.open("b".into());
         assert_eq!(now(&phone), None, "another chat ends it");
+    }
+
+    #[test]
+    fn a_reply_counts_also_when_the_next_turn_begins_at_once() {
+        let phone = Phone::new(vec![]);
+        phone.core.open("a".into());
+        phone.core.read_aloud(true);
+        phone.turns_to("a", Working);
+        now(&phone);
+        phone.user_says("a", "Go on");
+        phone.agent_says("a", "All the tests pass on this computer.");
+        // Nobody looks in between: a message was waiting.
+        phone.turns_to("a", Idle);
+        phone.turns_to("a", Working);
+        assert_eq!(
+            now(&phone),
+            Some(("All the tests pass on this computer.".into(), 0))
+        );
     }
 
     #[test]
