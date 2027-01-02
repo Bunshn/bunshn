@@ -1,4 +1,4 @@
-//! OpenCode through its HTTP API (see docs/providers/opencode-http.md): one private
+//! OpenCode through its HTTP API (see docs/agents/providers/opencode-http.md): one private
 //! `opencode serve` per active thread on 127.0.0.1 with a random password, sessions and prompts
 //! over JSON requests, progress from the `/api/event` stream. Unlike `opencode acp` this lists
 //! every agent (plugin agents and subagents too) and can send a prompt to a subagent.

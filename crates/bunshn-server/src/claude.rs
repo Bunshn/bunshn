@@ -1,5 +1,5 @@
 //! Claude Code adapter: one long-lived `claude` child per active thread, speaking the CLI's
-//! stream-json protocol (see docs/providers/claude-code.md).
+//! stream-json protocol (see docs/agents/providers/claude-code.md).
 
 use crate::limited::Lines;
 use std::{

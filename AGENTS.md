@@ -14,9 +14,11 @@ phone (Kotlin) ─┴─ QUIC or SSH stdio, postcard ─▶ server ─▶ SQLite
 |---|---|
 | change what a user sees, propose a design | `SPEC.md` → its chapter |
 | edit `crates/bunshn-desktop`, `mobile` | `AGENTS.md` in that folder |
-| review, merge, push, open a PR, touch CI or release | `docs/DEV_FLOW.md`, `docs/RELEASING.md` |
-| touch a harness / the wire / agent tools | `docs/providers/` / `docs/PROTOCOL.md` / `docs/agent-tools.md` |
-| look for what is built, and where | `grep docs/STATUS.md` (long: never read whole) |
+| review, merge, push, open a PR, touch CI or release | `docs/agents/DEV_FLOW.md`, `docs/RELEASING.md` |
+| touch a harness / the wire / agent tools | `docs/agents/providers/` / `docs/PROTOCOL.md` / `docs/agent-tools.md` |
+| look for what is built, and where | `grep docs/agents/STATUS.md` (long: never read whole) |
+
+Docs: `docs/` is for people, plain sentences; `docs/agents/`, `AGENTS.md`, `SPEC.md` are for agents, terse. Not `.agents/` (for skills only): other files there count as runnable for Antigravity and bring back the trust card on every edit.
 
 ## Work
 
@@ -107,7 +109,7 @@ job::contain(child)                // kill a harness with its whole process tree
 
 - [ ] fmt, clippy clean; tests above pass
 - [ ] user sees a change → its `docs/spec/` chapter, same commit
-- [ ] feature → one line in `docs/STATUS.md`; user notices → one plain sentence on top of `crates/bunshn-changelog/src/whats_new.md`
+- [ ] feature → one line in `docs/agents/STATUS.md`; user notices → one plain sentence on top of `crates/bunshn-changelog/src/whats_new.md`
 - [ ] Conventional Commit. **The type publishes software:**
 
 ```

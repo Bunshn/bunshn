@@ -51,10 +51,10 @@ gpui-kit coverage: sidebar, resizable/dock, virtualised list, markdown `TextView
 
 | Provider | Integration | Notes |
 |---|---|---|
-| Codex | `codex app-server`, JSON-RPC over stdio (verified: [docs/providers/codex.md](providers/codex.md)) | **One process for all Codex threads** (model, sandbox, approval policy are per turn); `approvalsReviewer: "user"`; `thread/resume` after restart. Real smoke deferred (no subscription) |
-| Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` (verified: [docs/providers/claude-code.md](providers/claude-code.md)) | One process per thread; approvals and interrupt via stdio `control_request`/`control_response`; `--resume` after restart |
-| OpenCode | `opencode serve` HTTP API with `/api/event` SSE (verified: [docs/providers/opencode-http.md](providers/opencode-http.md)); fallback `opencode acp` through the generic ACP adapter (`BUNSHN_OPENCODE_TRANSPORT=acp`; [docs/providers/opencode-acp.md](providers/opencode-acp.md)) | One private server per thread (random port, Basic-auth password); lists every agent including subagents; child sessions' tools and approvals shown |
-| Grok Build (xAI) | `grok agent --no-leader stdio`, ACP through the generic adapter (verified: [docs/providers/grok-acp.md](providers/grok-acp.md)) | One process per thread; permission mode forced with `_x.ai/yolo_mode_changed` (else inherits e.g. Claude `defaultMode: auto`); plan approval via `_x.ai/exit_plan_mode`; `session/load` after restart |
+| Codex | `codex app-server`, JSON-RPC over stdio (verified: [docs/agents/providers/codex.md](agents/providers/codex.md)) | **One process for all Codex threads** (model, sandbox, approval policy are per turn); `approvalsReviewer: "user"`; `thread/resume` after restart. Real smoke deferred (no subscription) |
+| Claude Code | `claude` CLI `--output-format stream-json --input-format stream-json` (verified: [docs/agents/providers/claude-code.md](agents/providers/claude-code.md)) | One process per thread; approvals and interrupt via stdio `control_request`/`control_response`; `--resume` after restart |
+| OpenCode | `opencode serve` HTTP API with `/api/event` SSE (verified: [docs/agents/providers/opencode-http.md](agents/providers/opencode-http.md)); fallback `opencode acp` through the generic ACP adapter (`BUNSHN_OPENCODE_TRANSPORT=acp`; [docs/agents/providers/opencode-acp.md](agents/providers/opencode-acp.md)) | One private server per thread (random port, Basic-auth password); lists every agent including subagents; child sessions' tools and approvals shown |
+| Grok Build (xAI) | `grok agent --no-leader stdio`, ACP through the generic adapter (verified: [docs/agents/providers/grok-acp.md](agents/providers/grok-acp.md)) | One process per thread; permission mode forced with `_x.ai/yolo_mode_changed` (else inherits e.g. Claude `defaultMode: auto`); plan approval via `_x.ai/exit_plan_mode`; `session/load` after restart |
 
 Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping). Each adapter maps native events → one `bunshn-protocol` event model. Adapter trait (`provider.rs`): send turn (starting or resuming the session), interrupt, answer approval, end session, shut down.
 
@@ -81,7 +81,7 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 | M6 | Terminal | per-thread terminal |
 | M7 | Code intelligence | syntax highlighting and themes; language servers (diagnostics, hover) for the Files viewer and agents; tree-sitter code map, symbol search and outline (`docs/agent-tools.md`) |
 
-D and M0–M7 are all done; only the real Codex smoke is deferred (`docs/providers/codex.md`). Open work is the "Next" list in `docs/STATUS.md`.
+D and M0–M7 are all done; only the real Codex smoke is deferred (`docs/agents/providers/codex.md`). Open work is the "Next" list in `docs/agents/STATUS.md`.
 
 Deferred (post-parity): device preview, issue watching. Built since: the Android app, HTML preview (Preview tool), voice (dictation), scheduled tasks (automations), usage (the Usage card of the chat's panel), PR state polling, agent-started threads (MCP `spawn_thread`, §9).
 

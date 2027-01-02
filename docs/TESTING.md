@@ -252,7 +252,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 | Area | Files | Summary |
 |---|---|---|
-| Providers | `bunshn-server/src/{codex,grok,acp_adapter,opencode}.rs`, `docs/providers/*` | Codex app-server (one process, per-turn policy), Grok Build over ACP with vendor extensions, agent (mode) listing, live model lists, context usage, kill after an ignored cancel. |
+| Providers | `bunshn-server/src/{codex,grok,acp_adapter,opencode}.rs`, `docs/agents/providers/*` | Codex app-server (one process, per-turn policy), Grok Build over ACP with vendor extensions, agent (mode) listing, live model lists, context usage, kill after an ignored cancel. |
 | Remote (M5) | `bunshn-client/src/lib.rs`, `bunshn-server/src/{stdio,identity,main}.rs`, `bunshn-desktop/src/{env,net,remote}.rs` | Stream-agnostic client, certificate probe, `--stdio` proxy, `pair`, one connection per environment, request routing, add/remove UI, onboarding. |
 | Terminal (M6) | `bunshn-server/src/terminal.rs`, `bunshn-desktop/src/terminal.rs` | portable-pty shell per thread, offset-tagged output and scrollback; alacritty_terminal grid rendered as text runs; selection, mouse reporting, resize. |
 | Harness detection | `bunshn-server/src/harness.rs`, `prefs.rs`, `composer.rs` | `ListHarnesses` from each server. |
@@ -266,7 +266,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 2. **`--stdio` proxy** (`bunshn-server/src/stdio.rs`). It replaces the hello token with the server's own, i.e. anyone who can run `bunshn-server --stdio` as that user gets full access. That is intended (SSH did the auth) but worth a second opinion. It also starts an in-process server when none answers within 3 s.
 3. **Request routing** (`main.rs` `route`, `Request::thread_id()`). A request routed to the wrong environment acts on the wrong machine. `AnswerApproval` and `AnswerQuestion` have no thread id and go to the *current* environment; check that an approval card can only be answered while its thread is selected.
 4. **Terminal** (`terminal.rs` both sides). Shell lifetime (waiter thread, ConPTY close ordering), the 256 KiB scrollback and 16 KiB chunks, input written on a blocking thread, the re-attach-on-gap path. Keys: app shortcuts win over the terminal except Ctrl+N/P/B/K.
-5. **Codex adapter**: never run against the real service in this period (no subscription); the sandbox issue in `docs/providers/codex.md` is open.
+5. **Codex adapter**: never run against the real service in this period (no subscription); the sandbox issue in `docs/agents/providers/codex.md` is open.
 6. **Append-only protocol**: new variants and fields must be appended, never inserted mid-enum. `crates/bunshn-protocol/tests/golden.rs` encodes a sample of every variant against `tests/golden.txt`; review any diff after `BUNSHN_UPDATE_GOLDEN=1`. Version 3 was a deliberate bump (the desktop needs `GetTimelinePage`): a mismatch must fail fast with "Server speaks protocol X, this app Y".
 7. **Concurrency in the desktop**: per-environment network loops end when their command channel closes (environment removed); confirm no task leaks and no events from a removed environment are applied.
 8. **Language servers run workspace code** (`lsp.rs`): rust-analyzer runs build scripts and proc macros, and gopls runs `go list`, so they start in a project only after the user's yes: a click in Files, or the card when an agent calls an `lsp_*` tool. In a thread with full access they start unasked.
@@ -277,7 +277,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ### Known gaps (not bugs)
 
-- Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
+- Thread nesting: only the first cut is built (`docs/agents/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
 - Language servers are found on `PATH` only; none is installed by Bunshn. Dictation is not available on macOS.
 - OpenCode over HTTP shows no plan card (it has no todo event). Question cards are not yet checked against real Claude.

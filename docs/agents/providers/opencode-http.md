@@ -1,6 +1,6 @@
 # OpenCode over its HTTP API
 
-Verified against opencode 2.0.6 on Windows (2026-12-03). Code: `crates/bunshn-server/src/opencode_http.rs`, client `http.rs`; test double `tests/support/fake_opencode.rs`. This is the default OpenCode transport; `BUNSHN_OPENCODE_TRANSPORT=acp` switches back to `opencode acp` (`docs/providers/opencode-acp.md`).
+Verified against opencode 2.0.6 on Windows (2026-12-03). Code: `crates/bunshn-server/src/opencode_http.rs`, client `http.rs`; test double `tests/support/fake_opencode.rs`. This is the default OpenCode transport; `BUNSHN_OPENCODE_TRANSPORT=acp` switches back to `opencode acp` (`docs/agents/providers/opencode-acp.md`).
 
 Why not ACP: `opencode acp` lists only `build`/`plan` (no plugin agents, no subagents) and its prompts cannot target a subagent. See `interface-review.md`.
 

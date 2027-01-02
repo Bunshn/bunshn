@@ -1,6 +1,6 @@
 # Dev flow
 
-For reviewing, merging, pushing, CI. Code rules: [AGENTS.md](../AGENTS.md). Release machinery: [RELEASING.md](RELEASING.md).
+For reviewing, merging, pushing, CI. Code rules: [AGENTS.md](../../AGENTS.md). Release machinery: [RELEASING.md](../RELEASING.md).
 
 ## Steps
 
@@ -19,7 +19,7 @@ try       user tries it; fault → build
 | Action | Who |
 |---|---|
 | merge and push to `dev` | the integrator: one thread, named by user or orchestrator; reviewed work only |
-| merge `main` back into `dev` after a stable release | the integrator ([how](RELEASING.md#the-merge-back-into-dev)) |
+| merge `main` back into `dev` after a stable release | the integrator ([how](../RELEASING.md#the-merge-back-into-dev)) |
 | pairing, access, updates, signing, release workflows | after a second thread's review |
 | dependencies, `build.rs`, Gradle build, another person's PR | after a second thread's review or the user's yes |
 | `main`, stable release, deleting, GitHub settings, anything else public | the user's own yes |
