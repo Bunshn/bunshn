@@ -29137,9 +29137,8 @@ async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
     rig.prompt("[todo]").await;
     rig.wait_idle_after_turn().await;
     let first = widgets(&mut rig, Vec::new()).await;
-    let [plan] = &first.list[..] else {
-        panic!("{first:?}")
-    };
+    let is_plan = |w: &&bunshn_protocol::Widget| about(&w.about).source == "plan";
+    let plan = first.list.iter().find(is_plan).expect("Plan");
     let view = read(&plan.content);
     assert_eq!(
         (view.title.as_str(), view.fact.as_str()),
@@ -29154,7 +29153,8 @@ async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
         rev: plan.rev,
     };
     let again = widgets(&mut rig, vec![have]).await;
-    assert!(again.list.is_empty() && again.gone.is_empty(), "{again:?}");
+    assert!(!again.list.iter().any(|w| is_plan(&w)), "{again:?}");
+    assert!(again.gone.is_empty(), "{again:?}");
 
     // The phone folds it and the computer hears of it.
     let plan = plan.id.clone();
@@ -29206,6 +29206,8 @@ async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
     let mut rig = Rig::new(server.pairing(), &dir).await;
     rig.prompt("[slow]").await;
     let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    // Each chat has some of Bunshn's own.
+    let by_agent = |w: &bunshn_protocol::Widget| !about(&w.about).maker.is_empty();
     let code = r#"function update(event, state)
         local out = run("echo built")
         return { title = { text = event.name }, fact = out.out:sub(1, 5) }
@@ -29232,7 +29234,8 @@ async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
         let (made, ()) = tokio::join!(mcp.tool("widget_put", put.clone()), give);
         if key.is_empty() {
             assert!(made.unwrap_err().contains("did not enter the key"));
-            assert!(widgets(&mut rig, Vec::new()).await.list.is_empty());
+            let all = widgets(&mut rig, Vec::new()).await.list;
+            assert!(!all.iter().any(by_agent), "{all:?}");
             continue;
         }
         assert_eq!(made.unwrap()["script"], "ran");
@@ -29241,7 +29244,8 @@ async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
             "no event has it"
         );
     }
-    let first = widgets(&mut rig, Vec::new()).await.list.remove(0);
+    let all = widgets(&mut rig, Vec::new()).await.list;
+    let first = all.into_iter().find(by_agent).expect("Builds");
     let view = read(&first.content);
     assert_eq!((&*view.title, &*view.fact), ("start", "built"));
     let lines = match rig.call(Request::ListAllowed).await {
@@ -29277,7 +29281,8 @@ async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
     drop(rig);
     tokio::time::sleep(Duration::from_secs(6)).await;
     let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
-    let now = widgets(&mut rig, Vec::new()).await.list.remove(0);
+    let all = widgets(&mut rig, Vec::new()).await.list;
+    let now = all.into_iter().find(by_agent).expect("Builds");
     assert_eq!(read(&now.content).title, "2 turn.ended");
     assert!(about(&now.about).put > about(&first.about).put);
     server.shutdown().await;

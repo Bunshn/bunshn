@@ -330,10 +330,13 @@ impl Entry {
             return;
         }
         l.run.last_line = line;
-        lock(store).kept(EphemeralEvent::RunChanged {
+        let event = EphemeralEvent::RunChanged {
             thread_id: self.thread.clone(),
             run: l.run.clone(),
-        });
+        };
+        let mut store = lock(store);
+        store.side_run(&event);
+        store.kept(event);
     }
 }
 
@@ -897,10 +900,13 @@ impl Runs {
     fn drop_from_lists(&self, entry: &Entry) {
         let mut l = lock(&entry.live);
         l.removed = true;
-        lock(&self.store).kept(EphemeralEvent::RunRemoved {
+        let event = EphemeralEvent::RunRemoved {
             thread_id: entry.thread.clone(),
             id: l.run.id,
-        });
+        };
+        let mut store = lock(&self.store);
+        store.side_run(&event);
+        store.kept(event);
     }
 
     /// End all of the thread's commands and forget them.

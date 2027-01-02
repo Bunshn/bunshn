@@ -78,14 +78,17 @@ internal suspend fun tried(ask: suspend () -> Unit): String = try {
     why(e)
 }
 
-/** The notes of a project, or about the user. */
+/** The notes of a project, or about the user. It opens at the project `at` and its note `note`,
+ * which can also be one about the user. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) -> Unit) {
+fun MemoryScreen(
+    app: App, version: Int, onBack: () -> Unit, at: String? = null, note: Long? = null, onThread: (String) -> Unit,
+) {
     val scope = rememberCoroutineScope()
     val online = remember(version) { app.core.link() } == uniffi.bunshn_mobile_core.Link.Online
     val projects = remember(version) { app.core.noteProjects() }
-    var picked by rememberSaveable { mutableStateOf(projects.firstOrNull()?.id) }
+    var picked by rememberSaveable { mutableStateOf(at ?: projects.firstOrNull()?.id) }
     var you by rememberSaveable { mutableStateOf(false) }
     val project = projects.find { it.id == picked } ?: projects.firstOrNull()
     val of = if (you) null else project?.id
@@ -103,10 +106,14 @@ fun MemoryScreen(app: App, version: Int, onBack: () -> Unit, onThread: (String) 
         }
         Unit
     }
-    var open by rememberSaveable { mutableStateOf<Long?>(null) }
+    var open by rememberSaveable { mutableStateOf(note) }
     var fresh by rememberSaveable { mutableStateOf(false) }
     var pick by remember { mutableStateOf(false) }
     val its = list?.run { check + start + search + deleted }?.find { it.id == open }
+    // Not among the project's: then it is one about the user.
+    LaunchedEffect(list) {
+        if (list != null && note != null && open == note && its == null) you = true
+    }
     if (its != null || fresh) {
         val close = {
             open = null

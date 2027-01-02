@@ -7,9 +7,7 @@ use gpui_kit::{TestAppContext, VisualTestContext, point, px, size};
 use super::*;
 use crate::net::NetEvent;
 use crate::place::Opens;
-use crate::settings::PanelTab::{
-    Context as Session, Diff, Files, Preview, Scratch, Terminal, Thread,
-};
+use crate::settings::PanelTab::{Diff, Files, Preview, Scratch, Side, Terminal};
 use crate::toolwin::tests::Bunshn;
 
 fn hear(b: &mut Bunshn, ev: EphemeralEvent) {
@@ -277,7 +275,7 @@ fn undo_gives_the_chat_its_width_back(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_terminals_shortcut_leaves_nothing_behind(cx: &mut TestAppContext) {
-    let mut b = Bunshn::with(Places::docked(&[Session]), cx);
+    let mut b = Bunshn::with(Places::docked(&[Side]), cx);
     wide(&mut b, 1600.);
     b.act(|app, _, _| app.hide_panel());
     let before = places(&mut b);
@@ -435,10 +433,10 @@ fn a_narrow_window_shows_the_chat_or_the_tools(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn every_tool_opens_from_the_plus_and_says_something(cx: &mut TestAppContext) {
-    let mut b = Bunshn::with(Places::docked(&[Session]), cx);
-    for tool in [Diff, Files, Terminal, Thread, Scratch, Preview] {
+    let mut b = Bunshn::with(Places::docked(&[Diff]), cx);
+    for tool in PanelTab::ALL {
         b.act(|app, window, cx| {
-            app.send_tool(tool, Spot::With(Session), window, cx);
+            app.send_tool(tool, Spot::With(Diff), window, cx);
             app.pick_tab(tool, window, cx);
         });
         b.serve();

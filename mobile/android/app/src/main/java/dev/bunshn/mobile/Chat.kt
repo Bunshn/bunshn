@@ -74,6 +74,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
@@ -143,6 +145,10 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
     var pad by rememberSaveable(chat.key) { mutableStateOf<Long?>(null) }
     var work by rememberSaveable(chat.key) { mutableStateOf(false) }
     var events by rememberSaveable(chat.key) { mutableStateOf(false) }
+    // What a widget opens: the memory of a project, at a note or at none (0), and the automations.
+    var memory by rememberSaveable(chat.key) { mutableStateOf<String?>(null) }
+    var note by rememberSaveable(chat.key) { mutableStateOf(0L) }
+    var automations by rememberSaveable(chat.key) { mutableStateOf(false) }
     // From the row of the finished ones in the thread list.
     LaunchedEffect(chat.key) {
         if (app.workOf == chat.threadId) work = true
@@ -329,10 +335,27 @@ fun ChatScreen(app: App, chat: Chat, link: Link, version: Int) {
             is WidgetDid.Commit -> diff = Triple(ALL.first, ALL.second, COMMIT)
             is WidgetDid.Commands -> commands = ANY
             is WidgetDid.Scratchpad -> pad = ANY
+            is WidgetDid.Helper -> if (!it.opens) step = it.id else if (!app.held()) core.openHelper(chat.threadId, it.id)
+            is WidgetDid.Memory -> {
+                memory = it.project
+                note = it.note ?: 0L
+            }
+            is WidgetDid.Automations -> automations = true
             else -> {}
         }
     }) { work = false }
     step?.let { StepSheet(app, it, version, online) { step = null } }
+    memory?.let { project ->
+        Dialog({ memory = null }, DialogProperties(usePlatformDefaultWidth = false)) {
+            MemoryScreen(app, version, { memory = null }, project, note.takeIf { it != 0L }) {
+                memory = null
+                if (!app.held()) core.open(it)
+            }
+        }
+    }
+    if (automations) Dialog({ automations = false }, DialogProperties(usePlatformDefaultWidth = false)) {
+        AutomationsScreen(app, link, version) { automations = false }
+    }
     AskSheet(app, version)
 }
 

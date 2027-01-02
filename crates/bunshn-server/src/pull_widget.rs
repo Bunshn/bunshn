@@ -95,7 +95,9 @@ pub(crate) struct Doing {
 }
 
 impl Doing {
-    pub fn new(thread: &ThreadId, req: Request, ask: Option<String>, what: String) -> Self {
+    pub fn new(thread: &ThreadId, req: Request, ask: Option<String>, press: &str) -> Self {
+        // All that it would do is in the request.
+        let what = json!([press, format!("{req:?}"), ask]).to_string();
         Doing {
             thread: thread.clone(),
             req,
@@ -209,7 +211,7 @@ fn check_rows(d: &PullRequestDetails, state: CheckState, most: usize) -> Vec<Val
     rows
 }
 
-fn button(id: &str, label: &str, name: &str, with: Value) -> Value {
+pub(crate) fn button(id: &str, label: &str, name: &str, with: Value) -> Value {
     json!({
         "part": "button",
         "id": id,
@@ -723,11 +725,9 @@ impl Store {
             }
             _ => return Err(bad("this Bunshn cannot do that")),
         };
-        // All that it would do is in the request.
-        let what = json!([press, format!("{req:?}"), ask]).to_string();
         Ok(Doing {
             keep,
-            ..Doing::new(thread, req, ask, what)
+            ..Doing::new(thread, req, ask, press)
         })
     }
 }
@@ -840,6 +840,10 @@ impl Core {
         let said = match self.client_asks(doing.req.clone()).await? {
             Response::CheckFix { text, files } => WidgetPressed::Put { text, files },
             Response::Sync(out) => self.pull_synced(watch, doing.what, &doing.req, out)?,
+            Response::Branches(names) => WidgetPressed::Choose {
+                text: format!("Kept as a branch: {}", names.concat()),
+                ways: Vec::new(),
+            },
             _ => WidgetPressed::Done,
         };
         Ok(Response::WidgetPressed(said))

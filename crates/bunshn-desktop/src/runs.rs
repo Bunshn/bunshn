@@ -1,5 +1,5 @@
 //! The commands that a thread's agent, or an action of the user, runs on terminals: their buttons in the chat, their card in
-//! the Session tab and their tabs in the terminal drawer (`terminal.rs`).
+//! the chat's panel and their tabs in the terminal drawer (`terminal.rs`).
 
 use bunshn_client::words::shorten_cmd;
 use bunshn_protocol::{Request, Response, Run, RunOp, ThreadId};
@@ -102,8 +102,8 @@ impl BunshnApp {
         let id = run.id;
         let printed = here.then(|| run.clone());
         upsert(runs, run, |r| &r.id);
-        // Only its row in the chat and the Session tab show the last line.
-        let tab = self.settings.places.on_show(PanelTab::Context);
+        // Only its row in the chat and the chat's panel show the last line.
+        let tab = self.in_sight(PanelTab::Side);
         if here && (news || tab || self.sees_run(id)) {
             cx.notify();
         }

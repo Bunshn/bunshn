@@ -379,6 +379,13 @@ impl BunshnApp {
             PanelTab::Thread => self.has_threads() || self.boards.asked.contains(&tool),
             PanelTab::Handoff => self.takeover_shown(),
             PanelTab::Log => self.pull.log.is_some(),
+            // In the chat's margin it is no tool; its window shows it always.
+            PanelTab::Side => {
+                let place = self.settings.places.place(tool);
+                let out = place.is_some_and(|s| !s.is_main());
+                let asked = self.settings.side_open && self.selected.is_some();
+                out || asked && self.side.margin.is_none()
+            }
             _ => true,
         }
     }
@@ -428,6 +435,31 @@ impl BunshnApp {
         }
     }
 
+    /// The view of `tool`, made once.
+    pub(crate) fn pane(&mut self, tool: PanelTab, cx: &mut Context<Self>) -> Entity<ToolPane> {
+        let (shown, focus) = (self.fills(tool), self.boards.focus(tool).clone());
+        let app = cx.entity();
+        let pane = self.boards.panes.entry(tool).or_insert_with(|| {
+            cx.new(|cx| {
+                cx.observe(&app, |_, _, cx| cx.notify()).detach();
+                ToolPane {
+                    app,
+                    tool,
+                    focus,
+                    shown,
+                    width: 0.,
+                }
+            })
+        });
+        pane.update(cx, |pane, cx| {
+            if pane.shown != shown {
+                pane.shown = shown;
+                cx.notify();
+            }
+        });
+        pane.clone()
+    }
+
     /// The groups of `strip` in the dock, brought in line with `Places` first.
     pub(crate) fn render_board(
         &mut self,
@@ -438,26 +470,7 @@ impl BunshnApp {
         let tree = self.settings.places.tree(strip)?.clone();
         let app = cx.entity();
         for tool in tree.panes() {
-            let (shown, focus) = (self.fills(tool), self.boards.focus(tool).clone());
-            let pane = self.boards.panes.entry(tool).or_insert_with(|| {
-                let app = app.clone();
-                cx.new(|cx| {
-                    cx.observe(&app, |_, _, cx| cx.notify()).detach();
-                    ToolPane {
-                        app,
-                        tool,
-                        focus,
-                        shown,
-                        width: 0.,
-                    }
-                })
-            });
-            pane.update(cx, |pane, cx| {
-                if pane.shown != shown {
-                    pane.shown = shown;
-                    cx.notify();
-                }
-            });
+            self.pane(tool, cx);
         }
         if self.boards.board(strip).is_none() {
             let skin = Rc::new(ToolSkin {
@@ -840,15 +853,8 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ready(tool, window, cx);
-        if tool == PanelTab::Context {
-            // Drawn with it, this tool draws again each second.
-            self.clock.read(cx);
-        }
         // Not measured yet.
         let width = if width > 0. { width } else { self.panel_w };
-        if tool == PanelTab::Context {
-            self.panel_w = width;
-        }
         let thread = self.selected_thread().cloned();
         let body = self.render_tab_body(tool, thread.as_ref(), width, window, cx);
         div()
@@ -894,7 +900,7 @@ impl BunshnApp {
     pub(crate) fn draw_tool(&self, tool: PanelTab, cx: &mut Context<Self>) {
         let strip = self.settings.places.place(tool);
         match self.boards.panes.get(&tool) {
-            Some(pane) if strip.is_some_and(Strip::is_main) => pane.update(cx, |_, cx| cx.notify()),
+            Some(pane) if strip.is_none_or(Strip::is_main) => pane.update(cx, |_, cx| cx.notify()),
             _ => match self.window_of(tool, cx).filter(|w| *w != self.main) {
                 // It may be the one at work now.
                 Some(w) if w.update(cx, |_, window, _| window.refresh()).is_ok() => {}

@@ -322,7 +322,7 @@ impl BunshnApp {
         }
     }
 
-    /// The notes that the open thread started with, for the Session tab.
+    /// The notes that the open thread started with, for the chat's panel.
     pub(crate) fn fetch_thread_notes(&mut self, cx: &mut Context<Self>) {
         let Some(thread_id) = self.selected.clone() else {
             return;

@@ -16,9 +16,9 @@ use std::{
 
 use bunshn_client::widgets::{self as form, Acts, SIDE};
 use bunshn_protocol::{
-    EphemeralEvent, Event, PlanEntry, PlanStatus, ProjectId, ProtoError, Request, Response,
-    ScriptShell, Thread, ThreadId, ThreadStatus, WIDGET_HAVE, WIDGET_SCOPES, WIDGETS_MAX, Widget,
-    WidgetHave, WidgetPressed, WidgetScope, WidgetWay, Widgets,
+    EphemeralEvent, Event, GitStatus, PlanEntry, PlanStatus, ProjectId, ProtoError, Request,
+    Response, Role, ScriptShell, Thread, ThreadId, ThreadStatus, WIDGET_HAVE, WIDGET_SCOPES,
+    WIDGETS_MAX, Widget, WidgetHave, WidgetPressed, WidgetScope, WidgetWay, Widgets,
 };
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 use serde_json::{Value, json};
@@ -58,26 +58,99 @@ const MOST: [(&str, usize, usize); 2] = [("thread", 20, 1 << 20), ("project", 50
 
 /// What Bunshn keeps up to date by itself. Each is a widget of Bunshn's own in every thread that
 /// has something for it, and a source that an agent can name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Source {
+    Threads,
+    Context,
     Plan,
+    Automations,
+    Changes,
     Pull,
+    Stashed,
+    Usage,
+    Tools,
+    Details,
 }
 
-const SOURCES: [Source; 2] = [Source::Plan, Source::Pull];
+/// In the order in which they stand beside the chat.
+const SOURCES: [Source; 10] = [
+    Source::Threads,
+    Source::Context,
+    Source::Plan,
+    Source::Automations,
+    Source::Changes,
+    Source::Pull,
+    Source::Stashed,
+    Source::Usage,
+    Source::Tools,
+    Source::Details,
+];
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
+            Source::Threads => "threads",
+            Source::Context => "context",
             Source::Plan => "plan",
+            Source::Automations => "automations",
+            Source::Changes => "changes",
             Source::Pull => "pull-request",
+            Source::Stashed => "stashed",
+            Source::Usage => "usage",
+            Source::Tools => "tools",
+            Source::Details => "details",
         }
+    }
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Source::Threads => "Threads",
+            Source::Context => "Context",
+            Source::Plan => "Plan",
+            Source::Automations => "Automations",
+            Source::Changes => "Changes",
+            Source::Pull => "Pull request",
+            Source::Stashed => "Stashed",
+            Source::Usage => "Usage",
+            Source::Tools => "Tools",
+            Source::Details => "Details",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Source::Threads => "split",
+            Source::Context => "gauge",
+            Source::Plan => "list-checks",
+            Source::Automations => "zap",
+            Source::Changes => "file-diff",
+            Source::Pull => "git-pull-request",
+            Source::Stashed => "archive",
+            Source::Usage => "clock",
+            Source::Tools => "wrench",
+            Source::Details => "info",
+        }
+    }
+
+    /// Kept up to date whether an app looks or not. The others are written for those that look.
+    fn always(self) -> bool {
+        matches!(self, Source::Plan | Source::Pull)
     }
 
     fn about(self) -> &'static str {
         match self {
+            Source::Threads => "the sub-threads, helpers and commands that work below your thread",
+            Source::Context => "how full your context is, and the notes that you know",
             Source::Plan => "your plan (to-do list), with the step in hand",
+            Source::Automations => {
+                "the automations that write in your thread or start threads below it"
+            }
+            Source::Changes => "the files that the last turn changed",
             Source::Pull => "the pull request of your thread, with its checks",
+            Source::Stashed => "the stashes of your checkout",
+            Source::Usage => "what your thread cost, and how much of the plan is used",
+            Source::Tools => "your tool servers, and which of them did not start",
+            Source::Details => "your harness, model, mode, folder and branch",
         }
     }
 
@@ -88,13 +161,22 @@ impl Source {
     /// Folded at first, on computers and on phones.
     fn folded(self) -> (bool, bool) {
         match self {
-            Source::Plan | Source::Pull => (false, true),
+            Source::Usage | Source::Details => (true, true),
+            // On the phone it is what this is opened for.
+            Source::Threads => (false, false),
+            _ => (false, true),
         }
     }
 
     /// Others can have written what it shows, such as the title of a pull request.
     fn web(self) -> bool {
-        self == Source::Pull
+        // What a tool server says of why it did not start, too.
+        matches!(self, Source::Pull | Source::Tools)
+    }
+
+    fn order(self) -> u64 {
+        let at = SOURCES.iter().position(|s| *s == self);
+        at.unwrap_or_default() as u64
     }
 }
 
@@ -242,7 +324,10 @@ impl Kept {
             "folded": {"computer": computer, "phone": phone},
             "hidden": self.hidden,
             // Bunshn's own stand before all others.
-            "order": self.n + if self.own() { 0 } else { 1 << 52 },
+            "order": match self.source.filter(|_| self.own()) {
+                Some(source) => source.order(),
+                None => self.n + (1 << 52),
+            },
         });
         match self.source {
             Some(source) => about["source"] = source.name().into(),
@@ -441,11 +526,15 @@ impl Watches {
 
     /// The threads that an app looks at.
     pub fn threads(&self) -> HashSet<ThreadId> {
+        let scopes = self.scopes().into_iter();
+        let threads = scopes.filter(|s| s.kind == "thread");
+        threads.map(|s| ThreadId(s.id)).collect()
+    }
+
+    fn scopes(&self) -> HashSet<WidgetScope> {
         let mut out = HashSet::new();
         for w in self.0.iter().filter_map(Weak::upgrade) {
-            let scopes = lock(&w.of);
-            let threads = scopes.scopes.iter().filter(|s| s.kind == "thread");
-            out.extend(threads.map(|s| ThreadId(s.id.clone())));
+            out.extend(lock(&w.of).scopes.iter().cloned());
         }
         out
     }
@@ -495,10 +584,25 @@ impl Store {
         }
         // What Bunshn has of these threads from before there were widgets, or from a moment that
         // the server did not live to see through.
-        for scope in scopes.iter().filter(|s| s.kind == "thread") {
-            self.follow_thread(&ThreadId(scope.id.clone()))?;
+        let looked = lock(&watch.of).scopes.clone();
+        for scope in scopes.iter().filter(|s| !looked.contains(s)) {
+            match &*scope.kind {
+                "thread" => {
+                    let thread = ThreadId(scope.id.clone());
+                    self.side_noted(Some(&thread));
+                    self.follow(&thread, &|_| true)?;
+                }
+                // What an agent left there can show a thread that nobody has open.
+                _ => {
+                    let whose = of(&self.db, scope)?.into_iter();
+                    let whose: HashSet<ThreadId> = whose.filter_map(|w| w.source_thread).collect();
+                    for thread in whose {
+                        self.follow(&thread, &|_| true)?;
+                    }
+                }
+            }
         }
-        let before = self.widget_watches.threads();
+        let (before, seen) = (self.widget_watches.threads(), self.looked_at());
         {
             let mut w = lock(&watch.of);
             w.scopes = scopes.iter().cloned().collect();
@@ -509,6 +613,10 @@ impl Store {
         let new: Vec<ThreadId> = after.difference(&before).cloned().collect();
         if !new.is_empty() {
             self.pulls_watched(&new);
+        }
+        let new: Vec<ThreadId> = self.looked_at().difference(&seen).cloned().collect();
+        if !new.is_empty() {
+            self.sides_watched(&new);
         }
         let scopes: HashSet<WidgetScope> = scopes.into_iter().collect();
         let mut have: HashMap<String, u64> = have.into_iter().map(|h| (h.id, h.rev)).collect();
@@ -778,6 +886,13 @@ impl Store {
                 }
                 return Err(internal(why));
             }
+            _ => {
+                let mut made = self.side_content(source, thread)?;
+                if !own {
+                    pull_widget::to_read(&mut made);
+                }
+                made
+            }
         };
         form::check(&made, own).map_err(internal)
     }
@@ -785,11 +900,40 @@ impl Store {
     /// Bring what the server keeps of `thread` up to date, and put in what it has for it and is not
     /// there yet.
     pub(crate) fn follow_thread(&mut self, thread: &ThreadId) -> Result<(), ProtoError> {
+        self.follow(thread, &Source::always)
+    }
+
+    /// The same for one source, as far as an app looks at it.
+    pub(crate) fn follow_one(&mut self, thread: &ThreadId, source: Source) {
+        let seen = self.looked_at().contains(thread);
+        if let Err(e) = self.follow(thread, &|s| s == source && seen) {
+            eprintln!("widgets: {}", e.message);
+        }
+    }
+
+    /// The threads that an app looks at, and those that a widget of an agent there is about.
+    pub(crate) fn looked_at(&self) -> HashSet<ThreadId> {
+        let mut out = self.widget_watches.threads();
+        for scope in self.widget_watches.scopes() {
+            if scope.kind != "thread" {
+                let its = of(&self.db, &scope).unwrap_or_default().into_iter();
+                out.extend(its.filter_map(|w| w.source_thread));
+            }
+        }
+        out
+    }
+
+    /// `which` of the sources to see to.
+    fn follow(
+        &mut self,
+        thread: &ThreadId,
+        which: &dyn Fn(Source) -> bool,
+    ) -> Result<(), ProtoError> {
         let scope = form::of_thread(thread);
         let by =
             "source IS NOT NULL AND (scope = 'thread' AND scope_id = ?1 OR source_thread = ?1)";
         let all = find(&self.db, by, [&thread.0])?;
-        for source in SOURCES {
+        for source in SOURCES.into_iter().filter(|s| which(*s)) {
             if all.iter().any(|w| w.own() && w.source == Some(source)) {
                 continue;
             }
@@ -828,6 +972,9 @@ impl Store {
             self.widget_watches.tell(&w.scope, &w.id, Some(w.rev));
         }
         for mut w in all {
+            if w.source.is_some_and(|s| !which(s)) {
+                continue;
+            }
             let content = match w.source {
                 Some(source) => match self.made_by(source, thread, w.own()) {
                     Ok(made) => Some(made),
@@ -872,13 +1019,39 @@ impl Store {
         if !heard.threads.is_empty() {
             self.pulls_heard();
         }
-        for (thread, ahead) in &heard.ahead {
-            self.pull_ahead(thread, *ahead);
+        for (thread, status) in &heard.git {
+            self.pull_ahead(thread, status.ahead);
+            self.side_git(thread, status);
+        }
+        for (thread, error) in &heard.ended {
+            self.side_turn(thread, error.as_deref());
+        }
+        let mut below = heard.below;
+        for (call, began) in &heard.calls {
+            below |= self.side_call(call, began.as_deref());
+        }
+        if heard.noted {
+            self.side_noted(None);
+        }
+        if heard.checked {
+            self.side_checked();
+        }
+        if heard.sides || below || !heard.chats.is_empty() {
+            let above = self.sides_above(&heard.chats);
+            for thread in self.looked_at() {
+                let below = below || above.contains(&thread);
+                let all = heard.sides || heard.chats.contains(&thread);
+                let which = |s: Source| !s.always() && (all || (below && s == Source::Threads));
+                done = done.and(self.follow(&thread, &which));
+            }
         }
         for project in &heard.rebased {
             self.pulls_of_project(project);
         }
         for scope in &heard.gone {
+            if scope.kind == "thread" {
+                self.side_gone(&ThreadId(scope.id.clone()));
+            }
             done = done.and(self.drop_widgets(scope));
         }
         done = done.and(self.scripts_hear(heard.news));
@@ -1106,9 +1279,14 @@ impl Store {
                     }
                     // `form::check` refuses it in an agent's widget; here it does nothing in one
                     // either.
-                    _ if w.own() && w.source == Some(Source::Pull) => {
+                    _ if w.own() && w.source.is_some() => {
                         let thread = thread.ok_or_else(|| bad("open its chat first"))?;
-                        self.pull_command(&thread, act, &entered, &press)?
+                        match w.source {
+                            Some(Source::Pull) => {
+                                self.pull_command(&thread, act, &entered, &press)?
+                            }
+                            _ => self.side_command(&thread, act, &entered, &press)?,
+                        }
                     }
                     _ => return Err(bad("this Bunshn cannot do that")),
                 };
@@ -1156,9 +1334,9 @@ impl Store {
             shell,
             script: command.to_owned(),
         };
-        // The folder is in the question.
-        let what = json!([press, ask, script]).to_string();
-        let mut doing = Doing::new(thread, req, Some(ask), what);
+        // The folder is in the question. A yes is to the script as it is now, too.
+        let mut doing = Doing::new(thread, req, Some(ask), press);
+        doing.what = json!([doing.what, script]).to_string();
         doing.folder = Some(folder);
         Ok(doing)
     }
@@ -1181,8 +1359,22 @@ fn message(content: &Value, say: &str) -> String {
 pub(crate) struct Heard {
     threads: Vec<ThreadId>,
     gone: Vec<WidgetScope>,
-    /// How many commits of a thread are not pushed.
-    ahead: Vec<(ThreadId, u32)>,
+    /// How the checkout of a thread stands.
+    git: Vec<(ThreadId, GitStatus)>,
+    /// The turns that ended, and why not well.
+    ended: Vec<(ThreadId, Option<String>)>,
+    /// Steps of agents that began, with their tool, or ended.
+    calls: Vec<(String, Option<String>)>,
+    /// The chats that stand otherwise now.
+    chats: Vec<ThreadId>,
+    /// Something that several chats show changed.
+    sides: bool,
+    /// So may what works below each.
+    below: bool,
+    /// Notes were changed.
+    noted: bool,
+    /// A turn has its snapshot.
+    checked: bool,
     /// The projects whose rebases changed.
     rebased: Vec<ProjectId>,
     news: Vec<crate::widget_script::News>,
@@ -1192,6 +1384,37 @@ impl Heard {
     pub fn add(&mut self, event: &Event) {
         self.news.extend(crate::widget_script::News::of(event));
         match event {
+            Event::ThreadUpdated(Thread { id: thread_id, .. })
+            | Event::TurnStarted { thread_id, .. }
+            | Event::TurnCompleted { thread_id, .. }
+            | Event::TurnCheckpointed { thread_id, .. }
+            | Event::ThreadRewound { thread_id, .. }
+            | Event::GitStatusChanged { thread_id, .. }
+            | Event::NoteChanged { thread_id, .. }
+            | Event::MessageAppended {
+                thread_id,
+                role: Role::System,
+                ..
+            } => {
+                self.chats.push(thread_id.clone());
+                self.noted |= matches!(event, Event::NoteChanged { .. });
+                self.checked |= matches!(event, Event::TurnCheckpointed { .. });
+            }
+            Event::ThreadCreated(_) | Event::ThreadDeleted { .. } => self.below = true,
+            Event::StashesChanged { .. }
+            | Event::ProjectUpdated(_)
+            | Event::AutomationSaved(_)
+            | Event::AutomationDeleted { .. } => self.sides = true,
+            _ => {}
+        }
+        match event {
+            Event::ToolCallStarted { call_id, name, .. } => {
+                self.calls.push((call_id.clone(), Some(name.clone())));
+            }
+            Event::ToolCallFinished { call_id, .. } => self.calls.push((call_id.clone(), None)),
+            Event::TurnCompleted {
+                thread_id, error, ..
+            } => self.ended.push((thread_id.clone(), error.clone())),
             Event::PlanUpdated { thread_id, .. }
             | Event::ThreadUpdated(Thread { id: thread_id, .. })
                 if !self.threads.contains(thread_id) =>
@@ -1199,7 +1422,7 @@ impl Heard {
                 self.threads.push(thread_id.clone());
             }
             Event::GitStatusChanged { thread_id, status } => {
-                self.ahead.push((thread_id.clone(), status.ahead));
+                self.git.push((thread_id.clone(), status.clone()));
             }
             Event::RebasedChanged { project_id, .. } => self.rebased.push(project_id.clone()),
             Event::ThreadDeleted { thread_id } => self.gone.push(form::of_thread(thread_id)),
@@ -1211,7 +1434,12 @@ impl Heard {
     pub fn nothing(&self) -> bool {
         self.threads.is_empty()
             && self.gone.is_empty()
-            && self.ahead.is_empty()
+            && self.git.is_empty()
+            && self.ended.is_empty()
+            && self.calls.is_empty()
+            && self.chats.is_empty()
+            && !self.sides
+            && !self.below
             && self.rebased.is_empty()
             && self.news.is_empty()
     }
@@ -1393,7 +1621,13 @@ pub(crate) fn read_put(me: &Scope, args: &Value) -> Result<Put, String> {
 pub fn call(st: &mut Store, me: &Scope, name: &str, args: &Value) -> ToolResult {
     let why = |e: ProtoError| e.message;
     match name {
-        "widget_list" => list(st, me, args["id"].as_str()),
+        "widget_list" => {
+            // Bunshn's own are not written while nobody looks.
+            if args["id"].is_string() {
+                st.follow(&me.me.id, &|_| true).map_err(why)?;
+            }
+            list(st, me, args["id"].as_str())
+        }
         "widget_put" => {
             let put = read_put(me, args)?;
             let id = st.put_widget(Maker::Agent(me), put).map_err(why)?;
@@ -1441,7 +1675,7 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         let mut one = json!({
             "id": w.id,
             "title": match w.source.filter(|_| w.web && w.own() && id.is_none()) {
-                Some(_) => "Pull request".into(),
+                Some(source) => source.title().into(),
                 None => content["title"]["text"].clone(),
             },
             "scope": w.scope.kind,
@@ -1477,7 +1711,7 @@ fn list(st: &Store, me: &Scope, id: Option<&str>) -> ToolResult {
         "sources": sources,
         "icons": form::ICONS,
         "parts": form::examples(),
-        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. A button sends what its choices and switches stand at, if takes names them: a line for each, under say; a script gets them as event.values. open takes one of tool (changes, files, terminal, scratchpad, commit, git-settings), thread, file (with line) and web. run is a command that the user runs with the button, in the thread; Bunshn asks first and writes its label.",
+        "note": "message puts its text into the user's message box, marked as the widget's; the user sends it. A button sends what its choices and switches stand at, if takes names them: a line for each, under say; a script gets them as event.values. A choice or a switch with a do of its own acts as soon as it is changed. open takes one of tool (changes, files, terminal, scratchpad, commit, git-settings, memory, automations, limits), thread, file (with line), web, turn (what it changed), stash, run (the number of a command), helper (the id of the call) and note. The action run is a command that the user runs with the button, in the thread; Bunshn asks first and writes its label.",
         "script": crate::widget_script::about(),
     }))
 }
@@ -1495,6 +1729,12 @@ mod tests {
         thread: ThreadId,
         project: bunshn_protocol::ProjectId,
         watch: Arc<Watch>,
+    }
+
+    /// Not one of those that every chat has (`side_widgets.rs`).
+    fn asked_for(w: &Widget) -> bool {
+        let about = form::about(&w.about);
+        !about.maker.is_empty() || Source::named(&about.source).is_none_or(Source::always)
     }
 
     impl Rig {
@@ -1544,7 +1784,7 @@ mod tests {
         fn all(&mut self, scope: WidgetScope) -> Vec<Widget> {
             let watch = self.watch.clone();
             match self.s.get_widgets(&watch, vec![scope], vec![]).unwrap() {
-                Response::Widgets(w) if !w.more => w.list,
+                Response::Widgets(w) if !w.more => w.list.into_iter().filter(asked_for).collect(),
                 other => panic!("{other:?}"),
             }
         }
@@ -2001,7 +2241,7 @@ mod tests {
             let Ok(Response::Widgets(w)) = asked else {
                 panic!()
             };
-            (w.list.len(), w.gone)
+            (w.list.iter().filter(|w| asked_for(w)).count(), w.gone)
         };
         assert_eq!(ask(&mut rig, last), (1, vec!["w0".to_owned()]));
         assert_eq!(ask(&mut rig, last + 9), (2, vec!["w0".to_owned()]));
@@ -2153,6 +2393,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!((have.len(), asks), (85, 2));
+        // With the three that each chat has.
+        assert_eq!((have.len(), asks), (85 + 15, 2));
     }
 }

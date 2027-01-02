@@ -9,7 +9,7 @@
  "icon": "submarine",
  "parts": [
   {
-   "part": "progress",
+   "part": "dial",
    "text": "62% of the upload",
    "at": 62
   },

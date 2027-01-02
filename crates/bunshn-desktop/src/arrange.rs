@@ -76,7 +76,6 @@ fn of(tool: Tool) -> PanelTab {
         Tool::SubThreads => PanelTab::Thread,
         Tool::Scratchpad => PanelTab::Scratch,
         Tool::Preview => PanelTab::Preview,
-        Tool::Session => PanelTab::Context,
     }
 }
 
@@ -157,9 +156,11 @@ fn groups(tree: &Node<PanelTab>) -> Value {
 fn shows(look: &Look) -> Value {
     let p = &look.places;
     let side = |strip: Strip| {
+        // The chat's own panel is no tool of theirs.
+        let tree = p.tree(strip).and_then(|t| t.keep(&|t| name(*t).is_some()));
         json!({
-            "on_screen": p.is_shown(strip) && p.tree(strip).is_some(),
-            "groups": p.tree(strip).map(groups),
+            "on_screen": p.is_shown(strip) && tree.is_some(),
+            "groups": tree.as_ref().map(groups),
         })
     };
     let windows: Vec<Value> = (p.windows().into_iter())
@@ -201,6 +202,7 @@ impl BunshnApp {
         if self.settings.places.tree(Strip::Dock).is_none() {
             self.settings.panel_max = false;
         }
+        self.settings.side_open |= tool == PanelTab::Side;
         self.make_room(tool);
         if self.settings.places.is_docked(tool) {
             self.view = View::Chat;
@@ -421,7 +423,8 @@ impl BunshnApp {
             if old.place(tool).is_some() && self.settings.places.place(tool).is_none() {
                 self.boards.asked.retain(|t| *t != tool);
             }
-            if self.settings.places.on_show(tool) && !old.on_show(tool) {
+            let came = self.settings.places.on_show(tool) && !old.on_show(tool);
+            if came && (tool != PanelTab::Side || self.fills(tool)) {
                 self.make_room(tool);
                 self.load_tool(tool, window, cx);
                 if !self.in_sight(tool) {

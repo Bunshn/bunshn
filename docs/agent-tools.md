@@ -43,7 +43,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
 | `widget_list` | The widgets of the caller's thread, and of its project with Project access; also what one is made of: places, sources, icons and an example of each part. With `id`, that widget's content |
-| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"` or `"pull-request"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state`. With `script`, Luau keeps it up to date (below) |
+| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or a `source` of Bunshn's own data, such as `"plan"`, `"usage"` or `"changes"` (without their buttons). 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state`. With `script`, Luau keeps it up to date (below) |
 | `widget_configure` | Folds a widget of the caller's, or unfolds it |
 | `widget_remove` | Removes a widget of the caller's |
 | `layout_read` | Where the tools are in the computer's app that the user's last message to the thread, or to one above it, came from (`layout`), with the `tools` and `settings` that can be changed ([Layout](#layout)) |
@@ -77,7 +77,7 @@ Approvals follow the thread's permission mode. The read-only tools, the scratchp
 
 ### Layout
 
-`layout.rs`. The app does a change, not the server: it sends `ArrangeLayout` on one connection, the one that the user's last message to the thread came from, else that to the nearest thread above it, and waits at most 10 s for `LayoutDone`. If that connection is over, the same device's newest one is asked. A queued message counts once it goes. All of this is in memory: after a restart of the server the tools say so until the user sends a message again. The app refuses what would open a window, hide a question or put out of sight what the user types in, and keeps the chat in sight. A phone has no layout. Side chats may only read. `bunshn_client::layout` is the one reader of the steps.
+`layout.rs`. The app does a change, not the server: it sends `ArrangeLayout` on one connection, the one that the user's last message to the thread came from, else that to the nearest thread above it, and waits at most 10 s for `LayoutDone`. If that connection is over, the same device's newest one is asked. A queued message counts once it goes. All of this is in memory: after a restart of the server the tools say so until the user sends a message again. The app refuses what would open a window, hide a question or put out of sight what the user types in, and keeps the chat in sight. A phone has no layout. The chat's side panel is not among the tools here: only the user opens and hides it. Side chats may only read. `bunshn_client::layout` is the one reader of the steps.
 
 ### How the user reads
 
@@ -165,7 +165,7 @@ MCP servers that the user sets up once, in Settings > Tools, for the agents of e
 - **Keys** are in `<data>/tools.json`, an owner-only file, encrypted (`vault.rs`). The key to them is in the system's keychain: Credential Manager, macOS Keychain or Secret Service. The same goes for the Git sign-ins in `forges.json`. Where the server cannot reach a keychain (often on a Linux server, or when it was started over SSH), new keys stay plain in that file, and Settings > Tools says so. Keys that it cannot decrypt stay in the file, and the tool asks for them again. `BUNSHN_KEYCHAIN=off` leaves the keychain alone. A key that you wrote into a command or an address yourself is not encrypted. Agents and clients do not get them. A web server gets them through `curl`'s stdin, and over plain `http` only on this machine.
 - **Signing in through the browser** (`oauth.rs`): the server finds out who signs users in, registers Bunshn there, and gives the client a page to open. The client waits on `127.0.0.1` for the browser and passes the code on; the server turns it into tokens, which stay in `tools.json` and are renewed before they run out or when they are refused. It checks that the tokens are for the tool's own address. A site that takes only apps it knows already, such as GitHub, needs a key.
 - **No second copy:** once a shared server has started, a harness is told to leave its own server of the same name off: Claude Code with `--settings {"deniedMcpServers": …}`, Codex with `enabled: false` (only for a server in its `config/read`, else it refuses the thread), OpenCode with a whole `mcp` entry that is off. Grok is not told, so it may have both.
-- An agent that runs already sees a change after Refresh in the Session tab.
+- An agent that runs already sees a change after Refresh on the Tools card in the chat's panel.
 - Not supported: SSE-only servers, and MCP resources and prompts.
 
 #### Agents set them up too
@@ -179,7 +179,7 @@ MCP servers that the user sets up once, in Settings > Tools, for the agents of e
 - **What comes back is searched for the keys.** In every answer and error of a shared server that goes to an agent, its keys and tokens are replaced by `[secret]` (from 6 characters on). This does not find a key that the server has changed, such as in base64.
 - **Another key:** `set_mcp_server` with `keys` asks for it on the same kind of card, which says where the key goes. The old one stays if the new one does not work.
 - **The limit:** agents run as the same user as Bunshn. One that may read any file gets nothing from `tools.json` where there is a keychain, but one that runs programs can ask the keychain itself ([Guardrails](#guardrails)).
-- After a change the harness is told that the list of tools is another one (`notifications/tools/list_changed`). One that does not read it again needs Refresh in the Session tab.
+- After a change the harness is told that the list of tools is another one (`notifications/tools/list_changed`). One that does not read it again needs Refresh on the Tools card in the chat's panel.
 
 ## Guardrails
 

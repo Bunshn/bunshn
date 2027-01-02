@@ -880,6 +880,7 @@ fn a_new_thread_opens_empty_also_beside_one_main_thread(cx: &mut TestAppContext)
 fn the_sidebar_button_always_changes_what_is_shown(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
+    app.update(cx, |app, _| app.settings.places.add(PanelTab::Files));
     let mut press = |details: Option<bool>| {
         app.update_in(cx, |app, window, cx| {
             if let Some(open) = details {

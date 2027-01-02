@@ -18,18 +18,16 @@ pub enum Tool {
     SubThreads,
     Scratchpad,
     Preview,
-    Session,
 }
 
 impl Tool {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Changes,
         Self::Files,
         Self::Terminal,
         Self::SubThreads,
         Self::Scratchpad,
         Self::Preview,
-        Self::Session,
     ];
 
     pub fn name(self) -> &'static str {
@@ -40,7 +38,6 @@ impl Tool {
             Self::SubThreads => "sub-threads",
             Self::Scratchpad => "scratchpad",
             Self::Preview => "preview",
-            Self::Session => "session",
         }
     }
 
@@ -269,6 +266,8 @@ mod tests {
         for (step, why) in [
             (json!({"do": "hide", "tool": "files"}), "`do` is"),
             (json!({"do": "open", "tool": "chat"}), "`tool` is one of"),
+            // The chat's own panel: only the user opens it.
+            (json!({"do": "open", "tool": "session"}), "`tool` is one of"),
             (
                 json!({"do": "open", "tool": "files", "to": "below"}),
                 "takes no `to`",
