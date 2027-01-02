@@ -17,7 +17,8 @@ jobs:
     with:
       ref: dev
 
-  # Apart: whether it passes decides what macos.yml tests, and nothing else (scripts/affected.mjs).
+  # If it does not pass, pushes test everything on the Mac until one passes; Windows and Linux go by
+  # `full` alone. Both count once this whole run has ended (scripts/affected.mjs).
   mac:
     permissions:
       contents: read

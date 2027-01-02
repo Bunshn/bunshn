@@ -100,7 +100,8 @@ jobs:
           persist-credentials: false
       # rust-toolchain.toml pins the version; rustup installs it on first cargo call.
       # This job ships nothing. `update` has no cache: it builds as a release does.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: needs.changes.outputs.packages != 'none' # or an empty cache could be saved
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/dev' }}
       - if: needs.changes.outputs.packages != 'none'
