@@ -1,11 +1,15 @@
 package dev.bunshn.mobile
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -17,6 +21,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -36,9 +41,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,8 +75,10 @@ fun widgetIcon(name: String) = when (name) {
     "clock" -> R.drawable.clock
     "download" -> R.drawable.download
     "eye" -> R.drawable.eye
+    "file-diff" -> R.drawable.file_diff
     "file-text" -> R.drawable.file_text
     "folder" -> R.drawable.folder
+    "gauge" -> R.drawable.gauge
     "git-branch" -> R.drawable.git_branch
     "git-pull-request" -> R.drawable.git_pull_request
     "globe" -> R.drawable.globe
@@ -81,8 +93,10 @@ fun widgetIcon(name: String) = when (name) {
     "search" -> R.drawable.search
     "settings" -> R.drawable.settings
     "sparkles" -> R.drawable.sparkles
+    "split" -> R.drawable.split
     "terminal" -> R.drawable.terminal
     "wrench" -> R.drawable.wrench
+    "zap" -> R.drawable.zap
     else -> R.drawable.layers
 }
 
@@ -99,6 +113,13 @@ private fun MarkIcon(mark: WidgetMark, step: Boolean) {
         WidgetMark.NOTHING -> if (step) Triple(R.drawable.circle, "To do", colours.onSurfaceVariant) else return
     }
     Icon(painterResource(icon), says, Modifier.size(18.dp).padding(1.dp), tint = tint)
+}
+
+private fun barColour(state: WidgetMark, colours: ColorScheme) = when (state) {
+    WidgetMark.WARNING -> colours.tertiary
+    WidgetMark.FAILED -> colours.error
+    WidgetMark.SKIPPED -> colours.onSurfaceVariant
+    else -> colours.primary
 }
 
 /** The widgets of the open chat but Plan, each a card that folds, and a way back to hidden ones.
@@ -270,6 +291,11 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
     val small = MaterialTheme.typography.bodySmall
     val press = line.press
     val can = ready && press?.disabled.isNullOrEmpty()
+    // With a press of its own, a pick is pressed at once.
+    val pick = { value: String ->
+        app.core.pickWidget(widget.id, line.id, value)
+        if (press != null) onPress(press)
+    }
     val button = @Composable { its: WidgetPress ->
         OutlinedButton({ onPress(its) }, enabled = can, contentPadding = PaddingValues(horizontal = 12.dp)) {
             Text(its.label, maxLines = 1, style = small)
@@ -301,11 +327,50 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
                 Text(line.title, Modifier.weight(1f), fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, style = body)
                 Text(line.note, color = muted, style = small, maxLines = 1)
             }
-            LineIs.BUTTON -> press?.let { button(it) }
+            LineIs.BUTTON -> press?.let {
+                Column {
+                    button(it)
+                    if (line.note.isNotEmpty()) Text(line.note, color = muted, style = small)
+                }
+            }
+            LineIs.PROGRESS -> Column(Modifier.padding(vertical = 4.dp), Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(line.title, Modifier.weight(1f), style = body)
+                    if (line.note.isNotEmpty()) Text(line.note, color = muted, style = small)
+                }
+                val fill = barColour(line.state, colours)
+                val track = colours.outlineVariant
+                val tick = colours.onSurface
+                val share = line.share
+                val mark = line.mark
+                Canvas(Modifier.fillMaxWidth().height(8.dp)) {
+                    val top = size.height / 8
+                    val thick = size.height - 2 * top
+                    val round = CornerRadius(thick / 2)
+                    drawRoundRect(track, Offset(0f, top), Size(size.width, thick), round)
+                    drawRoundRect(fill, Offset(0f, top), Size(size.width * share, thick), round)
+                    if (mark != null) drawRect(tick, Offset((size.width - 2.dp.toPx()) * mark, 0f), Size(2.dp.toPx(), size.height))
+                }
+            }
+            LineIs.COLUMNS -> Column(
+                Modifier.padding(vertical = 4.dp).semantics { contentDescription = line.title },
+            ) {
+                Row(Modifier.fillMaxWidth().height(48.dp), Arrangement.spacedBy(2.dp), Alignment.Bottom) {
+                    for (bar in line.bars) Box(
+                        // One of nothing still shows that it is there.
+                        Modifier.weight(1f).fillMaxHeight(bar.share.coerceAtLeast(0.02f))
+                            .background(if (bar.state == WidgetMark.FAILED) colours.error else colours.primary),
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text(line.note, color = muted, style = small)
+                    Text(line.value, color = muted, style = small)
+                }
+            }
             LineIs.CHOICE -> Box {
                 var menu by remember { mutableStateOf(false) }
                 Row(
-                    Modifier.fillMaxWidth().clickable(ready && line.locked.isEmpty(), role = Role.DropdownList) { menu = true }
+                    Modifier.fillMaxWidth().clickable(can && line.locked.isEmpty(), role = Role.DropdownList) { menu = true }
                         .heightIn(min = 44.dp),
                     Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
                 ) {
@@ -321,13 +386,13 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
                         }
                     }, {
                         menu = false
-                        app.core.pickWidget(widget.id, line.id, option.value)
+                        if (option.value != line.value) pick(option.value)
                     })
                 }
             }
             LineIs.SWITCH -> Row(
-                Modifier.fillMaxWidth().toggleable(line.value == "true", ready && line.locked.isEmpty(), Role.Switch) {
-                    app.core.pickWidget(widget.id, line.id, it.toString())
+                Modifier.fillMaxWidth().toggleable(line.value == "true", can && line.locked.isEmpty(), Role.Switch) {
+                    pick(it.toString())
                 }.heightIn(min = 44.dp),
                 Arrangement.spacedBy(12.dp), Alignment.CenterVertically,
             ) {
@@ -335,7 +400,7 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
                     Text(line.title, style = body)
                     if (line.note.isNotEmpty()) Text(line.note, color = muted, style = small)
                 }
-                Switch(line.value == "true", null, enabled = ready && line.locked.isEmpty())
+                Switch(line.value == "true", null, enabled = can && line.locked.isEmpty())
             }
             LineIs.ROW, LineIs.STEP -> {
                 val step = line.kind == LineIs.STEP
@@ -359,8 +424,8 @@ private fun WidgetRow(app: App, widget: Widget, line: WidgetLine, ready: Boolean
             }
         }
         if (line.locked.isNotEmpty()) Text(line.locked, color = muted, style = small)
-        // Why it cannot be pressed, else what it brings.
-        if (press != null) press.disabled.ifEmpty { press.warning }.let {
+        // Why it cannot be pressed, else what it brings. Of a choice or a switch it is said already.
+        if (press != null && press.disabled != line.locked) press.disabled.ifEmpty { press.warning }.let {
             if (it.isNotEmpty()) Text(it, color = if (press.disabled.isEmpty()) colours.tertiary else muted, style = small)
         }
     }
