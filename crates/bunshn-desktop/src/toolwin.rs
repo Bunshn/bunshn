@@ -198,6 +198,7 @@ impl BunshnApp {
             PanelTab::Files => {
                 self.files_house(window, cx);
                 self.code.house(window, cx);
+                self.find_house(window, cx);
             }
             PanelTab::Scratch => self.pad_house(window, cx),
             PanelTab::Diff => self.diff_house(window, cx),
@@ -896,6 +897,8 @@ pub(crate) mod tests {
         b.act(|app, window, cx| {
             let query = app.code.query.clone();
             query.update(cx, |q, cx| q.set_value("needle", window, cx));
+            let file = app.file_find.query.clone();
+            file.update(cx, |q, cx| q.set_value("hay", window, cx));
             let c = bunshn_client::review::Comment::new("a.rs", 1..=1, false, vec!["one".into()]);
             app.start_comment(Diff, c, window, cx);
             app.review.type_in_draft("why?", window, cx);
@@ -915,6 +918,7 @@ pub(crate) mod tests {
                 b.act(|app, _, cx| {
                     assert_eq!(app.homes.get(&tool).copied().unwrap_or(app.main), at);
                     assert_eq!(app.code.query.read(cx).value(), "needle");
+                    assert_eq!(app.file_find.query.read(cx).value(), "hay");
                     let to = app.unsent.to.clone().unwrap();
                     let said = app.review.with_draft(&to, cx);
                     assert_eq!(said[0].text, "why?", "{opens:?}");

@@ -309,6 +309,19 @@ pub(crate) struct FilesState {
     outline: bool,
 }
 
+/// A row in the list of files.
+#[derive(Default)]
+pub(crate) struct Row {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    /// Another folder of the project.
+    pub apart: bool,
+    pub depth: usize,
+    /// Its folder, where the row does not stand in it.
+    pub beside: Option<String>,
+}
+
 /// An open file: its path, and the sub-thread in whose folder it is, if not in the open thread's.
 type At = (Option<ThreadId>, String);
 
@@ -423,11 +436,11 @@ pub(crate) fn in_folder<'a>(folders: &'a [String], path: &'a str) -> Option<(&'a
     })
 }
 
-fn folder(path: &str) -> &str {
+pub(crate) fn folder(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -517,6 +530,7 @@ impl BunshnApp {
                 self.files.views = views.map(|(of, p)| self.new_view(of, p)).collect();
                 self.open_file_in(of, path, window, cx);
             }
+            self.find_anew(window, cx);
         }
         // Also retries a root that never arrived (asked before the connection was up).
         if !self.files.dirs.contains_key("") {
@@ -630,6 +644,7 @@ impl BunshnApp {
         for d in dirs {
             self.files_fetch(d, cx);
         }
+        self.find_file(window, cx);
         if let Some((of, path)) = self.files.view().map(|v| (v.of.clone(), v.path.clone())) {
             self.open_file_in(of, path, window, cx);
         }
@@ -1487,20 +1502,31 @@ impl BunshnApp {
                 .child("Loading…")
                 .into_any_element();
         };
+        let outline = self.files.view().filter(|_| self.files.outline);
+        let find = outline.is_none();
         let mut rows = Vec::new();
-        match self.files.view().filter(|_| self.files.outline) {
-            Some(v) => self.outline_rows(&pal, v, &mut rows, cx),
-            None => self.file_rows(&pal, "", root, 0, &mut rows, cx),
+        match (outline, self.render_found(cx)) {
+            (Some(v), _) => self.outline_rows(&pal, v, &mut rows, cx),
+            (None, Some(found)) => rows = found,
+            (None, None) => self.file_rows(&pal, "", root, 0, &mut rows, cx),
         }
         let tree = div()
             .id("files-tree")
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .overflow_y_scroll()
-            .py_2()
+            .pb_2()
+            .when(!find, |d| d.pt_2())
             .px_1()
             .text_size(px(crate::theme::text::MD))
             .children(rows);
-        self.beside_file(tree.into_any_element(), tree_w, true, cx)
+        let list = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .children(find.then(|| crate::find_file::find_box(&self.file_find.query, cx)))
+            .child(tree);
+        self.beside_file(list.into_any_element(), tree_w, true, cx)
     }
 
     fn beside_file(
@@ -1568,86 +1594,122 @@ impl BunshnApp {
         let more = folders.into_iter();
         let more = more.map(|f| (f.clone(), crate::picker::leaf(&f).to_owned(), true));
         for (i, (path, name, is_dir)) in own.chain(more).enumerate() {
-            let folder = i >= first;
-            let open = is_dir && self.files.open.contains(&path);
-            let viewing = (self.files.view()).is_some_and(|v| v.of.is_none() && v.path == path);
-            let dirty = self.dirty(&path, is_dir);
-            let tone = dirty.map(|s| match s {
-                DirtyStatus::Added | DirtyStatus::Untracked => pal.success,
-                DirtyStatus::Deleted | DirtyStatus::Conflicted => pal.error,
-                _ => pal.warning_fg,
-            });
-            let glyph = match (is_dir, open) {
-                _ if folder => "folder-git-2",
-                (true, true) => "folder-open",
-                (true, false) => "folder",
-                _ => "file",
+            let row = Row {
+                path: path.clone(),
+                name,
+                is_dir,
+                apart: i >= first,
+                depth,
+                beside: None,
             };
-            let (p, pointed) = (path.clone(), path.clone());
-            out.push(
-                div()
-                    .id(SharedString::from(format!("f:{path}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
-                    .pl(px(8. + 14. * depth as f32))
-                    .pr_2()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(folder, |d| d.tooltip(crate::panel::tip(path.clone())))
-                    .when(viewing, |d| d.bg(pal.accent))
-                    .when(!viewing, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
-                    .child(div().w(px(12.)).flex_none().when(is_dir, |d| {
-                        d.child(
-                            icon(if open {
-                                "chevron-down"
-                            } else {
-                                "chevron-right"
-                            })
-                            .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                            .text_color(pal.muted_fg),
-                        )
-                    }))
-                    .child(
-                        icon(glyph)
-                            .with_size(Size::Size(px(crate::theme::glyph::MD)))
-                            .text_color(if is_dir { pal.info } else { pal.muted_fg }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(tone.unwrap_or(pal.foreground))
-                            .child(name),
-                    )
-                    .when_some(tone, |d, t| {
-                        d.child(div().flex_none().size(px(6.)).rounded_full().bg(t))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
-                            let place = Place {
-                                path: Some(pointed.clone()),
-                                at: (!is_dir).then_some((1, 1)),
-                            };
-                            app.open_in_menu(place, None, ev.position, window, cx)
-                        }),
-                    )
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        if is_dir {
-                            app.files_toggle(p.clone(), cx);
-                        } else {
-                            app.open_file(p.clone(), window, cx);
-                        }
-                    }))
-                    .into_any_element(),
-            );
+            out.push(self.file_row(pal, row, cx));
+            let open = is_dir && self.files.open.contains(&path);
             if open && let Some(kids) = self.files.dirs.get(&path) {
                 self.file_rows(pal, &path, kids, depth + 1, out, cx);
             }
         }
+    }
+
+    pub(crate) fn file_row(&self, pal: &Palette, row: Row, cx: &mut Context<Self>) -> AnyElement {
+        let Row {
+            path,
+            name,
+            is_dir,
+            apart,
+            depth,
+            beside,
+        } = row;
+        let open = is_dir && self.files.open.contains(&path);
+        let viewing = (self.files.view()).is_some_and(|v| v.of.is_none() && v.path == path);
+        let dirty = self.dirty(&path, is_dir);
+        let tone = dirty.map(|s| match s {
+            DirtyStatus::Added | DirtyStatus::Untracked => pal.success,
+            DirtyStatus::Deleted | DirtyStatus::Conflicted => pal.error,
+            _ => pal.warning_fg,
+        });
+        let glyph = match (is_dir, open) {
+            _ if apart => "folder-git-2",
+            (true, true) => "folder-open",
+            (true, false) => "folder",
+            _ => "file",
+        };
+        let (p, pointed) = (path.clone(), path.clone());
+        div()
+            .id(SharedString::from(format!("f:{path}")))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .h(px(26.))
+            .pl(px(8. + 14. * depth as f32))
+            .pr_2()
+            .rounded(px(5.))
+            .cursor_pointer()
+            .when(apart || beside.is_some(), |d| {
+                d.tooltip(crate::panel::tip(path.clone()))
+            })
+            .when(viewing, |d| d.bg(pal.accent))
+            .when(!viewing, |d| d.hover(|s| s.bg(pal.accent.opacity(0.5))))
+            .children(beside.is_none().then(|| {
+                div().w(px(12.)).flex_none().when(is_dir, |d| {
+                    d.child(
+                        icon(if open {
+                            "chevron-down"
+                        } else {
+                            "chevron-right"
+                        })
+                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                        .text_color(pal.muted_fg),
+                    )
+                })
+            }))
+            .child(
+                icon(glyph)
+                    .with_size(Size::Size(px(crate::theme::glyph::MD)))
+                    .text_color(if is_dir { pal.info } else { pal.muted_fg }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w_full()
+                            .truncate()
+                            .text_color(tone.unwrap_or(pal.foreground))
+                            .child(name),
+                    )
+                    .children(beside.map(|folder| {
+                        let folder = div().min_w_0().truncate().child(folder);
+                        folder
+                            .text_size(px(crate::theme::text::SM))
+                            .text_color(pal.muted_fg)
+                    })),
+            )
+            .when_some(tone, |d, t| {
+                d.child(div().flex_none().size(px(6.)).rounded_full().bg(t))
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |app, ev: &MouseDownEvent, window, cx| {
+                    let place = Place {
+                        path: Some(pointed.clone()),
+                        at: (!is_dir).then_some((1, 1)),
+                    };
+                    app.open_in_menu(place, None, ev.position, window, cx)
+                }),
+            )
+            .on_click(cx.listener(move |app, _, window, cx| {
+                if is_dir {
+                    app.files_toggle(p.clone(), cx);
+                } else {
+                    app.open_file(p.clone(), window, cx);
+                }
+            }))
+            .into_any_element()
     }
 
     /// The viewed file's definitions, nested as in the source; a click moves the cursor there.

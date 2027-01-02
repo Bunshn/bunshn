@@ -39,6 +39,7 @@ mod env;
 mod facts;
 mod files;
 mod find;
+mod find_file;
 mod flow;
 mod forge;
 mod git;
@@ -366,6 +367,7 @@ struct BunshnApp {
     pads: scratchpad::Pads,
     files: files::FilesState,
     code: codemap::CodeState,
+    file_find: find_file::FindFile,
     /// The main window: it holds the chat and all connections, and only hides while Bunshn runs.
     main: AnyWindowHandle,
     /// The window that a tool's text boxes were made in, if not the main one (`toolwin.rs`).
@@ -689,6 +691,7 @@ impl BunshnApp {
             pads: Default::default(),
             files: Default::default(),
             code: codemap::CodeState::new(window, cx),
+            file_find: find_file::FindFile::new(window, cx),
             main: window.window_handle(),
             homes: HashMap::new(),
             turn_sel,

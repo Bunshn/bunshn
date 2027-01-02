@@ -209,7 +209,7 @@ impl Shared {
         })
     }
 
-    fn arrived(&self, address: &str) {
+    pub fn arrived(&self, address: &str) {
         // Before the first page.
         if address != "about:blank" {
             self.change(|s| s.seen.address = cut(address, ADDRESS));
