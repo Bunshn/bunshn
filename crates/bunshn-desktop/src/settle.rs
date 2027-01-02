@@ -234,6 +234,7 @@ mod tests {
     use super::refusal;
     use crate::BunshnApp;
     use crate::drawn;
+    use crate::settings::Density;
     use crate::timeline::Item;
     use crate::timeline::{Row, TimelineState};
     use gpui_kit::component::WindowExt as _;
@@ -385,6 +386,124 @@ mod tests {
             assert!(acts.right() <= count.left(), "{kids}: {acts:?} {count:?}");
             cx.simulate_click(count.center(), Default::default());
             assert!(settled(&sent).is_empty(), "{kids}");
+        }
+    }
+
+    /// Its pin, what a thread is, where it runs, its title: in this order, each title below the last, also
+    /// while the pointer is on one of them.
+    #[gpui_kit::test]
+    fn a_row_keeps_its_icons_before_its_title(cx: &mut TestAppContext) {
+        let (app, _sent, cx) = app(cx);
+        for density in [Density::Compact, Density::Comfortable] {
+            app.update(cx, |app, cx| {
+                app.settings.density = density;
+                let mut main = drawn::working(2);
+                main.id = ThreadId("main".into());
+                main.branch = Some("feat/one".into());
+                main.pinned_at = Some(1);
+                app.threads = vec![drawn::working(1), main].into();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let mut at = |what: &'static str| cx.debug_bounds(what).expect(what);
+            let t1 = ["row-kind-t1", "row-host-t1", "row-title-t1"].map(&mut at);
+            let main = ["row-kind-main", "row-host-main", "row-title-main"].map(&mut at);
+            assert!(t1[0].right() < t1[1].left() && t1[1].right() < t1[2].left());
+            assert_eq!(t1.map(|b| b.left()), main.map(|b| b.left()), "{density:?}");
+            if density == Density::Comfortable {
+                assert_eq!(at("row-line2-main").left(), main[2].left());
+            }
+            let pins = ["row-pin-t1", "row-pin-main"].map(&mut at);
+            assert_eq!(pins[0].left(), pins[1].left(), "{density:?}");
+            assert!(pins.iter().all(|p| p.right() <= t1[0].left()), "{pins:?}");
+            for icon in [&pins[0], &t1[0], &t1[1]] {
+                cx.simulate_mouse_move(icon.center(), None, Default::default());
+                cx.run_until_parked();
+                let mut at = |what: &'static str| cx.debug_bounds(what).expect(what);
+                let now = ["row-kind-t1", "row-host-t1", "row-title-t1"].map(&mut at);
+                assert_eq!(now, t1, "{density:?}");
+                assert!(at("row-acts-t1").left() > t1[1].right(), "{density:?}");
+            }
+        }
+    }
+
+    /// The title has all the room there is, the buttons are at its end, and a click in its middle
+    /// opens the thread: with a pull request's number at the end of the row, and without.
+    #[gpui_kit::test]
+    fn a_click_in_the_middle_of_a_title_opens_the_thread(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        let long = "A title that is much longer than the list is wide, and then some";
+        for (density, number) in [
+            (Density::Compact, None),
+            (Density::Compact, Some(7)),
+            (Density::Compact, Some(138)),
+            (Density::Compact, Some(12345)),
+            (Density::Comfortable, Some(138)),
+        ] {
+            let at = format!("{density:?} {number:?}");
+            app.update(cx, |app, cx| {
+                app.settings.density = density;
+                app.selected = None;
+                let t = &mut app.threads[0];
+                t.title = long.into();
+                t.branch = Some(long.replace(' ', "-"));
+                t.pr = number.map(|n| bunshn_protocol::PrInfo {
+                    url: "https://example.com/1".into(),
+                    number: Some(n),
+                    state: bunshn_protocol::PrState::Open,
+                    checks: None,
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let title = cx.debug_bounds("row-title-t1").expect("the title");
+            let end = cx.debug_bounds("row-end-t1").expect("the end");
+            assert_eq!(end.left() - title.right(), gpui_kit::px(6.), "{at}");
+            cx.simulate_mouse_move(title.center(), None, Default::default());
+            cx.run_until_parked();
+            let acts = cx.debug_bounds("row-acts-t1").expect("the buttons");
+            assert_eq!(acts.right(), title.right(), "{at}");
+            assert!(acts.left() > title.center().x, "{at}: {acts:?} {title:?}");
+            if density == Density::Comfortable {
+                let line = cx.debug_bounds("row-line2-t1").expect("the line");
+                let branch = cx.debug_bounds("row-branch-t1").expect("the branch");
+                // Nothing but the badge of the pull request after it.
+                let rest = line.right() - branch.right();
+                assert!(rest < gpui_kit::px(55.), "{at}: {rest:?}");
+            }
+            cx.simulate_click(title.center(), Default::default());
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.selected, Some(ThreadId("t1".into())), "{at}");
+            });
+            assert!(settled(&sent).is_empty(), "{at}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_at_the_left_edge_pins_and_unpins(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        for pinned in [false, true] {
+            app.update(cx, |app, cx| {
+                app.threads[0].pinned_at = pinned.then_some(1);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let pin = cx.debug_bounds("row-pin-t1").expect("the pin is drawn");
+            cx.simulate_mouse_move(pin.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.simulate_click(pin.center(), Default::default());
+            let asked = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|c| {
+                let asked = match &c.req {
+                    Request::PinThread { thread_id, pinned } => {
+                        Some((thread_id.0.clone(), *pinned))
+                    }
+                    _ => None,
+                };
+                std::mem::forget(c.reply);
+                asked
+            });
+            assert_eq!(asked, Some(("t1".into(), !pinned)));
         }
     }
 

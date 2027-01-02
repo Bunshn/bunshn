@@ -287,7 +287,7 @@ flowchart TD
 | Action | Where | Effect | Not allowed on |
 |---|---|---|---|
 | Settle / Reopen | hover tick on a row, **Settle** under the last answer, `/settle`, palette | Marks the thread and its sub-threads as done (not forks of a main thread) and hides them from the sidebar; if one still works, or a sub-thread waits for you, Bunshn asks first and stops it; the Settled line and search show them. A new turn reopens it. Automations that work in the thread are deleted, with **Undo** on the computer. | default threads, the orchestrator |
-| Pin / Unpin | hover pin on a main thread's row | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
+| Pin / Unpin | the pin at the left edge of a row, shown on hover | Locks the thread at the top of the sidebar, oldest pin first. Activity does not move it. | |
 | Archive / Restore | hover button on a row, palette | Hides the thread and its sub-threads (not forks of a main thread) from the sidebar. The sidebar's archive toggle shows them, muted. | busy threads, default threads, the orchestrator |
 | Auto-archive | Settings > Chats | Archives settled, idle threads after 1, 7 (default) or 30 days, or never | default threads, the orchestrator |
 | Delete thread… | hover trash, palette | Deletes the thread, its sub-threads and its forks, their history, Bunshn worktrees and, with no project, the folder they worked in. Asks first. | busy threads, default threads, the orchestrator |
