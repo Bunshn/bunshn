@@ -2326,8 +2326,31 @@ impl Store {
             .map_err(internal)
     }
 
-    /// When a turn of a spawned child ends, tell its parent.
-    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool) {
+    /// Why a turn of `thread_id` failed, in one line for whoever reads of it above: the usage
+    /// limit that stopped it and when that resets, else what the harness said.
+    pub fn why_stopped(&self, thread_id: &ThreadId, error: Option<&str>) -> Option<String> {
+        if let Some(s) = self.limit_stop(thread_id) {
+            let limit = match s.name.as_str() {
+                "" => "Usage limit".to_owned(),
+                name => format!("{name} limit"),
+            };
+            let reset = s.resets_at.and_then(chrono::DateTime::from_timestamp_millis);
+            let reset = reset.map_or_else(String::new, |at| {
+                let at = at.with_timezone(&chrono::Local);
+                let today = at.date_naive() == chrono::Local::now().date_naive();
+                let form = if today { "at %H:%M" } else { "on %a %H:%M" };
+                format!(" It resets {}.", at.format(form))
+            });
+            return Some(format!("{limit} reached.{reset}"));
+        }
+        // Said by the user, or with nothing more to say.
+        let error = error.filter(|e| !matches!(*e, "interrupted" | "failed"))?;
+        let line = error.split_whitespace().collect::<Vec<_>>().join(" ");
+        (!line.is_empty()).then(|| clip(&line, 200))
+    }
+
+    /// When a turn of a spawned child ends, tell its parent. `error`: of one that failed.
+    pub fn report_to_parent(&mut self, thread_id: &ThreadId, ok: bool, error: Option<&str>) {
         let Ok(child) = self.ctx(thread_id).map(|c| c.thread) else {
             return;
         };
@@ -2358,7 +2381,13 @@ impl Store {
                 files_line(files)
             ),
             (true, None) => format!("\u{201c}{}\u{201d} finished.", child.title),
-            (false, _) => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+            (false, _) => match self.why_stopped(thread_id, error) {
+                Some(why) => format!(
+                    "\u{201c}{}\u{201d} stopped without finishing: {why}",
+                    child.title
+                ),
+                None => format!("\u{201c}{}\u{201d} stopped without finishing.", child.title),
+            },
         };
         let res = self.mutate(|tx, events| {
             let note = Event::MessageAppended {

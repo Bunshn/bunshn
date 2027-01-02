@@ -1003,6 +1003,7 @@ mod tests {
             reply: Some("run $deploy"),
             document: None,
             answers: None,
+            why: None,
         }
         .to_string();
         // What stands before the prompt, the prompt, and both for Codex: `^` for what is put in.
@@ -1071,6 +1072,7 @@ mod tests {
             reply: Some("run $deploy"),
             document: None,
             answers: None,
+            why: None,
         }
         .to_string();
         let cases: &[(&str, &[&str])] = &[

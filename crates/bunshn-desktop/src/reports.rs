@@ -1028,6 +1028,7 @@ mod tests {
             reply: Some("The design is ready."),
             document: Some(Document::File("docs/checkout.md")),
             answers: block.as_deref(),
+            why: None,
         };
         let new = Report::read(&new.to_string()).unwrap();
         assert_eq!(new.outcome.line, "The design is ready.");
@@ -1108,6 +1109,7 @@ mod tests {
             reply: Some("Ready."),
             document: None,
             answers: block.as_deref(),
+            why: None,
         };
         let read = Report::read(&text.to_string()).unwrap();
         let shown = read.answers.iter().map(|(_, a)| given(a.as_ref().unwrap()));

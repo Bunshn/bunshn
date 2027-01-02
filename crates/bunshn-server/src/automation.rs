@@ -637,7 +637,7 @@ impl Core {
                     return;
                 }
                 if st.tell_stop(thread_id) {
-                    st.report_to_parent(thread_id, false);
+                    st.report_to_parent(thread_id, false, error.as_deref());
                 }
             }
         }
@@ -666,7 +666,8 @@ impl Core {
         };
         // Its questions are for the user: the parent hears of them with the answers.
         if !lock(&self.store).asks(thread_id) {
-            self.report_turn(&threads, t, turn_id, ok, more).await;
+            self.report_turn(&threads, t, turn_id, ok, error.as_deref(), more)
+                .await;
         }
         // As in `report_turn`: with work in the background, Claude's next reply is the outcome.
         let waits = ok
@@ -704,14 +705,14 @@ impl Core {
             let mut st = lock(&self.store);
             let due = st.held_report(thread);
             if due.is_some() {
-                st.report_to_parent(thread, true);
+                st.report_to_parent(thread, true, None);
             }
             let threads = st.threads().unwrap_or_default();
             (due, threads, st.more_asked(thread))
         };
         self.go_on(thread).await;
         if let (Some(turn), Some(t)) = (due, threads.iter().find(|t| &t.id == thread)) {
-            self.report_turn(&threads, t, &turn, true, more).await;
+            self.report_turn(&threads, t, &turn, true, None, more).await;
         }
     }
 
@@ -748,11 +749,11 @@ impl Core {
             };
             let parent = t.parent_id.as_ref().filter(|p| !gone.contains(p));
             if parent.is_some() {
-                lock(&self.store).report_to_parent(id, ok);
+                lock(&self.store).report_to_parent(id, ok, None);
             }
             match self.hears(&threads, t).filter(|(p, _)| !gone.contains(p)) {
                 Some((parent, owed)) => {
-                    self.report(&parent, t, turn, ok, owed, false).await;
+                    self.report(&parent, t, turn, ok, None, owed, false).await;
                     told.push(parent);
                 }
                 None => {
@@ -795,7 +796,8 @@ impl Core {
                 continue;
             }
             if let Some(t) = threads.iter().find(|t| t.id == id) {
-                self.report_turn(&threads, t, &turn, ok, false).await;
+                self.report_turn(&threads, t, &turn, ok, None, false)
+                    .await;
             }
         }
     }
@@ -807,6 +809,7 @@ impl Core {
         t: &Thread,
         turn_id: &TurnId,
         ok: bool,
+        error: Option<&str>,
         more: bool,
     ) {
         let thread_id = &t.id;
@@ -820,6 +823,7 @@ impl Core {
         if let Some((pid, owed)) = self.hears(threads, t) {
             // Claude replies again once its background work is done: that reply is the report.
             // Not with another turn open already (a queued prompt): that one has its own report.
+            let error = error.map(str::to_owned);
             if ok
                 && self.claude.has_background(thread_id)
                 && lock(&self.store).open_turn(thread_id).is_none()
@@ -833,14 +837,15 @@ impl Core {
                         .iter()
                         .any(|n| n.id == t.id && settled_with_parent(&now, n));
                     if over && !put_away {
-                        core.report(&pid, &t, &turn, ok, owed, more).await;
+                        core.report(&pid, &t, &turn, ok, None, owed, more).await;
                     } else {
                         // A later turn reports instead.
                         lock(&core.store).claim_report(&turn);
                     }
                 });
             } else {
-                self.report(&pid, t, turn_id, ok, owed, more).await;
+                self.report(&pid, t, turn_id, ok, error.as_deref(), owed, more)
+                    .await;
             }
         } else {
             lock(&self.store).claim_report(turn_id);
@@ -880,6 +885,7 @@ impl Core {
         child: &Thread,
         turn: &TurnId,
         ok: bool,
+        error: Option<&str>,
         owed: bool,
         more: bool,
     ) {
@@ -897,6 +903,9 @@ impl Core {
         if self.auto.waited_on(&self.waiter(parent), &child.id, turn) {
             return;
         }
+        let why = (!ok)
+            .then(|| lock(&self.store).why_stopped(&child.id, error))
+            .flatten();
         let (reply, files, shown, answers) = {
             let st = lock(&self.store);
             let reply = st.last_reply_message(&child.id);
@@ -914,6 +923,7 @@ impl Core {
             reply: clipped.as_deref(),
             document: shown.as_ref().and_then(named),
             answers: answers.as_deref(),
+            why: why.as_deref(),
         }
         .to_string();
         if let Err(e) = self.deliver_as_is(parent, text).await {

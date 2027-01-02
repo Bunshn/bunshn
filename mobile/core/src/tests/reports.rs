@@ -17,6 +17,7 @@ fn told(reply: &str, document: Option<Document>, answers: Option<&str>) -> Strin
         reply: Some(reply),
         document,
         answers,
+        why: None,
     }
     .to_string()
 }
