@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 588" width="1228" height="588">
+<rect width="1228" height="588" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">A section is a stack of parts</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">Blue: the part has its own configuration. Orange: widgets, gone when there are none.</text>
+<rect x="24.5" y="93.8" width="1179" height="469" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c0"><rect x="25" y="94.3" width="1178" height="468" rx="9"/></clipPath><g clip-path="url(#c0)">
+<rect x="25" y="94.3" width="1178" height="468" fill="#2f3d52"/>
+<rect x="25" y="94.3" width="280" height="468" fill="#0f151e"/>
+<text x="39" y="123.3" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#e3e9f2">Navigation</text>
+<rect x="35.5" y="142" width="259" height="61.7" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="48" y="167.5" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Actions</text>
+<g transform="translate(267 155.1) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="48" y="188.8" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">New thread, Search, Observability…</text>
+<rect x="35.5" y="212.7" width="259" height="268.4" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="48" y="238.2" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Threads</text>
+<g transform="translate(267 225.8) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="48" y="259.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Group, filter, sort</text>
+<rect x="35.5" y="490.1" width="259" height="61.7" rx="10" fill="#ff6c45" fill-opacity="0.1" stroke="#ff6b47"/>
+<text x="48" y="515.6" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Widgets</text>
+<text x="48" y="536.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Usage, your own</text>
+<rect x="306" y="94.3" width="516" height="468" fill="#141b26"/>
+<text x="320" y="123.3" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#e3e9f2">Chat</text>
+<rect x="316.5" y="142" width="495" height="268.4" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="329" y="167.5" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Conversation</text>
+<g transform="translate(784 155.1) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="329" y="188.8" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">How much work shows, width</text>
+<rect x="316.5" y="419.4" width="495" height="61.7" rx="10" fill="#ff6c45" fill-opacity="0.1" stroke="#ff6b47"/>
+<text x="329" y="444.9" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Widgets</text>
+<text x="329" y="466.2" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Question, goal, queue</text>
+<rect x="316.5" y="490.1" width="495" height="61.7" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="329" y="515.6" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Message box</text>
+<g transform="translate(784 503.3) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="329" y="536.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Model, permission, where it runs</text>
+<rect x="823" y="94.3" width="380" height="468" fill="#141b26"/>
+<text x="837" y="123.3" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#e3e9f2">Tools</text>
+<rect x="833.5" y="142" width="359" height="200.4" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="846" y="167.5" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Changes</text>
+<g transform="translate(1165 155.1) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="846" y="188.8" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Side by side, wrap lines</text>
+<rect x="846.5" y="204.7" width="333" height="57.7" rx="10" fill="#ff6c45" fill-opacity="0.1" stroke="#ff6b47"/>
+<text x="857" y="228.2" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Widgets</text>
+<text x="857" y="249.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Pull request, your own</text>
+<rect x="833.5" y="351.4" width="359" height="200.4" rx="10" fill="#1b2431" stroke="#2f3d52"/>
+<text x="846" y="376.9" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Terminal</text>
+<g transform="translate(1165 364.5) scale(0.625)" fill="none" stroke="#8cc0f5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 17H5"/><path d="M19 7h-9"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/></g>
+<text x="846" y="398.2" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Shell, text size</text>
+<rect x="846.5" y="414.1" width="333" height="57.7" rx="10" fill="#ff6c45" fill-opacity="0.1" stroke="#ff6b47"/>
+<text x="857" y="437.6" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#e3e9f2">Widgets</text>
+<text x="857" y="458.9" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Actions, your own</text>
+</g>
+</svg>

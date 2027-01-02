@@ -1,7 +1,7 @@
 # Bunshn — Product & Architecture Plan
 
 Decided: **parity with existing agent apps** · providers, in build order, **Claude Code → OpenCode → Codex → Grok Build (xAI)** · server **local + remote** · **Windows, macOS, Linux**.
-Constraint: native Rust UI, low RAM/CPU. No Electron, Tauri or JS app code; a webview only for HTML previews in chat, loaded lazily and closed when unused.
+Constraint: native Rust UI, low RAM/CPU. No Electron, Tauri or JS app code; a webview only for HTML previews in chat and for the user's own app in Preview, loaded lazily and closed when unused.
 
 ## 1. Concepts
 
@@ -20,22 +20,19 @@ Environment (one bunshn-server + its machine)
 ## 2. Layout
 
 ```
-+-------------+------------------------------------+-------------------+
-| Sidebar     | Thread timeline                    | Right panel (tab) |
-|  Env ▾      |  user / agent messages (markdown)  |  Diff (turn/all)  |
-|  Working ●  |  tool-call cards (collapsible)     |  Files            |
-|  Needs you ! |  approval cards [Allow][Deny]     |  Code, Context    |
-|  Settled    |  plan / todo card                  |                   |
-|  Projects   +------------------------------------+-------------------+
-|   └ threads | Composer: textarea · model · effort · permission ·     |
-|             |           workspace · [Send] [Stop]                    |
-|             +--------------------------------------------------------+
-|             | Terminal drawer (per thread, toggle)                   |
-+-------------+--------------------------------------------------------+
-Ctrl/Cmd+K command palette · status bar: env, connection, usage
++---------------+------------------------------------+---------------------+
+| New thread    | Thread timeline          (chat's   | Tools, in groups    |
+| Search        |  messages, tool-call      panel)   | with tabs:          |
+| Observability |  cards, approval cards,            |  Changes, Files,    |
+| Automations   |  plan card                         |  Terminal,          |
+| main threads  +------------------------------------+  Sub-threads,       |
+|               | Composer: model · permission ·     |  Scratchpad,        |
+|               |           workspace · [Send][Stop] |  Preview            |
++---------------+------------------------------------+---------------------+
+Ctrl/Cmd+K command palette · status bar only while something is wrong
 ```
 
-gpui-kit coverage: sidebar, resizable/dock, virtualised list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. Bunshn draws a few widgets itself: the terminal (an `alacritty_terminal` grid), the Overview canvas, the diagram and image viewers, and the tool panel's tabs. Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
+gpui-kit coverage: sidebar, resizable/dock, virtualised list, markdown `TextView` (stream_fade), Textarea, Diff, command palette, dialogs, menus, notifications, theming, keymap — all present. Bunshn draws a few widgets itself: the terminal (an `alacritty_terminal` grid), the Overview canvas, the diagram and image viewers, and the tabs of the tools and sub-threads. Syntax highlighting uses gpui-kit's `syntect` feature; code structure comes from the server's own tree-sitter index (`code.rs`).
 
 ## 3. Core flows (v1)
 
@@ -47,7 +44,7 @@ gpui-kit coverage: sidebar, resizable/dock, virtualised list, markdown `TextView
 6. Stop / interrupt a turn; queue or steer a follow-up.
 7. Review per-turn diff; rewind to a turn ("edit from here") via checkpoint.
 8. Worktree per thread (optional); commit / push / open PR.
-9. Terminal drawer in the thread's workspace.
+9. Terminal in the thread's workspace.
 10. Switch model/provider mid-thread.
 
 ## 4. Provider adapters (server)
@@ -81,12 +78,12 @@ Any further ACP agent only needs an `AcpSpec` (command line, env, mode mapping).
 | M3 | Changes | per-turn checkpoints, diff panel, rewind |
 | M4 | Workspaces & git | worktrees, commit/push/PR |
 | M5 | Remote | multi-env, QUIC pairing (pinned cert + token), SSH stdio mode, reconnect/replay, command palette |
-| M6 | Terminal | per-thread terminal drawer |
+| M6 | Terminal | per-thread terminal |
 | M7 | Code intelligence | syntax highlighting and themes; language servers (diagnostics, hover) for the Files viewer and agents; tree-sitter code map, symbol search and outline (`docs/agent-tools.md`) |
 
 D and M0–M7 are all done; only the real Codex smoke is deferred (`docs/providers/codex.md`). Open work is the "Next" list in `docs/STATUS.md`.
 
-Deferred (post-parity): device preview, mobile, issue watching. Built since: HTML preview (Preview tab), voice (dictation), scheduled tasks (automations), usage (Context tab cost), PR state polling, agent-started threads (MCP `spawn_thread`, §9).
+Deferred (post-parity): device preview, issue watching. Built since: the Android app, HTML preview (Preview tool), voice (dictation), scheduled tasks (automations), usage (the Usage card of the chat's panel), PR state polling, agent-started threads (MCP `spawn_thread`, §9).
 
 ### M3 checkpoints (done)
 
@@ -102,19 +99,19 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 
 ### M5 remote (done)
 
-- **Environments.** The desktop keeps one connection per environment: **Local** (always; reads the local `pairing.json` each time), paired **QUIC servers** and **SSH hosts**, stored in `desktop.json` (`environments`; owner-only on Unix since it holds tokens). Projects and threads remember their environment. Each request goes to the environment of its thread or project (`Request::thread_id()`), approvals to the current one, project adds to the one picked in the composer's host select. A snapshot replaces only that environment's projects and threads. Sidebar "Environment" grouping heads each environment with its connection dot; the status bar names the current environment and counts others that are offline.
+- **Environments.** The desktop keeps one connection per environment: **Local** (always; reads the local `pairing.json` each time), paired **QUIC servers** and **SSH hosts**, stored in `desktop.json` (`environments`; owner-only on Unix since it holds tokens). Projects and threads remember their environment. Each request goes to the environment of its thread or project (`Request::thread_id()`), approvals to the current one, project adds to the one picked in the composer's host select. A snapshot replaces only that environment's projects and threads. The sidebar's "Computer" grouping heads each one with its connection dot; the status bar counts those that are offline.
 - **QUIC pairing.** `bunshn-server pair` prints the address, token and full certificate fingerprint. The Add environment dialog first runs `bunshn_client::probe` (TLS handshake only, no token sent) and shows the fingerprint; only after "Trust and add" does it connect with that fingerprint pinned and the token. Addresses may be names (`devbox.ts.net:7878`, IPv4 preferred); a bare host gets port 7878. A server bound to `0.0.0.0` writes a loopback address into its own `pairing.json`.
 - **SSH.** The desktop runs `ssh -T -o BatchMode=yes -o ServerAliveInterval=5 … -- HOST bunshn-server --stdio` (`BUNSHN_SSH_BIN` overrides `ssh`; no console window on Windows). There is no password prompt: keys or an agent only. `bunshn-server --stdio` reads the hello, swaps in the local token (SSH did the auth) and forwards frames to the server already running on that machine, or starts one in-process on a loopback port for the session. Failures show `ssh`'s own stderr. Tests: `stdio_*` through `fake-ssh` (`tests/support/fake_ssh.rs`), `probe_reports_the_pinned_fingerprint`.
-- **Onboarding.** With no projects anywhere, the chat area shows "Connect to an environment" (each environment and its state, Add environment, Add project, steps 1–3). It moves on by itself when a server comes up.
+- **Onboarding.** A new install opens on the message box in "No project", with a line that says which agents are ready (`lines.rs`).
 - Not done: SSH host-key prompts (BatchMode refuses unknown hosts, so connect once with `ssh` first); a server started by `--stdio` ends with its SSH session (its agents stop; threads resume next time).
 - Harness detection runs on each environment's server (`Request::ListHarnesses`).
 
 ### M6 terminal (done)
 
 - **Server** (`terminal.rs`): one shell per thread on a pseudo-terminal (`portable-pty`: ConPTY on Windows), started in the thread's workspace (worktree or project). Shell: `BUNSHN_SHELL`, else `pwsh` or `powershell` on Windows, `$SHELL` elsewhere; `TERM=xterm-256color`. Requests (append-only, all keyed by `thread_id`): `OpenTerminal{cols,rows}` (start, or attach to the running one) → `Response::Terminal{scrollback,end,fresh}`, `TerminalInput{data}`, `ResizeTerminal`, `CloseTerminal`. Output is live-only: `EphemeralEvent::TerminalOutput{offset,data}` and `TerminalExited{code}`. The last 256 KiB stay as scrollback; every chunk carries its byte offset, so a client joins replay and live output without gaps or repeats. The shell outlives the client (re-attach gets the scrollback); it ends with `CloseTerminal`, when the thread's worktree is created or removed, or at server shutdown.
-- **Desktop** (`terminal.rs`): `alacritty_terminal` parses the bytes (and answers queries such as ConPTY's opening `ESC[6n`); the grid is drawn as GPUI text runs with Catppuccin ANSI colours, a block cursor, bold, italic, underline, inverse and the 256-colour cube. A 300px drawer under the composer (header button, Ctrl+J or Ctrl+`, palette "Toggle terminal"), sized in cells from its laid-out box and kept in step with `ResizeTerminal`; wheel scrolls the 5000-line history, typing returns to the bottom; Ctrl+Shift+V pastes (bracketed when asked). Inside the terminal, Ctrl+N/P/B/K go to the shell (app bindings carry `!Terminal`). Restart and hide in the drawer header; after a shell exits, Enter starts a new one. On reconnect the drawer attaches again for the scrollback.
+- **Desktop** (`terminal.rs`): `alacritty_terminal` parses the bytes (and answers queries such as ConPTY's opening `ESC[6n`); the grid is drawn as GPUI text runs with Catppuccin ANSI colours, a block cursor, bold, italic, underline, inverse and the 256-colour cube. The Terminal is a tool, beside or below the chat (Ctrl+J or Ctrl+`, palette "Toggle terminal"), sized in cells from its laid-out box and kept in step with `ResizeTerminal`; wheel scrolls the 5000-line history, typing returns to the bottom; Ctrl+Shift+V pastes (bracketed when asked). Inside the terminal, Ctrl+N/P/B/K go to the shell (app bindings carry `!Terminal`). Restart in its header; after a shell exits, Enter starts a new one. On reconnect the Terminal attaches again for the scrollback.
 - Tests: `terminal_runs_reattaches_and_closes` (real shell; answers ESC[6n on Windows), desktop unit tests for key bytes, offset joining and query answers.
-- Selection: drag selects (alacritty `Selection`), Ctrl+Shift+C copies, and Ctrl+C copies when something is selected (else it interrupts), as Windows Terminal does. The drawer's top edge drags its height (120px to 60% of the window), saved as `terminal_height` in `desktop.json`.
+- Selection: drag selects (alacritty `Selection`), Ctrl+Shift+C copies, and Ctrl+C copies when something is selected (else it interrupts), as Windows Terminal does. Below the chat, its top edge drags its height.
 - Mouse for terminal programs: when a program turns on mouse reporting, left clicks, drags (once per cell) and the wheel go to it (SGR, else the classic `ESC [ M` form); Shift+drag still selects. On the alternate screen without mouse reporting the wheel sends arrow keys (alternate scroll, so `less` and `vim` scroll); otherwise it scrolls the scrollback.
 - Not done: right/middle-button reports, several terminals per thread, word/line selection by double/triple click.
 
@@ -124,16 +121,16 @@ Deferred (post-parity): device preview, mobile, issue watching. Built since: HTM
 2. ~~Desktop transport~~ → decided: postcard frames over QUIC (server) or SSH stdio, smol client (§5).
 3. ~~Remote security~~ → decided: QUIC TLS 1.3 with pinned cert + token; SSH for serverless remote (§5).
 4. ~~Theme/visual direction~~ → decided, see §8.
-5. Keyboard shortcuts: one table of defaults (`keymap.rs`), changed in Settings > Keybindings.
+5. Keyboard shortcuts: one table of defaults (`keymap.rs`), changed in Settings > Shortcuts.
 
 ## 8. UI design (decided)
 
 Designs: `docs/design/*.png` (Latte + Mocha), built headless with the `openpencil` CLI (`build*.sh`; tokens in `bunshn.fig`, helpers in `lib.js`). Layers are named after the gpui-kit component that implements them (`gk:*`); in the designs the terminal is the only custom layer (`custom:TerminalView`).
 
-- UX and layout: sidebar, timeline, composer and side panels. Visuals: **Catppuccin** theme (Latte light / Mocha dark, primary = blue); a neutral zinc palette is an alternate theme.
+- UX and layout: sidebar, timeline, composer, tools and the chat's panel. Visuals: palettes **Ai**, **Sumi** and **Catppuccin**, each light and dark. The designs show the first, Catppuccin version.
 - Type: Inter (UI), JetBrains Mono (code, terminal). 4px spacing grid, radius 4–16 (8 default).
 - Layout: sidebar 256 · header 52 · tool panel 440 (drag 360–1200) · chat max 736 (Settings: Wider 1040, Full) · status bar 24.
-- Sidebar: a "Group" select with **Inbox (default)**, Projects, Environment, or None (flat). Status filter chips (All / Working / Needs you / Idle / Settled). Child rows are one line (status · title · time); a root gets a second line only for a project chip, branch or PR. An environment chip on each project (no global env selector).
+- Sidebar: rows for New thread, Search, Observability and Automations, then main threads. Search shows the "Group" select with **Inbox (default)**, Projects, Computer, or None (flat) and the filter chips (All / Working / Needs you / Idle / Settled). Sub-threads are not listed; they are tabs of the Sub-threads tool.
 
 ## 9. Thread nesting (decided)
 
@@ -144,10 +141,9 @@ Threads form a tree. A child thread records `parent_id` and an `origin`:
 - Provider-internal subagents (Claude's Task tool, Codex sub-tasks) are **not** threads. The UI calls them helpers and shows them as rows beside sub-threads and commands (`STATUS.md` "What works below a chat"); a click opens their steps, to read only.
 
 UI:
-- Children are indented under their parent in every sidebar grouping (collapsible, depth guides).
-- A collapsed parent shows its children's most urgent status: needs you > working > unread.
-- In **Inbox**, a child that needs you or is working appears **under its parent**, which is pulled into that section for context.
-- The thread header shows a breadcrumb back to the parent. The parent's timeline shows an inline "Forked → …" / "Spawned → …" marker.
+- The list has main threads only (and forks of them); each shows the most urgent state of all below it: needs you > working > finished. In a project with one main thread, and for the orchestrator, the threads it starts have rows too.
+- Sub-threads are tabs of the Sub-threads tool. The parent's chat has one line where they were started, which opens it.
+- The thread header shows a breadcrumb back to the parent.
 
 Protocol: `Thread` gains `parent_id: Option<ThreadId>` and `origin`, appended at the end of the struct.
 
@@ -157,6 +153,6 @@ Protocol: `Thread` gains `parent_id: Option<ThreadId>` and `origin`, appended at
 - A per-project setting **"New thread opens"** chooses between a fresh thread (direct style, **the default**) and the default thread (orchestrator style), so the choice varies by project.
 - Protocol: `Project` gains `default_thread_id` (appended). The server creates the default thread together with the project.
 
-### Global thread and Inbox duplicates (decided)
-- **Global thread (opt-in):** a single orchestrator thread across all projects, off by default. When enabled in Settings, it is pinned at the very top of the sidebar, above the grouping, in every grouping mode. Its spawned and agent-started threads nest under it like any parent. Per-project default threads are unaffected.
-- **Inbox duplicates (setting):** "Show a thread in: Most urgent section only / Every matching section". The default is **Most urgent section only**. With that default, a parent that is working but has a child that needs you appears once, under Needs you, with the child beneath it.
+### Global thread (decided)
+- **Global thread (opt-in):** a single orchestrator thread across all projects, off by default. When enabled in Settings, it is pinned at the very top of the sidebar, above the grouping, in every grouping mode. The threads it starts have rows of their own. Per-project default threads are unaffected.
+- A main thread appears once, under its most urgent state.

@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 608" width="1228" height="608">
+<rect width="1228" height="608" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">A script is one line in the chat</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">The agent gives it a name. What its calls return stays out of the agent’s context; only the answer goes in.</text>
+<text x="24" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">While it works</text>
+<text x="24" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">One line, which counts.</text>
+<rect x="24.5" y="154.4" width="376.3" height="429" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c0"><rect x="25" y="154.9" width="375.3" height="428" rx="9"/></clipPath><g clip-path="url(#c0)">
+<rect x="25" y="154.9" width="375.3" height="428" fill="#2f3d52"/>
+<rect x="25" y="154.9" width="375.3" height="428" fill="#141b26"/>
+<rect x="167" y="164.9" width="215.4" height="38.3" rx="14" fill="#212c3c"/>
+<text x="181" y="188.9" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Which of our tests are slow?</text>
+<g transform="translate(43 219.7) scale(0.929)"><path d="M10.5 3.5A5 5 0 1 0 10.5 10.5" fill="none" stroke="#ff6b47" stroke-width="1.7" stroke-linecap="round"/></g>
+<text x="64" y="230.8" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Find the slow tests</text>
+<text x="188.6" y="230.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">script</text>
+<text x="281.2" y="230.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">12 calls · 48s</text>
+<g transform="translate(362.3 220.2) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+</g>
+<text x="425.3" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">Finished</text>
+<text x="425.3" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Folds away with the rest of the work, as today.</text>
+<rect x="425.8" y="154.4" width="376.3" height="429" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c1"><rect x="426.3" y="154.9" width="375.3" height="428" rx="9"/></clipPath><g clip-path="url(#c1)">
+<rect x="426.3" y="154.9" width="375.3" height="428" fill="#2f3d52"/>
+<rect x="426.3" y="154.9" width="375.3" height="428" fill="#141b26"/>
+<rect x="568.3" y="164.9" width="215.4" height="38.3" rx="14" fill="#212c3c"/>
+<text x="582.3" y="188.9" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Which of our tests are slow?</text>
+<g transform="translate(444.3 219.2) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="466.3" y="230.8" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Find the slow tests</text>
+<text x="590.9" y="230.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">script</text>
+<text x="666.6" y="230.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">21 calls · 1m 31s</text>
+<g transform="translate(763.7 220.2) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+<text x="444.3" y="267.2" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">Two of the 20 test files take longer than 5</text>
+<text x="444.3" y="291.2" font-family="Noto Serif, serif" font-size="15" fill="#e3e9f2">seconds: checkout and search.</text>
+</g>
+<text x="826.7" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">Unfolded</text>
+<text x="826.7" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Every call, as if made directly. Then the script.</text>
+<rect x="827.2" y="154.4" width="376.3" height="429" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c2"><rect x="827.7" y="154.9" width="375.3" height="428" rx="9"/></clipPath><g clip-path="url(#c2)">
+<rect x="827.7" y="154.9" width="375.3" height="428" fill="#2f3d52"/>
+<rect x="827.7" y="154.9" width="375.3" height="428" fill="#141b26"/>
+<rect x="969.6" y="164.9" width="215.4" height="38.3" rx="14" fill="#212c3c"/>
+<text x="983.6" y="188.9" font-family="Inter, sans-serif" font-size="14" fill="#e3e9f2">Which of our tests are slow?</text>
+<g transform="translate(845.7 219.2) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="867.7" y="230.8" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Find the slow tests</text>
+<text x="992.3" y="230.8" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">script</text>
+<text x="1068" y="230.5" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">21 calls · 1m 31s</text>
+<g transform="translate(1165 220.2) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></g>
+<path d="M852.2 249.2L852.2 357.2" stroke="#2f3d52"/>
+<g transform="translate(865.7 255.7) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="887.7" y="267" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Find files</text>
+<text x="947" y="267" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">tests/**</text>
+<text x="1133.9" y="267" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">20 found</text>
+<g transform="translate(865.7 282.7) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="887.7" y="294" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">cargo test basket</text>
+<text x="1171.3" y="294" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">2s</text>
+<g transform="translate(865.7 309.7) scale(0.583)" fill="none" stroke="#7fd1a8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="m16 9-5.5 5.5L8 12"/></g>
+<text x="887.7" y="321" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">cargo test checkout</text>
+<text x="1171.2" y="321" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">9s</text>
+<g transform="translate(865.7 336.7) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></g>
+<text x="887.7" y="348.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">18 more</text>
+<text x="1145" y="348" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">1m 20s</text>
+<g transform="translate(845.7 373.2) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6"/><path d="m8 6-6 6 6 6"/></g>
+<text x="867.7" y="384.8" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Script</text>
+<rect x="845.7" y="407.2" width="339.3" height="171.5" rx="8" fill="#0d131b"/>
+<text x="857.7" y="429.2" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">local slow = {}</text>
+<text x="857.7" y="448.4" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">for _, f in files.find("tests/**") do</text>
+<text x="872" y="467.6" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">local r = run("cargo test " .. f.name)</text>
+<text x="872" y="486.8" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">if r.seconds &gt; 5 then</text>
+<text x="886.5" y="505.9" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">table.insert(slow, f.name)</text>
+<text x="872" y="525.1" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">end</text>
+<text x="857.7" y="544.3" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">end</text>
+<text x="857.7" y="563.5" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">return slow</text>
+</g>
+</svg>

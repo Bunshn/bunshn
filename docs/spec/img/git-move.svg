@@ -1,0 +1,202 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="1000" viewBox="0 0 1200 800"><style>text{font-feature-settings:"calt" 0}</style><rect x="0.0" y="0.0" width="1200.0" height="800.0" rx="0" fill="#141B26"/>
+<rect x="0.0" y="0.0" width="256.0" height="800.0" rx="0" fill="#0F151E"/>
+<line x1="256" y1="0" x2="256" y2="800" stroke="#2F3D52" stroke-width="1"/>
+<g transform="translate(11.0 11.0) scale(0.6667)" fill="none" stroke="#E3E9F2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M9 3v18" />
+</g>
+<g transform="translate(11.0 45.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+  <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+</g>
+<text x="32.0" y="57.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">New thread</text>
+<text x="243.0" y="56.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">Ctrl+N</text>
+<g transform="translate(11.0 75.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m21 21-4.34-4.34" />
+  <circle cx="11" cy="11" r="8" />
+</g>
+<text x="32.0" y="87.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Search</text>
+<text x="243.0" y="86.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve"></text>
+<g transform="translate(11.0 105.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M10 6h8" />
+  <path d="M12 16h6" />
+  <path d="M3 3v16a2 2 0 0 0 2 2h16" />
+  <path d="M8 11h7" />
+</g>
+<text x="32.0" y="117.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Overview</text>
+<text x="243.0" y="116.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">Ctrl+Shift+O</text>
+<rect x="6.0" y="137.0" width="244.0" height="30.0" rx="6" fill="#243042"/>
+<text x="14.0" y="157.0" font-family="Inter, sans-serif" font-size="14" font-weight="500" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Retry budget settings</text>
+<text x="242.0" y="156.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">now</text>
+<text x="14.0" y="188.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Message search</text>
+<text x="242.0" y="187.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">12m</text>
+<text x="14.0" y="219.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Nightly build keeps failing</text>
+<text x="242.0" y="218.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">1h</text>
+<text x="14.0" y="250.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">demo-app</text>
+<text x="242.0" y="249.0" font-family="Inter, sans-serif" font-size="11" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">1w</text>
+<circle cx="16" cy="781" r="3.5" fill="#4FB286"/>
+<text x="26.0" y="786.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Local</text>
+<g transform="translate(204.0 774.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 10v6" />
+  <path d="M9 13h6" />
+  <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+</g>
+<g transform="translate(232.0 774.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915" />
+  <circle cx="12" cy="12" r="3" />
+</g>
+<text x="270.0" y="23.0" font-family="Inter, sans-serif" font-size="14" font-weight="600" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Retry budget settings</text>
+<g transform="translate(427.5 12.0) scale(0.5417)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 19a5 5 0 0 1-5-5v8" />
+  <path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v5" />
+  <circle cx="13" cy="12" r="2" />
+  <circle cx="20" cy="19" r="2" />
+</g>
+<text x="445.5" y="22.5" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">demo-app</text>
+<g transform="translate(521.3 12.0) scale(0.5417)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M15 6a9 9 0 0 0-9 9V3" />
+  <circle cx="18" cy="6" r="3" />
+  <circle cx="6" cy="18" r="3" />
+</g>
+<text x="539.3" y="22.5" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">main</text>
+<g transform="translate(978.0 10.0) scale(0.7083)" fill="none" stroke="#E3E9F2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M5 12h14" />
+  <path d="M12 5v14" />
+</g>
+<g transform="translate(1016.0 11.0) scale(0.6667)" fill="none" stroke="#E3E9F2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="18" height="18" x="3" y="3" rx="2" />
+  <path d="M15 3v18" />
+</g>
+<line x1="1086" y1="18" x2="1097" y2="18" stroke="#93A1B5" stroke-width="1.2"/>
+<rect x="1134.0" y="13.0" width="10.0" height="10.0" rx="1" fill="none" stroke="#93A1B5" stroke-width="1.2"/>
+<g transform="translate(1179.0 10.0) scale(0.7083)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 6 6 18" />
+  <path d="m6 6 12 12" />
+</g>
+<rect x="748.9" y="58.0" width="401.1" height="38.0" rx="16" fill="#212C3C"/>
+<text x="762.9" y="82.0" font-family="Inter, sans-serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Add a setting for the retry budget and use it in the client.</text>
+<g transform="translate(306.0 117.0) scale(0.5000)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m9 18 6-6-6-6" />
+</g>
+<text x="324.0" y="127.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Worked for 2m 14s</text>
+<text x="306.0" y="162.0" font-family="Noto Serif, serif" font-size="14" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">The budget is now a setting, with 3 as its default.</text>
+<g transform="translate(306.0 199.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8a2.4 2.4 0 0 1 1.704.706l3.588 3.588A2.4 2.4 0 0 1 20 8v12a2 2 0 0 1-2 2z" />
+  <path d="M9 10h6" />
+  <path d="M12 13V7" />
+  <path d="M9 17h6" />
+</g>
+<text x="328.0" y="210.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Changed 4 files</text>
+<text x="434.7" y="210.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#7FD1A8" text-anchor="start" xml:space="preserve">+61</text>
+<text x="463.7" y="210.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#FF8FA3" text-anchor="start" xml:space="preserve">-12</text>
+<text x="491.9" y="210.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">·</text>
+<text x="504.7" y="210.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#FF6B47" text-anchor="start" xml:space="preserve">View diff</text>
+<rect x="290.0" y="628.0" width="874.0" height="86.0" rx="14" fill="#1B2431" stroke="#2F3D52" stroke-width="1"/>
+<text x="308.0" y="655.0" font-family="Inter, sans-serif" font-size="13.5" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Ask anything, / for commands, @ for files, $ for skills</text>
+<g transform="translate(304 687) scale(0.5417)" fill="#E3E9F2"><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"></path></g>
+<text x="322.0" y="698.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Claude Code · Opus 5.6</text>
+<g transform="translate(473.0 688.0) scale(0.5000)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m6 9 6 6 6-6" />
+</g>
+<g transform="translate(498.0 687.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+  <path d="m9 12 2 2 4-4" />
+</g>
+<text x="518.0" y="698.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Default</text>
+<g transform="translate(568.1 688.0) scale(0.5000)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m6 9 6 6 6-6" />
+</g>
+<circle cx="1136" cy="692" r="14" fill="#FF6B47"/>
+<g transform="translate(1128.0 684.0) scale(0.6667)" fill="none" stroke="#141B26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m5 12 7-7 7 7" />
+  <path d="M12 19V5" />
+</g>
+<g transform="translate(1096.0 685.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M12 19v3" />
+  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+  <rect x="9" y="2" width="6" height="13" rx="3" />
+</g>
+<g transform="translate(300.0 728.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z" />
+  <path d="M20.054 15.987H3.946" />
+</g>
+<text x="322.0" y="739.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Local checkout</text>
+<g transform="translate(421.6 729.0) scale(0.5000)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m6 9 6 6 6-6" />
+</g>
+<g transform="translate(449.6 728.0) scale(0.5417)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M15 6a9 9 0 0 0-9 9V3" />
+  <circle cx="18" cy="6" r="3" />
+  <circle cx="6" cy="18" r="3" />
+</g>
+<text x="468.6" y="739.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">main</text>
+<g transform="translate(504.1 729.0) scale(0.5000)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m6 9 6 6 6-6" />
+</g>
+<rect x="0.0" y="0.0" width="1200.0" height="800.0" rx="0" fill="#000" fill-opacity="0.5"/>
+<rect x="312.0" y="111.0" width="580.0" height="524.0" rx="10" fill="#000" fill-opacity="0.35"/>
+<rect x="310.0" y="106.0" width="580.0" height="524.0" rx="10" fill="#1B2431" stroke="#3A4A63" stroke-width="1"/>
+<text x="332.0" y="143.0" font-family="Inter, sans-serif" font-size="16" font-weight="600" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Move to its own worktree</text>
+<g transform="translate(854.0 129.0) scale(0.6667)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M18 6 6 18" />
+  <path d="m6 6 12 12" />
+</g>
+<text x="332.0" y="178.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Branch</text>
+<rect x="332.0" y="188.0" width="536.0" height="34.0" rx="6" fill="#141B26" stroke="#3A4A63" stroke-width="1"/>
+<text x="344.0" y="210.0" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">bunshn/retry-budget</text>
+<text x="856.0" y="210.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">from main</text>
+<text x="332.0" y="252.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Take along</text>
+<text x="868.0" y="252.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">3 of 5 files</text>
+<rect x="332.0" y="262.0" width="536.0" height="222.0" rx="8" fill="#141B26" stroke="#2F3D52" stroke-width="1"/>
+<text x="346.0" y="290.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="500" fill="#93A1B5" text-anchor="start" xml:space="preserve">Changed by this thread</text>
+<rect x="346.0" y="307.0" width="15.0" height="15.0" rx="3.5" fill="#FF6B47"/>
+<g transform="translate(347.5 308.5) scale(0.5000)" fill="none" stroke="#141B26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20 6 9 17l-5-5" />
+</g>
+<text x="372.0" y="318.5" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" fill="#EFC46A" text-anchor="start" xml:space="preserve">M</text>
+<text x="392.0" y="318.5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">src/client.rs</text>
+<text x="854.0" y="318.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">+31 −8</text>
+<rect x="346.0" y="334.0" width="15.0" height="15.0" rx="3.5" fill="#FF6B47"/>
+<g transform="translate(347.5 335.5) scale(0.5000)" fill="none" stroke="#141B26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20 6 9 17l-5-5" />
+</g>
+<text x="372.0" y="345.5" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" fill="#EFC46A" text-anchor="start" xml:space="preserve">M</text>
+<text x="392.0" y="345.5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">src/settings.rs</text>
+<text x="854.0" y="345.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">+18 −4</text>
+<rect x="346.0" y="361.0" width="15.0" height="15.0" rx="3.5" fill="#FF6B47"/>
+<g transform="translate(347.5 362.5) scale(0.5000)" fill="none" stroke="#141B26" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20 6 9 17l-5-5" />
+</g>
+<text x="372.0" y="372.5" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" fill="#7FD1A8" text-anchor="start" xml:space="preserve">A</text>
+<text x="392.0" y="372.5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">src/budget.rs</text>
+<text x="854.0" y="372.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">+12 −0</text>
+<line x1="332.0" y1="387" x2="868.0" y2="387" stroke="#2F3D52" stroke-width="1"/>
+<text x="346.0" y="411.0" font-family="Inter, sans-serif" font-size="12.5" font-weight="500" fill="#93A1B5" text-anchor="start" xml:space="preserve">Changed by others</text>
+<rect x="346.0" y="428.0" width="15.0" height="15.0" rx="3.5" fill="#243042" stroke="#3A4A63" stroke-width="1"/>
+<text x="372.0" y="439.5" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" fill="#EFC46A" text-anchor="start" xml:space="preserve">M</text>
+<text x="392.0" y="439.5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">README.md</text>
+<text x="854.0" y="439.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">“Message search”</text>
+<rect x="346.0" y="455.0" width="15.0" height="15.0" rx="3.5" fill="#243042" stroke="#3A4A63" stroke-width="1"/>
+<text x="372.0" y="466.5" font-family="JetBrains Mono, monospace" font-size="12" font-weight="500" fill="#7FD1A8" text-anchor="start" xml:space="preserve">A</text>
+<text x="392.0" y="466.5" font-family="JetBrains Mono, monospace" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">notes.txt</text>
+<text x="854.0" y="466.5" font-family="Inter, sans-serif" font-size="12.5" font-weight="400" fill="#93A1B5" text-anchor="end" xml:space="preserve">you</text>
+<g transform="translate(334.0 506.0) scale(0.5833)" fill="none" stroke="#EFC46A" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <path d="m7 11 2-2-2-2" />
+  <path d="M11 13h4" />
+  <rect width="18" height="18" x="3" y="3" rx="2" ry="2" />
+</g>
+<text x="356.0" y="518.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Stops </text>
+<text x="394.9" y="518.0" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">npm run dev</text>
+<text x="483.4" y="518.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">and your terminal, which run in the old folder</text>
+<g transform="translate(334.0 534.0) scale(0.5833)" fill="none" stroke="#93A1B5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect width="14" height="14" x="8" y="8" rx="2" ry="2" />
+  <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+</g>
+<text x="356.0" y="546.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">Copies </text>
+<text x="402.4" y="546.0" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">.env</text>
+<text x="438.4" y="546.0" font-family="Inter, sans-serif" font-size="13" font-weight="400" fill="#93A1B5" text-anchor="start" xml:space="preserve">as</text>
+<text x="458.6" y="546.0" font-family="JetBrains Mono, monospace" font-size="12.5" font-weight="400" fill="#E3E9F2" text-anchor="start" xml:space="preserve">.worktreeinclude</text>
+<rect x="809.3" y="580.0" width="58.7" height="32.0" rx="6" fill="#FF6B47"/>
+<text x="821.3" y="600.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141B26" text-anchor="start" xml:space="preserve">Move</text>
+<rect x="732.1" y="580.0" width="67.2" height="32.0" rx="6" fill="#243042" stroke="#3A4A63" stroke-width="1"/>
+<text x="744.1" y="600.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#E3E9F2" text-anchor="start" xml:space="preserve">Cancel</text></svg>

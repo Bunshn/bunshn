@@ -37,7 +37,7 @@ Not checked: a real phone, scanning the QR code with a camera, a real voice in t
 
 ## Voice
 
-Tap the mic to record and tap again to finish. The words are sent, or put in the text box if "Send dictation at once" is off or there is text already.
+Tap the mic to record and tap again to finish. The words are sent, or put in the text box if "Send at once" is off or there is text already.
 
 ```
 phone mic ──16 kHz PCM──▶ bunshn-server ──bunshn-dictate──▶ text ──▶ composer

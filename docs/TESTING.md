@@ -47,7 +47,7 @@ are in the data folder, `%APPDATA%\bunshn` on Windows):
 
 - [ ] Build release: `cargo build --release -p bunshn-server -p bunshn-desktop`.
 - [ ] Run `bunshn-desktop`. With no server running it starts `bunshn-server --owned` from beside its exe and connects in well under a second. (Starting `bunshn-server` first by hand also works; the desktop then uses that one.)
-- [ ] First run with no projects shows **Connect to a computer**; once the server is up it moves to **Add a project**, which opens the folder browser.
+- [ ] First run on new data opens on the message box in **No project**, with a line that says which agents are ready; a signed-out one has **Sign in**. A message can be sent with no setup.
 
 ### 1. Each harness (one short task per harness, in a scratch git repo)
 
@@ -59,7 +59,7 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Text streams; the tool rows appear; an **approval card** appears for the write/command in Default mode; Enter allows, Esc denies (Esc only while the chat or composer has focus).
 - [ ] With an approval waiting, type a reason in the composer and press Enter: the approval is denied with that text as feedback.
 - [ ] **Stop** (button or **Ctrl+.**) mid-turn ends the turn within ~5 s, even if the harness ignores it.
-- [ ] The **Session** tab's Usage card (click to open) shows cost per turn and (except Grok) the **context bar** ("Context 18.9k / 1M").
+- [ ] The chat's panel (Ctrl+Shift+S): the Usage card (click to open) shows cost per turn, and the Context card (except Grok) the **context bar**.
 - [ ] Restart the server mid-thread; the desktop reconnects within ~10 s and the next prompt **resumes** the same conversation.
 - [ ] Switch harness mid-thread from the picker: a strip above the message box says what goes along, the next turn runs on the new harness and knows the earlier turns, and "View" on the line in the chat opens what it got.
 - [ ] Claude / OpenCode / Grok: the picker's **Agent** row lists the harness's agents (OpenCode also a **Subagent** row of `@name`s) and switching works.
@@ -68,8 +68,8 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Composer completions: `/` at the start, `@` and `$` open a list from the harness; Up/Down, Enter or Tab inserts, Esc closes. `@` lists files of the workspace too; picking a folder goes on inside it.
 - [ ] Attachments: paste a screenshot, drop a file, pick one with **+**: chips with an x. Send: they show on the message, also after a restart, and the agent can say what is in the picture.
 - [ ] Attach a picture without sending, end the app in the Task Manager and start it again: the chip is back with its picture. A second device shows it too; × there removes it on both. The same in New thread, and after a restart of the server.
-- [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its side panel and its own page.
-- [ ] Type in a thread, in New thread and in a sub-thread's side panel, and quit right after the last key: all three texts are back at the next start.
+- [ ] Type in a thread without sending, open another thread and come back: the text is still there, and the other thread had its own. The same goes for New thread, also after picking another project, and for a sub-thread between its panel in Sub-threads and its own page.
+- [ ] Type in a thread, in New thread and in a sub-thread's panel, and quit right after the last key: all three texts are back at the next start.
 - [ ] New thread with New worktree in a folder that is not a git repository: an error, no thread is left, and the text and choices are back in the box.
 
 ### 1a. Queue, retry and questions
@@ -79,14 +79,15 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 - [ ] Ctrl+Enter while a turn runs: the agent takes the message within the turn (Grok: the turn stops and the message goes). Settings > Chats > While an agent works, Enter swaps Enter and Ctrl+Enter.
 - [ ] `/btw` and a question while a turn runs: a side chat opens beside the chat and answers; the turn goes on and the parent gets no report.
 - [ ] Restart the server with prompts queued: they are still queued afterwards.
-- [ ] Make a turn fail (e.g. stop the harness's network): the turn row has **Retry** (resends the last prompt) and **Edit and resend** (puts it in the composer). Queued prompts wait until you send something.
+- [ ] Make a turn fail (e.g. stop the harness's network): a card says why, with **Details** and **Try again**; a stopped turn has **Retry** and **Edit and resend**. Queued prompts wait until you send something.
+- [ ] Stop the server and send a message: it shows dimmed, "Goes when connected", with **Take back**; start the server and it goes by itself.
 - [ ] Ask Claude to "ask me which colour I prefer, with options, before doing anything": a **question card** with radio buttons (checkboxes if multi-select) and an **Other** field; the thread shows as Needs you. several questions come one at a time, with **Next** and **Back**. Enter or **Submit** answers and the turn continues; **Decline** refuses. Real Claude has not been checked for this yet.
 - [ ] Codex (when subscribed): a question asked during a turn is answered in place and the turn continues; a question in the final message appears when the turn ends, and the answer goes out as the next prompt.
 
 ### 2. Changes, diff and rewind
 
-- [ ] After a turn that edits files: "Changed N files · View diff" under it; it opens the **Diff** tab of the tool panel (Ctrl+Shift+G toggles it) on that turn.
-- [ ] Toggle **unified / split** in the Diff toolbar; line numbers on both sides; the choice is remembered.
+- [ ] After a turn that edits files: "Changed N files · View diff" under it; it opens the **Changes** tool (Ctrl+Shift+G toggles it) on that turn.
+- [ ] Toggle **unified / split** in the Changes toolbar; line numbers on both sides; the choice is remembered.
 - [ ] Drag beside some lines and write a comment; add one from the Files tab: both are chips above the composer. Switch threads and restart: still there. Edit one, remove one, send: the agent gets the rest with the message.
 - [ ] Revert one hunk; change the file by hand and revert another one there: it is refused and the file stays as it is.
 - [ ] In a git repository: **Uncommitted** and **Against** (another branch) show what git shows. Without git there are only the two scopes of checkpoints.
@@ -108,14 +109,14 @@ For each of Claude Code, OpenCode, Codex (when subscribed) and Grok Build:
 
 ### 4. Terminal
 
-- [ ] Ctrl+J (or the header button) opens the drawer in the thread's workspace (worktree if it has one).
+- [ ] Ctrl+J (or **+** > Terminal) opens the **Terminal** tool in the thread's workspace (worktree if it has one).
 - [ ] Run `git log`, a long `ls`, arrow-up history, Ctrl+C on a running command, Ctrl+L.
 - [ ] Ctrl+N / Ctrl+P / Ctrl+B / Ctrl+K / Ctrl+F reach the shell while the terminal has focus.
 - [ ] Drag to select, Ctrl+Shift+C copies (paste elsewhere); Ctrl+C with a selection copies, without one interrupts.
 - [ ] `less` a long file: the wheel scrolls it; `vim` with `:set mouse=a`: clicks move the cursor.
-- [ ] Drag the drawer's top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
-- [ ] Ask an agent to start a development server with `run_command`: a card asks with the whole command. Allow it: a chip with a green dot in the chat, a tab in the drawer, a line under **Threads** in the chat's panel. Type in it. **Stop** ends it, and no process of it is left in the task manager.
-- [ ] Two threads: each has its own shell. With the drawer open, the second one starts on a click or Enter.
+- [ ] Drag the Terminal's tab below the chat and drag its top edge; restart the desktop: the height is kept and the shell's **scrollback is replayed**.
+- [ ] Ask an agent to start a development server with `run_command`: a card asks with the whole command. Allow it: a chip with a green dot in the chat, a tab in the Terminal, a line under **Threads** in the chat's panel. Type in it. **Stop** ends it, and no process of it is left in the task manager.
+- [ ] Two threads: each has its own shell. With the Terminal open, the second one starts on a click or Enter.
 
 ### 5. A second machine over the network (QUIC)
 
@@ -128,7 +129,7 @@ On this machine:
 
 - [ ] Settings › **Add computer** › Server: address `B-name:7878`, token → **Pair** shows a certificate; compare with B's `pair` output → **Trust and add**.
 - [ ] A wrong token says "the server rejected the pairing token"; a wrong address says no server answered.
-- [ ] B's projects appear under its name (sidebar **Group: Computer**); add a project on B from the composer's host select.
+- [ ] B's projects appear under its name (sidebar **Group: Computer**); add a project on B from the composer's computer menu.
 - [ ] Run a turn and open a terminal on B; both run on B (check `hostname` in the terminal).
 - [ ] Type in a thread of B's without sending: a desktop on B shows the text within about a second. Clear it or send it there, and it goes here too.
 - [ ] The same with New thread in a project of B's, with another model and New worktree: a row with a pencil shows on B, and opens with the text and those choices. Send it there: the row goes on both.
@@ -147,7 +148,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ### 7. Settings
 
-- [ ] Appearance: Latte / Mocha / System, font size, reduce motion. Chats: density.
+- [ ] Appearance: Light / Dark / System, font size, reduce motion. Chats: density.
 - [ ] Appearance › Palette: Ai, Sumi or Catppuccin; all follow Light / Dark / System.
 - [ ] Sidebar grouping in the sidebar and in Settings stay in step. The default is Inbox (by state).
 - [ ] The list shows main threads and their forks only. One of them stands under the most urgent state of what is below it. In a project with **One main thread**, and for the orchestrator, the threads that it starts have rows too.
@@ -155,7 +156,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] A sub-thread asks a question: its main thread moves to Needs you, one line stands above the message box (two questions: one line with a count), and **Open** leads to the question in the tool. Nothing opens by itself.
 - [ ] A sub-thread asks for permission: the command and Allow once, Always allow, Deny and Open stand above the main chat's message box. Answered there or in the tool, it is gone in both, and in the list.
 - [ ] While the agent waits on its sub-threads, "Working" shows once, in the last row. A draft in a sub-thread's box stays with it, also after a look at another thread.
-- [ ] Claude, Codex: ask for two sub-agents at once. Each row says its own current step. Click one: its steps and messages come in live in the side panel, without a message box, and are still there when it has ended and after a restart of the server.
+- [ ] Claude, Codex: ask for two sub-agents at once. Each row says its own current step. Click one: its steps and messages come in live in their tab of the Sub-threads tool, without a message box, and are still there when it has ended and after a restart of the server.
 - [ ] Hover pin on a top-level thread moves it to the top; unpin puts it back by recency. A project's default thread has no settle, archive or delete.
 - [ ] Projects › **One main thread** on for a project: its default thread is pinned, Ctrl+N opens an empty new thread beside it, and its agent starts a sub-thread for a piece of work.
 - [ ] About and updates: the desktop and protocol versions, Data directory › Open, **What's new**; **Reset desktop settings** keeps computers, projects and their links, shortcuts and **Allow other devices**. Each computer's page shows its server version.
@@ -165,8 +166,8 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 ### 8. Threads: settle, archive, sub-threads
 
-- [ ] Hover tick settles a finished thread (chip **Settled**); a new prompt reopens it.
-- [ ] Archive a thread (hover button or palette); the header toggle shows archived threads muted; restore works.
+- [ ] Hover tick, **Settle** under the last answer or `/settle` settles a finished thread (the **Settled** line); a new prompt reopens it.
+- [ ] Archive a thread (hover button or palette); the archive button (after **Search**) shows archived threads muted; restore works.
 - [ ] Type words from an old message in the palette, then in the sidebar's search: its thread is listed with the line, archived ones marked; choosing it opens the thread at that message. A "quoted phrase" matches exactly.
 - [ ] Ctrl+F in a thread of more than 200 messages: the count includes the ones not loaded; Enter and Shift+Enter go through all of them; Esc closes.
 - [ ] Palette **New sub-thread** and **Fork from here** on a user message: the sub-thread appears in the Sub-threads tool and reports back when done; the fork of a main thread has a row in the list.
@@ -177,15 +178,15 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 ### 8a. Notifications (Windows, Linux)
 
 - [ ] Settings › Notifications on new data: everything but **A turn is finished** and **Sound** is on. With an old `desktop.json`, All, Needs you only and Off carry over.
-- [ ] Close or minimise the window, start a turn that needs an approval: a notification says **Needs you**, the thread and what it wants to run, and the taskbar button flashes (Windows, X11). A click opens the window on that thread, in the chat view (also from Overview).
+- [ ] Close or minimise the window, start a turn that needs an approval: a notification says **Needs you**, the thread and what it wants to run, and the taskbar button flashes (Windows, X11). A click opens the window on that thread, in the chat view (also from Observability).
 - [ ] A finished or failed turn on a top-level thread notifies as its switch says; sub-threads do not. Several events within 5 s give one notification with a count.
-- [ ] **All accounts** in the Usage card opens the Overview's **Limits**: each harness with its bars; selecting one shows its curve and threads.
+- [ ] **All accounts** in the Usage card opens **Limits** in Observability: each harness with its bars; selecting one shows its curve and threads.
 - [ ] A limit that stops a thread gives **Limit reached** only, not a failed turn as well; **Goes on again** when the server resumes it.
 - [ ] With the window focused, the open thread stays silent and others notify; with **Never**, nothing appears.
 
 ### 9. Code tools (a git repo in Rust, Go, TypeScript or Python)
 
-- [ ] **Files**: a source file opens highlighted. With the language server installed (e.g. `gopls`) an unplugged icon says that errors and hints are off; after a click on it a spinner shows beside the wrap button while it checks; squiggles and the problems strip appear for an error; hover shows the type. Without it: an unplugged icon there, with the reason on hover.
+- [ ] **Files**: a source file opens highlighted; type in it and press Ctrl+S, and it is on disk. With the language server installed (e.g. `gopls`) an unplugged icon says that errors and hints are off; after a click on it a spinner shows beside the wrap button while it checks; squiggles and the problems strip appear for an error; hover shows the type. Without it: an unplugged icon there, with the reason on hover.
 - [ ] Each file opens in its own tab. A tab closes by its x or a middle-click, keeps its place in the file, and is still there after a visit to another thread. Two files of the same name show their folders.
 - [ ] Click a problem row: the cursor jumps to it.
 - [ ] Type in **Find a file**: the files that fit, with their folders. Enter opens the first, Esc brings the tree back.
@@ -196,11 +197,13 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] After an agent turn that edits code, the map refreshes.
 - [ ] Ask an agent "use code_map, then lsp_diagnostics on a file you change": both tools run without an approval.
 
-### 10. Tool panel: Context, Activity, Automations
+### 10. Tools, the chat's panel, Automations
 
-- [ ] "+" lists the tabs to open; open tabs show in the header, the selected one has an x, middle-click closes any; closing the last hides the panel. Maximise makes the panel take the chat's place.
-- [ ] **Session**: folding cards. **Plan**, **Work** (sub-threads, helpers and commands, nested; click one to open it) and **Changes** are open; **Usage** (total, tokens, a column per turn; hover a column for that turn) and **Details** (Provider, Workspace, Branch, **Agent tools**) are closed and show a one-line summary. A card with nothing to show is absent. Agent tools: (access Off / Its own sub-threads / Threads in this project / All threads, and "Continue when a sub-thread finishes").
-- [ ] **Activity**: The whole thread's tiles and cards are always at the top, above the list; a picked turn's appear under the list. The list is always shown: each turn with its calls on a time axis, then a row per sub-thread, at any depth (click one to open it), under an "Include sub-threads" switch. With the switch on, the top adds every sub-thread's calls, time, cost and files into the tiles and cards; off, it covers this thread alone. The switch is remembered. With no turn picked, the tiles and cards (Where the time went, Receipt, By tool, Slowest calls) cover the whole thread. Click a turn: they narrow to it and a Timeline card lists its steps; click a step and the chat scrolls to it. Click the turn again to let go of it. On a long thread, turn numbers still match the whole thread after "Load earlier messages".
+- [ ] "+" lists Changes, Files, Terminal, Sub-threads, Scratchpad, Preview and Git; the selected tab has an x, middle-click closes any. Drag a tab to an edge, below the chat and out of the window. Maximise makes the tools take the chat's place.
+- [ ] Ask an agent for "the terminal below the chat": it moves, one line says so, and **Undo** takes it back.
+- [ ] The speech bubble (Ctrl+Shift+S) shows the chat's panel: **Threads**, **Context**, **Plan**, **Automations**, **Changes** and, folded, **Usage** and **Details** (with the agent's access and "Continue when a sub-thread finishes"). A card with nothing to show is absent. In a wide window it stands in the chat's margin, else among the tools.
+- [ ] Ask an agent for a widget, and for one with a script that uses a website: Bunshn asks once. **Settings > Allowed** lists the right; the x stops the script.
+- [ ] Ask Claude for a job with many steps: one line for the script opens to every step, and each step asks as usual.
 - [ ] **Automations** (navigation, Ctrl+Shift+A): a sentence fills in the form and nothing is made before **Create**; settling a thread with an automation in it shows the line, and **Undo** brings both back. **New automation** with a name, a prompt and each trigger (Every N minutes, at least 5; Daily at HH:MM; When a sub-thread finishes a turn; When a sub-thread needs approval) and target (this thread, a new sub-thread, a new thread). The row shows Next / Last times; **Run now** runs it; Delete removes it.
 - [ ] With access set to Its own sub-threads, ask the agent to "start a sub-thread that lists the files here and wait for it": the sub-thread appears in the Sub-threads tool and the parent continues with its report. A runaway loop stops after 25 automatic turns.
 - [ ] Restart the server while the agent waits on a sub-thread: the agent's Bunshn tools reconnect and keep working.
@@ -211,19 +214,20 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Ask it to "list my projects, then start a thread in <project> that prints the git log": it uses `list_projects` and `spawn_thread`; the child runs in that project's main checkout.
 - [ ] It cannot be archived or deleted. Turning the setting off unpins it; its children stand on their own.
 
-### 12. Overview
+### 12. Observability
 
-- [ ] The sidebar chart button, Ctrl+Shift+O or palette **Overview** replaces the chat and tool panel; the same key goes back.
-- [ ] **Timeline**: a lane per thread with turn bars, approval waits in red, beads sized by **Cost / Tokens / Time**, spawn and report curves, a "now" line. Hover shows a card; clicking a bead opens that thread at that turn's diff.
+- [ ] The sidebar's **Observability** row, Ctrl+Shift+O or the palette replaces the chat and tools; the same key goes back.
+- [ ] **Timeline**: a lane per thread with turn bars, approval waits in red, beads sized by **Cost / Tokens / Time**, spawn and report curves, a "now" line. Hover shows a card; clicking a bead picks that turn.
 - [ ] Ctrl+wheel zooms about the pointer; drag or Shift+wheel pans; drag across the activity strip picks a window; double-click it or **Fit** resets.
 - [ ] **Breakdown** (project › thread › child blocks) and **Workload** (agents working at once above the line, waiting on you below) follow the chosen measure.
+- [ ] One thread: **Events** (filter, Longest first, an event's input and output, **In the chat**) and **Figures**; **With sub-threads** adds theirs. A turn's button in the chat opens that turn.
 - [ ] With nothing running it does not redraw (CPU near 0 in Task Manager).
 
 ### 13. Chat content
 
 - [ ] A ```` ```mermaid ```` fence in a reply renders as a diagram (a ```` ```plantuml ```` one stays code); a broken one shows the error and the source. Maximise (or click) opens the viewer: zoom, 1:1, drag, copy source, Esc closes.
 - [ ] A click on a picture in a reply, on one you sent and on one in a Markdown file shows it large: wheel, drag, double-click, `+`/`-`/`0`. Esc closes it and does not answer a waiting approval.
-- [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tab with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
+- [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tool with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
 - [ ] Run a development server with `run_command` or an action: **Preview** ("+") offers its address. It opens; a link to another site opens the browser; the camera and **Add to message** put a picture and an error in the message box, and × takes each out. Security (Windows, opens WebView2): `cargo test -p bunshn-desktop -- --ignored the_users_app a_way_out`.
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
@@ -275,7 +279,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 
 - Thread nesting: only the first cut is built (`docs/thread-nesting-options.md`).
 - No SSH host-key prompt; no per-environment harness *enable* switches; one terminal per thread; no right-button mouse reports.
-- Language servers are found on `PATH` only; none is installed by Bunshn. Mic capture and notifications are Windows-only.
+- Language servers are found on `PATH` only; none is installed by Bunshn. Dictation is not available on macOS.
 - OpenCode over HTTP shows no plan card (it has no todo event). Question cards are not yet checked against real Claude.
 - The screenshot test runs on Windows only and its references are machine-specific (1600×1000 at 150% here).
 

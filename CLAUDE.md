@@ -154,6 +154,7 @@ Commit types publish software (`docs/RELEASING.md`), so choose them by what a us
 
 | | |
 |---|---|
+| `docs/spec/` | the design: what each part should be, why, and what is not built |
 | `docs/STATUS.md` | what is built, feature by feature, with file names |
 | `docs/PROTOCOL.md` | the wire protocol: transports, framing, handshake, evolution rules, every request and event |
 | `docs/providers/` | the verified protocol of each harness |

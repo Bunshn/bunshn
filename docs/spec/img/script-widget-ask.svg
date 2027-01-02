@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1228 527" width="1228" height="527">
+<rect width="1228" height="527" fill="#141b26"/>
+<text x="24" y="45" font-family="Inter, sans-serif" font-size="20" font-weight="600" fill="#e3e9f2">A widget’s script is asked about once</text>
+<text x="24" y="72" font-family="Inter, sans-serif" font-size="14" fill="#93a1b5">It runs later without an agent, so you allow what it can reach, not each run. The example is a widget of your own.</text>
+<text x="24" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">You add it</text>
+<text x="24" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Nothing runs before you allow it.</text>
+<rect x="24.5" y="154.4" width="376.3" height="329" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c5"><rect x="25" y="154.9" width="375.3" height="328" rx="9"/></clipPath><g clip-path="url(#c5)">
+<rect x="25" y="154.9" width="375.3" height="328" fill="#2f3d52"/>
+<rect x="25" y="154.9" width="375.3" height="328" fill="#141b26"/>
+<rect x="43.5" y="165.4" width="338.3" height="211.2" rx="10" fill="#1b2431" stroke="#d9a441"/>
+<rect x="58" y="183.3" width="8" height="8" rx="4" fill="#efc46a"/>
+<text x="74" y="191.9" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Let “Open bugs” update itself?</text>
+<g transform="translate(58 214.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>
+<text x="80" y="226" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Fetch from</text>
+<text x="150" y="226" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">api.linear.app</text>
+<g transform="translate(58 244.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="#e3e9f2"/></g>
+<text x="80" y="256.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Use the key “Linear”, never shown to it</text>
+<g transform="translate(58 274.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></g>
+<text x="80" y="286.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Every 15 minutes</text>
+<text x="58" y="319.7" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">It can reach nothing else.</text>
+<rect x="58.5" y="334.6" width="59.2" height="29" rx="6" fill="#ff6b47"/>
+<text x="71" y="353.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Allow</text>
+<rect x="126.7" y="334.6" width="57.1" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="139.2" y="353.7" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Deny</text>
+<text x="311.2" y="353.7" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Script</text>
+<g transform="translate(355.3 343.1) scale(0.5)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></g>
+</g>
+<text x="425.3" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">It changes what it reaches</text>
+<text x="425.3" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">Then it asks again, and shows only what is new. Until then</text>
+<text x="425.3" y="157.9" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">the old one runs on.</text>
+<rect x="425.8" y="173.2" width="376.3" height="329" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c6"><rect x="426.3" y="173.7" width="375.3" height="328" rx="9"/></clipPath><g clip-path="url(#c6)">
+<rect x="426.3" y="173.7" width="375.3" height="328" fill="#2f3d52"/>
+<rect x="426.3" y="173.7" width="375.3" height="328" fill="#141b26"/>
+<rect x="444.8" y="184.2" width="338.3" height="151.2" rx="10" fill="#1b2431" stroke="#d9a441"/>
+<rect x="459.3" y="202.2" width="8" height="8" rx="4" fill="#efc46a"/>
+<text x="475.3" y="210.7" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">“Open bugs” wants more</text>
+<g transform="translate(459.3 233.6) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/></g>
+<text x="481.3" y="244.9" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Run</text>
+<text x="508.7" y="244.9" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">git log</text>
+<text x="747" y="243.9" font-family="JetBrains Mono, monospace" font-size="12" fill="#7fd1a8">new</text>
+<text x="459.3" y="278.6" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">It keeps what you allowed before.</text>
+<rect x="459.8" y="293.5" width="59.2" height="29" rx="6" fill="#ff6b47"/>
+<text x="472.3" y="312.5" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#141b26">Allow</text>
+<rect x="528" y="293.5" width="57.1" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="540.5" y="312.5" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Deny</text>
+</g>
+<text x="826.7" y="109.3" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#e3e9f2">You take it back</text>
+<text x="826.7" y="139" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">In the widget’s configuration, at any time. It then shows its</text>
+<text x="826.7" y="157.9" font-family="Inter, sans-serif" font-size="13" fill="#93a1b5">last data, with its age.</text>
+<rect x="827.2" y="173.2" width="376.3" height="329" rx="10" fill="#141b26" stroke="#2f3d52"/>
+<clipPath id="c7"><rect x="827.7" y="173.7" width="375.3" height="328" rx="9"/></clipPath><g clip-path="url(#c7)">
+<rect x="827.7" y="173.7" width="375.3" height="328" fill="#2f3d52"/>
+<rect x="827.7" y="173.7" width="375.3" height="328" fill="#141b26"/>
+<g transform="translate(845.7 191.7) scale(0.583)" fill="none" stroke="#93a1b5" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20v-9"/><path d="M14 7a4 4 0 0 1 4 4v3a6 6 0 0 1-12 0v-3a4 4 0 0 1 4-4z"/><path d="M14.12 3.88 16 2"/><path d="M21 21a4 4 0 0 0-3.81-4"/><path d="M21 5a4 4 0 0 1-3.55 3.97"/><path d="M22 13h-4"/><path d="M3 21a4 4 0 0 1 3.81-4"/><path d="M3 5a4 4 0 0 0 3.55 3.97"/><path d="M6 13H2"/><path d="m8 2 1.88 1.88"/><path d="M9 7.13V6a3 3 0 1 1 6 0v1.13"/></g>
+<text x="867.7" y="203.3" font-family="Inter, sans-serif" font-size="13" font-weight="600" fill="#e3e9f2">Open bugs</text>
+<text x="1092.6" y="203" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Made by Claude</text>
+<g transform="translate(845.7 229.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></g>
+<text x="867.7" y="241.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Updates itself</text>
+<rect x="1155" y="228.2" width="30" height="17" rx="8.5" fill="#ff6b47"/>
+<rect x="1170" y="230.2" width="13" height="13" rx="6.5" fill="#141b26"/>
+<text x="845.7" y="280.7" font-family="Inter, sans-serif" font-size="11" font-weight="600" fill="#93a1b5">It may</text>
+<g transform="translate(845.7 305.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></g>
+<text x="867.7" y="317" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Fetch from</text>
+<text x="937.6" y="317" font-family="JetBrains Mono, monospace" font-size="12" fill="#e3e9f2">api.linear.app</text>
+<rect x="1155" y="304.2" width="30" height="17" rx="8.5" fill="#ff6b47"/>
+<rect x="1170" y="306.2" width="13" height="13" rx="6.5" fill="#141b26"/>
+<g transform="translate(845.7 343.7) scale(0.583)" fill="none" stroke="#e3e9f2" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4z"/><circle cx="16.5" cy="7.5" r=".5" fill="#e3e9f2"/></g>
+<text x="867.7" y="355.3" font-family="Inter, sans-serif" font-size="13" fill="#e3e9f2">Use the key “Linear”</text>
+<rect x="1155" y="342.2" width="30" height="17" rx="8.5" fill="#ff6b47"/>
+<rect x="1170" y="344.2" width="13" height="13" rx="6.5" fill="#141b26"/>
+<text x="845.7" y="393" font-family="Inter, sans-serif" font-size="12" fill="#93a1b5">Last run 3m ago, 0.2s</text>
+<rect x="846.2" y="412.2" width="120.6" height="29" rx="6" fill="#243042" stroke="#2f3d52"/>
+<text x="858.7" y="431.3" font-family="Inter, sans-serif" font-size="13" font-weight="500" fill="#e3e9f2">Remove widget</text>
+</g>
+</svg>

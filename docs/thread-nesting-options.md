@@ -2,8 +2,8 @@
 
 The UX is decided (PLAN.md §9: children nested under parents, Inbox once per tree, global
 orchestrator opt-in, per-project default thread). The protocol already carries
-`Thread.parent_id` and `Thread.origin` (Fork / Spawn / Agent), and the sidebar draws the
-tree. What is **not** decided is how each kind of child comes to exist. Three questions,
+`Thread.parent_id` and `Thread.origin` (Fork / Spawn / Agent). (The sidebar no longer draws
+the tree: sub-threads are tabs of the Sub-threads tool.) What is **not** decided is how each kind of child comes to exist. Three questions,
 each with options and trade-offs.
 
 ## 1. Fork: how does a child get the parent's history?
