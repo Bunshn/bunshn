@@ -10,6 +10,7 @@
 
 use std::{
     collections::HashMap,
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -271,12 +272,17 @@ impl Desk {
         self.stop_all();
     }
 
-    /// Count `bytes` more in the chat. `false`: that is too much for the turn of `script`.
-    fn tell(&self, script: &Script, bytes: usize) -> bool {
+    /// Count `bytes` more in the chat, as a call `begins` or ends. `false`: that is too much for the
+    /// turn of `script`.
+    fn tell(&self, script: &Script, bytes: usize, begins: bool) -> bool {
         let mut all = lock(&self.all);
         let none = || (script.turn.clone(), 0);
         let told = all.told.entry(script.thread.clone()).or_insert_with(none);
         if told.0 != script.turn {
+            // A call of an earlier turn can end late.
+            if !begins {
+                return true;
+            }
             *told = none();
         }
         told.1 += bytes;
@@ -465,6 +471,10 @@ fn start(
         end(&script, format!("The script did not start: {e}"));
         return Err(e);
     }
+    // Switched off while the code was read.
+    if !lock(&core.store).code_mode() {
+        script.stop.send_replace(true);
+    }
     tokio::spawn(live(core, script.clone(), code, place));
     Ok(script)
 }
@@ -556,7 +566,7 @@ fn began(
     input_json: String,
 ) -> Result<(), String> {
     let bytes = TOLD_CALL + summary.len().min(TOLD_CALL) + input_json.len();
-    if !core.scripts.tell(script, bytes) {
+    if !core.scripts.tell(script, bytes, true) {
         return Err(
             "the calls of scripts have put too much in this turn; go on without one".into(),
         );
@@ -604,7 +614,7 @@ impl Told {
         };
         let thread = &self.call.script.thread;
         let kept = text.len().min(crate::store::OUTPUT_EXCERPT_MAX);
-        self.core.scripts.tell(&self.call.script, kept);
+        self.core.scripts.tell(&self.call.script, kept, false);
         ended(&self.core, thread, self.call.id.clone(), done.is_ok(), text);
         lock(&self.call.script.state).doing = None;
     }
@@ -840,26 +850,54 @@ async fn rule_of(core: &Core, thread: &ThreadId, tool: &str) -> Result<Option<As
     } else {
         "/etc/claude-code"
     };
-    let files = [
+    let managed = Path::new(managed);
+    let mut files = vec![
         user.join("settings.json"),
         project.join("settings.json"),
         project.join("settings.local.json"),
-        Path::new(managed).join("managed-settings.json"),
+        managed.join("managed-settings.json"),
     ];
+    let more = managed.join("managed-settings.d");
     let tool = tool.to_owned();
-    let read = tokio::task::spawn_blocking(move || rule_in(&files, &tool));
+    let read = tokio::task::spawn_blocking(move || {
+        let more = std::fs::read_dir(more).into_iter().flatten().flatten();
+        files.extend(
+            more.map(|f| f.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json")),
+        );
+        // Elsewhere a worktree has that of its main checkout too.
+        if cfg!(not(windows)) {
+            let main = Path::new(&cwd)
+                .ancestors()
+                .find_map(crate::skill_check::main_checkout);
+            files.extend(main.map(|m| m.join(".claude/settings.local.json")));
+        }
+        rule_in(&files, &tool)
+    });
     read.await.map_err(|e| e.to_string())?
 }
 
 fn rule_in(files: &[PathBuf], tool: &str) -> Result<Option<AskFirst>, String> {
     let mut ask = None;
     for file in files {
-        let Ok(text) = std::fs::read(file) else {
-            continue;
+        let text = match std::fs::read(file) {
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                continue;
+            }
+            read => read.map_err(|e| e.to_string()),
         };
-        let Ok(all) = serde_json::from_slice::<Value>(&text) else {
-            continue;
-        };
+        // What cannot be read may hold a rule.
+        let all = text.and_then(|text| {
+            let text = text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text);
+            match text.trim_ascii().is_empty() {
+                true => Ok(Value::Null),
+                false => serde_json::from_slice::<Value>(text).map_err(|e| e.to_string()),
+            }
+        });
+        let all = all.map_err(|e| {
+            let name = file.file_name().unwrap_or_default().to_string_lossy();
+            format!("{name} of Claude Code, which may deny {tool}, cannot be read: {e}")
+        })?;
         let has = |kind: &str| {
             let rules = all["permissions"][kind].as_array().into_iter().flatten();
             rules.filter_map(Value::as_str).any(|r| names(r, tool))
@@ -935,7 +973,8 @@ async fn allowed(
     };
     let before = mode()?;
     match before {
-        PermissionMode::Plan => return plan(),
+        // Only the harness's own question is missing for a free tool.
+        PermissionMode::Plan if !mcp::is_free_tool(tool) => return plan(),
         PermissionMode::BypassPermissions if rule.is_none() => return Ok(()),
         _ => {}
     }
@@ -944,7 +983,7 @@ async fn allowed(
         .await?;
     // The user may have changed it meanwhile.
     match mode()? {
-        PermissionMode::Plan => plan(),
+        PermissionMode::Plan if !mcp::is_free_tool(tool) => plan(),
         _ => Ok(()),
     }
 }
@@ -1108,6 +1147,20 @@ mod tests {
     }
 
     #[test]
+    fn settings_that_cannot_be_read_allow_nothing() {
+        let dir = crate::temp::temp_dir("rules");
+        let file = dir.join("settings.json");
+        let rule = |text: &[u8]| {
+            std::fs::write(&file, text).unwrap();
+            rule_in(&[dir.join("none.json"), file.clone()], "send_message")
+        };
+        assert!(matches!(rule(b"{}"), Ok(None)));
+        let deny = br#"{"permissions": {"deny": ["mcp__bunshn__*"]}}"#;
+        assert!(rule(&[b"\xef\xbb\xbf".as_slice(), deny].concat()).is_err());
+        assert!(rule(b"{ // not JSON").is_err());
+    }
+
+    #[test]
     fn a_page_with_many_calls_fits_in_a_frame() {
         let call = |id: String| ToolCall {
             thread_id: ThreadId("t".into()),
@@ -1125,7 +1178,7 @@ mod tests {
         calls.extend((0..1000).map(|n| call(format!("{SCRIPT_CALL}a/{n}"))));
         lighten(&mut calls);
         let bytes: usize = calls.iter().map(|c| c.input_json.len()).sum();
-        assert!(bytes < bunshn_protocol::MAX_FRAME as usize / 2);
+        assert!(bytes < bunshn_protocol::MAX_FRAME / 2);
         // The newest, and what is not a script's, stay whole.
         assert!(!calls[0].input_json.is_empty() && !calls[1000].input_json.is_empty());
         assert!(calls[1].input_json.is_empty());

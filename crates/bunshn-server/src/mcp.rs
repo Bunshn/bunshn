@@ -405,11 +405,11 @@ pub(crate) async fn handle(
             {
                 let (access, line) = caller_may(core, &caller);
                 match access != AgentAccess::Off && may_use(&line, &name) {
-                    true => crate::code_mode::call(core, &caller, &name, &args).await,
+                    true => Box::pin(crate::code_mode::call(core, &caller, &name, &args)).await,
                     false => Err(format!("this thread was started without {name}")),
                 }
             } else {
-                match invoke(core, &caller, id.to_string(), &name, &args).await {
+                match Box::pin(invoke(core, &caller, id.to_string(), &name, &args)).await {
                     // It goes on as the shared tool gave it.
                     Ok((true, result)) => {
                         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
@@ -492,7 +492,8 @@ pub(crate) async fn invoke(
         return Err(format!("this thread was started without {name}"));
     }
     if !shared || access == AgentAccess::Off {
-        let own = self::call(core, caller, name, args).await?;
+        // On the heap: some tools go deep, and a worker has a stack of 2 MB.
+        let own = Box::pin(self::call(core, caller, name, args)).await?;
         return Ok((false, own));
     }
     if name.contains("__") {

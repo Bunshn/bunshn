@@ -1196,7 +1196,7 @@ mod tests {
                 allowed: None,
             },
         ];
-        let first = [whole(None, 0), part(TWO, None), events[6].clone()];
+        let first = [whole(None, 0), part(TWO, None), events[6]];
         let first = draw(&turn(&first, State::Working), Detail::Summarised);
         assert_eq!(first, ["- code Count the fixes", "card 2"]);
         // While it works, its line is there, and what it waits for is a card.
