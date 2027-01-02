@@ -319,7 +319,7 @@ impl BunshnApp {
         }
         let win_w = window.viewport_size().width.as_f32();
         self.sync_narrow(win_w);
-        let (side_w, open) = (self.sidebar_width(cx), self.settings.sidebar_open);
+        let (side_w, open) = (self.sidebar_width(), self.settings.sidebar_open);
         let nav = layout::plan(win_w, side_w, open, self.dock_kind()).sidebar;
         let why = if let Some(tool) = typed.filter(|t| !self.in_sight(*t)) {
             Some(format!(

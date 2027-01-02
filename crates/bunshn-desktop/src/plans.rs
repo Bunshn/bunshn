@@ -249,7 +249,7 @@ impl BunshnApp {
         let in_front = window.is_window_active() || windows::front(cx).is_some();
         let docks = !self.side_seen(Strip::Dock) && places.goes_to(tab) == Strip::Dock;
         // The sidebar may have the keyboard, in its search.
-        let room = !docks || self.dock_leaves_sidebar(window, cx);
+        let room = !docks || self.dock_leaves_sidebar(window);
         if !chat || !room || !places.may_bring(tab, in_front) {
             let to = Some((writer.clone(), place.clone()));
             return self.offer_tab(tab, to, cx);

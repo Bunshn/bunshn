@@ -98,10 +98,11 @@ For what is about this chat but is no tool. A speech bubble (Ctrl+Shift+S) shows
 
 ![The side panel in the empty margin or among the tools](img/chat-side-panel.svg)
 
-*In the picture, the margin case: the chat does not move.*
+*In the picture, a wide window: the chat stays centred.*
 
 - Hidden at first; **never opens by itself**. A dot says that something in it wants a look (not for context or plan limits, which the message box shows).
-- With a wide window it uses the empty margin; else it is a group among the tools, movable like any tab.
+- It stands beside the chat when the chat's set width and the panel both fit; the chat moves left only as far as the panel needs. Else it is a group among the tools, movable like any tab.
+- Chat width: Fixed, Wider, Full (the whole width, never the panel beside it), Full + session (the chat takes what the panel leaves, down to its smallest width).
 - Cards: Threads, Context, Plan, Automations (of this thread), Changes, Pull request, Stashed, Usage, Tools, Details, and agents' own. Titles fold; the fold is the same on all computers.
 - Cards are widgets made with the same API as anyone's. **Why:** that proves the API is enough. The phone shows them under Session.
 - A thread's automations show here; a project's only on the Automations page.

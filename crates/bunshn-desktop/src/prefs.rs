@@ -1238,11 +1238,17 @@ impl BunshnApp {
     }
 
     fn page_chats(&mut self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        const WIDTHS: [ChatWidth; 3] = [ChatWidth::Fixed, ChatWidth::Wider, ChatWidth::Full];
+        const WIDTHS: [ChatWidth; 4] = [
+            ChatWidth::Fixed,
+            ChatWidth::Wider,
+            ChatWidth::Full,
+            ChatWidth::Session,
+        ];
         let chat_width = RadioGroup::horizontal("chat-width")
             .child(Radio::new("cw-fixed").label("Fixed"))
             .child(Radio::new("cw-wider").label("Wider"))
             .child(Radio::new("cw-full").label("Full"))
+            .child(Radio::new("cw-session").label("Full + session"))
             .selected_index(WIDTHS.iter().position(|w| *w == self.settings.chat_width))
             .on_click(cx.listener(|app, ix: &usize, _, cx| {
                 app.settings.chat_width = WIDTHS[*ix];

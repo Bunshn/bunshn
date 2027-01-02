@@ -1,6 +1,9 @@
 //! Pure layout rules: how wide the right dock may be, when the sidebar gives way, when the
 //! composer footer collapses, and what the sidebar's second line keeps when it is tight.
 
+use crate::settings::ChatWidth;
+use crate::theme::layout::CHAT_MAX;
+
 /// The chat column never gets narrower than this (px).
 pub const MIN_CHAT: f32 = 480.;
 /// Below this chat width the composer's selects become icon-only buttons.
@@ -88,11 +91,37 @@ pub fn plan(window_w: f32, sidebar_w: f32, sidebar_open: bool, dock: Option<Dock
 const SIDE_MIN: f32 = 287.;
 const SIDE_MAX: f32 = 364.;
 
-/// How wide the side panel is in the margin beside a text of at most `chat_max`, in a chat of
-/// `chat_w`. Without room for it there, it is a tool.
-pub fn side_width(chat_w: f32, chat_max: f32) -> Option<f32> {
-    let margin = (chat_w - chat_max) / 2.;
-    (margin >= SIDE_MIN).then(|| margin.min(SIDE_MAX))
+/// The side panel beside the chat's text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Beside {
+    pub panel: f32,
+    /// Kept free right of the text, which is centred in what is left.
+    pub shift: f32,
+}
+
+/// Where the side panel stands in a chat of `chat_w`. None: it is a tool.
+pub fn side_beside(chat_w: f32, width: ChatWidth) -> Option<Beside> {
+    let max = width.max();
+    match width {
+        ChatWidth::Full => None,
+        // The text takes what the panel leaves; the panel grows once the text has its usual width.
+        ChatWidth::Session => (chat_w - SIDE_MIN >= MIN_CHAT).then(|| {
+            let panel = (chat_w - CHAT_MAX).clamp(SIDE_MIN, SIDE_MAX);
+            Beside {
+                panel,
+                shift: panel,
+            }
+        }),
+        // The text keeps its width, and stays centred while the margin holds the panel.
+        ChatWidth::Fixed | ChatWidth::Wider => (chat_w - max >= SIDE_MIN).then(|| {
+            let margin = (chat_w - max) / 2.;
+            let panel = margin.clamp(SIDE_MIN, SIDE_MAX);
+            Beside {
+                panel,
+                shift: 2. * (panel - margin).max(0.),
+            }
+        }),
+    }
 }
 
 /// Width of the chat column given what is shown beside it (the chat itself caps at `chat_max`).
@@ -162,12 +191,34 @@ mod tests {
     };
 
     #[core::prelude::v1::test]
-    fn the_side_panel_takes_only_an_empty_margin() {
-        assert_eq!(side_width(736. + 2. * 286., 736.), None);
-        assert_eq!(side_width(736. + 2. * 287., 736.), Some(287.));
-        assert_eq!(side_width(2400., 736.), Some(SIDE_MAX));
-        // Text as wide as the window leaves none.
-        assert_eq!(side_width(2400., f32::INFINITY), None);
+    fn the_side_panel_stands_beside_the_text_where_both_fit() {
+        use ChatWidth::{Fixed, Full, Session, Wider};
+        let at = |w, c| side_beside(w, c).map(|b| (b.panel, b.shift));
+        for (chat_w, width, want) in [
+            // Set width and panel just do not fit, then just do: the text is at the left.
+            (1022., Fixed, None),
+            (1023., Fixed, Some((287., 287.))),
+            (1326., Wider, None),
+            (1327., Wider, Some((287., 287.))),
+            // Moved only as far as the panel needs.
+            (1209., Fixed, Some((287., 101.))),
+            // Centred from where the margin holds the panel.
+            (1309., Fixed, Some((287., 1.))),
+            (1310., Fixed, Some((287., 0.))),
+            (1614., Wider, Some((287., 0.))),
+            (1500., Fixed, Some((364., 0.))),
+            (2400., Fixed, Some((364., 0.))),
+            // The text takes the rest, down to the chat's smallest width.
+            (766., Session, None),
+            (767., Session, Some((287., 287.))),
+            (1023., Session, Some((287., 287.))),
+            (1024., Session, Some((288., 288.))),
+            (1101., Session, Some((364., 364.))),
+            (2400., Session, Some((364., 364.))),
+            (2400., Full, None),
+        ] {
+            assert_eq!(at(chat_w, width), want, "{chat_w} {width:?}");
+        }
     }
 
     #[core::prelude::v1::test]
