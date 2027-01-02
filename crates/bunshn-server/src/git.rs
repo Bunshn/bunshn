@@ -2544,6 +2544,17 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         Quiet::of(&repo).unwrap();
     }
 
+    /// The question where the repository is goes to no other computer either.
+    #[test]
+    fn a_repository_on_another_computer_is_not_asked_where_it_is() {
+        let dir = crate::temp::temp_dir("git");
+        std::fs::write(dir.join(".git"), "gitdir: //bunshn.invalid/x/.git\n").unwrap();
+        for args in [&["rev-parse", "--show-toplevel"][..], &["status"]] {
+            let e = run_git(&dir, args, LOCAL).map(drop).unwrap_err();
+            assert!(e.to_string().contains("git does not run here"), "{e}");
+        }
+    }
+
     /// An agent can change the settings between any two commands, also in a file they include.
     #[test]
     fn settings_changed_between_two_commands_hold_for_the_second() {
