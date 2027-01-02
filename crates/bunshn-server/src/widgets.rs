@@ -1019,9 +1019,11 @@ impl Store {
         if self.press_again(&w.id, &p.part, p.act)? {
             return Ok(Step::Say(WidgetPressed::Done));
         }
-        let content = w.content();
+        // As it is shown: with what the server says of a script in trouble.
+        let (mut content, mut acts) = (w.content(), w.acts.clone());
+        crate::widget_script::say_trouble(self.db(), &w.id, &mut content, &mut acts);
         let does = form::pressed(&content).into_iter().find(|o| o.0 == p.part);
-        let now = w.acts.get(&p.part).map(|a| a.0);
+        let now = acts.get(&p.part).map(|a| a.0);
         let Some((_, does)) = does.filter(|_| now == Some(p.act)) else {
             return Err(bad("this button has changed; look at it again"));
         };

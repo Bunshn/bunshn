@@ -445,6 +445,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     // Unix ms the user pinned the thread; NULL when not pinned.
     ("threads", "pinned_at", "INTEGER"),
     ("threads", "unread_at", "INTEGER"),
+    // When a widget's script last made content (Unix ms), and what "Ask an agent" under its
+    // notice is pressed with.
+    ("widget_scripts", "ok_at", "INTEGER"),
+    ("widget_scripts", "ask", "INTEGER"),
     // The timers its agent set itself, as a JSON object: each one's id, and when it goes off for
     // the last time (Unix ms).
     ("threads", "timers", "TEXT"),
@@ -2334,12 +2338,10 @@ impl Store {
                 "" => "Usage limit".to_owned(),
                 name => format!("{name} limit"),
             };
-            let reset = s.resets_at.and_then(chrono::DateTime::from_timestamp_millis);
-            let reset = reset.map_or_else(String::new, |at| {
-                let at = at.with_timezone(&chrono::Local);
-                let today = at.date_naive() == chrono::Local::now().date_naive();
-                let form = if today { "at %H:%M" } else { "on %a %H:%M" };
-                format!(" It resets {}.", at.format(form))
+            let reset = s.resets_at.and_then(clock_time);
+            let reset = reset.map_or_else(String::new, |(at, today)| {
+                let on = if today { "at" } else { "on" };
+                format!(" It resets {on} {at}.")
             });
             return Some(format!("{limit} reached.{reset}"));
         }
@@ -7552,6 +7554,14 @@ fn turn_row(r: &rusqlite::Row<'_>, thread_id: ThreadId) -> rusqlite::Result<Turn
 }
 
 /// Update the tables that mirror `event`, then append it to the log.
+/// `ms` as this computer's clock says it, with the day unless it is today; and whether it is.
+pub(crate) fn clock_time(ms: i64) -> Option<(String, bool)> {
+    let at = chrono::DateTime::from_timestamp_millis(ms)?.with_timezone(&chrono::Local);
+    let today = at.date_naive() == chrono::Local::now().date_naive();
+    let form = if today { "%H:%M" } else { "%a %H:%M" };
+    Some((at.format(form).to_string(), today))
+}
+
 pub(crate) fn record(
     tx: &Transaction<'_>,
     events: &mut Vec<SeqEvent>,

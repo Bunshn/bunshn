@@ -209,7 +209,7 @@ async fn it_keeps_the_last_content_and_stops_after_three_failures() {
         assert_eq!((&*v.title, &*v.fact), ("Good", "7"));
         assert_eq!(v.state, form::State::Warning);
         let start = if n < 3 {
-            "Not up to date"
+            "Not updated since "
         } else {
             "Stopped after 3"
         };
@@ -221,11 +221,19 @@ async fn it_keeps_the_last_content_and_stops_after_three_failures() {
     assert_eq!(rig.step().await, 0, "it has stopped");
     let again = rig.here().lines[1].press.clone().unwrap();
     assert_eq!(again.label, "Try again");
+    // An agent can be asked: the words go into the box, and nothing is sent.
+    let ask = rig.here().lines[2].press.clone().unwrap();
+    assert_eq!(ask.label, "Ask an agent");
+    let did = rig.press(&id, &ask.part, ask.act, None).unwrap();
+    let Step::Say(WidgetPressed::Put { text, .. }) = did else {
+        panic!("not put into the box");
+    };
+    assert!(text.contains("\u{201c}Good\u{201d}") && text.contains("the tracker is down"), "{text}");
     assert!(rig.press(&id, &again.part, again.act + 1, None).is_err());
     let did = rig.press(&id, &again.part, again.act, None).unwrap();
     assert!(matches!(did, Step::Say(WidgetPressed::Done)));
     assert_eq!(rig.step().await, 1);
-    assert!(rig.here().lines[0].title.starts_with("Not up to date"));
+    assert!(rig.here().lines[0].title.starts_with("Not updated since "));
     // What it makes has to be a widget, and its state small.
     for (code, why) in [
         (

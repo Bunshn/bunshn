@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS script_keys(
 const ASK: &str = bunshn_client::words::WIDGET_SCRIPT;
 /// The button that the server puts under its own notice.
 pub const AGAIN: &str = "bunshn.again";
+const ASK_AGENT: &str = "bunshn.ask";
 const FAILURES: i64 = 3;
 /// Between two runs of one script that events start. What comes in between is told together.
 const GAP: Duration = Duration::from_secs(3);
@@ -368,13 +369,16 @@ fn right_key(widget: &str, maker: &ThreadId, r: &Right) -> String {
 
 /// What the server says above the content of a widget whose script is in trouble.
 pub fn say_trouble(db: &Connection, widget: &str, content: &mut Value, acts: &mut form::Acts) {
-    let sql = "SELECT trouble, again FROM widget_scripts
+    let sql = "SELECT trouble, again, ask FROM widget_scripts
                WHERE widget_id = ?1 AND trouble IS NOT NULL";
     let found = (db.prepare_cached(sql)).and_then(|mut s| {
-        let both = |r: &Row<'_>| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?));
+        let both = |r: &Row<'_>| {
+            let n = |i| r.get::<_, Option<i64>>(i);
+            Ok((r.get::<_, String>(0)?, n(1)?, n(2)?))
+        };
         s.query_row([widget], both).optional()
     });
-    let Ok(Some((why, again))) = found else {
+    let Ok(Some((why, again, ask))) = found else {
         return;
     };
     content["title"]["state"] = "warning".into();
@@ -390,6 +394,17 @@ pub fn say_trouble(db: &Connection, widget: &str, content: &mut Value, acts: &mu
         let button = json!({"part": "button", "id": AGAIN, "label": "Try again", "do": does});
         parts.insert(1, button);
         acts.insert(AGAIN.into(), (n as u64, String::new()));
+    }
+    if let Some(n) = ask {
+        let why = content["parts"][0]["text"].as_str().unwrap_or_default();
+        let say = format!("Its script fails. {why}\nFind the cause and fix the script.");
+        let does = json!({"action": "message", "say": say});
+        let button = json!({"part": "button", "id": ASK_AGENT, "label": "Ask an agent", "do": does});
+        let at = 1 + usize::from(again.is_some());
+        if let Some(parts) = content["parts"].as_array_mut() {
+            parts.insert(at, button);
+        }
+        acts.insert(ASK_AGENT.into(), (n as u64, String::new()));
     }
 }
 
@@ -944,10 +959,21 @@ impl Store {
         let why = fit(&why, 400).unwrap_or_else(|| "the script failed".into());
         let failures = now.failures + 1;
         let stop = stop || failures >= FAILURES;
+        let sql = "SELECT ok_at FROM widget_scripts WHERE widget_id = ?1";
+        let ok_at = (self.db()).query_row(sql, [id], |r| r.get::<_, Option<i64>>(0));
+        // How old what it still shows is.
+        let since = ok_at.ok().flatten().and_then(crate::store::clock_time);
+        let age = since.map(|(at, _)| format!("Not updated since {at}. "));
         let text = match (stop, again) {
-            (true, true) => format!("Stopped after {failures} failures in a row: {why}"),
+            (true, true) => format!(
+                "Stopped after {failures} failures in a row. {}{why}",
+                age.unwrap_or_default()
+            ),
             (true, false) => format!("Stopped: {why}"),
-            _ => format!("Not up to date: {why}"),
+            _ => match age {
+                Some(age) => format!("{age}{why}"),
+                None => format!("Not up to date: {why}"),
+            },
         };
         let said = self.script_trouble(id, failures, stop, again, &text);
         said.map_err(|e| e.message)?;
@@ -963,9 +989,11 @@ impl Store {
         text: &str,
     ) -> Result<(), ProtoError> {
         let again = again.then(|| widgets::next(self.db())).transpose()?;
-        let sql = "UPDATE widget_scripts SET failures = ?2, stopped = ?3, trouble = ?4, again = ?5
-                   WHERE widget_id = ?1";
-        let its = params![widget, failures, stop, text, again.map(|n| n as i64)];
+        let ask = widgets::next(self.db())?;
+        let sql = "UPDATE widget_scripts SET failures = ?2, stopped = ?3, trouble = ?4, again = ?5,
+                   ask = ?6 WHERE widget_id = ?1";
+        let again = again.map(|n| n as i64);
+        let its = params![widget, failures, stop, text, again, ask as i64];
         self.db().execute(sql, its).map_err(internal)?;
         self.widget_changed(widget)
     }
@@ -998,9 +1026,10 @@ impl Store {
         let web = !script.wants.fetch.is_empty() || !script.wants.run.is_empty();
         self.widget_made(&me, &script.widget, content, web)
             .map_err(why)?;
-        let sql = "UPDATE widget_scripts SET state = ?2, failures = 0, trouble = NULL, again = NULL
-                   WHERE widget_id = ?1";
-        let done = self.db().execute(sql, params![script.widget, state]);
+        let sql = "UPDATE widget_scripts SET state = ?2, failures = 0, trouble = NULL, again = NULL,
+                   ask = NULL, ok_at = ?3 WHERE widget_id = ?1";
+        let its = params![script.widget, state, crate::store::now_ms()];
+        let done = self.db().execute(sql, its);
         done.map(drop).map_err(|e| e.to_string())
     }
 }
