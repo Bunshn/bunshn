@@ -652,6 +652,9 @@ impl BunshnApp {
             small(format!("{asks} {verb} you"), &pal).text_color(pal.warning_fg)
         });
         let works = (works > 0).then(|| small(format!("{works} working"), &pal));
+        let failed = count(&[State::Failed]);
+        let failed =
+            (failed > 0).then(|| small(format!("{failed} failed"), &pal).text_color(pal.error_fg));
         let unfolds = over || listed;
         let chevron = match unfolds && open {
             true => "chevron-down",
@@ -693,6 +696,7 @@ impl BunshnApp {
             .child(said)
             .child(div().flex_1())
             .children(asks)
+            .children(failed)
             .children(works)
             .child(glyph(chevron, theme::glyph::MD, pal.muted_fg));
         let lines = kids.iter().take(SUBS).filter(|_| open && unfolds);
@@ -777,6 +781,20 @@ impl BunshnApp {
                         )
                         .children(document),
                 )
+                .children(self.answered_line(t).map(|said| {
+                    let said = bunshn_client::words::visible(&said);
+                    div()
+                        .id(("sub-answered", key as usize))
+                        .debug_selector(|| format!("sub-answered-{}", t.title))
+                        .ml(px(44.))
+                        .mr(px(6.))
+                        .pb(px(4.))
+                        .truncate()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .tooltip(crate::panel::tip(said.clone()))
+                        .child(said)
+                }))
                 .children(self.render_pull_line(t, key, cx))
                 .into_any_element(),
         )
@@ -1050,7 +1068,8 @@ mod tests {
                 kid(2, "t1", ThreadStatus::Idle, ThreadOrigin::Agent),
                 kid(3, "t2", ThreadStatus::Working, ThreadOrigin::Agent),
                 kid(4, "t1", ThreadStatus::Working, ThreadOrigin::Fork),
-            ];
+            ]
+            .into();
             app.selected = Some(top.clone());
             app.tl.apply(Event::MessageAppended {
                 thread_id: top.clone(),
@@ -1142,7 +1161,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1), working(20)];
+            app.threads = vec![working(1), working(20)].into();
             // None of their chats is loaded.
             app.threads
                 .extend((2..11).map(|n| kid(n, ThreadStatus::Working)));
@@ -1211,7 +1230,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1), working(20)];
+            app.threads = vec![working(1), working(20)].into();
             app.threads.extend((2..=last).map(|n| Thread {
                 parent_id: Some(ThreadId("t1".into())),
                 origin: Some(ThreadOrigin::Agent),
@@ -1343,7 +1362,7 @@ mod tests {
                 status: ThreadStatus::Idle,
                 ..working(n)
             };
-            app.threads = vec![working(1), kid(2, "t1"), kid(3, "t2")];
+            app.threads = vec![working(1), kid(2, "t1"), kid(3, "t2")].into();
             app.selected = Some(ThreadId("t1".into()));
             let two = ThreadId("t2".into());
             app.kids.tl.insert(two.clone(), TimelineState::default());

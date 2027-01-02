@@ -116,6 +116,7 @@ mod suggest;
 mod takeover;
 mod terminal;
 mod theme;
+mod threads;
 mod timeline;
 mod tool_paste;
 mod tools;
@@ -227,7 +228,7 @@ struct BunshnApp {
     /// Environment that "Add project" adds to.
     add_env: env::EnvId,
     projects: Vec<Project>,
-    threads: Vec<Thread>,
+    threads: threads::Threads,
     /// Automations of every connected environment.
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
@@ -303,7 +304,7 @@ struct BunshnApp {
     settings_err: std::cell::Cell<Option<String>>,
     settings_err_shown: std::cell::Cell<bool>,
     /// A reply was lost with its connection; said in a notice at the next render.
-    reply_lost: bool,
+    reply_lost: Vec<Option<MessageTo>>,
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
@@ -756,7 +757,7 @@ impl BunshnApp {
             widgets: Default::default(),
             side: Default::default(),
             settings_err_shown: settings.unread.is_some().into(),
-            reply_lost: false,
+            reply_lost: Vec::new(),
             settings_err: std::cell::Cell::new(settings.unread.as_ref().map(|e| {
                 format!(
                     "Could not read your settings (desktop.json): {e}. Until you restart Bunshn, \
@@ -794,7 +795,7 @@ impl BunshnApp {
             goals: Default::default(),
             attached: Default::default(),
             autos: Default::default(),
-            threads: Vec::new(),
+            threads: Default::default(),
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),
@@ -1125,9 +1126,15 @@ impl BunshnApp {
         let Some(rx) = self.dispatch(req) else {
             return;
         };
+        let from = self.unsent.to.clone();
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
-            this.update(cx, |app, cx| done(app, reply, cx)).ok();
+            this.update(cx, |app, cx| {
+                crate::fault::asked_in(from, cx);
+                done(app, reply, cx);
+                crate::fault::asked_in(None, cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -1157,13 +1164,18 @@ impl BunshnApp {
             return;
         };
         let (asks, main) = (window.window_handle(), self.main);
+        let from = self.unsent.to.clone();
         cx.spawn(async move |this, cx| {
             let reply = rx.recv().await.ok();
             // A tool's window can close meanwhile.
             let open = cx.update(|cx| cx.windows().contains(&asks));
             let window = if open { asks } else { main };
             let _ = window.update(cx, |_, window, cx| {
-                this.update(cx, |app, cx| done(app, reply, window, cx))
+                this.update(cx, |app, cx| {
+                    crate::fault::asked_in(from, cx);
+                    done(app, reply, window, cx);
+                    crate::fault::asked_in(None, cx);
+                })
             });
         })
         .detach();
@@ -1173,6 +1185,9 @@ impl BunshnApp {
         let there = id.clone();
         if self.to_main(window, cx, |app, window, cx| app.select(there, window, cx)) {
             return;
+        }
+        if self.selected.as_ref() != Some(&id) {
+            self.fault_leave(cx);
         }
         let Some(typed) = self.write_to(MessageTo::Thread(id.clone()), window, cx) else {
             return;
@@ -1185,7 +1200,6 @@ impl BunshnApp {
         }
         self.selected = Some(id);
         self.draft = None;
-        self.faults.line = None;
         self.tl = TimelineState::default();
         self.diagrams.clear(cx);
         self.turns.clear();
@@ -1457,7 +1471,7 @@ impl BunshnApp {
             self.save_unsent(cx);
         }
         self.pad_seen(cx);
-        self.faults.line = None;
+        self.fault_leave(cx);
         if self.send_settle(&u, window, cx) {
             return;
         }
@@ -1537,9 +1551,9 @@ impl BunshnApp {
                     Some(Ok(_)) => return,
                     Some(Err(e)) if starts => {
                         let note = format!("Could not start the thread: {e}");
-                        crate::fault::failed(note, window, cx);
+                        app.failed_in(Some(u.to.clone()), note, window, cx);
                     }
-                    other => app.on_reply(other, cx),
+                    other => app.on_reply_in(Some(u.to.clone()), other, cx),
                 }
                 if app.starts_here(&u) {
                     app.tl = TimelineState::default();
@@ -1590,11 +1604,22 @@ impl BunshnApp {
     }
 
     fn on_reply(&mut self, reply: Option<Reply>, cx: &mut Context<Self>) {
+        let from = crate::fault::asked_from(cx).or_else(|| self.unsent.to.clone());
+        self.on_reply_in(from, reply, cx);
+    }
+
+    /// `from`: what was open as the user asked for it.
+    fn on_reply_in(
+        &mut self,
+        from: Option<MessageTo>,
+        reply: Option<Reply>,
+        cx: &mut Context<Self>,
+    ) {
         match reply {
             Some(Ok(_)) => return,
             Some(Err(e)) => self.error = Some(e),
             // Not `error`: the reconnect clears that.
-            None => self.reply_lost = true,
+            None => self.reply_lost.push(from),
         }
         cx.notify();
     }
@@ -2354,9 +2379,10 @@ impl Render for BunshnApp {
                 crate::fault::failed(e, window, cx);
             });
         }
-        if std::mem::take(&mut self.reply_lost) {
-            cx.defer_at(window, |_, window, cx| {
-                crate::fault::failed("Connection lost, this may not have been done", window, cx);
+        for about in std::mem::take(&mut self.reply_lost) {
+            cx.defer_at(window, move |app, window, cx| {
+                let why = "Connection lost, this may not have been done";
+                app.failed_in(about, why, window, cx);
             });
         }
         // Shortcuts need a focused element; take focus back when the focused one was removed.
@@ -2433,10 +2459,12 @@ impl Render for BunshnApp {
             self.ask_helpers(cx);
         }
         if max || in_overview || on_page {
-            self.asked.cards.borrow_mut().hidden();
             self.leave_lines();
         }
-        self.faults.on_show = !(max || in_overview || on_page) && title.is_some() && view.is_some();
+        let chat = !(max || in_overview || on_page) && title.is_some() && view.is_some();
+        self.faults.on_show = chat;
+        self.note_sight(chat, window, cx);
+        self.fault_seen(window, cx);
         // Hidden views are not built: the chat behind a maximised panel, the closed panel
         // and the hidden sidebar.
         let main: AnyElement = match (title, view) {
@@ -3025,7 +3053,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                     tray::TrayEvent::Open(id, ask) => {
                         view.update_at(cx, |app, window, cx| match ask {
                             Some(_) => app.go_to_ask(&id, window, cx),
-                            None => app.open_thread(id, window, cx),
+                            None => app.open_sub(&id, window, cx),
                         })
                         .ok();
                     }

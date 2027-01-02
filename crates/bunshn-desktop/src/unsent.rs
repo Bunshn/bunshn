@@ -246,7 +246,8 @@ impl BunshnApp {
                 "" => crate::attach::names(&lost.files),
                 text => text.to_owned(),
             };
-            crate::fault::failed(format!("Prompt not sent: {what}"), window, cx);
+            let why = format!("Prompt not sent: {what}");
+            self.failed_in(Some(lost.to.clone()), why, window, cx);
         }
         self.put_back(lost, window, cx);
     }

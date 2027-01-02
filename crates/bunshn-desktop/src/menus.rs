@@ -21,6 +21,19 @@ pub(crate) struct ThreadActs {
     pub delete: bool,
 }
 
+impl ThreadActs {
+    /// Without a pin. `free`: no main thread of a project. `idle`: nothing works or waits in it
+    /// or below it.
+    pub(crate) fn new(free: bool, idle: bool, settled: bool, archived: bool) -> Self {
+        Self {
+            pin: None,
+            settle: (free && !archived).then_some(settled),
+            archive: (free && (archived || idle)).then_some(archived),
+            delete: free && idle,
+        }
+    }
+}
+
 pub(crate) enum Renamed {
     Project(ProjectId),
     Thread(ThreadId),
@@ -113,14 +126,11 @@ pub(crate) fn thread_menu(
     app: &Entity<BunshnApp>,
     id: &ThreadId,
     acts: ThreadActs,
-    mut menu: PopupMenu,
+    menu: PopupMenu,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let tid = id.clone();
-    menu = menu.item(entry(app, "Rename…", "pencil", move |app, window, cx| {
-        app.open_rename(Renamed::Thread(tid.clone()), window, cx)
-    }));
+    let mut menu = menu.item(rename(app, id));
     // A project's main thread stands for the project.
     let a = app.read(cx);
     let main_of = (a.projects.iter())
@@ -129,6 +139,49 @@ pub(crate) fn thread_menu(
     if let Some(project) = main_of {
         menu = link_item(app, &project, menu, window, cx);
     }
+    thread_items(app, id, acts, menu, cx)
+}
+
+/// What the "…" of a sub-thread's panel has: the way to its own chat, and what the list offers for
+/// a thread. It has no place of its own in the list, so there is nothing to pin.
+pub(crate) fn panel_menu(
+    app: &Entity<BunshnApp>,
+    id: &ThreadId,
+    menu: PopupMenu,
+    cx: &App,
+) -> PopupMenu {
+    let a = app.read(cx);
+    let Some(t) = a.threads.iter().find(|t| &t.id == id) else {
+        return menu;
+    };
+    let acts = ThreadActs::new(true, a.rests(t), t.settled_at.is_some(), t.archived);
+    let tid = id.clone();
+    let menu = menu
+        .item(
+            entry(app, "Open in full", "maximize-2", move |app, window, cx| {
+                app.open_thread(tid.clone(), window, cx)
+            })
+            .disabled(a.dictating_main()),
+        )
+        .item(rename(app, id));
+    thread_items(app, id, acts, menu, cx)
+}
+
+fn rename(app: &Entity<BunshnApp>, id: &ThreadId) -> PopupMenuItem {
+    let tid = id.clone();
+    entry(app, "Rename…", "pencil", move |app, window, cx| {
+        app.open_rename(Renamed::Thread(tid.clone()), window, cx)
+    })
+}
+
+/// What both menus have.
+fn thread_items(
+    app: &Entity<BunshnApp>,
+    id: &ThreadId,
+    acts: ThreadActs,
+    mut menu: PopupMenu,
+    cx: &App,
+) -> PopupMenu {
     let a = app.read(cx);
     let Some(t) = a.threads.iter().find(|t| &t.id == id) else {
         return menu;

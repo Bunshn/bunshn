@@ -825,6 +825,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.fault_leave(cx);
         let Some(typed) = self.write_to(draft.to(), window, cx) else {
             return false;
         };

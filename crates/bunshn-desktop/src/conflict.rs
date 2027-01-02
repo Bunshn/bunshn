@@ -1275,7 +1275,7 @@ mod tests {
                 app.envs[0].cmds = net;
                 app.envs[0].status = crate::net::Status::Connected;
                 app.put_project(env, drawn::project("p", "t1"));
-                app.threads = vec![drawn::working(1)];
+                app.threads = vec![drawn::working(1)].into();
                 app.threads[0].status = ThreadStatus::Idle;
                 app.selected = Some(id());
                 app.files.thread = Some(id());

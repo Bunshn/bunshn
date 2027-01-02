@@ -3,18 +3,19 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
-use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::{Root, WindowExt as _};
 use gpui_kit::*;
 
 use crate::windows::UpdateAt as _;
 use crate::{
     BunshnApp,
+    panes::Key,
     timeline::{Item, Row, hash},
 };
 
@@ -34,6 +35,11 @@ pub(crate) struct Asked {
     pub(crate) cards: Rc<RefCell<Cards>>,
     /// The key that goes down now went to the open thread's own request.
     pub on_card: bool,
+    /// What the user saw in the last frame that can hold a request: the chat (`None`), with the
+    /// strip above its box, and the panels of the Sub-threads tool, which never leaves this window.
+    sight: HashSet<Option<Key>>,
+    /// What they saw before, and do not see now.
+    unseen: HashSet<Option<Key>>,
 }
 
 /// Where a request stands in the chat.
@@ -49,6 +55,8 @@ pub(crate) struct Cards {
     view: Bounds<Pixels>,
     /// The user scrolls: what moves then moves as they want.
     pub scrolled: bool,
+    /// The chat has a request that waits, and the user scrolled away from it.
+    pub away: bool,
 }
 
 impl Cards {
@@ -78,7 +86,14 @@ impl Cards {
                 || !was_view.contains(&pointer))
     }
 
-    /// The chat is not on show, or something is over it: what comes back is new.
+    /// Notes whether a request that `waits` in this chat is out of sight. True if that changed.
+    fn note_away(&mut self, waits: bool) -> bool {
+        let seen = |(_, at): &Place| at.intersect(&self.view).size.height > px(24.);
+        let away = waits && !self.last.iter().any(seen);
+        std::mem::replace(&mut self.away, away) != away
+    }
+
+    /// The strip has no request: what comes back is new.
     pub fn hidden(&mut self) {
         self.last.clear();
     }
@@ -131,21 +146,62 @@ pub(crate) fn noted(
 }
 
 impl BunshnApp {
+    /// On every frame of the main window, before its parts are drawn: a request that comes back
+    /// from behind a page, the tools, a dialog or anything else that lay over it takes no answer
+    /// for a moment, wherever it stands. With `chat`, that is drawn.
+    pub(crate) fn note_sight(&mut self, chat: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let mut now = HashSet::new();
+        // Without this part of a window there are no dialogs.
+        let dialogs = window.root::<Root>().flatten().is_some();
+        let covered = self.viewer_over(window.window_handle())
+            || self.palette.is_some()
+            || dialogs && window.has_active_dialog(cx);
+        if !covered {
+            now.extend(chat.then_some(None));
+            now.extend(self.panes_in_sight(cx).into_iter().map(Some));
+        }
+        let asked = &mut self.asked;
+        let back = !now.is_disjoint(&asked.unseen);
+        asked.unseen.extend(asked.sight.drain());
+        asked.unseen.retain(|at| !now.contains(at));
+        asked.sight = now;
+        if back {
+            self.asked.card.set(None);
+            self.moved(cx);
+        }
+    }
+
+    /// The chat is on show, and nothing lies over it.
+    pub(crate) fn chat_seen(&self) -> bool {
+        self.asked.sight.contains(&None)
+    }
+
     /// Goes after the chat of a panel in the Sub-threads tool: turns the answers off for a moment
     /// when a request has come under the pointer there.
     pub(crate) fn watch_cards(
         &self,
         cards: &Rc<RefCell<Cards>>,
         list: &ListState,
+        waits: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let (cards, list, app) = (cards.clone(), list.clone(), cx.weak_entity());
         canvas(
             move |_, window, cx| {
                 let at = window.mouse_position();
-                if cards.borrow_mut().laid(list.viewport_bounds(), at) {
+                let mut cards = cards.borrow_mut();
+                let slid = cards.laid(list.viewport_bounds(), at);
+                // The strip in the chat then has it.
+                let turned = cards.note_away(waits);
+                if slid || turned {
                     cx.defer(move |cx| {
-                        app.update(cx, |app, cx| app.moved(cx)).ok();
+                        app.update(cx, |app, cx| {
+                            if slid {
+                                app.moved(cx);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
                     });
                 }
             },
@@ -199,7 +255,6 @@ impl BunshnApp {
     /// off for a moment when one has slid under the pointer.
     pub(crate) fn note_ask(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let (cards, app) = (self.asked.cards.clone(), cx.weak_entity());
-        let over = self.viewer.is_some() || self.palette.is_some();
         let (card, list, ask) = (
             self.asked.card.clone(),
             self.tl_list.clone(),
@@ -211,9 +266,7 @@ impl BunshnApp {
                 card.set(note(card.get(), key, Instant::now()));
                 let mut cards = cards.borrow_mut();
                 let slid = cards.laid(list.viewport_bounds(), window.mouse_position());
-                if !cards.last.is_empty() && (over || window.has_active_dialog(cx)) {
-                    cards.hidden();
-                } else if slid {
+                if slid {
                     cx.defer(move |cx| {
                         app.update(cx, |app, cx| {
                             app.moved(cx);
@@ -305,7 +358,7 @@ impl BunshnApp {
             };
             if !matches!(reply, Some(Ok(_))) {
                 this.update_at(cx, |app, window, cx| {
-                    app.on_reply(reply, cx);
+                    app.on_reply_in(Some(u.to.clone()), reply, cx);
                     app.restore(u, window, cx);
                 })
                 .ok();
@@ -316,7 +369,7 @@ impl BunshnApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use bunshn_protocol::{ApprovalId, Request};
@@ -343,7 +396,7 @@ mod tests {
         let id = ApprovalId("a".into());
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
             app.tl.items.push(Item::Approval(ApprovalItem::new(
                 id.clone(),
@@ -436,7 +489,7 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.select(thread_id.clone(), window, cx);
             load(app);
             app.ensure_question_inputs(window, cx);
@@ -527,6 +580,7 @@ mod tests {
                 drawn: now.iter().map(place(wide[1])).collect(),
                 view: area(0., 500., view[0]),
                 scrolled,
+                away: false,
             };
             cards.laid(area(0., 500., view[1]), point(px(50.), px(150.)))
         };
@@ -594,7 +648,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = bunshn_protocol::ThreadStatus::NeedsYou;
             app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
             app.tl.items.push(Item::Approval(ApprovalItem::new(
@@ -681,7 +735,7 @@ mod tests {
         draw(cx);
         assert_eq!(answered(&asked), 0);
         assert!(app.read_with(cx, |app, _| app.viewer.is_none()));
-        std::thread::sleep(super::SEEN + Duration::from_millis(20));
+        std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
         press("escape", cx);
         assert_eq!(answered(&asked), 1);
     }
@@ -758,7 +812,7 @@ mod tests {
     }
 
     /// A picture, larger than the window, shown over the main one.
-    fn picture(app: &Entity<crate::BunshnApp>, cx: &mut VisualTestContext) {
+    pub(crate) fn picture(app: &Entity<crate::BunshnApp>, cx: &mut VisualTestContext) {
         app.update_in(cx, |app, window, cx| {
             app.note_press(window, cx);
             let source = crate::linked_image::Source::Web("https://a.test/a.png".parse().unwrap());

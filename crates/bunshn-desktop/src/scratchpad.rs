@@ -1011,7 +1011,7 @@ mod tests {
             app.update_in(cx, |app, window, cx| {
                 app.envs[0].cmds = cmds;
                 app.envs[0].status = Status::Connected;
-                app.threads = (0..3).map(drawn::working).collect();
+                app.threads = (0..3).map(drawn::working).collect::<Vec<_>>().into();
                 app.threads[1].parent_id = Some(app.threads[0].id.clone());
                 app.select(ThreadId("t0".into()), window, cx);
             });

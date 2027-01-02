@@ -809,7 +809,7 @@ mod tests {
         let (app, cx) = crate::drawn::app(cx);
         cx.simulate_resize(size(px(1000.), px(700.)));
         app.update(cx, |app, cx| {
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(app.threads[0].id.clone());
             let page = Timeline {

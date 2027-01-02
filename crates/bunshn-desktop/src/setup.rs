@@ -540,7 +540,7 @@ mod tests {
         app.update(cx, |app, _| {
             app.envs[0].cmds = cmds;
             app.projects = vec![drawn::project("p", "t1")];
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(here.clone());
             app.queued.insert(

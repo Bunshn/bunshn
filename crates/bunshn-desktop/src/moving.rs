@@ -868,7 +868,7 @@ mod tests {
             let env = app.envs[0].cfg.id.clone();
             app.envs[0].cmds = net;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(id.clone());
             app.open_move(id.clone(), window, cx);
@@ -990,7 +990,7 @@ mod tests {
                 branch: "mine".into(),
             };
             app.selected = Some(t.id.clone());
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             app.sync_selects(window, cx);
         });
         let mut offers = |status: Option<GitStatus>| {

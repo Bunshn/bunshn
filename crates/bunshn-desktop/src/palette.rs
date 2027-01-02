@@ -1114,7 +1114,7 @@ mod tests {
         app.update_in(cx, |app, _, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, crate::drawn::project("p", "t1"));
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             app.selected = Some(app.threads[0].id.clone());
             let rows = app.rows(Mode::Root, "", cx);
             let labels: Vec<_> = rows
@@ -1135,7 +1135,7 @@ mod tests {
             for (id, main) in [("p", "t1"), ("none", "")] {
                 app.put_project(env.clone(), crate::drawn::project(id, main));
             }
-            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)].into();
             app.threads[1].project_id.0 = "none".into();
             let mut offered = |thread: usize| {
                 app.selected = Some(app.threads[thread].id.clone());

@@ -684,7 +684,8 @@ mod tests {
                 provider: Provider::Codex,
                 handoff: Some(HandoffReason::Harness),
                 ..crate::drawn::working(1)
-            }];
+            }]
+            .into();
             app.select(id.clone(), window, cx);
         });
         cx.run_until_parked();

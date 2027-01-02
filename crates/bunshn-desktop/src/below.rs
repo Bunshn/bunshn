@@ -186,7 +186,7 @@ impl BunshnApp {
 
     /// Which threads the navigation lists, and what is below each.
     pub(crate) fn nav(&self) -> Nav<'_> {
-        Nav::new(&self.threads, &self.projects)
+        self.threads.nav(&self.projects, false)
     }
 
     /// The names down to a thread; only those below `from`, if it is above it.
@@ -219,11 +219,22 @@ impl BunshnApp {
         open.map_or_else(Vec::new, |id| self.asks_below(id))
     }
 
+    /// The thread's panel is in sight, and the user did not scroll away from what it asks there.
+    fn asks_beside(&self, id: &ThreadId, cx: &App) -> bool {
+        let pane = self.kids.panes.of(id);
+        self.kid_beside(id, cx) && pane.is_none_or(|p| !p.cards.borrow().away)
+    }
+
     /// Those that the strip shows: a panel in sight has its own.
     fn asks_strip(&self, cx: &App) -> Vec<Asked> {
         let mut out = self.asks_here();
-        out.retain(|(id, _)| !self.kid_beside(id, cx));
+        out.retain(|(id, _)| !self.asks_beside(id, cx));
         out
+    }
+
+    /// Something below the open chat asks, and no panel in sight shows it.
+    pub(crate) fn asks_unseen(&self, cx: &App) -> bool {
+        !self.asks_strip(cx).is_empty()
     }
 
     fn line_of(&self, (thread, id): &Asked) -> Option<&Line> {
@@ -242,7 +253,7 @@ impl BunshnApp {
     fn permit_shown(&self, cx: &App) -> bool {
         let open = self.below.open.as_ref();
         open.is_some_and(|o| {
-            Some(&o.of) == self.selected.as_ref() && !self.kid_beside(&o.read.thread, cx)
+            Some(&o.of) == self.selected.as_ref() && !self.asks_beside(&o.read.thread, cx)
         })
     }
 
@@ -970,7 +981,8 @@ mod tests {
                     below(2, 1, ThreadStatus::Idle),
                     below(3, 2, ThreadStatus::NeedsYou),
                     below(4, 1, ThreadStatus::NeedsYou),
-                ];
+                ]
+                .into();
                 app.select(id(1), window, cx);
             });
             (rig, cx)
@@ -1143,6 +1155,134 @@ mod tests {
         rig.end(cx);
     }
 
+    /// In a narrow window the tools stand in the place of the chat, with the line above its box.
+    #[gpui_kit::test]
+    fn behind_the_tools_the_chat_has_a_dot_when_a_sub_thread_asks(cx: &mut TestAppContext) {
+        let (mut rig, cx) = Rig::new(cx);
+        cx.simulate_resize(gpui_kit::size(gpui_kit::px(700.), gpui_kit::px(800.)));
+        rig.serve(cx);
+        rig.app.update_in(cx, |app, window, cx| {
+            app.pick_tab(crate::settings::PanelTab::Files, window, cx)
+        });
+        rig.draw(cx);
+        rig.draw(cx);
+        let dot = |cx: &mut VisualTestContext| cx.debug_bounds("switch-chat-dot").is_some();
+        assert!(cx.debug_bounds("switch-chat").is_some(), "the tools show");
+        assert!(dot(cx));
+        // Each of the two has its panel, and both are in sight.
+        rig.app
+            .update_in(cx, |app, window, cx| app.open_kid_panel(id(3), window, cx));
+        rig.serve(cx);
+        rig.draw(cx);
+        assert!(!dot(cx), "they are in sight");
+        rig.end(cx);
+    }
+
+    /// The user reads earlier in a panel: the request at its end is out of sight, so the line above
+    /// the message box has it until they are back.
+    #[gpui_kit::test]
+    fn a_request_out_of_sight_in_its_panel_is_above_the_box(cx: &mut TestAppContext) {
+        use crate::timeline::Item;
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app
+            .update_in(cx, |app, window, cx| app.open_kid_panel(id(3), window, cx));
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| {
+            app.threads.retain(|t| t.id != id(4));
+            let tl = app.kids.tl.get_mut(&id(3)).expect("it is loaded");
+            let say = |n| Item::message(bunshn_protocol::Role::Assistant, format!("Step {n}"), n);
+            tl.items.splice(0..0, (0..80).map(say));
+            app.sync_kid_list();
+            cx.notify();
+        });
+        let above = |rig: &Rig, cx: &mut VisualTestContext| {
+            for _ in 0..3 {
+                rig.draw(cx);
+                cx.run_until_parked();
+            }
+            rig.app.read_with(cx, |app, cx| app.asks_unseen(cx))
+        };
+        let scroll = |end: bool, rig: &Rig, cx: &mut VisualTestContext| {
+            rig.app.update(cx, |app, cx| {
+                let p = app.kids.panes.of(&id(3)).expect("its panel");
+                p.list.scroll_to(gpui_kit::ListOffset {
+                    item_ix: if end { p.list.item_count() } else { 0 },
+                    offset_in_item: gpui_kit::px(0.),
+                });
+                p.view.update(cx, |_, cx| cx.notify());
+            });
+        };
+        scroll(true, &rig, cx);
+        assert!(!above(&rig, cx), "it is in sight");
+        scroll(false, &rig, cx);
+        assert!(above(&rig, cx));
+        scroll(true, &rig, cx);
+        assert!(!above(&rig, cx));
+        rig.end(cx);
+    }
+
+    /// What lay over a request goes away, as by a double click: the second press is not for it. The
+    /// same above the message box and in a panel.
+    #[gpui_kit::test]
+    fn a_request_that_was_covered_takes_no_press_yet(cx: &mut TestAppContext) {
+        use gpui_kit::component::WindowExt as _;
+        let (mut rig, cx) = Rig::new(cx);
+        rig.serve(cx);
+        rig.app.update(cx, |app, cx| app.permit_sync(cx));
+        rig.serve(cx);
+        let wait = || std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
+        let cover = |what: &str, on: bool, rig: &Rig, cx: &mut VisualTestContext| {
+            if what == "picture" && on {
+                return crate::ask::tests::picture(&rig.app, cx);
+            }
+            rig.app.update_in(cx, |app, window, cx| match (what, on) {
+                ("page", true) => app.view = crate::View::Automations,
+                ("overview", true) => app.view = crate::View::Overview,
+                ("page" | "overview", _) => app.view = crate::View::Chat,
+                ("tools", _) => app.settings.panel_max = on,
+                ("palette", true) => app.open_palette(window, cx),
+                ("palette", _) => app.close_palette(window, cx),
+                ("dialog", true) => app.open_beside(window, cx, |window, cx| {
+                    window.open_alert_dialog(cx, |alert, _, _| alert.title("Start?").confirm())
+                }),
+                ("dialog", _) => window.close_dialog(cx),
+                _ => app.close_viewer(cx),
+            });
+        };
+        let all = ["page", "overview", "tools", "palette", "dialog", "picture"];
+        for panel in [false, true] {
+            if panel {
+                rig.app
+                    .update_in(cx, |app, window, cx| app.open_kid_panel(id(3), window, cx));
+                rig.serve(cx);
+            } else {
+                // The tools stand beside the chat, without a panel of a thread.
+                rig.app.update_in(cx, |app, window, cx| {
+                    app.pick_tab(crate::settings::PanelTab::Files, window, cx)
+                });
+            }
+            rig.draw(cx);
+            rig.draw(cx);
+            // Over a panel, the tools at full width cover nothing.
+            for what in all.into_iter().filter(|w| !panel || *w != "tools") {
+                let live = |rig: &Rig, cx: &mut VisualTestContext| {
+                    rig.app.read_with(cx, |app, _| app.may_answer(&ask(1)))
+                };
+                wait();
+                assert!(live(&rig, cx), "{what}, {panel}: read before");
+                cover(what, true, &rig, cx);
+                rig.draw(cx);
+                wait();
+                cover(what, false, &rig, cx);
+                rig.draw(cx);
+                cx.run_until_parked();
+                assert!(!live(&rig, cx), "{what}, {panel}");
+            }
+        }
+        rig.end(cx);
+    }
+
     /// However a request comes up, a press that was meant for something else does not answer it.
     #[gpui_kit::test]
     fn the_arrows_bring_up_nothing_to_press_yet(cx: &mut TestAppContext) {
@@ -1221,6 +1361,8 @@ mod tests {
         rig.rests(1, cx);
         rig.draw(cx);
         for beside in [true, false] {
+            // The dialog has just gone.
+            std::thread::sleep(bunshn_client::asks::QUIET + Duration::from_millis(20));
             rig.app.update_in(cx, |app, window, cx| {
                 let say = app.below.open.as_ref().unwrap().say.clone().unwrap();
                 say.update(cx, |i, cx| {
@@ -1244,6 +1386,7 @@ mod tests {
             rig.held.extend(answers);
             cx.update(|window, cx| window.close_all_dialogs(cx));
             cx.run_until_parked();
+            rig.draw(cx);
         }
         rig.end(cx);
     }

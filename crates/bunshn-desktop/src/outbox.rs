@@ -625,7 +625,8 @@ impl BunshnApp {
                 None if w.message.text.is_empty() => format!("{why} {}", w.names().join(", ")),
                 None => format!("{why} \u{201c}{}\u{201d}", w.message.text),
             };
-            crate::fault::failed(why, window, cx);
+            // With its project gone, only the line still has the text.
+            self.failed_in((!lost).then(|| to.clone()), why, window, cx);
         }
         if lost {
             return;
@@ -678,7 +679,7 @@ impl BunshnApp {
                 }),
                 (None, None) => {
                     let why = format!("Attach {} again: it could not be read", f.name);
-                    crate::fault::failed(why, window, cx);
+                    self.failed_in(Some(u.to.clone()), why, window, cx);
                 }
             }
         }

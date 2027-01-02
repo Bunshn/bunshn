@@ -554,8 +554,12 @@ impl BunshnApp {
             "The thread left the folder of {}: what was not saved there is gone",
             key.1
         );
-        crate::fault::failed(why, window, cx);
-        cx.notify();
+        self.failed_in(
+            Some(bunshn_protocol::MessageTo::Thread(key.0.clone())),
+            why,
+            window,
+            cx,
+        );
     }
 
     /// Close the file's tab if nothing is lost by it, else save first. Whether it can go now.
@@ -1073,7 +1077,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = Status::Connected;
             app.projects = vec![drawn::project("p", "t1")];
-            app.threads = vec![drawn::working(1), drawn::working(2)];
+            app.threads = vec![drawn::working(1), drawn::working(2)].into();
             app.selected = Some(app.threads[0].id.clone());
             app.open_file_at("a.rs".into(), 0, 0, window, cx);
         });
@@ -1292,8 +1296,11 @@ mod tests {
         disk.serve(cx);
         assert_eq!(disk.text.as_deref(), Some("me a\nb\nc\n"));
         // Whether it was said since the last look.
-        let told =
-            |cx: &mut VisualTestContext| app.update(cx, |app, _| app.faults.line.take().is_some());
+        let told = |cx: &mut VisualTestContext| {
+            app.update(cx, |app, _| {
+                !std::mem::take(&mut app.faults.lines).is_empty()
+            })
+        };
         assert!(told(cx));
 
         // The same when the file is only read again there. Without text to lose, nothing is said.

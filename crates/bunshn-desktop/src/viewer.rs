@@ -239,7 +239,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = Status::Connected;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = bunshn_protocol::ThreadStatus::Idle;
             app.select(ThreadId("t1".into()), window, cx);
             let sent = bunshn_protocol::with_attachments(&[SENT.into()], "Like this?");

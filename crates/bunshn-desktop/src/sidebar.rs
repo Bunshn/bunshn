@@ -116,6 +116,8 @@ struct ThreadRow {
     news: bool,
     /// Its computer, and whether that is there: only in a project on several computers.
     host: Option<(SharedString, bool)>,
+    /// A message is written but not sent: here, while another thread is open, or below it.
+    unsent: bool,
 }
 
 impl ThreadRow {
@@ -127,9 +129,7 @@ impl ThreadRow {
         ThreadActs {
             // A pin locks a thread's place at the top.
             pin: (!self.archived).then_some(self.pinned),
-            settle: (free && !self.archived).then_some(self.settled),
-            archive: (free && (self.archived || idle)).then_some(self.archived),
-            delete: free && idle,
+            ..ThreadActs::new(free, idle, self.settled, self.archived)
         }
     }
 }
@@ -210,10 +210,8 @@ fn entries<'a>(
     archived: bool,
     hides: impl Fn(&Thread) -> bool,
 ) -> Vec<Entry<'a>> {
-    let mains = nav.mains().iter();
-    let mut out: Vec<Entry> = mains
-        .filter_map(|t| Some((*t, nav.stand(&t.id)?)))
-        .collect();
+    let mains = nav.mains().into_iter();
+    let mut out: Vec<Entry> = mains.filter_map(|t| Some((t, nav.stand(&t.id)?))).collect();
     if archived {
         // Each by itself, also a sub-thread: no tool has it.
         let gone = threads.iter().filter(|t| t.archived && !hides(t));
@@ -243,7 +241,7 @@ fn alone(t: &Thread) -> Stand {
 
 /// The orchestrator while it is switched off: what it started stands on its own.
 fn is_off(t: &Thread, orchestrator: Option<&ThreadId>) -> bool {
-    orchestrator.is_none() && t.projectless() && t.parent_id.is_none()
+    orchestrator.is_none() && crate::threads::orchestrates(t)
 }
 
 struct Emit<'a> {
@@ -294,6 +292,7 @@ impl Emit<'_> {
             orchestrator: t.projectless() && t.parent_id.is_none(),
             news: t.unread_at.is_some() && is_worker(t),
             host,
+            unsent: false,
         }))
     }
 }
@@ -301,6 +300,8 @@ impl Emit<'_> {
 /// Everything the sidebar rows depend on, so they can be built (and tested) without a window.
 struct RowsIn<'a> {
     threads: &'a [Thread],
+    /// Of these threads, without the orchestrator if it is switched off.
+    nav: Nav<'a>,
     projects: &'a [Project],
     /// The new threads that are written but not sent, each with its project.
     unsent: Vec<(ProjectId, Unsent)>,
@@ -332,6 +333,56 @@ struct RowsIn<'a> {
 type Counts = [usize; 5];
 
 impl BunshnApp {
+    /// A message to this thread is written and not sent, out of the user's sight.
+    pub(crate) fn has_unsent(&self, id: &ThreadId, cx: &App) -> bool {
+        let to = MessageTo::Thread(id.clone());
+        if self.unsent.to.as_ref() == Some(&to) || self.kid_beside(id, cx) {
+            return false;
+        }
+        let u = self.typed(&to, cx);
+        !u.text.trim().is_empty() || !u.files.is_empty() || self.has_attached(&to)
+    }
+
+    /// The rows with such a message: each thread's own, and that of the main thread above it.
+    fn written_rows(&self, cx: &App) -> HashSet<ThreadId> {
+        let mut out = HashSet::new();
+        for to in self.boxes() {
+            let MessageTo::Thread(id) = to else { continue };
+            if self.has_unsent(&id, cx) {
+                out.extend(self.nav().main(&id).map(|t| t.id.clone()));
+                out.insert(id);
+            }
+        }
+        out
+    }
+
+    /// The most urgent mark of a thread's row, its own or of what is below it: the user has to do
+    /// something about it. What goes on by itself comes last.
+    fn stopped_mark(&self, id: &ThreadId, pal: &Palette) -> Option<AnyElement> {
+        let all = self.nav().marked(id);
+        let first = |mark: &dyn Fn(&Thread) -> Option<AnyElement>| all.iter().find_map(|t| mark(t));
+        let limited = |t: &Thread| self.stop_of(&t.id).is_some();
+        let held = |t: &Thread| {
+            let stop = self.stop_of(&t.id)?;
+            let waits = crate::limitstop::goes_on(stop).is_none();
+            waits.then(|| self.stop_mark(&t.id, pal)).flatten()
+        };
+        // The limit failed the turn: that is no news of its own.
+        first(&|t| (!limited(t)).then(|| self.fail_mark(&t.id, pal)).flatten())
+            .or_else(|| first(&held))
+            .or_else(|| first(&|t| self.merge_mark(&t.id, t.status, pal)))
+            .or_else(|| first(&|t| self.goal_mark(&t.id, pal)))
+            .or_else(|| first(&|t| self.stop_mark(&t.id, pal)))
+    }
+
+    /// The set-up of a thread, or of one below it: one that failed before one that runs.
+    fn setup_below(&self, id: &ThreadId, pal: &Palette) -> Option<AnyElement> {
+        let all = self.nav().marked(id);
+        let over = |t: &&&Thread| self.setups.get(&t.id).is_some_and(|s| s.ended_at.is_some());
+        let first = all.iter().filter(over).chain(&all);
+        first.into_iter().find_map(|t| self.setup_mark(&t.id, pal))
+    }
+
     /// Build the flat list of sidebar rows for the current grouping, filter and search.
     fn sidebar_rows(&self, cx: &App) -> (Vec<Row>, Counts) {
         let pal = palette(cx);
@@ -355,11 +406,13 @@ impl BunshnApp {
         unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
         let offers = self.offers();
         let off = |p: &ProjectId| !self.env_of_project(p).connected();
+        let orchestrator = self.orchestrator().map(|t| t.id.clone());
         let (mut out, counts) = rows(&RowsIn {
             threads: &self.threads,
+            nav: self.threads.nav(&self.projects, orchestrator.is_none()),
             projects: &self.projects,
             unsent,
-            orchestrator: self.orchestrator().map(|t| t.id.clone()),
+            orchestrator,
             show_archived: self.show_archived,
             settled_open: self.settled_open,
             collapsed_projects: &self.settings.collapsed_projects,
@@ -375,6 +428,12 @@ impl BunshnApp {
             dots: (pal.warning_fg, pal.primary),
             selected: self.selected.as_ref(),
         });
+        let written = self.written_rows(cx);
+        for row in out.iter_mut().filter(|_| !written.is_empty()) {
+            if let Row::Thread(t) = row {
+                t.unsent = written.contains(&t.id);
+            }
+        }
         if self.searching {
             self.found_rows(&mut out);
         }
@@ -415,7 +474,7 @@ impl BunshnApp {
 fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
     let orch = i.orchestrator.as_ref();
     let hides = |t: &Thread| is_off(t, orch);
-    let nav = Nav::new(i.threads.iter().filter(|t| !hides(t)), i.projects);
+    let nav = &i.nav;
     // Under Environment the computers are listed apart, each with its own projects.
     let alone_here = Joined::default();
     let apart = i.group == Group::Environment;
@@ -428,7 +487,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
         .map(|p| p.default_thread_id.clone())
         .collect();
     let (searches, filter) = (!i.query.is_empty(), i.filter);
-    let all = entries(i.threads, &nav, i.show_archived, hides);
+    let all = entries(i.threads, nav, i.show_archived, hides);
     let counts = Filter::EVERY.map(|f| {
         let its = |(t, stand): &&Entry| !t.archived && f.has(t, *stand);
         all.iter().filter(its).count()
@@ -459,7 +518,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
     let mut out = Vec::new();
     let mk = |chip: Chip, base_lp: f32, list: &[Entry], out: &mut Vec<Row>| {
         let emit = Emit {
-            nav: &nav,
+            nav,
             defaults: &defaults,
             projects: i.projects,
             joined,
@@ -1481,16 +1540,8 @@ impl BunshnApp {
         });
         // A request, its own or below it, comes first: it waits for the user.
         let free = t.status != ThreadStatus::NeedsYou && t.asks == 0;
-        let limited = || self.stop_mark(&t.id, pal);
-        let merge = || self.merge_mark(&t.id, t.status, pal);
-        let goal = || self.goal_mark(&t.id, pal);
-        let stopped = free
-            .then(|| {
-                let failed = || self.fail_mark(&t.id, pal);
-                limited().or_else(failed).or_else(merge).or_else(goal)
-            })
-            .flatten();
-        let setup = free.then(|| self.setup_mark(&t.id, pal)).flatten();
+        let stopped = free.then(|| self.stopped_mark(&t.id, pal)).flatten();
+        let setup = free.then(|| self.setup_below(&t.id, pal)).flatten();
         // What stands at the end of the first line, with the space around it.
         let trailing_w = match (t.status, &t.pr) {
             _ if stopped.is_some() => 84.,
@@ -1634,6 +1685,20 @@ impl BunshnApp {
                         .text_color(pal.muted_fg),
                 )
             })
+            .when(t.unsent, |d| {
+                d.child(
+                    div()
+                        .id(("row-unsent", ix))
+                        .debug_selector(|| format!("unsent-{}", t.id.0))
+                        .flex_none()
+                        .tooltip(crate::panel::tip("A message here is not sent yet".into()))
+                        .child(
+                            icon("pencil")
+                                .with_size(Size::Size(px(crate::theme::glyph::SM)))
+                                .text_color(pal.muted_fg),
+                        ),
+                )
+            })
             .child(div().flex_1())
             .children(t.host.as_ref().map(|(name, _)| tag(pal, name)))
             .when_some(trailing, |d, s| {
@@ -1734,6 +1799,15 @@ impl BunshnApp {
         .into_any_element()
     }
 
+    /// Go to a message box: of a thread, or of a new one that is written but not sent.
+    pub(crate) fn open_box(&mut self, to: &MessageTo, window: &mut Window, cx: &mut Context<Self>) {
+        match to.clone() {
+            MessageTo::New(project) => self.start_draft(project, window, cx),
+            MessageTo::Child(child) => self.child_draft(child, None, window, cx),
+            MessageTo::Thread(id) | MessageTo::Answer(id, _) => self.open_sub(&id, window, cx),
+        }
+    }
+
     /// A new thread that is written but not sent: its first line, and a pencil for its status.
     fn unsent_row(
         &self,
@@ -1767,11 +1841,7 @@ impl BunshnApp {
                 d.cursor_not_allowed().opacity(0.4)
             })
             .tooltip(crate::panel::tip(format!("New {what}, not sent yet")))
-            .on_click(cx.listener(move |app, _, window, cx| match u.to.clone() {
-                MessageTo::New(project) => app.start_draft(project, window, cx),
-                MessageTo::Child(child) => app.child_draft(child, None, window, cx),
-                MessageTo::Thread(id) | MessageTo::Answer(id, _) => app.open_thread(id, window, cx),
-            }))
+            .on_click(cx.listener(move |app, _, window, cx| app.open_box(&u.to, window, cx)))
             .child(
                 div()
                     .flex()
@@ -2018,7 +2088,7 @@ mod lit_tests {
         app.update(cx, |app, _| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "main"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.selected = Some(ThreadId("t1".into()));
         });
         let views = [View::Chat, View::Automations, View::Overview, View::Chat];
@@ -2038,6 +2108,9 @@ mod lit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+
+    use bunshn_client::nav::Shape;
     use bunshn_protocol::Provider;
     use bunshn_protocol::{ORCHESTRATOR_PROJECT, PermissionMode};
 
@@ -2137,6 +2210,12 @@ mod tests {
             };
             rows(&RowsIn {
                 threads: &self.threads,
+                nav: Nav::with(
+                    &self.threads,
+                    Rc::new(Shape::new(&self.threads, &self.projects, |t| {
+                        is_off(t, self.orchestrator.as_ref())
+                    })),
+                ),
                 projects: &self.projects,
                 unsent: self.unsent.clone(),
                 orchestrator: self.orchestrator.clone(),

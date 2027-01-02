@@ -1587,7 +1587,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "main"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.envs[0].cmds = net;
             app.envs[0].status = crate::net::Status::Connected;

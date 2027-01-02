@@ -348,7 +348,7 @@ mod tests {
             app.put_project(env, project("p", "t1"));
             let mut kid = working(2);
             kid.parent_id = Some(ThreadId("t1".into()));
-            app.threads = vec![working(1), kid];
+            app.threads = vec![working(1), kid].into();
             app.select(ThreadId("t1".into()), window, cx);
             app.open_kid_panel(super::tests::kid(), window, cx);
         });
@@ -392,7 +392,7 @@ mod tests {
             (kid.model, kid.permission_mode) = (Some("haiku".into()), PermissionMode::Plan);
             let mut main = working(1);
             main.model = Some("opus".into());
-            app.threads = vec![main, kid];
+            app.threads = vec![main, kid].into();
             app.selected = Some(ThreadId("t1".into()));
             let of = |seat| {
                 let v = app.cview_of(&seat).unwrap();

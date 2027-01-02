@@ -881,7 +881,7 @@ mod tests {
                 .for_each(|t| t.status = ThreadStatus::Idle);
             (threads[1].unread_at, threads[2].unread_at) = (Some(20), Some(10));
             (threads[3].unread_at, threads[3].settled_at) = (Some(1), Some(2));
-            app.threads = threads;
+            app.threads = threads.into();
             app.select(ThreadId("t1".into()), window, cx);
             for next in ["t3", "t2"] {
                 app.next_needing(window, cx);
@@ -916,7 +916,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.select(ThreadId("t1".into()), window, cx);
         });
         cx.deactivate_window();
@@ -949,7 +949,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             let to = MessageTo::Thread(app.threads[0].id.clone());
             app.selected = Some(app.threads[0].id.clone());
             app.unsent.to = Some(to.clone());
@@ -1010,7 +1010,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             let id = app.threads[0].id.clone();
             app.selected = Some(id.clone());
             app.unsent.to = Some(MessageTo::Thread(id.clone()));
@@ -1044,7 +1044,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             let to = MessageTo::Thread(app.threads[0].id.clone());
             app.selected = Some(app.threads[0].id.clone());
             app.unsent.to = Some(to.clone());
@@ -1074,7 +1074,7 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             app.envs[0].cmds = cmds;
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             let id = app.threads[0].id.clone();
             let to = MessageTo::Thread(id.clone());
             app.selected = Some(id.clone());
@@ -1125,7 +1125,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             let id = app.threads[0].id.clone();
             app.selected = Some(id.clone());
             app.unsent.to = Some(MessageTo::Thread(id.clone()));

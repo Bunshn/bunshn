@@ -433,7 +433,7 @@ mod tests {
             let env = app.envs[0].cfg.id.clone();
             app.envs[0].cmds = net;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.threads[0].branch = Some("mine".into());
             app.selected = Some(id.clone());

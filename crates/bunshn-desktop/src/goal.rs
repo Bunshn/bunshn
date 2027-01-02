@@ -1025,7 +1025,7 @@ pub(crate) mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(ThreadId("t1".into()));
             app.envs[0].cmds = net;
@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.select(ThreadId("t1".into()), window, cx);
             window.open_alert_dialog(cx, |alert, _, _| alert.title("Another"));
             assert!(window.notifications(cx).is_empty());

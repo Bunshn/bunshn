@@ -1548,7 +1548,7 @@ mod tests {
             let mut other = working(2);
             other.title = "Message search".into();
             other.status = ThreadStatus::Idle;
-            app.threads = vec![working(1), other];
+            app.threads = vec![working(1), other].into();
             app.selected = Some(id.clone());
             app.branch_menu.open = Some(Place::Composer);
             app.branch_menu.list = Some((id.clone(), list()));
@@ -1599,7 +1599,7 @@ mod tests {
     fn stashes_of_sub_threads_are_asked_about_too(cx: &mut TestAppContext) {
         let (app, cx) = drawn::app(cx);
         app.update(cx, |app, cx| {
-            app.threads = vec![working(1), working(2), working(3)];
+            app.threads = vec![working(1), working(2), working(3)].into();
             app.threads[1].parent_id = Some(ThreadId("t1".into()));
             app.stashes = vec![stash("child", "t2", None), stash("other", "t3", None)];
             let doomed = app.doomed_stashes(Ok(&ThreadId("t1".into())));

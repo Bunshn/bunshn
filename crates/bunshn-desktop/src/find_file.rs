@@ -212,7 +212,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
-            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)].into();
             app.select(ThreadId("t1".into()), window, cx);
             app.set_panel_tab(PanelTab::Files, window, cx);
             app.files.no_folders();

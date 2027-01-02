@@ -316,7 +316,7 @@ mod tests {
         app.update(cx, |app, _| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, crate::drawn::project("p", "t1"));
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             assert_eq!(app.work_here().unwrap(), "1 agent is working");
         });
         assert!(!asks(false, cx), "the server goes on without this app");

@@ -465,7 +465,7 @@ mod tests {
             let env = app.envs[0].cfg.id.clone();
             app.envs[0].cmds = net;
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.selected = Some(t1());
             app.tl.apply(Event::MessageAppended {
                 thread_id: t1(),

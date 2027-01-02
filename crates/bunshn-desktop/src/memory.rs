@@ -1413,7 +1413,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, crate::drawn::project("p", "t1"));
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             app.selected = Some(ThreadId("t1".into()));
             app.open_settings(Page::Memory, cx)
         });

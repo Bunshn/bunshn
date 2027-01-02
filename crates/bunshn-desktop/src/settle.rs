@@ -48,18 +48,11 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let working = match settled {
-            true => self.working_in(&id),
-            false => Vec::new(),
-        };
-        if working.is_empty() {
+        let stops = settled.then(|| self.settle_stops(&id)).flatten();
+        let Some((all, title)) = stops else {
             return self.settle_now(id, settled, cx);
-        }
-        let title = match working.len() {
-            1 => "1 is still working".to_owned(),
-            n => format!("{n} are still working"),
         };
-        let stops = match working.len() {
+        let stops = match all.len() {
             1 => "Settling stops it.",
             _ => "Settling stops them.",
         };
@@ -81,9 +74,9 @@ impl BunshnApp {
 
     /// Settling first: the server then knows that what ends now is put away.
     fn stop_and_settle(&mut self, id: ThreadId, cx: &mut Context<Self>) {
-        let working = self.working_in(&id);
+        let stops = self.settle_stops(&id);
         self.settle_now(id, true, cx);
-        for thread_id in working {
+        for thread_id in stops.into_iter().flat_map(|(all, _)| all) {
             self.fire(Request::Interrupt { thread_id }, cx);
         }
     }
@@ -123,12 +116,31 @@ impl BunshnApp {
         all
     }
 
-    /// Those of them that work.
-    fn working_in(&self, id: &ThreadId) -> Vec<ThreadId> {
-        let all = self.settled_with(id).into_iter();
-        all.filter(|t| t.status == ThreadStatus::Working)
-            .map(|t| t.id.clone())
-            .collect()
+    /// Those of them that settling stops, and how many work or wait for the user.
+    fn settle_stops(&self, id: &ThreadId) -> Option<(Vec<ThreadId>, String)> {
+        let mut all = self.settled_with(id);
+        // What the thread itself asks is in front of who settles it.
+        all.retain(|t| match t.status {
+            ThreadStatus::Working => true,
+            ThreadStatus::NeedsYou => t.id != *id,
+            ThreadStatus::Idle => false,
+        });
+        let count = |status| all.iter().filter(|t| t.status == status).count();
+        let works = match count(ThreadStatus::Working) {
+            0 => None,
+            1 => Some("1 is still working".to_owned()),
+            n => Some(format!("{n} are still working")),
+        };
+        let waits = match count(ThreadStatus::NeedsYou) {
+            0 => None,
+            1 => Some("1 waits for you".to_owned()),
+            n => Some(format!("{n} wait for you")),
+        };
+        let says: Vec<String> = works.into_iter().chain(waits).collect();
+        (!says.is_empty()).then(|| {
+            let all = all.iter().map(|t| t.id.clone()).collect();
+            (all, says.join(", "))
+        })
     }
 
     fn settle_refusal(&self, t: &Thread) -> Option<&'static str> {
@@ -180,10 +192,12 @@ impl BunshnApp {
             return false;
         };
         let answered = |i: &Item| matches!(i, Item::Msg { role, .. } if *role == Role::Assistant);
-        self.settle_refusal(t).is_none()
-            && t.status == ThreadStatus::Idle
-            && !self.works_below(t)
-            && self.tl.items.iter().any(answered)
+        self.settle_refusal(t).is_none() && self.rests(t) && self.tl.items.iter().any(answered)
+    }
+
+    /// Neither it nor what is settled with it works or asks.
+    pub(crate) fn rests(&self, t: &Thread) -> bool {
+        t.status == ThreadStatus::Idle && !self.works_below(t)
     }
 
     /// A thread that is settled with `t` works or asks.
@@ -239,7 +253,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "main"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(ThreadId("t1".into()));
             app.tl = TimelineState::default();
@@ -329,7 +343,7 @@ mod tests {
             app.update(cx, |app, _| change(app));
             assert!(!button(&app, cx), "{why}");
             app.update(cx, |app, _| {
-                app.threads = vec![before.clone()];
+                app.threads = vec![before.clone()].into();
                 if app.tl.items.is_empty() {
                     let answer = Item::message(Role::Assistant, "Done.".into(), 1);
                     app.tl.items.push(answer);
@@ -352,7 +366,7 @@ mod tests {
         for kids in [2, 120] {
             app.update(cx, |app, cx| {
                 app.selected = None;
-                app.threads = vec![drawn::working(1)];
+                app.threads = vec![drawn::working(1)].into();
                 app.threads.extend((2..kids + 2).map(|n| {
                     let mut kid = drawn::working(n);
                     kid.parent_id = Some(ThreadId("t1".into()));
@@ -412,13 +426,47 @@ mod tests {
         }
     }
 
+    /// A sub-thread that waits for the user would be put away with its question unseen.
+    #[gpui_kit::test]
+    fn settling_says_what_waits_for_the_user(cx: &mut TestAppContext) {
+        use bunshn_protocol::ThreadStatus::{NeedsYou, Working};
+        let (app, cx) = drawn::main_window(cx);
+        let sent = set_up(&app, cx);
+        for (kids, said) in [
+            (vec![NeedsYou], "1 waits for you"),
+            (vec![NeedsYou, NeedsYou], "2 wait for you"),
+            (vec![Working], "1 is still working"),
+            (
+                vec![Working, NeedsYou],
+                "1 is still working, 1 waits for you",
+            ),
+        ] {
+            app.update_in(cx, |app, window, cx| {
+                app.threads.truncate(1);
+                for (n, status) in (2..).zip(kids) {
+                    let mut kid = drawn::working(n);
+                    (kid.parent_id, kid.status) = (Some(ThreadId("t1".into())), status);
+                    app.threads.push(kid);
+                }
+                let says = app.settle_stops(&ThreadId("t1".into()));
+                assert_eq!(says.map(|(_, says)| says).as_deref(), Some(said));
+                app.settle(ThreadId("t1".into()), true, window, cx)
+            });
+            cx.run_until_parked();
+            assert!(cx.update(|w, cx| w.has_active_dialog(cx)), "{said}");
+            assert!(settled(&sent).is_empty(), "{said}");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+    }
+
     /// At the narrowest the list can be, a row with much at its end shows fewer buttons.
     #[gpui_kit::test]
     fn the_buttons_of_a_row_stay_inside_a_narrow_list(cx: &mut TestAppContext) {
         let (app, _sent, cx) = app(cx);
         app.update(cx, |app, cx| {
             app.selected = None;
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads.extend((2..122).map(|n| {
                 let mut kid = drawn::working(n);
                 kid.parent_id = Some(ThreadId("t1".into()));

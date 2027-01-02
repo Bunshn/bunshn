@@ -5,6 +5,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use bunshn_protocol::{Project, ProjectId, Thread, ThreadId, ThreadStatus, is_main, one_main};
 
@@ -21,18 +22,30 @@ pub struct Stand {
     pub open: bool,
 }
 
-/// The threads of a list, looked at once. Archived threads count for nothing.
-pub struct Nav<'a> {
-    by: HashMap<&'a ThreadId, &'a Thread>,
-    /// The main thread of each thread; its own, if it is one.
-    main: HashMap<&'a ThreadId, &'a Thread>,
-    /// By the thread above, the newest first: those in the Sub-threads tool.
-    below: HashMap<&'a ThreadId, Vec<&'a Thread>>,
+/// How the threads of a list hang together, worked out once for each change of it: places in the
+/// list, so that an app can keep it. Archived threads count for nothing.
+#[derive(Debug, Default)]
+pub struct Shape {
+    by: HashMap<ThreadId, usize>,
+    /// The main thread of each thread; its own, if it is one. `None`: it counts for nothing.
+    main: Vec<Option<usize>>,
+    /// Of each thread those right under it, the newest first: those in the Sub-threads tool.
+    below: Vec<Vec<usize>>,
     /// The main threads that a project's only main thread, or the orchestrator, started.
-    started: HashMap<&'a ThreadId, Vec<&'a Thread>>,
-    stands: HashMap<&'a ThreadId, Stand>,
+    started: Vec<Vec<usize>>,
+    /// Of each main thread.
+    stands: Vec<Option<Stand>>,
     /// In the order they came.
-    mains: Vec<&'a Thread>,
+    mains: Vec<usize>,
+    /// Some thread waits for the user.
+    waits: bool,
+}
+
+/// The threads of a list with their [`Shape`].
+#[derive(Clone)]
+pub struct Nav<'a> {
+    threads: &'a [Thread],
+    shape: Rc<Shape>,
 }
 
 fn urgent(s: ThreadStatus) -> u8 {
@@ -43,57 +56,62 @@ fn urgent(s: ThreadStatus) -> u8 {
     }
 }
 
-impl<'a> Nav<'a> {
-    pub fn new(threads: impl IntoIterator<Item = &'a Thread>, projects: &[Project]) -> Self {
-        let all: Vec<&Thread> = threads.into_iter().filter(|t| !t.archived).collect();
-        let by: HashMap<&ThreadId, &Thread> = all.iter().map(|t| (&t.id, *t)).collect();
+impl Shape {
+    /// `hides`: threads that the list is without.
+    pub fn new(threads: &[Thread], projects: &[Project], hides: impl Fn(&Thread) -> bool) -> Self {
+        let counts = |t: &&Thread| !t.archived && !hides(t);
+        let all = || threads.iter().enumerate().filter(|(_, t)| counts(t));
+        let by: HashMap<&ThreadId, usize> = all().map(|(at, t)| (&t.id, at)).collect();
+        // With one id twice, the last counts.
+        let all = || all().filter(|(at, t)| by[&t.id] == *at);
+        let up = |at: usize| by.get(threads[at].parent_id.as_ref()?).copied();
         let one = one_main(projects);
-        let mut main: HashMap<&ThreadId, &Thread> = HashMap::new();
-        for t in &all {
-            if is_main(t, |id| by.get(id).copied(), &one) {
-                main.insert(&t.id, t);
+        let none = || vec![Vec::new(); threads.len()];
+        let mut shape = Self {
+            main: vec![None; threads.len()],
+            below: none(),
+            started: none(),
+            stands: vec![None; threads.len()],
+            ..Self::default()
+        };
+        for (at, t) in all() {
+            if is_main(t, |id| by.get(id).map(|at| &threads[*at]), &one) {
+                shape.main[at] = Some(at);
             }
         }
-        for t in &all {
-            let (mut way, mut at) = (HashSet::new(), *t);
+        for (from, _) in all() {
+            let (mut way, mut at) = (Vec::new(), from);
             let top = loop {
-                match main.get(&at.id) {
-                    Some(top) => break *top,
-                    // A server may say anything. What sits in a circle is below nothing.
-                    None if !way.insert(&at.id) => break at,
-                    None => {}
+                if let Some(top) = shape.main[at] {
+                    break top;
                 }
-                match at.parent_id.as_ref().and_then(|up| by.get(up)) {
+                // A server may say anything. What sits in a circle is below nothing.
+                if way.contains(&at) {
+                    break at;
+                }
+                way.push(at);
+                match up(at) {
                     Some(up) => at = up,
                     None => break at,
                 }
             };
-            main.insert(&top.id, top);
-            for id in way {
-                main.insert(id, top);
+            for at in way.into_iter().chain([top]) {
+                shape.main[at] = Some(top);
             }
         }
-        let mut nav = Self {
-            by,
-            main,
-            below: HashMap::new(),
-            started: HashMap::new(),
-            stands: HashMap::new(),
-            mains: Vec::new(),
-        };
-        for t in all {
-            let main = nav.main[&t.id];
-            if main.id == t.id {
-                nav.mains.push(t);
+        for (at, t) in all() {
+            let main = shape.main[at].unwrap_or(at);
+            if main == at {
+                shape.mains.push(at);
             }
-            if let Some(up) = &t.parent_id {
-                if main.id != t.id {
-                    nav.below.entry(up).or_default().push(t);
+            if let Some(up) = up(at) {
+                if main != at {
+                    shape.below[up].push(at);
                 } else if t.origin != Some(bunshn_protocol::ThreadOrigin::Fork) {
-                    nav.started.entry(up).or_default().push(t);
+                    shape.started[up].push(at);
                 }
             }
-            let stand = nav.stands.entry(&main.id).or_insert(Stand {
+            let stand = shape.stands[main].get_or_insert(Stand {
                 status: ThreadStatus::Idle,
                 asks: 0,
                 open: false,
@@ -101,22 +119,41 @@ impl<'a> Nav<'a> {
             if urgent(t.status) > urgent(stand.status) {
                 stand.status = t.status;
             }
-            stand.asks += u32::from(main.id != t.id && waits(t));
+            stand.asks += u32::from(main != at && waits(t));
             stand.open |= t.settled_at.is_none() || t.status != ThreadStatus::Idle;
+            shape.waits |= waits(t);
         }
-        for kids in nav.below.values_mut() {
-            kids.sort_by_key(|t| Reverse(t.created_at));
+        for kids in &mut shape.below {
+            kids.sort_by_key(|at| Reverse(threads[*at].created_at));
         }
-        nav
+        shape.by = by.into_iter().map(|(id, at)| (id.clone(), at)).collect();
+        shape
+    }
+}
+
+impl<'a> Nav<'a> {
+    pub fn new(threads: &'a [Thread], projects: &[Project]) -> Self {
+        Self::with(threads, Rc::new(Shape::new(threads, projects, |_| false)))
     }
 
-    pub fn mains(&self) -> &[&'a Thread] {
-        &self.mains
+    /// `shape`: that of just these `threads`.
+    pub fn with(threads: &'a [Thread], shape: Rc<Shape>) -> Self {
+        debug_assert_eq!(threads.len(), shape.main.len());
+        Self { threads, shape }
+    }
+
+    fn at(&self, id: &ThreadId) -> Option<usize> {
+        self.shape.by.get(id).copied()
+    }
+
+    pub fn mains(&self) -> Vec<&'a Thread> {
+        let mains = self.shape.mains.iter();
+        mains.map(|at| &self.threads[*at]).collect()
     }
 
     /// The main thread that `id` is, or is below.
     pub fn main(&self, id: &ThreadId) -> Option<&'a Thread> {
-        self.main.get(id).copied()
+        Some(&self.threads[self.shape.main[self.at(id)?]?])
     }
 
     pub fn is_main(&self, id: &ThreadId) -> bool {
@@ -125,24 +162,42 @@ impl<'a> Nav<'a> {
 
     /// How a main thread stands.
     pub fn stand(&self, main: &ThreadId) -> Option<Stand> {
-        self.stands.get(main).copied()
+        self.shape.stands[self.at(main)?]
     }
 
     /// What the Sub-threads tool has beside the chat `top`, each with how deep it is, a thread
     /// before those under it.
     pub fn below(&self, top: &ThreadId) -> Vec<(usize, &'a Thread)> {
+        let Some(top) = self.at(top) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         let mut seen = HashSet::from([top]);
-        let mut next: Vec<(usize, &Thread)> = Vec::new();
-        let kids = |id: &ThreadId| self.below.get(id).into_iter().flatten().copied().rev();
-        next.extend(kids(top).map(|t| (0, t)));
-        while let Some((depth, t)) = next.pop() {
-            if seen.insert(&t.id) {
-                out.push((depth, t));
-                next.extend(kids(&t.id).map(|t| (depth + 1, t)));
+        let kids = |at: usize| self.shape.below[at].iter().copied().rev();
+        let mut next: Vec<(usize, usize)> = kids(top).map(|at| (0, at)).collect();
+        while let Some((depth, at)) = next.pop() {
+            if seen.insert(at) {
+                out.push((depth, &self.threads[at]));
+                next.extend(kids(at).map(|at| (depth + 1, at)));
             }
         }
         out
+    }
+
+    /// Whose marks (a failed turn, a limit, a goal that waits) the row of `id` has: its own, and
+    /// those of what is below it and not put away.
+    pub fn marked(&self, id: &ThreadId) -> Vec<&'a Thread> {
+        // An archived one is in no place, and has its own mark still.
+        let own = self.at(id).map(|at| &self.threads[at]);
+        let own = own.or_else(|| self.threads.iter().find(|t| t.id == *id));
+        let below = self.below(id).into_iter().map(|(_, t)| t);
+        let below = below.filter(|t| t.settled_at.is_none());
+        own.into_iter().chain(below).collect()
+    }
+
+    /// Some thread of the list waits for the user.
+    pub fn any_waits(&self) -> bool {
+        self.shape.waits
     }
 
     /// The threads whose requests the chat `top` shows: those below it that wait for the user.
@@ -150,20 +205,22 @@ impl<'a> Nav<'a> {
     /// started. A fork of a main thread asks for itself.
     pub fn waiting(&self, top: &ThreadId) -> Vec<&'a Thread> {
         let mut out: Vec<&Thread> = Vec::new();
+        let Some(top) = self.at(top).filter(|_| self.shape.waits) else {
+            return out;
+        };
         let (mut next, mut seen) = (vec![top], HashSet::new());
-        while let Some(id) = next.pop() {
-            if !seen.insert(id) {
+        while let Some(from) = next.pop() {
+            if !seen.insert(from) {
                 continue;
             }
-            for t in [&self.below, &self.started]
-                .into_iter()
-                .filter_map(|of| of.get(id))
-                .flatten()
-            {
-                if waits(t) && t.id != *top {
-                    out.push(t);
+            for of in [&self.shape.below, &self.shape.started] {
+                for at in &of[from] {
+                    let t = &self.threads[*at];
+                    if waits(t) && *at != top {
+                        out.push(t);
+                    }
+                    next.push(*at);
                 }
-                next.push(&t.id);
             }
         }
         out
@@ -172,14 +229,15 @@ impl<'a> Nav<'a> {
     /// Whether the chat `top` shows what the thread `id` asks: the rule of [`Nav::waiting`].
     pub fn hears(&self, top: &ThreadId, id: &ThreadId) -> bool {
         let (mut at, mut way) = (id, HashSet::new());
-        while let Some(t) = self.by.get(at).filter(|_| way.insert(at)) {
+        while let Some(t) = self.at(at).filter(|_| way.insert(at)) {
+            let t = &self.threads[t];
             let fork = t.origin == Some(bunshn_protocol::ThreadOrigin::Fork);
             match &t.parent_id {
                 Some(up) if !(fork && self.is_main(at)) => at = up,
                 _ => return false,
             }
             if at == top {
-                return self.by.contains_key(top);
+                return self.at(top).is_some();
             }
         }
         false
@@ -187,8 +245,10 @@ impl<'a> Nav<'a> {
 
     /// How many threads wait of those listed with a project: its main threads, and what is below.
     pub fn asking_in(&self, project: &ProjectId) -> u32 {
-        let its = |t: &&&Thread| waits(t) && self.main[&t.id].project_id == *project;
-        self.by.values().filter(its).count() as u32
+        let all = self.threads.iter().zip(&self.shape.main);
+        let its = |main: usize| self.threads[main].project_id == *project;
+        all.filter(|(t, main)| waits(t) && main.is_some_and(its))
+            .count() as u32
     }
 }
 
@@ -311,6 +371,19 @@ mod tests {
         out
     }
 
+    /// An archived thread has a row with what was below it gone, and its own mark.
+    #[test]
+    fn a_row_has_its_own_mark_and_those_below_that_are_not_put_away() {
+        let (_, projects) = many(0);
+        let mut all = tree(0, &[("a", "", None), ("b", "a", None), ("c", "b", None)]);
+        let marks = |all: &[Thread]| names(&Nav::new(all, &projects).marked(&id("a")));
+        assert_eq!(marks(&all), ["a", "b", "c"]);
+        all.iter_mut().find(|t| t.id == id("b")).unwrap().settled_at = Some(1);
+        assert_eq!(marks(&all), ["a", "c"]);
+        all.iter_mut().for_each(|t| t.archived = true);
+        assert_eq!(marks(&all), ["a"]);
+    }
+
     /// No thread is lost, and none that waits is quiet.
     #[test]
     fn every_thread_has_one_place_and_what_asks_raises_its_main_thread() {
@@ -383,7 +456,7 @@ mod tests {
             let all = tree(project, &lines(main));
             let nav = Nav::new(&all, &projects);
             (
-                names(nav.mains()),
+                names(&nav.mains()),
                 nav.below(&id("work"))
                     .iter()
                     .map(|(d, t)| format!("{d} {}", t.id.0))
@@ -405,7 +478,7 @@ mod tests {
             ],
         );
         assert_eq!(
-            names(Nav::new(&all, &projects).mains()),
+            names(&Nav::new(&all, &projects).mains()),
             ["o1", "orchestrator"]
         );
     }
@@ -471,7 +544,7 @@ mod tests {
             ],
         );
         let nav = Nav::new(&all, &[]);
-        let tools = nav.mains().iter().map(|m| nav.below(&m.id).len());
+        let tools = nav.mains().into_iter().map(|m| nav.below(&m.id).len());
         assert_eq!(nav.mains().len() + tools.sum::<usize>(), all.len());
         assert!(nav.is_main(&id("d")));
     }

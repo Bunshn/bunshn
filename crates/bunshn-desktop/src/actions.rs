@@ -821,7 +821,7 @@ mod tests {
                 new_worktree: false,
             }];
             app.projects = vec![p];
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(here.clone());
             app.tl.items = vec![Item::message(Role::User, "Hello".into(), 5)];
         });

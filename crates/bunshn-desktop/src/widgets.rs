@@ -4,13 +4,15 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
+use bunshn_client::asks::QUIET;
 use bunshn_client::widgets::{
     self as form, Board, Held, Kind, Line, Picks, Press, State, made_by, shown, took,
 };
 use bunshn_protocol::{
     EphemeralEvent, MessageTo, Request, Response, Thread, ThreadId, ThreadStatus, TurnId,
-    WidgetPressed, WidgetWay,
+    WidgetPressed, WidgetScope, WidgetWay,
 };
 use gpui_kit::component::{
     Disableable as _, Sizable as _, WindowExt as _,
@@ -61,8 +63,23 @@ pub(crate) struct Widgets {
     acted: HashMap<At, (u64, String, String)>,
     /// The presses under way: widget and part. One can wait for other work of its chat.
     pressed: HashSet<(At, String)>,
+    /// The windows with an open question of a press, each with those that wait for it to close.
+    questions: HashMap<WindowId, Vec<Question>>,
     /// A time on show will be counted again.
     counts: Cell<bool>,
+}
+
+type Go = Rc<dyn Fn(&WidgetWay, &mut Window, &mut App)>;
+
+/// What the server asks about a press.
+struct Question {
+    widget: At,
+    scope: WidgetScope,
+    text: String,
+    ways: Vec<WidgetWay>,
+    go: Go,
+    /// It had to wait for another.
+    waited: bool,
 }
 
 /// Each of Bunshn's own sources, the card that was there before it, and whether that was folded
@@ -1055,6 +1072,8 @@ impl BunshnApp {
             confirm,
             thread: Some(thread.clone()),
         };
+        let held = self.held(env, id);
+        let scope = held.map_or_else(|| form::of_thread(thread), |w| w.scope.clone());
         self.widgets.pressed.insert(pressed.clone());
         cx.notify();
         let (here, id, press, thread) =
@@ -1108,13 +1127,22 @@ impl BunshnApp {
                 }
                 WidgetPressed::Choose { text, ways } => {
                     let view = cx.entity();
+                    let widget = at(&here, &id);
                     let go = move |way: &WidgetWay, window: &mut Window, cx: &mut App| {
                         let yes = Some((Some(way.confirm.clone()), values.clone()));
                         view.update(cx, |app, cx| {
                             app.press_widget(&here, &id, &press, yes, &thread, window, cx);
                         });
                     };
-                    app.ask_ways(text, ways, go, window, cx);
+                    let question = Question {
+                        widget,
+                        scope,
+                        text,
+                        ways,
+                        go: Rc::new(go),
+                        waited: false,
+                    };
+                    app.ask_ways(question, window, cx);
                 }
             }
         });
@@ -1123,31 +1151,74 @@ impl BunshnApp {
 
     /// A question with one way to go on or more; the first is the nearest to hand. Enter presses the
     /// button that has the ring, and is no yes by itself, as it is in the alerts of gpui-kit.
-    fn ask_ways(
-        &self,
-        text: String,
-        ways: Vec<WidgetWay>,
-        go: impl Fn(&WidgetWay, &mut Window, &mut App) + 'static,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let go = std::rc::Rc::new(go);
+    ///
+    /// It never opens over another one, whose buttons are at the same place: it waits until that is
+    /// closed, and then takes no press for a moment.
+    fn ask_ways(&mut self, mut question: Question, window: &mut Window, cx: &mut Context<Self>) {
+        let (asks, main) = (window.window_handle(), self.main);
+        if let Some(waiting) = self.widgets.questions.get_mut(&asks.window_id()) {
+            question.waited = true;
+            return waiting.push(question);
+        }
+        self.widgets.questions.insert(asks.window_id(), Vec::new());
+        let Question {
+            text,
+            ways,
+            go,
+            waited,
+            ..
+        } = question;
+        // The dialog owns `open`, which goes with it, however it is closed.
+        let (open, closed) = async_channel::bounded::<()>(1);
+        cx.spawn(async move |this, cx| {
+            let _ = closed.recv().await;
+            // A tool's window can have closed with it.
+            let there = cx.update(|cx| cx.windows().contains(&asks));
+            let window = if there { asks } else { main };
+            let _ = window.update(cx, |_, window, cx| {
+                this.update(cx, |app, cx| {
+                    let waiting = app.widgets.questions.remove(&asks.window_id());
+                    // The first opens, and the others wait for it.
+                    for question in waiting.unwrap_or_default() {
+                        if !app.is_gone(&question) {
+                            app.ask_ways(question, window, cx);
+                        }
+                    }
+                })
+            });
+        })
+        .detach();
+        let until = waited.then(|| cx.background_executor().now() + QUIET);
+        let quiet = move |cx: &App| until.is_some_and(|at| cx.background_executor().now() < at);
+        if waited {
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(QUIET).await;
+                cx.update(|window, _| window.refresh()).ok();
+            })
+            .detach();
+        }
         let (title, rest) = match text.split_once('\n') {
             Some((first, rest)) => (first.trim_end_matches(':').to_owned(), rest.to_owned()),
             None => (text, String::new()),
         };
-        let ask = move |d: Dialog, _: &mut Window, _: &mut App| {
+        let ask = move |d: Dialog, _: &mut Window, cx: &mut App| {
+            let _ = &open;
+            let off = quiet(cx);
             let buttons = ways.iter().enumerate().rev().map(|(n, way)| {
                 let (go, does) = (go.clone(), way.clone());
                 let b = Button::new(("way", n)).label(way.label.clone());
                 let b = if n == 0 { b.primary() } else { b.outline() };
-                b.debug_selector(move || format!("way-{n}"))
+                b.disabled(off)
+                    .debug_selector(move || format!("way-{n}"))
                     .on_click(move |_, window, cx| {
                         window.close_dialog(cx);
                         go(&does, window, cx)
                     })
             });
             let lines = rest.lines().map(|l| div().child(l.to_owned()));
+            // Escape and Enter close it too.
+            let d = d.on_cancel(move |_, _, cx| !quiet(cx));
+            let d = d.on_ok(move |_, _, cx| !quiet(cx));
             d.title(title.clone()).w(px(560.)).child(
                 div()
                     .flex()
@@ -1172,7 +1243,9 @@ impl BunshnApp {
                             .gap(px(8.))
                             .child(
                                 Button::new("way-none")
+                                    .debug_selector(|| "way-none".into())
                                     .ghost()
+                                    .disabled(off)
                                     .label("Cancel")
                                     .on_click(|_, window, cx| window.close_dialog(cx)),
                             )
@@ -1182,6 +1255,13 @@ impl BunshnApp {
             )
         };
         self.open_beside(window, cx, |window, cx| window.open_dialog(cx, ask));
+    }
+
+    /// Whether its widget is known to be no more. Those of a thread out of sight are not held.
+    fn is_gone(&self, question: &Question) -> bool {
+        let (env, id) = &question.widget;
+        let board = self.widgets.boards.get(env);
+        board.is_some_and(|b| b.knows(&question.scope) && b.get(id).is_none())
     }
 
     /// An answer: nothing here takes the keyboard.
@@ -1254,6 +1334,8 @@ impl BunshnApp {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use async_channel::{Receiver, unbounded};
     use bunshn_client::widgets::of_thread;
     use bunshn_protocol::{
@@ -1320,7 +1402,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env.clone(), project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(t1());
             app.settings.places.open(PanelTab::Side);
@@ -1700,6 +1782,125 @@ mod tests {
                 .iter()
                 .any(|c| matches!(&c.req, Request::GetCheckLog { log, .. } if log == "11"))
         );
+    }
+
+    /// Both buttons of a widget are pressed, and the second press's question is open when the first
+    /// one's comes.
+    fn two_questions(cx: &mut TestAppContext) -> (Rig, &'static mut VisualTestContext) {
+        let content = json!({"schema": 1, "title": {"text": "Retry #7"}, "parts": [
+            {"part": "button", "id": "update", "label": "Update", "act": 4,
+                "do": {"action": "message", "say": "Update"}},
+            {"part": "button", "id": "merge", "label": "Merge", "act": 5,
+                "do": {"action": "message", "say": "Merge"}}]});
+        let (mut rig, cx) = rig(cx, vec![of_agent(&content.to_string())], |_| {});
+        rig.shows(cx);
+        rig.click(cx, "widget-w2-parts.0-press");
+        let (_, _, update) = rig.press();
+        rig.click(cx, "widget-w2-parts.1-press");
+        let (_, _, merge) = rig.press();
+        let ask = WidgetPressed::Ask {
+            text: "Merge #7 into main?".into(),
+            confirm: "m".into(),
+        };
+        rig.answer(cx, &merge, ask);
+        let way = |label: &str, confirm: &str| bunshn_protocol::WidgetWay {
+            label: label.into(),
+            confirm: confirm.into(),
+        };
+        let choose = WidgetPressed::Choose {
+            text: "1 changed file is in the way:\na.txt".into(),
+            ways: vec![way("Stash and update", "s"), way("Commit\u{2026}", "c")],
+        };
+        rig.answer(cx, &update, choose);
+        (rig, cx)
+    }
+
+    fn pressed_nothing(rig: &Rig) -> bool {
+        let press = |c: &Cmd| matches!(c.req, Request::PressWidget { .. });
+        !rig.asked.iter().any(press)
+    }
+
+    /// A closed question fades first, which takes time and a frame.
+    fn pass(cx: &mut VisualTestContext, time: Duration) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    }
+
+    fn faded(cx: &mut VisualTestContext) {
+        pass(cx, Duration::from_millis(400));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn asks(cx: &mut VisualTestContext) -> bool {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    /// A click meant for "Merge" must not land on "Stash and update".
+    #[gpui_kit::test]
+    fn a_question_of_a_press_waits_until_the_open_one_is_closed(cx: &mut TestAppContext) {
+        let (mut rig, cx) = two_questions(cx);
+        assert!(!drawn(cx, "way-1"), "only the question that was open");
+        rig.click(cx, "way-0");
+        let (part, yes, merge) = rig.press();
+        assert_eq!((&*part, yes.as_deref()), ("merge", Some("m")));
+        faded(cx);
+        // Now the other, and a second click at the same place is not for it.
+        assert!(asks(cx) && drawn(cx, "way-1"));
+        rig.click(cx, "way-0");
+        rig.click(cx, "way-none");
+        for key in ["escape", "enter"] {
+            cx.simulate_keystrokes(key);
+            assert!(asks(cx) && pressed_nothing(&rig), "{key}");
+        }
+        // A later question waits as well.
+        let ask = WidgetPressed::Ask {
+            text: "Merge without the checks?".into(),
+            confirm: "n".into(),
+        };
+        rig.answer(cx, &merge, ask);
+        pass(cx, bunshn_client::asks::QUIET);
+        rig.click(cx, "way-0");
+        let (part, yes, _update) = rig.press();
+        assert_eq!((&*part, yes.as_deref()), ("update", Some("s")));
+        faded(cx);
+        assert!(asks(cx) && !drawn(cx, "way-1"));
+        pass(cx, bunshn_client::asks::QUIET);
+        rig.click(cx, "way-none");
+        assert!(!asks(cx) && pressed_nothing(&rig));
+    }
+
+    /// However the open question goes, the other comes, unless its widget is gone.
+    #[gpui_kit::test]
+    fn a_question_that_waits_comes_unless_its_widget_is_gone(cx: &mut TestAppContext) {
+        for gone in [false, true] {
+            let (mut rig, cx) = two_questions(cx);
+            if gone {
+                rig.list.clear();
+                let (scope, id) = (of_thread(&t1()), "w2".into());
+                rig.hear(cx, EphemeralEvent::WidgetGone { scope, id });
+            }
+            cx.update(|window, cx| window.close_all_dialogs(cx));
+            faded(cx);
+            assert_eq!(asks(cx), !gone);
+            assert_eq!(drawn(cx, "way-1"), !gone);
+        }
+    }
+
+    /// It is not gone when only another thread is open.
+    #[gpui_kit::test]
+    fn a_question_that_waits_comes_also_beside_another_thread(cx: &mut TestAppContext) {
+        let (rig, cx) = two_questions(cx);
+        rig.app.update(cx, |app, cx| {
+            app.selected = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+        faded(cx);
+        assert!(asks(cx) && drawn(cx, "way-1"));
     }
 
     #[gpui_kit::test]
