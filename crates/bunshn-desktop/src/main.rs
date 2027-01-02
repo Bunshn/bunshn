@@ -643,6 +643,7 @@ impl BunshnApp {
                         app.draw_chat(cx);
                         app.clock.update(cx, |_, cx| cx.notify());
                     }
+                    app.count_panes(cx);
                 });
                 if alive.is_err() {
                     break;
@@ -1651,6 +1652,16 @@ impl BunshnApp {
                 {
                     self.draw_text(None, cx);
                 }
+            } else if self.kids.panes.has(thread_id)
+                && let Some(kid) = self.kids.tl.get_mut(thread_id)
+            {
+                kid.reasoning(text);
+                let last = kid.thinking.last();
+                let draws = last.is_some_and(|t| t.open || t.text == *text);
+                let key = panes::Key::Thread(thread_id.clone());
+                if draws && self.pane_in_sight(&key, cx) {
+                    self.draw_text(Some(key), cx);
+                }
             }
             return;
         }
@@ -1669,7 +1680,6 @@ impl BunshnApp {
             && let Some(kid) = self.kids.tl.get_mut(&thread_id)
         {
             kid.delta(&message_id, &text);
-            self.sync_kid_list();
             // Out of sight it is kept, and drawn once it is seen.
             let key = panes::Key::Thread(thread_id);
             if self.pane_in_sight(&key, cx) {
@@ -2119,6 +2129,8 @@ impl BunshnApp {
                     self.agent_acted(thread_id, window, cx);
                     self.code.stale |= self.code.thread.as_ref() == Some(thread_id);
                     self.reload_stale(window, cx);
+                } else if self.kids.turns.contains_key(thread_id) {
+                    self.load_kid_turns(thread_id.clone(), cx);
                 }
             }
             NetEvent::Event(ev) => {
@@ -2242,14 +2254,9 @@ impl BunshnApp {
                 } else if let Some(kid) = self.kids.tl.get_mut(&thread_id) {
                     let ended = matches!(ev, Event::TurnCompleted { .. });
                     kid.apply(ev);
-                    self.sync_kid_list();
                     if started || ended {
                         self.load_kid_turns(thread_id.clone(), cx);
                     }
-                }
-                // Its last row says how its call stands.
-                if self.kids.panes.open.iter().any(|p| p.agent.is_some()) {
-                    self.sync_kid_list();
                 }
                 if started {
                     self.writing.retain(|(by, _)| *by != thread_id);

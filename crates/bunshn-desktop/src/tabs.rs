@@ -33,6 +33,8 @@ pub(crate) struct Tab {
     pub on: bool,
     /// Something in it wants a look.
     pub dot: bool,
+    /// It holds a message that is not sent.
+    pub unsent: bool,
     pub compact: bool,
 }
 
@@ -44,6 +46,7 @@ impl Tab {
             name: front_named.then(|| self.name.clone()),
             on: self.on,
             dot: self.dot,
+            unsent: self.unsent,
         }
     }
 }
@@ -59,7 +62,7 @@ pub(crate) fn tab(
     cx: &mut Context<BunshnApp>,
 ) -> Stateful<Div> {
     let Tab { id, name, on, .. } = tab;
-    let (seen, x, news) = (id.clone(), id.clone(), id.clone());
+    let (seen, x, news, left) = (id.clone(), id.clone(), id.clone(), id.clone());
     let middle = close.clone();
     let close = div()
         .id(SharedString::from(format!("close-tab-{id}")))
@@ -105,6 +108,9 @@ pub(crate) fn tab(
             ),
             false => d.tooltip(tip(name.to_string())),
         })
+        .when(tab.unsent, |d| {
+            d.child(pencil(pal).debug_selector(move || format!("unsent-{left}")))
+        })
         .when(tab.dot, |d| {
             d.child(dot(pal).debug_selector(move || format!("dot-{news}")))
         })
@@ -119,6 +125,12 @@ pub(crate) fn tab(
             }),
         )
         .on_click(cx.listener(move |app, _, window, cx| pick(app, window, cx)))
+}
+
+/// There is a message that is not sent.
+pub(crate) fn pencil(pal: &Palette) -> Div {
+    let mark = icon("pencil").with_size(Size::Size(px(glyph::SM)));
+    div().flex_none().text_color(pal.muted_fg).child(mark)
 }
 
 /// The row: the tabs, "+", then what is for the one in front at the right.

@@ -15,12 +15,13 @@ use bunshn_client::turn::{
     lay_out,
 };
 use bunshn_client::words::{Described, LookedUp, UNFINISHED, describe, exit_code};
-use bunshn_protocol::{ApprovalDecision, Role, TurnId, TurnInfo};
+use bunshn_protocol::{ApprovalDecision, Role, Thread, TurnId, TurnInfo};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::cards::{glyph, mono};
+use crate::panes::Key;
 use crate::theme::{self, Palette, palette};
 use crate::timeline::{ApprovalItem, At, Item, Row, TimelineState, TlRow, hash};
 
@@ -41,6 +42,17 @@ pub(crate) struct Laid {
     pub names: u64,
     /// The latest report of each sub-thread in the chat.
     pub reported: crate::reports::Latest,
+}
+
+/// A chat as its rows are drawn: the open one, or that of a panel.
+pub(crate) struct Chat<'a> {
+    /// The panel; none for the open chat.
+    pub of: Option<&'a Key>,
+    pub tl: &'a TimelineState,
+    pub laid: &'a Laid,
+    pub thread: Option<&'a Thread>,
+    /// The folder that the agent works in.
+    pub root: String,
 }
 
 /// The errors of turns.
@@ -330,14 +342,92 @@ fn name(text: String, kind: Kind) -> Div {
     name.min_w_0().truncate()
 }
 
+/// Why a turn failed.
+pub(crate) fn why_row(chat: &Chat, a: At, pal: &Palette) -> AnyElement {
+    div()
+        .text_size(px(theme::text::MD))
+        .text_color(pal.error_fg)
+        .children(chat.laid.whys.get(a.ix).cloned())
+        .into_any_element()
+}
+
+fn toggle_step(tl: &mut TimelineState, row: Row) {
+    match row {
+        Row::Thinking(i) => {
+            if let Some(t) = tl.thinking.get_mut(i) {
+                t.open = !t.open;
+            }
+        }
+        Row::Step(a) => {
+            if let Some(Item::Tool(t)) = tl.items.get_mut(a.ix) {
+                t.expanded = !t.expanded;
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Chat<'_> {
+    /// The state of the steps. Their input does not change; what else is named is in
+    /// [`Laid::names`].
+    fn words_key(&self, rows: &[Row]) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.laid.names.hash(&mut h);
+        for &row in rows {
+            step_key(row).hash(&mut h);
+            match row {
+                Row::Step(a) => match &self.tl.items[a.ix] {
+                    Item::Tool(t) => (t.ok, t.started_at, t.finished_at).hash(&mut h),
+                    Item::Approval(a) => {
+                        a.resolved.map(|d| d != ApprovalDecision::Deny).hash(&mut h)
+                    }
+                    _ => {}
+                },
+                Row::Thinking(i) => {
+                    let thought = self.tl.thinking.get(i);
+                    thought.map(|t| (t.started, t.ended)).hash(&mut h);
+                }
+                _ => {}
+            }
+        }
+        h.finish()
+    }
+}
+
 impl BunshnApp {
+    /// The open chat.
+    pub(crate) fn open_chat(&self) -> Chat<'_> {
+        Chat {
+            of: None,
+            tl: &self.tl,
+            laid: &self.tl_laid,
+            thread: self.selected_thread(),
+            root: self.thread_root(),
+        }
+    }
+
+    /// The chat with [`Chat::of`].
+    pub(crate) fn chat_mut(&mut self, of: Option<&Key>) -> Option<&mut TimelineState> {
+        match of {
+            None => Some(&mut self.tl),
+            Some(Key::Thread(id)) => self.kids.tl.get_mut(id),
+            Some(key) => Some(&mut self.kids.panes.get_mut(key)?.agent.as_mut()?.tl),
+        }
+    }
+
     /// The line over a turn. A click opens or folds the turn.
-    pub(crate) fn render_turn_head(&self, a: At, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_turn_head(
+        &self,
+        chat: &Chat,
+        a: At,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let Some(head) = self.tl_laid.heads.get(a.ix) else {
+        let Some(head) = chat.laid.heads.get(a.ix) else {
             return div().into_any_element();
         };
         let open = head.open;
+        let of = chat.of.cloned();
         let line = div()
             .id(("turn", a.key as usize))
             .flex()
@@ -356,8 +446,10 @@ impl BunshnApp {
                     .hover(|s| s.opacity(0.8))
                     .child(chevron(open, &pal))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.tl.turn_open.insert(a.key, !open);
-                        app.tl.shown = None;
+                        if let Some(tl) = app.chat_mut(of.as_ref()) {
+                            tl.turn_open.insert(a.key, !open);
+                            tl.shown = None;
+                        }
                         cx.notify();
                     }))
             });
@@ -366,13 +458,20 @@ impl BunshnApp {
     }
 
     /// What was done for the text above, in one line. A click opens or folds its steps.
-    pub(crate) fn render_step_line(&self, a: At, open: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_step_line(
+        &self,
+        chat: &Chat,
+        a: At,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let pal = palette(cx);
-        let steps = self.tl_laid.lines.get(a.ix).map(Vec::as_slice);
-        let Some(line) = steps.and_then(|s| self.line_words(s)) else {
+        let steps = chat.laid.lines.get(a.ix).map(Vec::as_slice);
+        let Some(line) = steps.and_then(|s| self.line_words(chat, s)) else {
             return div().into_any_element();
         };
         let color = if open { pal.foreground } else { pal.muted_fg };
+        let of = chat.of.cloned();
         let part = |p: Part| {
             let (mark, color) = match p.bad {
                 true => (pal.error_fg, pal.error_fg),
@@ -408,7 +507,9 @@ impl BunshnApp {
             .cursor_pointer()
             .hover(|s| s.opacity(0.8))
             .on_click(cx.listener(move |app, _, _, cx| {
-                app.tl.line_open.insert(a.key, !open);
+                if let Some(tl) = app.chat_mut(of.as_ref()) {
+                    tl.line_open.insert(a.key, !open);
+                }
                 cx.notify();
             }))
             .children(line.parts.iter().cloned().map(part))
@@ -417,17 +518,17 @@ impl BunshnApp {
     }
 
     /// One step or thought of an opened line.
-    pub(crate) fn render_step(&self, row: Row, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_step(&self, chat: &Chat, row: Row, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let Some(step) = self
-            .line_words(&[row])
+            .line_words(chat, &[row])
             .and_then(|l| l.rows.first().cloned())
         else {
             return div().into_any_element();
         };
         let (look, body) = match row {
             Row::Thinking(i) => {
-                let thought = self.tl.thinking.get(i).filter(|t| t.open);
+                let thought = chat.tl.thinking.get(i).filter(|t| t.open);
                 let text = thought.map(|t| {
                     div()
                         .pl(px(20.))
@@ -439,13 +540,17 @@ impl BunshnApp {
                 });
                 (None, text)
             }
-            Row::Step(a) => match &self.tl.items[a.ix] {
+            Row::Step(a) => match &chat.tl.items[a.ix] {
                 Item::Tool(t) => {
                     let mut look = self.step_look(t);
                     let quoted = look.as_mut().filter(|_| t.expanded);
                     let body = match quoted.and_then(|l| l.other.take()) {
-                        Some(quoted) => Some(self.render_quoted(a.ix, quoted, &pal, cx)),
-                        None => t.expanded.then(|| self.step_body(t, &pal).border_0()),
+                        Some(quoted) => {
+                            Some(self.render_quoted(a.ix, quoted, chat.thread, &pal, cx))
+                        }
+                        None => t
+                            .expanded
+                            .then(|| self.step_body(t, &chat.root, &pal).border_0()),
                     };
                     (look, body)
                 }
@@ -455,16 +560,19 @@ impl BunshnApp {
         };
         // A permission that no step came of has no more to it than its row.
         let opens = match row {
-            Row::Step(a) => matches!(self.tl.items[a.ix], Item::Tool(_)),
+            Row::Step(a) => matches!(chat.tl.items[a.ix], Item::Tool(_)),
             _ => true,
         };
+        let of = chat.of.cloned();
         let line = step_row(&step, look.as_ref(), &pal)
             .id(("step", step_key(row) as usize))
             .when(opens, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(pal.accent.opacity(0.4)))
                     .on_click(cx.listener(move |app, _, _, cx| {
-                        app.toggle_step(row);
+                        if let Some(tl) = app.chat_mut(of.as_ref()) {
+                            toggle_step(tl, row);
+                        }
                         cx.notify();
                     }))
             });
@@ -481,29 +589,13 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    fn toggle_step(&mut self, row: Row) {
-        match row {
-            Row::Thinking(i) => {
-                if let Some(t) = self.tl.thinking.get_mut(i) {
-                    t.open = !t.open;
-                }
-            }
-            Row::Step(a) => {
-                if let Some(Item::Tool(t)) = self.tl.items.get_mut(a.ix) {
-                    t.expanded = !t.expanded;
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// The mark on the working line that the user allowed what runs.
-    pub(crate) fn allowed_now(&self, pal: &Palette) -> Option<Stateful<Div>> {
-        let root = self.thread_root();
-        let its = self.tl_laid.allowed.iter();
+    pub(crate) fn allowed_now(&self, chat: &Chat, pal: &Palette) -> Option<Stateful<Div>> {
+        let root = &chat.root;
+        let its = chat.laid.allowed.iter();
         let names: Vec<String> = its
-            .filter_map(|ix| match self.tl.items.get(*ix)? {
-                Item::Approval(a) => Some(self.asked_words(a, &root).target),
+            .filter_map(|ix| match chat.tl.items.get(*ix)? {
+                Item::Approval(a) => Some(self.asked_words(a, root).target),
                 _ => None,
             })
             .collect();
@@ -521,24 +613,24 @@ impl BunshnApp {
     }
 
     /// The line of these steps and thoughts, all of which are over, with its words.
-    pub(crate) fn line_words(&self, steps: &[Row]) -> Option<Rc<Line>> {
+    pub(crate) fn line_words(&self, chat: &Chat, steps: &[Row]) -> Option<Rc<Line>> {
         let mut rows = Vec::with_capacity(steps.len());
         for &row in steps {
             rows.push(row);
             if let Row::Step(a) = row
-                && self.tl.told(a.ix + 1)
+                && chat.tl.told(a.ix + 1)
             {
                 let ix = a.ix + 1;
-                let key = self.tl.items[ix].key();
+                let key = chat.tl.items[ix].key();
                 rows.push(Row::Step(At { ix, key }));
             }
         }
-        let key = self.words_key(&rows);
-        if let Some(line) = self.tl.words.borrow().get(&key) {
+        let key = chat.words_key(&rows);
+        if let Some(line) = chat.tl.words.borrow().get(&key) {
             return Some(line.clone());
         }
-        let line = Rc::new(self.make_words(&rows)?);
-        let mut words = self.tl.words.borrow_mut();
+        let line = Rc::new(self.make_words(chat, &rows)?);
+        let mut words = chat.tl.words.borrow_mut();
         if words.len() >= WORDS {
             words.clear();
         }
@@ -546,36 +638,11 @@ impl BunshnApp {
         Some(line)
     }
 
-    /// The state of the steps. Their input does not change; what else is named is in
-    /// [`Laid::names`].
-    fn words_key(&self, rows: &[Row]) -> u64 {
-        let mut h = DefaultHasher::new();
-        self.tl_laid.names.hash(&mut h);
-        for &row in rows {
-            step_key(row).hash(&mut h);
-            match row {
-                Row::Step(a) => match &self.tl.items[a.ix] {
-                    Item::Tool(t) => (t.ok, t.started_at, t.finished_at).hash(&mut h),
-                    Item::Approval(a) => {
-                        a.resolved.map(|d| d != ApprovalDecision::Deny).hash(&mut h)
-                    }
-                    _ => {}
-                },
-                Row::Thinking(i) => {
-                    let thought = self.tl.thinking.get(i);
-                    thought.map(|t| (t.started, t.ended)).hash(&mut h);
-                }
-                _ => {}
-            }
-        }
-        h.finish()
-    }
-
     /// In short, what the words of a step can name besides its own input: the folder, threads,
     /// commands and pages.
-    pub(crate) fn names(&self) -> u64 {
+    pub(crate) fn names(&self, root: &str) -> u64 {
         let mut h = DefaultHasher::new();
-        self.thread_root().hash(&mut h);
+        root.hash(&mut h);
         for t in &self.threads {
             (&t.id, &t.title, t.provider.agent()).hash(&mut h);
         }
@@ -586,20 +653,20 @@ impl BunshnApp {
         h.finish()
     }
 
-    fn make_words(&self, rows: &[Row]) -> Option<Line> {
-        let root = self.thread_root();
+    fn make_words(&self, chat: &Chat, rows: &[Row]) -> Option<Line> {
+        let root = &chat.root;
         let said: Vec<Option<Described>> = (rows.iter())
             .map(|row| match row {
-                Row::Step(a) => match &self.tl.items[a.ix] {
-                    Item::Tool(t) => Some(self.step_words(t, &root)),
-                    Item::Approval(a) => Some(self.asked_words(a, &root)),
+                Row::Step(a) => match &chat.tl.items[a.ix] {
+                    Item::Tool(t) => Some(self.step_words(t, root)),
+                    Item::Approval(a) => Some(self.asked_words(a, root)),
                     _ => None,
                 },
                 _ => None,
             })
             .collect();
         let events: Vec<Event> = (rows.iter().zip(&said))
-            .map(|(row, said)| event(*row, &self.tl, said.as_ref().map_or(NO_WORDS, Did::from)))
+            .map(|(row, said)| event(*row, chat.tl, said.as_ref().map_or(NO_WORDS, Did::from)))
             .collect();
         let turn = Turn {
             events: &events,
@@ -765,7 +832,9 @@ mod tests {
     }
 
     fn line(app: &BunshnApp) -> (Vec<Part>, Vec<Step>) {
-        let line = app.line_words(&app.tl_laid.lines[0]).expect("a line");
+        let line = app
+            .line_words(&app.open_chat(), &app.tl_laid.lines[0])
+            .expect("a line");
         (line.parts.clone(), line.rows.clone())
     }
 

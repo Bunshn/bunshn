@@ -29,11 +29,13 @@ use serde::{Deserialize, Serialize};
 use crate::ask::Cards;
 use crate::msgbox::Seat;
 use crate::places_grid::{LEAST, Node, grid};
-use crate::settings::PanelTab;
+use crate::settings::{ChatDetail, PanelTab};
 use crate::sidebar::{Filter, icon};
 use crate::tab_list::TabOf;
 use crate::tab_row::tab_row;
 use crate::theme::{palette, text};
+use crate::timeline::TlRow;
+use crate::turns::Laid;
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, board, helpers, menus, tabs};
 
@@ -79,16 +81,28 @@ pub(crate) struct Open {
     pub view: Entity<ThreadPane>,
     /// Apart from the view, which cannot be read while it draws.
     focus: FocusHandle,
-    /// Its rows: the thread's items, its streaming reply, then the working spinner or why its
-    /// turn failed. Of an agent, its steps.
     pub list: ListState,
+    /// Its rows as the list has them, and what they point at.
+    pub rows: Vec<TlRow>,
+    pub laid: Laid,
+    /// Its agent is at work.
+    pub working: bool,
+    /// An agent gave no reply: its steps show whatever is chosen.
+    pub steps_only: bool,
     /// The requests in it.
     pub cards: Rc<RefCell<Cards>>,
     pub agent: Option<helpers::Pane>,
     /// An agent's steps changed while it was out of sight.
     pub stale: bool,
     /// How wide it was drawn last.
-    width: f32,
+    pub width: f32,
+}
+
+impl Open {
+    pub(crate) fn clear_rows(&mut self) {
+        self.rows.clear();
+        self.list.reset(0);
+    }
 }
 
 #[derive(Default)]
@@ -410,6 +424,10 @@ impl BunshnApp {
             view,
             focus,
             list,
+            rows: Vec::new(),
+            laid: Laid::default(),
+            working: false,
+            steps_only: false,
             cards: Default::default(),
             agent,
             stale: false,
@@ -942,7 +960,7 @@ impl BunshnApp {
         }
         p.agent = Some(agent);
         p.key = new.clone();
-        p.list.reset(0);
+        p.clear_rows();
         p.list.set_follow_mode(FollowMode::Tail);
         p.view.update(cx, |view, cx| {
             view.key = new.clone();
@@ -1198,6 +1216,19 @@ impl BunshnApp {
         }
     }
 
+    /// Each second: the time in a panel whose agent is at work goes on.
+    pub(crate) fn count_panes(&self, cx: &mut Context<Self>) {
+        for key in self.panes_in_sight(cx) {
+            let counts = |p: &&Open| {
+                let chat = || self.pane_chat(p);
+                p.working || chat().is_some_and(|c| self.pane_helps(&c))
+            };
+            if let Some(p) = self.kids.panes.get(&key).filter(counts) {
+                p.view.update(cx, |_, cx| cx.notify());
+            }
+        }
+    }
+
     /// The Threads tab: the panels, each group with its row of tabs.
     pub(crate) fn render_threads_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
@@ -1288,6 +1319,7 @@ impl BunshnApp {
                 named: true,
                 on: ix == front,
                 dot: ix != front && self.pane_dot(key),
+                unsent: matches!(key, Key::Thread(id) if self.has_unsent(id, cx)),
                 compact: false,
             };
             let of = its.of(false);
@@ -1563,6 +1595,7 @@ impl BunshnApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_pane(key);
         let Some(p) = self.kids.panes.get(key) else {
             return div().into_any_element();
         };
@@ -1575,7 +1608,10 @@ impl BunshnApp {
         let pal = palette(cx);
         let agent = p.agent.as_ref();
         let earlier = match agent {
-            Some(a) => a.open.cut.then_some("Earlier steps are not kept"),
+            Some(a) if a.open.cut => Some("Earlier steps are not kept"),
+            // Else it looks as if the setting were not followed.
+            Some(_) => (p.steps_only && self.settings.chat_detail != ChatDetail::ShowAll)
+                .then_some("It gave no reply: these are its steps"),
             None => {
                 let more = self.kids.tl.get(&thread).is_some_and(|tl| tl.more);
                 more.then_some("Earlier messages are in the sub-thread")
@@ -1669,7 +1705,8 @@ impl BunshnApp {
                         )
                         .flex_1()
                         .min_h_0()
-                        .pt_4(),
+                        .pt_4()
+                        .pb_2(),
                     )
                     .child(watch),
             )

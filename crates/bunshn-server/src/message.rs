@@ -150,9 +150,10 @@ fn change(before: &[Reads], now: Reads) -> Option<String> {
 /// For the instructions, which a compaction leaves and a session gets once: what holds as it
 /// starts.
 pub fn in_instructions(store: &Store, thread: &ThreadId) -> String {
-    let now = store.reads(thread, "reads");
-    let sql = "UPDATE threads SET reads_begun = reads WHERE id = ?1";
-    if let Err(e) = store.db().execute(sql, [&thread.0]) {
+    let now = store.reads_now(thread);
+    let json = serde_json::to_string(&now).expect("plain data");
+    let sql = "UPDATE threads SET reads_begun = ?2 WHERE id = ?1";
+    if let Err(e) = store.db().execute(sql, params![thread.0, json]) {
         eprintln!("message: noting what the instructions say: {e}");
     }
     change(&[Reads::default()], now).map_or_else(String::new, |now| {
@@ -161,13 +162,34 @@ pub fn in_instructions(store: &Store, thread: &ThreadId) -> String {
 }
 
 impl Store {
-    /// How the user read `thread` when they last wrote to it (`reads`), or when the instructions of
-    /// its session were written (`reads_begun`).
-    fn reads(&self, thread: &ThreadId, column: &str) -> Reads {
-        let sql = format!("SELECT {column} FROM threads WHERE id = ?1");
+    /// How the user read `thread` when they last wrote to it. Where they never did, they see its
+    /// steps as those of the nearest thread above that they wrote to; only that one is read aloud.
+    fn reads_now(&self, thread: &ThreadId) -> Reads {
+        let sql = "WITH RECURSIVE up(n, parent_id, reads) AS (
+                SELECT 0, parent_id, reads FROM threads WHERE id = ?1
+                UNION ALL
+                SELECT n + 1, t.parent_id, t.reads FROM up JOIN threads t ON t.id = up.parent_id
+                WHERE up.reads IS NULL AND n < 100)
+            SELECT n, reads FROM up WHERE reads IS NOT NULL";
+        let found = self.db().query_row(sql, [&thread.0], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        });
+        let Ok((above, json)) = found else {
+            return Reads::default();
+        };
+        let reads: Reads = serde_json::from_str(&json).unwrap_or_default();
+        Reads {
+            aloud: reads.aloud && above == 0,
+            ..reads
+        }
+    }
+
+    /// The same as the instructions of its session were written.
+    fn reads_begun(&self, thread: &ThreadId) -> Reads {
+        let sql = "SELECT reads_begun FROM threads WHERE id = ?1";
         let json = self
             .db()
-            .query_row(&sql, [&thread.0], |r| r.get::<_, Option<String>>(0));
+            .query_row(sql, [&thread.0], |r| r.get::<_, Option<String>>(0));
         let json = json.ok().flatten();
         json.and_then(|j| serde_json::from_str(&j).ok())
             .unwrap_or_default()
@@ -176,11 +198,11 @@ impl Store {
     /// What goes before a prompt of `turn` about how the user reads: only what the session does not
     /// know yet.
     pub fn how_read(&self, thread: &ThreadId, turn: Option<&TurnId>) -> String {
-        let now = self.reads(thread, "reads");
+        let now = self.reads_now(thread);
         let had = told(self.db(), thread).ok().flatten();
         // Said in the instructions only, which an agent may not heed: it is told all the same.
         let knows = had.as_ref().map_or_else(
-            || vec![Reads::default(), self.reads(thread, "reads_begun")],
+            || vec![Reads::default(), self.reads_begun(thread)],
             |t| t.now.clone(),
         );
         let Some(text) = change(&knows, now) else {
@@ -383,6 +405,63 @@ mod tests {
         assert_eq!(reads(&st, Shows::All), "");
         crate::notes::forget(st.db(), &t.id).unwrap();
         assert!(reads(&st, Shows::All).contains(SHOWN));
+    }
+
+    /// The steps of a sub-thread are hidden as those of the thread above it, until the user writes
+    /// to it. Its replies are not read aloud.
+    #[test]
+    fn a_sub_thread_is_read_as_the_nearest_thread_above_that_says_how() {
+        use bunshn_protocol::{PermissionMode, Provider, Request};
+        let dir = crate::temp::temp_dir("reads-above");
+        let mut st = Store::open(&dir.join("t.db")).unwrap();
+        let path = dir.to_string_lossy().into_owned();
+        let Ok(Response::Project(p)) = st.handle(Request::AddProject { path }) else {
+            panic!("project")
+        };
+        let mut new = |above: Option<&ThreadId>| {
+            let req = match above {
+                None => Request::CreateThread {
+                    project_id: p.id.clone(),
+                    title: "t".into(),
+                    provider: Provider::Codex,
+                    model: None,
+                    permission_mode: PermissionMode::Default,
+                },
+                Some(id) => Request::SpawnThread {
+                    parent_id: id.clone(),
+                    title: "t".into(),
+                    base: None,
+                    worktree: false,
+                },
+            };
+            match st.handle(req) {
+                Ok(Response::Thread(t)) => t.id,
+                other => panic!("{other:?}"),
+            }
+        };
+        let top = new(None);
+        let kid = new(Some(&top));
+        let low = new(Some(&kid));
+        let says = |id: &ThreadId, shows, aloud| {
+            put_reads(st.db(), id, Reads { shows, aloud }).unwrap();
+        };
+        assert_eq!(in_instructions(&st, &low), "", "nobody has said");
+        says(&top, Shows::Minimal, true);
+        assert!(in_instructions(&st, &kid).contains(HIDDEN));
+        for id in [&kid, &low] {
+            let told = st.how_read(id, None);
+            assert!(told.contains(HIDDEN) && !told.contains(ALOUD), "{told}");
+            assert_eq!(st.how_read(id, None), "", "once");
+        }
+        // The user writes to the one between, where all shows.
+        says(&kid, Shows::All, false);
+        assert!(st.how_read(&low, None).contains(SHOWN));
+        // And to this one.
+        says(&low, Shows::Minimal, true);
+        says(&kid, Shows::Minimal, false);
+        assert!(st.how_read(&low, None).contains(ALOUD));
+        says(&low, Shows::All, false);
+        assert!(st.how_read(&low, None).contains(SHOWN));
     }
 
     #[test]

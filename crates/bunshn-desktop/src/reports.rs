@@ -24,7 +24,7 @@ use crate::BunshnApp;
 use crate::cards::glyph;
 use crate::sidebar::icon;
 use crate::theme::{self, Palette, palette, text};
-use crate::timeline::{At, Item, Row, TimelineState, clock_time, hash, now_ms};
+use crate::timeline::{At, Item, Row, TimelineState, TlRow, clock_time, hash, now_ms};
 use crate::workers::state_mark;
 
 /// A report as its card shows it. The whole reply is read from the message when the card opens.
@@ -209,20 +209,15 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) {
         self.tl.group_open.insert(key, open);
-        let ix = match &panel {
-            Some(id) => {
-                (self.kids.tl.get(id)).and_then(|tl| tl.items.iter().position(|i| i.key() == key))
-            }
-            None => (self.tl_rows.iter())
-                .position(|r| matches!(r.row, Row::User(a, _) | Row::Item(a) if a.key == key)),
-        };
-        let list = match &panel {
+        let (rows, list) = match &panel {
             Some(id) => match self.kids.panes.of(id) {
-                Some(p) => &p.list,
+                Some(p) => (&p.rows, &p.list),
                 None => return,
             },
-            None => &self.tl_list,
+            None => (&self.tl_rows, &self.tl_list),
         };
+        let its = |r: &TlRow| matches!(r.row, Row::User(a, _) | Row::Item(a) if a.key == key);
+        let ix = rows.iter().position(its);
         list.pause_following_tail();
         // Folded from its end, the card comes back into view.
         let top = list.logical_scroll_top();
@@ -530,7 +525,10 @@ impl BunshnApp {
             let id = format!("report-body-{key}");
             // Its blocks run where it was written.
             let of = kid.map(|t| &t.id);
-            let text = self.rich_text(id.clone(), message.markdown(body), of, &pal, cx);
+            let pane = panel.as_ref().and_then(|id| self.kids.panes.of(id));
+            let width = pane.map_or(self.chat_w - 24., |p| self.pane_text_w(p));
+            let text = message.markdown(body);
+            let text = self.rich_text_in(width, id.clone(), text, of, &pal, cx);
             if panel.is_none() {
                 self.mark_message(&id, key, message.markdown(body), cx);
             }
@@ -1734,7 +1732,7 @@ mod tests {
         assert!(app.read_with(cx, |app, _| app.may_answer(&id)));
         app.update(cx, |app, cx| {
             let tl = app.kids.tl.get_mut(&ThreadId(uuid(100))).unwrap();
-            let more = Item::message(Role::Assistant, "One more thing.\n\n".repeat(3), 1500);
+            let more = Item::message(Role::Assistant, "One more thing.\n\n".repeat(2), 1500);
             tl.items.insert(1, more);
             app.sync_kid_list();
             for p in &app.kids.panes.open {

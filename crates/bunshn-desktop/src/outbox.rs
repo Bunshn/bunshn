@@ -219,7 +219,6 @@ impl BunshnApp {
     }
 
     fn outbox_changed(&mut self, cx: &mut Context<Self>) {
-        self.sync_kid_list();
         cx.notify();
     }
 
@@ -321,7 +320,6 @@ impl BunshnApp {
             self.outbox.lost.insert(env.to_owned());
         }
         self.outbox.list.disconnected(env);
-        self.sync_kid_list();
     }
 
     /// Send what can go to `env` now.

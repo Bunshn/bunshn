@@ -565,6 +565,7 @@ impl BunshnApp {
         self.below.at = Some(id.clone());
         // Its buttons are where something else was.
         self.moved(cx);
+        self.sync_kid_list();
         if let Some(p) = self.kids.panes.of(id) {
             p.list.set_follow_mode(FollowMode::Tail);
             p.list.scroll_to(ListOffset {

@@ -662,6 +662,7 @@ impl BunshnApp {
                 },
                 on,
                 dot: self.has_dot(t),
+                unsent: false,
                 compact,
             };
             let of = its.of(compact && labels == TabLabels::Both);

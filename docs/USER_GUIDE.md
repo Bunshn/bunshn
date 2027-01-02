@@ -488,7 +488,8 @@ git answer.
   - Minimal: only the final reply of each turn.
 
   What needs you, questions, errors, changed files and sub-thread cards always show, as do the
-  buttons at the end of a turn for what the agent showed, wrote on a page or started.
+  buttons at the end of a turn for what the agent showed, wrote on a page or started. The panels of
+  sub-threads follow it too.
 - **Thinking** rows ("Thought for Ns") open to show the agent's reasoning, where the harness
   shares it. They are not kept after a reload.
 - **Plans** (to-do lists) show as a plan card.
@@ -588,7 +589,11 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
 
 - The sub-threads of a chat are tabs, which work as those of the [tools](#tools). The mark before
   the name says how the thread stands: a yellow dot when it needs you, and signs for working,
-  finished and failed. A small dot after the name: there is something you have not seen.
+  finished and failed. A small dot after the name: there is something you have not seen. A pencil:
+  a message there is not sent yet.
+- A panel shows its chat as the main chat does: "Agent's work", fonts, sizes, timestamps, and
+  **Retry** or **Try again** after a turn that failed. Its text is as wide as the panel. A helper that
+  gave no reply shows its steps whatever you chose. **View diff** opens the sub-thread in full.
 - A sub-thread that the open chat starts opens its tab by itself, last and behind the one in front.
   It never switches tabs, opens hidden tools or takes the keyboard. Helpers and sub-threads of
   sub-threads open when you click them.
@@ -597,7 +602,7 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
   under **Finished**. Beside "+" is how many need you or work. Pick a thread to open its panel, or
   start one with **New sub-thread**.
 - With more tabs than fit, the list behind **3 more** has them all, each with its full name, how long
-  it has worked or when it ended, and a pencil if it holds a message you have not sent.
+  it has worked or when it ended. A dot or a pencil beside the button is for a tab you do not see.
 - **As tabs** and **Side by side**, in the same menu, arrange the open chat that way at once. The one
   you pick also holds for every chat that you have not arranged yourself, on this computer.
 - Drag a tab along its row to move it, to an edge to split, or to the middle of another panel to join

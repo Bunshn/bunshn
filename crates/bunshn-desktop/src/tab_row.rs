@@ -12,12 +12,15 @@ pub(crate) struct Of {
     pub on: bool,
     /// Something in it wants a look.
     pub dot: bool,
+    pub unsent: bool,
 }
 
 /// The tabs that are not shown.
 pub(crate) struct Hidden {
     pub count: usize,
     pub dot: bool,
+    /// One of them holds a message that is not sent.
+    pub unsent: bool,
     /// There is room for the number alone.
     pub short: bool,
 }
@@ -51,10 +54,12 @@ pub(crate) fn tab_row(
         10..100 => 88,
         _ => 888,
     };
+    let unsent = tabs.iter().any(|(of, _)| of.unsent);
     let widest = [false, true].map(|short| {
         more(Hidden {
             count,
             dot: false,
+            unsent,
             short,
         })
     });
@@ -228,9 +233,14 @@ impl Element for TabRow {
         }
         let more = self.more.take().filter(|_| count > 0).map(|more| {
             let hidden = self.tabs.iter().enumerate();
-            let mut hidden = hidden.filter(|(ix, _)| !shown.contains(ix));
-            let dot = hidden.any(|(_, (of, _))| of.dot);
-            let mut more = more(Hidden { count, dot, short });
+            let hidden = hidden.filter(|(ix, _)| !shown.contains(ix));
+            let hidden: Vec<&Of> = hidden.map(|(_, (of, _))| of).collect();
+            let mut more = more(Hidden {
+                count,
+                dot: hidden.iter().any(|of| of.dot),
+                unsent: hidden.iter().any(|of| of.unsent),
+                short,
+            });
             put(&mut more, wide_more, window, cx);
             more
         });

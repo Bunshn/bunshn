@@ -1,6 +1,8 @@
 //! What works below the open chat (`bunshn_client::workers`): the rows in the chat, the working
 //! line above the message box, and the Work card of the chat's panel.
 
+use std::collections::HashSet;
+
 use bunshn_client::asks::asked_at;
 use bunshn_client::helpers::Known;
 use bunshn_client::words::{field, one_line, own_tool, permit, step_run};
@@ -17,12 +19,14 @@ use gpui_kit::*;
 
 use crate::BunshnApp;
 use crate::cards::{glyph, mono};
+use crate::panes::Key;
 use crate::runs::run_label;
 use crate::settings::PanelTab;
 use crate::sidebar::{icon, spinner};
 use crate::subthread::result_line;
 use crate::theme::{self, Palette, palette, text};
 use crate::timeline::{Edge, Item, Row, TimelineState, ToolItem, hash, now_ms};
+use crate::turns::Chat;
 
 /// The lines of the open working line, each with how many it sits under.
 pub(crate) type Lines = Vec<(usize, Worker)>;
@@ -42,6 +46,11 @@ pub(crate) fn key(of: &Of) -> u64 {
         Of::Helper(call) => hash(&format!("helper {call}")),
         Of::Command(run) => hash(&format!("command {run}")),
     }
+}
+
+/// The [`key`] of the helper that a step began.
+pub(crate) fn helper_key(t: &ToolItem) -> Option<u64> {
+    is_helper(&t.name).then(|| key(&Of::Helper(t.call_id.clone())))
 }
 
 pub(crate) fn dot(color: Hsla) -> AnyElement {
@@ -254,8 +263,8 @@ impl BunshnApp {
 
     /// The row that stands for a step of the open chat, if it began a worker.
     pub(crate) fn step_worker(&self, t: &ToolItem) -> Option<u64> {
-        if is_helper(&t.name) {
-            return Some(key(&Of::Helper(t.call_id.clone())));
+        if let Some(key) = helper_key(t) {
+            return Some(key);
         }
         if own_tool(&t.name) != Some("run_command") {
             return None;
@@ -413,6 +422,78 @@ impl BunshnApp {
             .into_any_element()
     }
 
+    /// What the agent of a panel's chat is at, in the last row of that chat.
+    pub(crate) fn render_pane_line(&self, chat: &Chat, cx: &App) -> AnyElement {
+        let (pal, tl) = (palette(cx), chat.tl);
+        let Some(thread) = chat.thread else {
+            return div().into_any_element();
+        };
+        // Of a helper there is no limit and no goal.
+        let own = matches!(chat.of, Some(Key::Thread(_)));
+        let turn = tl.items[tl.turn_start(tl.items.len())..].iter().rev();
+        let steps = turn.filter_map(|i| match i {
+            Item::Tool(t) if t.ok.is_none() && !is_helper(&t.name) => Some(t),
+            _ => None,
+        });
+        let steps: Vec<&ToolItem> = steps.collect();
+        let waited = steps.iter().find(|t| is_wait(&t.name)).and_then(|t| {
+            let v = serde_json::from_str(&t.input_json).ok()?;
+            let id = field(&v, &["thread_id"])?;
+            self.threads.iter().find(|t| t.id.0 == id)
+        });
+        let helpers = Self::pane_helpers(tl).filter_map(|(_, t, ix)| self.pane_helper(chat, t, ix));
+        let below = helpers.chain(waited.map(|t| self.thread_worker(t)));
+        let rows: Vec<(usize, Worker)> = below.map(|w| (0, w)).collect();
+        let work = Work {
+            going: rows.len(),
+            rows,
+        };
+        let step = steps.first().filter(|_| waited.is_none());
+        let now = Now {
+            status: Some(ThreadStatus::Working),
+            ask: None,
+            limit: self.stop_of(&thread.id).filter(|_| own),
+            goal: self.goal_of(&thread.id).filter(|_| own),
+            step: step.map(|t| self.step_words(t, &chat.root)),
+            waits_for: waited.map(|t| t.id.clone()),
+            thinks: tl.thinking.last().is_some_and(|t| t.ended.is_none()),
+            writes: tl.live.is_some(),
+            since: tl.working_since().filter(|at| *at > 0),
+        };
+        let Some(l) = workers::line(&thread.id, now, &work, &crate::limitstop::at) else {
+            return div().into_any_element();
+        };
+        let still = |name| glyph(name, theme::glyph::MD, pal.muted_fg).into_any_element();
+        let mark = match l.mark {
+            Mark::Works => spinner(&pal, theme::glyph::MD),
+            Mark::NeedsYou => dot(pal.warning_fg),
+            Mark::Limit => still("clock"),
+            Mark::Waits => still("hourglass"),
+        };
+        let time = l.time(now_ms());
+        let what = match l.code {
+            true => mono(l.what, text::SM),
+            false => div().text_color(pal.muted_fg).child(l.what),
+        };
+        div()
+            .debug_selector(|| "kid-working".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .text_size(px(text::MD))
+            .child(mark)
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(l.lead),
+            )
+            .child(what.flex_1().min_w_0().truncate())
+            .children(self.allowed_now(chat, &pal))
+            .children((!time.is_empty()).then(|| small(time, &pal)))
+            .into_any_element()
+    }
+
     /// The working line; a click goes to the request, or shows what works below, if `has` any,
     /// a line each. The button at its end opens the Work card.
     pub(crate) fn render_line(
@@ -477,7 +558,7 @@ impl BunshnApp {
                     .child(l.lead.clone()),
             )
             .child(what.flex_1().min_w_0().truncate())
-            .children(self.allowed_now(&pal))
+            .children(self.allowed_now(&self.open_chat(), &pal))
             .children(l.below.iter().map(count))
             .children((!time.is_empty()).then(|| small(time, &pal)))
             .when(has, |d| {
@@ -572,7 +653,6 @@ impl BunshnApp {
 
     /// A helper or a command: one row of a block in the chat.
     pub(crate) fn render_worker(&self, row: u64, edge: Edge, cx: &mut Context<Self>) -> AnyElement {
-        let pal = palette(cx);
         let Some(w) = self.worker(row) else {
             return div().into_any_element();
         };
@@ -583,7 +663,88 @@ impl BunshnApp {
             }),
             _ => None,
         };
+        let step = step.map(|t| self.step_body(t, &self.thread_root(), &palette(cx)));
         let of = w.of.clone();
+        let open = cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx));
+        self.worker_row(row, w, edge, step, open, cx)
+    }
+
+    /// The helpers of a panel's chat: the key of each row, the step that began it, and its place.
+    fn pane_helpers(tl: &TimelineState) -> impl Iterator<Item = (u64, &ToolItem, usize)> {
+        tl.items.iter().enumerate().filter_map(|(ix, i)| match i {
+            Item::Tool(t) => Some((helper_key(t)?, t, ix)),
+            _ => None,
+        })
+    }
+
+    fn pane_helper(&self, chat: &Chat, t: &ToolItem, ix: usize) -> Option<Worker> {
+        let thread = chat.thread?;
+        let latest = ix >= chat.tl.turn_start(chat.tl.items.len());
+        let open = thread.status != ThreadStatus::Idle && latest;
+        let now = self.helpers.now(&thread.id, &t.call_id);
+        Some(crate::helpers::worker(&thread.id, t, now, open))
+    }
+
+    /// A helper of this panel's chat is at work, maybe after its turn.
+    pub(crate) fn pane_helps(&self, chat: &Chat) -> bool {
+        let mut all = Self::pane_helpers(chat.tl);
+        all.any(|(_, t, ix)| {
+            let w = self.pane_helper(chat, t, ix);
+            w.is_some_and(|w| w.state == State::Working)
+        })
+    }
+
+    /// The rows of a panel's chat of which [`Self::worker_folds`] holds.
+    pub(crate) fn pane_folds(&self, chat: &Chat) -> HashSet<u64> {
+        let all = Self::pane_helpers(chat.tl).filter(|(_, t, ix)| {
+            let w = self.pane_helper(chat, t, *ix);
+            w.is_some_and(|w| matches!(w.state, State::Done | State::Stopped))
+        });
+        all.map(|(key, ..)| key).collect()
+    }
+
+    /// [`Self::render_worker`] in a panel, where only helpers have such a row.
+    pub(crate) fn render_pane_worker(
+        &self,
+        chat: &Chat,
+        row: u64,
+        edge: Edge,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let its = Self::pane_helpers(chat.tl).find(|(key, ..)| *key == row);
+        let found = its.and_then(|(_, t, ix)| Some((self.pane_helper(chat, t, ix)?, t)));
+        let Some((w, t)) = found else {
+            return div().into_any_element();
+        };
+        let step = (t.expanded).then(|| self.step_body(t, &chat.root, &palette(cx)));
+        let (pane, call) = (chat.of.cloned(), t.call_id.clone());
+        let thread = chat.thread.map(|t| t.id.clone());
+        let open = cx.listener(move |app, _, window, cx| {
+            let knows = |id: &ThreadId| app.helpers.opens(id, &call);
+            let opens = thread.clone().filter(knows);
+            let its = |i: &&mut Item| matches!(i, Item::Tool(t) if t.call_id == call);
+            let tl = app.chat_mut(pane.as_ref());
+            if let Some(Item::Tool(t)) = tl.and_then(|tl| tl.items.iter_mut().find(its)) {
+                t.expanded = opens.is_none() && !t.expanded;
+            }
+            match opens {
+                Some(thread) => app.open_helper(thread, call.clone(), window, cx),
+                None => cx.notify(),
+            }
+        });
+        self.worker_row(row, &w, edge, step, open, cx)
+    }
+
+    fn worker_row(
+        &self,
+        row: u64,
+        w: &Worker,
+        edge: Edge,
+        step: Option<Div>,
+        open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        let pal = palette(cx);
         let time = w.time(now_ms());
         let head = div()
             .id(("worker", row as usize))
@@ -595,7 +756,7 @@ impl BunshnApp {
             .px_3()
             .cursor_pointer()
             .hover(|s| s.bg(pal.card))
-            .on_click(cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx)))
+            .on_click(open)
             .child(kind_icon(w, &pal))
             .child(title(w, None).max_w(relative(0.5)))
             .child(about(w, &w.line, &pal).flex_1())
@@ -616,9 +777,7 @@ impl BunshnApp {
                 d.child(line.bg(pal.border))
             })
             .child(head)
-            .when_some(step, |d, t| {
-                d.child(div().pl(px(16.)).pr_3().child(self.step_body(t, &pal)))
-            })
+            .children(step.map(|body| div().pl(px(16.)).pr_3().child(body)))
             .into_any_element()
     }
 
@@ -803,12 +962,13 @@ impl BunshnApp {
     /// The first line of a block whose older rows are folded; a click shows them.
     pub(crate) fn render_older(
         &self,
+        of: Option<&Key>,
         row: u64,
         n: usize,
         open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pal = palette(cx);
+        let (pal, of) = (palette(cx), of.cloned());
         let chevron = if open {
             "chevron-down"
         } else {
@@ -830,8 +990,10 @@ impl BunshnApp {
             .cursor_pointer()
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, _, cx| {
-                if !app.tl.older_open.remove(&row) {
-                    app.tl.older_open.insert(row);
+                if let Some(tl) = app.chat_mut(of.as_ref())
+                    && !tl.older_open.remove(&row)
+                {
+                    tl.older_open.insert(row);
                 }
                 cx.notify();
             }))

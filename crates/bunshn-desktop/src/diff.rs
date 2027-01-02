@@ -384,6 +384,38 @@ pub(crate) fn selects(
     (turn, base)
 }
 
+/// A message of the user's in a chat.
+pub(crate) struct Bubble<'a> {
+    pub row: crate::timeline::At,
+    /// Whose chat it is, for the pictures in it.
+    pub thread: Option<&'a ThreadId>,
+    pub files: Vec<&'a str>,
+    pub said: std::borrow::Cow<'a, str>,
+    pub at: i64,
+    pub reverted: bool,
+    pub actions: Vec<Button>,
+}
+
+impl<'a> Bubble<'a> {
+    pub(crate) fn new(
+        row: crate::timeline::At,
+        thread: Option<&'a ThreadId>,
+        text: &'a str,
+        at: i64,
+    ) -> Self {
+        let (files, said) = bunshn_protocol::split_attachments(text);
+        Self {
+            row,
+            thread,
+            files,
+            said,
+            at,
+            reverted: false,
+            actions: Vec::new(),
+        }
+    }
+}
+
 impl BunshnApp {
     // ---- turns ------------------------------------------------------------------------------
 
@@ -1625,9 +1657,10 @@ impl BunshnApp {
     // ---- timeline and details pieces --------------------------------------------------------
 
     /// "Changed N files +A −D · View diff" under a finished turn.
+    /// The Changes tool is about the open thread, so that of a panel's turn opens its thread.
     pub(crate) fn render_changed_row(&self, t: &TurnInfo, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let id = t.turn_id.clone();
+        let (id, thread) = (t.turn_id.clone(), t.thread_id.clone());
         div()
             .id(SharedString::from(format!("changed-{}", t.turn_id.0)))
             .flex()
@@ -1651,7 +1684,18 @@ impl BunshnApp {
                     .text_color(pal.primary)
                     .hover(|s| s.underline())
                     .on_click(cx.listener(move |app, _, window, cx| {
-                        app.open_diff_turn(Some(id.clone()), window, cx)
+                        let id = Some(id.clone());
+                        if app.selected.as_ref() == Some(&thread) {
+                            return app.open_diff_turn(id, window, cx);
+                        }
+                        let thread = thread.clone();
+                        app.show_in_main(window, cx, move |app, window, cx| {
+                            app.open_thread(thread.clone(), window, cx);
+                            // Not while dictating.
+                            if app.selected.as_ref() == Some(&thread) {
+                                app.open_diff_turn(id, window, cx)
+                            }
+                        })
                     }))
                     .child("View diff"),
             )
@@ -1666,7 +1710,7 @@ impl BunshnApp {
         at: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.user_bubble(row, text, at, false, Vec::new(), cx)
+        self.user_bubble(Bubble::new(row, self.selected.as_ref(), text, at), cx)
     }
 
     /// The `n`-th user message with its "Edit from here" and "Fork from here" actions and,
@@ -1708,32 +1752,31 @@ impl BunshnApp {
         });
         let observe = turn.and_then(|t| self.observe_button(ix, t.turn_id.clone(), cx));
         let actions = edit.into_iter().chain(fork).chain(observe).collect();
-        self.user_bubble(
-            crate::timeline::At { ix, key },
-            text,
+        let row = crate::timeline::At { ix, key };
+        let bubble = Bubble {
+            reverted,
+            actions,
+            ..Bubble::new(row, self.selected.as_ref(), text, at)
+        };
+        self.user_bubble(bubble, cx)
+    }
+
+    pub(crate) fn user_bubble(&self, b: Bubble, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Bubble {
+            row: crate::timeline::At { ix, key },
+            thread,
+            files,
+            said,
             at,
             reverted,
             actions,
-            cx,
-        )
-    }
-
-    fn user_bubble(
-        &self,
-        crate::timeline::At { ix, key }: crate::timeline::At,
-        text: &str,
-        at: i64,
-        reverted: bool,
-        actions: Vec<Button>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pal = palette(cx);
+        } = b;
         let group = SharedString::from(format!("umsg-{ix}"));
         let time = self
             .settings
             .show_timestamps
             .then(|| crate::timeline::hover_time(at, group.clone(), &pal));
-        let (files, said) = bunshn_protocol::split_attachments(text);
         let line = div()
             .group(group.clone())
             .flex()
@@ -1764,8 +1807,7 @@ impl BunshnApp {
         if files.is_empty() {
             return line.into_any_element();
         }
-        let thread = self.selected.clone();
-        let sent = thread.map(|id| self.render_sent_files(&id, &files, cx));
+        let sent = thread.map(|id| self.render_sent_files(id, &files, cx));
         div()
             .flex()
             .flex_col()

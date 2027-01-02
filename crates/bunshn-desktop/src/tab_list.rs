@@ -20,6 +20,7 @@ use crate::place::Strip;
 use crate::settings::PanelTab;
 use crate::sidebar::icon;
 use crate::tab_row::Hidden;
+use crate::tabs::pencil;
 use crate::theme::{glyph, palette, text};
 
 #[derive(Clone, PartialEq, Debug)]
@@ -75,6 +76,7 @@ impl BunshnApp {
         move |Hidden {
                   count,
                   dot: news,
+                  unsent,
                   short,
               }| {
             let label = match short {
@@ -102,6 +104,9 @@ impl BunshnApp {
                 .flex()
                 .items_center()
                 .h_full()
+                .when(unsent, |d| {
+                    d.child(pencil(&pal).debug_selector(|| "unsent-more".into()))
+                })
                 .capture_any_mouse_down(move |_, _, cx| {
                     press.update(cx, |app, _| {
                         let open = app.tab_list.open.as_ref();

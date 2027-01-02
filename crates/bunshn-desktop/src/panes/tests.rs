@@ -19,6 +19,8 @@ use crate::place::{Spot, Strip};
 use crate::settings::PanelTab;
 use bunshn_client::layout::Edge;
 
+mod output;
+
 thread_local! {
     /// How often each panel was drawn.
     static DRAWN: RefCell<HashMap<Key, usize>> = RefCell::default();
@@ -326,7 +328,18 @@ fn streamed_text_draws_only_what_is_in_sight_and_once_a_frame(cx: &mut TestAppCo
     };
     draw(cx);
 
+    // The time of those at work goes on, where it is in sight.
+    let was = draws();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(draws() - was, seen.len(), "at work");
     // Nothing at work changes nothing: no draws.
+    app.update(cx, |app, cx| {
+        let all = app.threads.iter_mut();
+        all.for_each(|t| t.status = ThreadStatus::Idle);
+        cx.notify();
+    });
+    draw(cx);
     let was = draws();
     cx.executor().advance_clock(Duration::from_secs(30));
     cx.run_until_parked();
@@ -921,6 +934,14 @@ fn the_button_has_the_dot_of_a_hidden_tab_that_waits(cx: &mut TestAppContext) {
     at(cx, "dot-more");
     wait(cx, 12, ThreadStatus::Working);
     assert!(cx.debug_bounds("dot-more").is_none());
+    // So has one with an unsent message its pencil.
+    assert!(cx.debug_bounds("unsent-more").is_none());
+    app.update_in(cx, |app, window, cx| {
+        app.restore(crate::unsent::message(tid(13), "later".into()), window, cx);
+        cx.notify();
+    });
+    draw(cx);
+    at(cx, "unsent-more");
 }
 
 #[gpui_kit::test]
