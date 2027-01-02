@@ -188,14 +188,18 @@ impl BunshnApp {
                 f.since.get_or_insert_with(clock::now);
             } else {
                 // A glance does not count, and does not add up with the next one.
-                f.since.take_if(|at| clock::now().duration_since(*at) < READ);
+                f.since
+                    .take_if(|at| clock::now().duration_since(*at) < READ);
             }
         }
     }
 
     /// The user goes on, to another thread or with a message: what they have read goes.
     pub(crate) fn fault_leave(&mut self, cx: &App) {
-        let read = |f: &Fault| f.since.is_some_and(|at| clock::now().duration_since(at) >= READ);
+        let read = |f: &Fault| {
+            f.since
+                .is_some_and(|at| clock::now().duration_since(at) >= READ)
+        };
         let keep = |f: &Fault| !(read(f) && self.fault_here(f, cx));
         let keep: Vec<bool> = self.faults.lines.iter().map(keep).collect();
         let mut keep = keep.into_iter();
