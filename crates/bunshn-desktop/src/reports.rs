@@ -814,7 +814,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.threads.extend(subs);
             app.select(ThreadId("t1".into()), window, cx);
@@ -1720,7 +1720,7 @@ mod tests {
                 created_at: n * 1000,
                 ..drawn::working(n)
             };
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.threads.extend((100..100 + KIDS).map(kid));
             app.select(ThreadId("t1".into()), window, cx);

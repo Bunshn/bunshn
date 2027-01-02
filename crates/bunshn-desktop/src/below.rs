@@ -186,7 +186,7 @@ impl BunshnApp {
 
     /// Which threads the navigation lists, and what is below each.
     pub(crate) fn nav(&self) -> Nav<'_> {
-        Nav::new(&self.threads, &self.projects)
+        self.threads.nav(&self.projects, false)
     }
 
     /// The names down to a thread; only those below `from`, if it is above it.
@@ -970,7 +970,8 @@ mod tests {
                     below(2, 1, ThreadStatus::Idle),
                     below(3, 2, ThreadStatus::NeedsYou),
                     below(4, 1, ThreadStatus::NeedsYou),
-                ];
+                ]
+                .into();
                 app.select(id(1), window, cx);
             });
             (rig, cx)

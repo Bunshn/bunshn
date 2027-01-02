@@ -539,7 +539,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
-            app.threads = vec![drawn::working(1), drawn::working(2)];
+            app.threads = vec![drawn::working(1), drawn::working(2)].into();
             for t in &mut app.threads {
                 t.status = ThreadStatus::Idle;
             }

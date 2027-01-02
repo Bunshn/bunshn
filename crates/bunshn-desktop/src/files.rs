@@ -2218,7 +2218,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded();
         app.update(cx, |app, _| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             app.selected = Some(app.threads[0].id.clone());
         });
         // Open a file, answer for the server, and see how it is drawn.
@@ -2287,7 +2287,7 @@ mod tests {
                 let env = app.envs[0].cfg.id.clone();
                 app.envs[0].cmds = cmds;
                 app.put_project(env, crate::drawn::project("p", "t1"));
-                app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+                app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)].into();
                 app.threads[1].workspace = Workspace::Worktree {
                     path: "/work/t2".into(),
                     branch: "t2".into(),
@@ -2355,7 +2355,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded();
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)].into();
             app.selected = Some(app.threads[0].id.clone());
             for path in ["src/a.rs", "b.md", "src/c.rs", "b.md"] {
                 app.open_file_at(path.into(), 0, 0, window, cx);
@@ -2434,7 +2434,7 @@ mod tests {
         let (cmds, asked) = async_channel::unbounded();
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)];
+            app.threads = vec![crate::drawn::working(1), crate::drawn::working(2)].into();
             app.selected = Some(app.threads[0].id.clone());
             app.input.update(cx, |i, cx| i.focus(window, cx));
             // The panel was closed while it covered the chat.

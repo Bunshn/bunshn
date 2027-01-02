@@ -83,7 +83,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env.clone(), project("p", "main"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.apply(env, NetEvent::Status(Status::Connected), window, cx);
             app.confirm_delete_thread(ThreadId("t1".into()), window, cx);

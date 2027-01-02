@@ -212,7 +212,7 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             app.settings.places.show_dock(false);
             app.put_project(app.envs[0].cfg.id.clone(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(ThreadId("t1".into()));
         });
         let hear = |event: NetEvent, cx: &mut gpui_kit::VisualTestContext| {

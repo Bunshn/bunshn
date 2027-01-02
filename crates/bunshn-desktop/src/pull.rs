@@ -1228,7 +1228,7 @@ mod tests {
                 };
                 app.git.insert(t.id.clone(), status);
                 app.pull.of.insert(t.id.clone(), seen(d));
-                app.threads = vec![t];
+                app.threads = vec![t].into();
                 cx.notify();
             });
             let frames = cx.update(|window, cx| {
@@ -1258,7 +1258,7 @@ mod tests {
             let mut t = working(1);
             t.pr = Some(info(&runs));
             app.selected = Some(t.id.clone());
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             app.pull_sync(cx);
             app.pull_sync(cx);
         });
@@ -1317,7 +1317,7 @@ mod tests {
                 (MergeMethod::Squash, "main")
             );
             assert!(!how.remove_worktree, "it has none");
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             app.pull.of.insert(id.clone(), seen(d.clone()));
         });
         // Only a branch that Bunshn made goes, and the press that merges names it.
@@ -1413,7 +1413,7 @@ mod tests {
             let env = app.envs[0].cfg.id.clone();
             app.envs[0].cmds = net;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![working(1), working(2)];
+            app.threads = vec![working(1), working(2)].into();
             app.threads[1].parent_id = Some(parent.clone());
             app.select(parent, window, cx);
             app.add_typed(&to, "Typed before", &[], window, cx);

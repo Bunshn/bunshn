@@ -210,10 +210,8 @@ fn entries<'a>(
     archived: bool,
     hides: impl Fn(&Thread) -> bool,
 ) -> Vec<Entry<'a>> {
-    let mains = nav.mains().iter();
-    let mut out: Vec<Entry> = mains
-        .filter_map(|t| Some((*t, nav.stand(&t.id)?)))
-        .collect();
+    let mains = nav.mains().into_iter();
+    let mut out: Vec<Entry> = mains.filter_map(|t| Some((t, nav.stand(&t.id)?))).collect();
     if archived {
         // Each by itself, also a sub-thread: no tool has it.
         let gone = threads.iter().filter(|t| t.archived && !hides(t));
@@ -243,7 +241,7 @@ fn alone(t: &Thread) -> Stand {
 
 /// The orchestrator while it is switched off: what it started stands on its own.
 fn is_off(t: &Thread, orchestrator: Option<&ThreadId>) -> bool {
-    orchestrator.is_none() && t.projectless() && t.parent_id.is_none()
+    orchestrator.is_none() && crate::threads::orchestrates(t)
 }
 
 struct Emit<'a> {
@@ -301,6 +299,8 @@ impl Emit<'_> {
 /// Everything the sidebar rows depend on, so they can be built (and tested) without a window.
 struct RowsIn<'a> {
     threads: &'a [Thread],
+    /// Of these threads, without the orchestrator if it is switched off.
+    nav: Nav<'a>,
     projects: &'a [Project],
     /// The new threads that are written but not sent, each with its project.
     unsent: Vec<(ProjectId, Unsent)>,
@@ -355,11 +355,13 @@ impl BunshnApp {
         unsent.sort_by_cached_key(|(_, u)| format!("{:?}", u.to));
         let offers = self.offers();
         let off = |p: &ProjectId| !self.env_of_project(p).connected();
+        let orchestrator = self.orchestrator().map(|t| t.id.clone());
         let (mut out, counts) = rows(&RowsIn {
             threads: &self.threads,
+            nav: self.threads.nav(&self.projects, orchestrator.is_none()),
             projects: &self.projects,
             unsent,
-            orchestrator: self.orchestrator().map(|t| t.id.clone()),
+            orchestrator,
             show_archived: self.show_archived,
             settled_open: self.settled_open,
             collapsed_projects: &self.settings.collapsed_projects,
@@ -415,7 +417,7 @@ impl BunshnApp {
 fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
     let orch = i.orchestrator.as_ref();
     let hides = |t: &Thread| is_off(t, orch);
-    let nav = Nav::new(i.threads.iter().filter(|t| !hides(t)), i.projects);
+    let nav = &i.nav;
     // Under Environment the computers are listed apart, each with its own projects.
     let alone_here = Joined::default();
     let apart = i.group == Group::Environment;
@@ -428,7 +430,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
         .map(|p| p.default_thread_id.clone())
         .collect();
     let (searches, filter) = (!i.query.is_empty(), i.filter);
-    let all = entries(i.threads, &nav, i.show_archived, hides);
+    let all = entries(i.threads, nav, i.show_archived, hides);
     let counts = Filter::EVERY.map(|f| {
         let its = |(t, stand): &&Entry| !t.archived && f.has(t, *stand);
         all.iter().filter(its).count()
@@ -459,7 +461,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
     let mut out = Vec::new();
     let mk = |chip: Chip, base_lp: f32, list: &[Entry], out: &mut Vec<Row>| {
         let emit = Emit {
-            nav: &nav,
+            nav,
             defaults: &defaults,
             projects: i.projects,
             joined,
@@ -2018,7 +2020,7 @@ mod lit_tests {
         app.update(cx, |app, _| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "main"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.selected = Some(ThreadId("t1".into()));
         });
         let views = [View::Chat, View::Automations, View::Overview, View::Chat];
@@ -2038,6 +2040,9 @@ mod lit_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::rc::Rc;
+
+    use bunshn_client::nav::Shape;
     use bunshn_protocol::Provider;
     use bunshn_protocol::{ORCHESTRATOR_PROJECT, PermissionMode};
 
@@ -2137,6 +2142,12 @@ mod tests {
             };
             rows(&RowsIn {
                 threads: &self.threads,
+                nav: Nav::with(
+                    &self.threads,
+                    Rc::new(Shape::new(&self.threads, &self.projects, |t| {
+                        is_off(t, self.orchestrator.as_ref())
+                    })),
+                ),
                 projects: &self.projects,
                 unsent: self.unsent.clone(),
                 orchestrator: self.orchestrator.clone(),

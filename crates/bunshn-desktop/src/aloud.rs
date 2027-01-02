@@ -1098,7 +1098,7 @@ mod tests {
             app.envs.push(far);
             (app.envs[0].cmds, app.envs[0].status) = (net, Status::Connected);
             app.put_project("far".into(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(app.threads[0].id.clone());
         });

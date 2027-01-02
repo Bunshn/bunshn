@@ -63,10 +63,8 @@ impl State {
     /// there are any.
     pub fn list(&self, by_project: bool, settled: bool, archived: bool) -> Vec<ListRow<'_>> {
         let nav = Nav::new(&self.threads, &self.projects);
-        let mains = nav
-            .mains()
-            .iter()
-            .filter_map(|t| Some((*t, nav.stand(&t.id)?)));
+        let mains = nav.mains().into_iter();
+        let mains = mains.filter_map(|t| Some((t, nav.stand(&t.id)?)));
         let (kept, done): (Vec<_>, Vec<_>) = mains.partition(|(_, s)| s.open);
         let roots = sort(kept);
         let new = |u: &&Unsent| {

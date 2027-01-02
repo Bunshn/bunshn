@@ -822,7 +822,7 @@ mod tests {
             }]);
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(app.threads[0].id.clone());
             cx.notify();
         });
@@ -883,7 +883,7 @@ mod tests {
     fn a_click_on_the_ring_opens_its_card(cx: &mut TestAppContext) {
         let (app, cx) = drawn::app(cx);
         app.update_in(cx, |app, window, cx| {
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(app.threads[0].id.clone());
             app.settings.cards_flipped = vec!["context".into()];
             app.open_card("usage", window, cx);

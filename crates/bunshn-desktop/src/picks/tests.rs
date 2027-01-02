@@ -73,7 +73,8 @@ fn setup(cx: &mut TestAppContext) -> (Entity<BunshnApp>, &mut VisualTestContext,
         app.threads = vec![Thread {
             status: ThreadStatus::Idle,
             ..working(1)
-        }];
+        }]
+        .into();
         app.select(ThreadId("t1".into()), window, cx);
         app.loading = false;
         asked

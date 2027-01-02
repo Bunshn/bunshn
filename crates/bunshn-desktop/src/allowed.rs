@@ -272,7 +272,7 @@ mod tests {
             ApprovalItem::new(id, None, "Bash".into(), "make".into(), json.into())
         };
         app.update(cx, |app, cx| {
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             let scopes = |app: &BunshnApp, json| app.may_allow_for(&item(json), None);
             assert!(scopes(app, card).is_empty());
             let env = app.envs[0].cfg.id.clone();

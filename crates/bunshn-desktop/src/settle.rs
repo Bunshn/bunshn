@@ -239,7 +239,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "main"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(ThreadId("t1".into()));
             app.tl = TimelineState::default();
@@ -329,7 +329,7 @@ mod tests {
             app.update(cx, |app, _| change(app));
             assert!(!button(&app, cx), "{why}");
             app.update(cx, |app, _| {
-                app.threads = vec![before.clone()];
+                app.threads = vec![before.clone()].into();
                 if app.tl.items.is_empty() {
                     let answer = Item::message(Role::Assistant, "Done.".into(), 1);
                     app.tl.items.push(answer);
@@ -352,7 +352,7 @@ mod tests {
         for kids in [2, 120] {
             app.update(cx, |app, cx| {
                 app.selected = None;
-                app.threads = vec![drawn::working(1)];
+                app.threads = vec![drawn::working(1)].into();
                 app.threads.extend((2..kids + 2).map(|n| {
                     let mut kid = drawn::working(n);
                     kid.parent_id = Some(ThreadId("t1".into()));
@@ -418,7 +418,7 @@ mod tests {
         let (app, _sent, cx) = app(cx);
         app.update(cx, |app, cx| {
             app.selected = None;
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads.extend((2..122).map(|n| {
                 let mut kid = drawn::working(n);
                 kid.parent_id = Some(ThreadId("t1".into()));

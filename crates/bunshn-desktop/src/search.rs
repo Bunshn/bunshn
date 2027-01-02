@@ -249,7 +249,7 @@ mod tests {
     fn what_every_computer_found_is_one_list(cx: &mut TestAppContext) {
         let (app, cx) = crate::drawn::app(cx);
         app.update(cx, |app, _| {
-            app.threads = (1..6).map(crate::drawn::working).collect();
+            app.threads = (1..6).map(crate::drawn::working).collect::<Vec<_>>().into();
             let l = &mut app.lookups[Place::Palette as usize];
             (l.waiting, l.stale) = (2, true);
             l.found.threads = vec![hits("t5", Some(9), None)];

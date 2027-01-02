@@ -94,7 +94,7 @@ pub(crate) fn asks_beside(
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = cmds;
         app.put_project(env, project("p", "t1"));
-        app.threads = vec![working(1)];
+        app.threads = vec![working(1)].into();
         app.threads[0].status = ThreadStatus::Idle;
         app.selected = Some(ThreadId("t1".into()));
         cx.notify();
@@ -489,7 +489,7 @@ fn a_shell_asked_for_as_the_connection_drops_is_attached_again(cx: &mut TestAppC
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = vec![working(1)];
+        app.threads = vec![working(1)].into();
         app.selected = Some(thread.clone());
         app.open_terminal(thread.clone(), cx);
     });
@@ -524,7 +524,7 @@ fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env.clone(), project("p", "t1"));
-        app.threads = vec![working(1)];
+        app.threads = vec![working(1)].into();
         let id = app.threads[0].id.clone();
         app.selected = Some(id.clone());
         app.files.thread = Some(id.clone());
@@ -562,7 +562,7 @@ fn a_long_page_is_made_in_the_background(cx: &mut TestAppContext) {
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = vec![working(1)];
+        app.threads = vec![working(1)].into();
         app.selected = Some(app.threads[0].id.clone());
         app.files.thread = app.selected.clone();
         app.open_file("big.md".into(), window, cx);
@@ -609,7 +609,7 @@ fn a_sub_thread_that_failed_to_load_is_asked_for_again(cx: &mut TestAppContext) 
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = vec![working(1), working(2)];
+        app.threads = vec![working(1), working(2)].into();
         app.threads[1].parent_id = Some(app.threads[0].id.clone());
         app.selected = Some(app.threads[0].id.clone());
         app.load_kids(cx);
@@ -644,7 +644,7 @@ fn the_open_chat_comes_first_and_settled_sub_threads_only_when_needed(cx: &mut T
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = (1..=5).map(working).collect();
+        app.threads = (1..=5).map(working).collect::<Vec<_>>().into();
         for t in &mut app.threads[1..] {
             t.parent_id = Some(ThreadId("t1".into()));
         }
@@ -688,7 +688,7 @@ fn a_nested_sub_thread_is_loaded_while_it_works_or_asks(cx: &mut TestAppContext)
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = (1..=6).map(working).collect();
+        app.threads = (1..=6).map(working).collect::<Vec<_>>().into();
         // 1 > 2 > 3, 4 and 5; 5 > 6.
         for (n, up) in [(2, 1), (3, 2), (4, 2), (5, 2), (6, 5)] {
             let t: &mut Thread = &mut app.threads[n - 1];
@@ -723,7 +723,7 @@ fn the_card_of_a_settled_sub_thread_has_its_reply_and_when_it_ran(cx: &mut TestA
         let env = app.envs[0].cfg.id.clone();
         app.envs[0].cmds = net;
         app.put_project(env, project("p", "t1"));
-        app.threads = vec![working(1), working(2)];
+        app.threads = vec![working(1), working(2)].into();
         let t = &mut app.threads[1];
         t.parent_id = Some(ThreadId("t1".into()));
         (t.status, t.settled_at) = (ThreadStatus::Idle, Some(1));
@@ -799,7 +799,7 @@ fn a_thread_needs_no_project(cx: &mut TestAppContext) {
         assert_eq!(app.ws_label(), "No folder");
 
         // Its newest thread stands for it, never a sub-thread or an archived one.
-        app.threads = (1..=4).map(working).collect();
+        app.threads = (1..=4).map(working).collect::<Vec<_>>().into();
         for t in &mut app.threads {
             t.project_id.0 = "none".into();
         }
@@ -840,7 +840,7 @@ fn a_new_thread_opens_empty_also_beside_one_main_thread(cx: &mut TestAppContext)
         for (id, main) in [("a", "t1"), ("b", "t2")] {
             app.put_project(env.clone(), project(id, main));
         }
-        app.threads = vec![working(1), working(2)];
+        app.threads = vec![working(1), working(2)].into();
         for (t, p) in app.threads.iter_mut().zip(["a", "b"]) {
             t.project_id.0 = p.into();
         }
@@ -948,7 +948,7 @@ fn a_long_diff_line_wraps_until_turned_off(cx: &mut TestAppContext) {
         }],
     };
     app.update(cx, |app, _| {
-        app.threads = vec![working(1)];
+        app.threads = vec![working(1)].into();
         app.selected = Some(app.threads[0].id.clone());
         app.settings.places = crate::place::Places::docked(&[PanelTab::Diff]);
         app.diff.files = vec![file];
@@ -1008,7 +1008,7 @@ fn the_window_can_be_dragged_with_and_without_a_thread(cx: &mut TestAppContext) 
         app.update(cx, |app, cx| {
             app.settings.places.show_dock(false);
             app.selected = threads.first().map(|t| t.id.clone());
-            app.threads = threads;
+            app.threads = threads.into();
             cx.notify();
         });
         cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -1042,7 +1042,7 @@ fn a_click_on_the_parents_name_opens_it_and_does_not_drag(cx: &mut TestAppContex
     };
     app.update(cx, |app, cx| {
         app.selected = Some(child.id.clone());
-        app.threads = vec![parent.clone(), child];
+        app.threads = vec![parent.clone(), child].into();
         cx.notify();
     });
     let mut widths = |w: f32| {
@@ -1070,7 +1070,7 @@ fn a_click_on_the_parents_name_opens_it_and_does_not_drag(cx: &mut TestAppContex
 fn a_working_agent_does_not_rebuild_the_window(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     app.update(cx, |app, cx| {
-        app.threads = (0..500).map(working).collect();
+        app.threads = (0..500).map(working).collect::<Vec<_>>().into();
         cx.notify();
     });
     let asked = cx.update(|window, cx| {
@@ -1138,7 +1138,7 @@ fn a_threads_menu_works_on_its_own_row(cx: &mut TestAppContext) {
     let (app, cx) = app(cx);
     cx.simulate_resize(gpui_kit::size(px(1000.), px(700.)));
     app.update(cx, |app, cx| {
-        app.threads = vec![working(1), working(2)];
+        app.threads = vec![working(1), working(2)].into();
         app.selected = Some(app.threads[1].id.clone());
         cx.notify();
     });
@@ -1172,7 +1172,8 @@ fn dropped_and_pasted_files_go_with_the_message(cx: &mut TestAppContext) {
         app.threads = vec![Thread {
             status: ThreadStatus::Idle,
             ..working(1)
-        }];
+        }]
+        .into();
         app.select(ThreadId("t1".into()), window, cx);
         app.input.update(cx, |i, cx| i.focus(window, cx));
         app.loading = false;
@@ -1266,4 +1267,48 @@ fn dropped_and_pasted_files_go_with_the_message(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(typed(cx), [two, three]);
     let _ = std::fs::remove_file(file);
+}
+
+/// `cargo test -p bunshn-desktop frame_time -- --ignored --nocapture`
+#[gpui_kit::test]
+#[ignore = "measures"]
+fn frame_time_with_many_threads(cx: &mut TestAppContext) {
+    use bunshn_protocol::ThreadOrigin;
+    let (app, cx) = main_window(cx);
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1600.), gpui_kit::px(1000.)));
+    for (n, asks) in [(201, false), (201, true), (1000, false), (1000, true)] {
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.put_project(env, project("p", "t1"));
+            // Each main thread has three below it.
+            let all = (1..=n).map(|i| {
+                let mut t = working(i);
+                t.status = ThreadStatus::Idle;
+                if i % 4 != 1 {
+                    t.parent_id = Some(ThreadId(format!("t{}", i - (i - 1) % 4)));
+                    t.origin = Some(ThreadOrigin::Agent);
+                }
+                t
+            });
+            app.threads = all.collect::<Vec<_>>().into();
+            app.threads[1].status = ThreadStatus::Working;
+            if asks {
+                app.threads[2].status = ThreadStatus::NeedsYou;
+            }
+            app.select(ThreadId("t1".into()), window, cx);
+            app.loading = false;
+            cx.notify();
+        });
+        let mut took = Vec::new();
+        for _ in 0..80 {
+            app.update(cx, |_, cx| cx.notify());
+            cx.update(|window, cx| {
+                let start = std::time::Instant::now();
+                window.draw(cx).clear(cx);
+                took.push(start.elapsed().as_secs_f64() * 1000.);
+            });
+        }
+        took.sort_by(f64::total_cmp);
+        eprintln!("{n} threads, one asks: {asks}: {:.2} ms", took[40]);
+    }
 }

@@ -234,7 +234,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, project("p", "t1"));
-            app.threads = vec![working(1)];
+            app.threads = vec![working(1)].into();
             app.settings.places = places;
             app.select(ThreadId("t1".into()), window, cx);
         });

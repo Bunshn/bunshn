@@ -343,7 +343,7 @@ mod tests {
         let id = ApprovalId("a".into());
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
             app.tl.items.push(Item::Approval(ApprovalItem::new(
                 id.clone(),
@@ -436,7 +436,7 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.select(thread_id.clone(), window, cx);
             load(app);
             app.ensure_question_inputs(window, cx);
@@ -594,7 +594,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = crate::net::Status::Connected;
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = bunshn_protocol::ThreadStatus::NeedsYou;
             app.select(bunshn_protocol::ThreadId("t1".into()), window, cx);
             app.tl.items.push(Item::Approval(ApprovalItem::new(

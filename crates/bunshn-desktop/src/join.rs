@@ -1007,7 +1007,7 @@ mod window_tests {
             app.put_project(local.clone(), crate::drawn::project("shop", "t1"));
             let mut main = crate::drawn::working(1);
             (main.project_id.0, main.status) = ("shop".into(), ThreadStatus::Idle);
-            app.threads = vec![main];
+            app.threads = vec![main].into();
             // One computer: nothing is asked, joined or tagged.
             app.ask_remotes(cx);
             assert_eq!(answer(&asked, "git@example.com:team/shop"), 0);

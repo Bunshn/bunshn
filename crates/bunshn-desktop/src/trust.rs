@@ -663,7 +663,7 @@ mod tests {
         app.update(cx, |app, _| {
             app.envs[0].cmds = cmds;
             app.projects = vec![drawn::project("p", "t1")];
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(here.clone());
         });
         let mut brought = SharedActions {
@@ -748,7 +748,7 @@ mod tests {
             app.envs[0].status = crate::net::Status::Connected;
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(here.clone());
             app.loading = false;
             app.open_project_settings(bunshn_protocol::ProjectId("p".into()), cx);

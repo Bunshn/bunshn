@@ -752,7 +752,7 @@ mod tests {
         let (app, cx) = drawn::app(cx);
         app.update(cx, |app, cx| {
             app.projects = vec![drawn::project("p", "t1")];
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(here());
             app.tl.apply(says(Role::User, "go"));
             for e in events {

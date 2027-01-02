@@ -358,7 +358,7 @@ mod tests {
             t.title = "Tidy up the parser".into();
             t.branch = Some("feature/a-branch-with-a-rather-long-name".into());
             app.selected = Some(t.id.clone());
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             cx.notify();
         });
         let mut widths = |w: f32| {

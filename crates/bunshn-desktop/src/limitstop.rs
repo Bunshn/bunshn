@@ -723,7 +723,7 @@ mod tests {
                 let env = app.envs[0].cfg.id.clone();
                 if app.threads.is_empty() {
                     app.put_project(env.clone(), drawn::project("p", "t1"));
-                    app.threads = vec![drawn::working(1)];
+                    app.threads = vec![drawn::working(1)].into();
                     app.threads[0].status = bunshn_protocol::ThreadStatus::Idle;
                     app.selected = Some(app.threads[0].id.clone());
                 }
@@ -764,7 +764,7 @@ mod tests {
                 installed(Provider::Codex),
             ]);
             app.put_project(env.clone(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(app.threads[0].id.clone());
             let event = Event::LimitStopChanged {

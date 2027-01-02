@@ -813,7 +813,7 @@ mod tests {
         let [here, other] = ["t1", "t2"].map(|id| ThreadId(id.into()));
         app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
-            app.threads = vec![drawn::working(1), drawn::working(2)];
+            app.threads = vec![drawn::working(1), drawn::working(2)].into();
             app.select(here.clone(), window, cx);
         });
         let file = |path: &str| FileDiff {
@@ -893,7 +893,7 @@ mod tests {
         let asked = || Item::message(Role::User, "Hello".into(), 0);
         app.update(cx, |app, _| {
             app.turns = vec![turn(1, Some(2)), turn(2, Some(0))];
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(app.threads[0].id.clone());
             let run = Run {
                 id: 7,

@@ -940,7 +940,7 @@ mod tests {
             app.envs[0].cmds = net;
             app.envs[0].status = Status::Connected;
             app.envs[0].harnesses = machine("a", Status::Connected, None).harnesses;
-            app.threads = (1..=3).map(drawn::working).collect();
+            app.threads = (1..=3).map(drawn::working).collect::<Vec<_>>().into();
             app.threads[1].model = Some("claude-fable-5".into());
             app.open_limit_lens(cx);
         });

@@ -116,6 +116,7 @@ mod suggest;
 mod takeover;
 mod terminal;
 mod theme;
+mod threads;
 mod timeline;
 mod tool_paste;
 mod tools;
@@ -227,7 +228,7 @@ struct BunshnApp {
     /// Environment that "Add project" adds to.
     add_env: env::EnvId,
     projects: Vec<Project>,
-    threads: Vec<Thread>,
+    threads: threads::Threads,
     /// Automations of every connected environment.
     automations: Vec<bunshn_protocol::Automation>,
     /// Prompts waiting for each thread's running turn to end, oldest first.
@@ -794,7 +795,7 @@ impl BunshnApp {
             goals: Default::default(),
             attached: Default::default(),
             autos: Default::default(),
-            threads: Vec::new(),
+            threads: Default::default(),
             selected: None,
             tl: TimelineState::default(),
             kids: subthread::Kids::default(),

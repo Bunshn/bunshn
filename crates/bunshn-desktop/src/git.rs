@@ -1679,7 +1679,7 @@ mod drawn_tests {
         let view = app.update_in(cx, |app, window, cx| {
             app.envs[0].cmds = cmds;
             app.projects = vec![crate::drawn::project("p", "t1")];
-            app.threads = vec![crate::drawn::working(1)];
+            app.threads = vec![crate::drawn::working(1)].into();
             app.selected = Some(here.clone());
             let file = DirtyFile {
                 path: "a".into(),

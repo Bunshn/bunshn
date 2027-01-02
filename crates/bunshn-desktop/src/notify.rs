@@ -633,7 +633,7 @@ mod tests {
         app.update_in(cx, |app, window, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = (1..4).map(drawn::working).collect();
+            app.threads = (1..4).map(drawn::working).collect::<Vec<_>>().into();
             app.threads[2].parent_id = Some(ThreadId("t2".into()));
             app.threads[2].origin = Some(ThreadOrigin::Spawn);
             app.selected = Some(ThreadId("t1".into()));

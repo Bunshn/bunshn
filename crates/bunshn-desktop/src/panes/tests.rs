@@ -67,7 +67,8 @@ fn rig(
         app.put_project(env, project("p", "t1"));
         app.threads = std::iter::once(working(1))
             .chain((2..2 + n).map(kid))
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         app.settings.sidebar_open = false;
         widen(app, width);
         app.select(tid(1), window, cx);

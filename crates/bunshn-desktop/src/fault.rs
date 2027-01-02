@@ -346,7 +346,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = Status::Connected;
             app.put_project(env.clone(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.threads[0].status = ThreadStatus::Idle;
             app.selected = Some(ThreadId("t1".into()));
             app.write_to(MessageTo::Thread(ThreadId("t1".into())), window, cx);
@@ -405,7 +405,7 @@ mod tests {
         app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env, drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(ThreadId("t1".into()));
             cx.notify();
         });

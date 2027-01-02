@@ -1357,7 +1357,7 @@ mod tests {
             t.project_id = ProjectId("p".into());
             t.workspace = Workspace::Main;
             app.selected = Some(t.id.clone());
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             app.open_in.found = Some(Rc::new(Found {
                 editors: vec![
                     Program {

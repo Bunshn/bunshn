@@ -1073,7 +1073,7 @@ mod tests {
             app.envs[0].cmds = cmds;
             app.envs[0].status = Status::Connected;
             app.projects = vec![drawn::project("p", "t1")];
-            app.threads = vec![drawn::working(1), drawn::working(2)];
+            app.threads = vec![drawn::working(1), drawn::working(2)].into();
             app.selected = Some(app.threads[0].id.clone());
             app.open_file_at("a.rs".into(), 0, 0, window, cx);
         });

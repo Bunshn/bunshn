@@ -2799,7 +2799,7 @@ mod drawn_tests {
             app.projects = vec![crate::drawn::project("p", "t1")];
             let mut t = crate::drawn::working(1);
             t.provider = provider;
-            app.threads = vec![t];
+            app.threads = vec![t].into();
             let now = now_ms();
             let act = ThreadActivity {
                 thread_id: ThreadId("t1".into()),
@@ -2856,7 +2856,8 @@ mod drawn_tests {
                 });
                 t
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         app.overview.data.insert(app.envs[0].cfg.id.clone(), acts);
         app.overview.version += 1;
         app.overview.span = Span::Week;

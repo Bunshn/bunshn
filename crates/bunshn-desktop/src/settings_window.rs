@@ -284,7 +284,7 @@ mod tests {
         let env = app.update(cx, |app, cx| {
             let env = app.envs[0].cfg.id.clone();
             app.put_project(env.clone(), drawn::project("p", "t1"));
-            app.threads = vec![drawn::working(1)];
+            app.threads = vec![drawn::working(1)].into();
             app.selected = Some(id.clone());
             app.loading = false;
             app.open_settings(Page::Appearance, cx);
