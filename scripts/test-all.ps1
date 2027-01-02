@@ -1,9 +1,10 @@
-# The full local run: format, clippy, build, then the tests with cargo-nextest and CI's profile,
-# in this checkout's own target/:
-#   pwsh -File scripts/test-all.ps1 [-Package bunshn-server,bunshn-protocol]
+# The local run before a pull request: format, clippy, build, then the tests with cargo-nextest and
+# CI's profile, in this checkout's own target/. Only the crates that the changes against origin/dev
+# can affect, chosen as CI does (affected.mjs); all of them if that is not known:
+#   pwsh -File scripts/test-all.ps1 [-All | -Package bunshn-server,bunshn-protocol]
 # Needs cargo-nextest (ci.yml `test` pins the version). Fails on a suite whose tests did not run.
 [CmdletBinding(PositionalBinding = $false)]  # a stray word is an error, not silently dropped
-param([string[]]$Package)
+param([string[]]$Package, [switch]$All)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
@@ -12,7 +13,17 @@ $env:CARGO_TARGET_DIR = Join-Path $root 'target'
 $cargo = Join-Path $HOME ('.cargo/bin/cargo' + ($IsWindows ? '.exe' : ''))  # plain `cargo` may be a broken shim
 # `pwsh -File` passes a,b as one word.
 $Package = @($Package -split ',' | Where-Object { $_ })
+if ($All -and $Package) { throw '-All or -Package, not both' }
 $scope = @(if ($Package) { $Package | ForEach-Object { '-p', $_ } } else { '--workspace' })
+if (-not $All -and -not $Package) {
+    $chosen = try { node scripts/affected.mjs local } catch { $null }
+    if ($LASTEXITCODE -or -not $chosen) { Write-Warning 'what changed is not known: testing everything' }
+    elseif ($chosen -eq 'none') {
+        Write-Host 'No crate in crates/ is affected by the changes against origin/dev: nothing to run here (phone and installers are tested on GitHub). -All runs every crate.'
+        exit 0
+    } else { $scope = @($chosen -split ' ') }
+}
+Write-Host "testing: $scope"
 $clock = [Diagnostics.Stopwatch]::StartNew()
 
 function Step($name, [scriptblock]$run) {

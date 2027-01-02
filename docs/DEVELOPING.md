@@ -34,7 +34,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace          # fake harnesses; real smokes are #[ignore]d
 ```
 
-Before a pull request, on Windows: `pwsh -File scripts/test-all.ps1` (needs
+Before a pull request, on Windows: `pwsh -File scripts/test-all.ps1`, which tests the crates your
+changes can affect (`-All`: every crate; needs
 [cargo-nextest](https://nexte.st)), and put the counts it prints in the description. GitHub covers
 Linux, macOS and the release path, and runs everything, Windows too, on `dev` pushes (what changed),
 weekly and for the label `full-ci` (all of it). It runs no Windows test on a pull request without that label.

@@ -4,6 +4,8 @@
 // Linux only, as Windows is tested on the developer's computer (scripts/test-all.ps1).
 // push: nothing, if this very tree has passed; else what changed since the last commit that passed.
 // Anything else, the label `full-ci`, a red weekly run, or any doubt: everything.
+// `node scripts/affected.mjs local`, for scripts/test-all.ps1: the cargo packages that this checkout's
+// changes against origin/dev can affect, uncommitted and new files too.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -165,7 +167,16 @@ function sinceLastPass(deps) {
   return affected(diff(last.head_sha), deps);
 }
 
+/** What `cargo` is to run for this checkout, as in `packages` of `outputs`. Throws when it is not known. */
+export function local(root, base = "origin/dev") {
+  const at = (...args) => git("-C", root, ...args).split("\n").filter(Boolean);
+  const [from] = at("merge-base", base, "HEAD");
+  const files = [...at("diff", "--name-only", "--no-renames", from, "--"), ...at("ls-files", "--others", "--exclude-standard")];
+  return outputs(affected(files, dependencies(root)), "pull_request").packages;
+}
+
 function main() {
+  if (process.argv[2] === "local") return console.log(local(git("rev-parse", "--show-toplevel")));
   const { GITHUB_EVENT_NAME: event, PR_NUMBER: pr } = process.env;
   let result = ALL;
   let full = event !== "pull_request";

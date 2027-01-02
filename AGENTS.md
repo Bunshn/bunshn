@@ -59,7 +59,7 @@ cargo test -p bunshn-server                                     # fake harnesses
 cargo test -p bunshn-server --test integration NAME
 cargo test -p bunshn-server --test integration -- end_to_end streamed_text round_trips turns_ user_queue_runs_in_order a_restart_does   # smoke set
 cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
-pwsh -File scripts/test-all.ps1                                 # everything, with counts (-Package CRATE)
+pwsh -File scripts/test-all.ps1                                 # crates the change can affect, with counts (-Package CRATE, -All)
 pwsh -File scripts/check.ps1                                    # optional: what CI checks; Linux through WSL
 pwsh -File scripts/try.ps1                                      # build and start beside the installed app, own data
 cargo run -p bunshn-server -- --data-dir DIR --addr 127.0.0.1:PORT   # never 7878: the installed Bunshn
@@ -80,7 +80,8 @@ cargo run -p bunshn-client --example drive --features smol -- --data-dir DIR --p
 | building | the new test only |
 | before review | changed modules + new tests + smoke set |
 | touched permissions, storage, protocol, `run_turn`, `steer`, `send_turn` | + the crate's full suite, once |
-| before a PR | `test-all.ps1`; result in the description |
+| before a PR | `test-all.ps1`, once; result in the description. Branches that go together: once on the combined tree, not on each |
+| never as a habit | `-All`: only when what changed cannot be trusted; `weekly.yml` runs everything |
 
 - Report command and count. `0 passed` is not a pass: check the filter.
 - One test per rule, lowest level that can fail. Logic: table of cases. Path: one integration test. Extend before adding.

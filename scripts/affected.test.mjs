@@ -1,9 +1,12 @@
 //   node --test scripts/affected.test.mjs
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { affected, dependencies, jobName, named, outputs, ranWindows } from "./affected.mjs";
+import { affected, dependencies, jobName, local, named, outputs, ranWindows } from "./affected.mjs";
 
 const deps = dependencies(fileURLToPath(new URL("..", import.meta.url)));
 const crates = (...n) => n.map((c) => `bunshn-${c}`).sort();
@@ -36,6 +39,37 @@ test("text runs nothing, the installers only their own tests", () => {
 
 test("the icons also run the installers' tests", () => {
   assert.equal(affected(["crates/bunshn-desktop/assets/icon/bunshn.ico"], deps).install, true);
+});
+
+test("a local run sees commits, uncommitted changes and new files", () => {
+  // A few KB, left for the system to clear.
+  const root = mkdtempSync(join(tmpdir(), "bunshn-affected-"));
+  const git = (...args) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
+  const put = (file, text) => {
+    mkdirSync(join(root, file, ".."), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  for (const [name, uses] of [["a", ""], ["b", 'bunshn-a = { path = "../bunshn-a" }\n'], ["c", ""]]) {
+    put(`crates/bunshn-${name}/Cargo.toml`, `[dependencies]\n${uses}`);
+    put(`crates/bunshn-${name}/src/lib.rs`, "");
+  }
+  put("mobile/core/Cargo.toml", "");
+  git("init", "-q", "-b", "dev");
+  git("add", ".");
+  git("commit", "-q", "-m", "base");
+  git("switch", "-q", "-c", "work");
+  const now = () => local(root, "dev");
+  assert.equal(now(), "none");
+  put("crates/bunshn-c/src/new.rs", "");
+  assert.equal(now(), "-p bunshn-c");
+  git("add", ".");
+  git("commit", "-q", "-m", "c");
+  assert.equal(now(), "-p bunshn-c");
+  put("crates/bunshn-a/src/lib.rs", "// changed");
+  assert.equal(now(), "-p bunshn-a -p bunshn-b -p bunshn-c");
+  put("Cargo.lock", "");
+  assert.equal(now(), "--workspace");
+  assert.throws(() => local(root, "gone"));
 });
 
 test("a dependency counts however it is written", () => {
