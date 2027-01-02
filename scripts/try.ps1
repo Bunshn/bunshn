@@ -5,7 +5,9 @@ $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'Windows only; elsewhere run: bunshn-desktop --instance test' }
 Set-Location (Join-Path $PSScriptRoot '..')
 $programs = 'bunshn-server', 'bunshn-desktop'
-$env:CARGO_INCREMENTAL = '0'  # not for release builds (scripts/new-worktree.ps1 turns it on)
+# As a release is built: a worktree's own config may say otherwise (scripts/new-worktree.ps1).
+$env:CARGO_INCREMENTAL = '0'
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = 'link.exe'
 $cargo = Join-Path $HOME '.cargo/bin/cargo.exe'  # plain `cargo` may be a broken shim
 & $cargo build --release --locked ($programs | ForEach-Object { '-p', $_, '--bin', $_ })
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
