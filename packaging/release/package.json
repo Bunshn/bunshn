@@ -4,8 +4,8 @@
   "type": "module",
   "devDependencies": {
     "@semantic-release/npm": "file:no-npm",
-    "conventional-changelog-conventionalcommits": "9.3.1",
-    "semantic-release": "25.0.9"
+    "conventional-changelog-conventionalcommits": "10.4.3",
+    "semantic-release": "26.0.3"
   },
   "overrides": {
     "@semantic-release/npm": "$@semantic-release/npm"
