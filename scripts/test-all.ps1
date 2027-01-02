@@ -13,12 +13,13 @@ $env:CARGO_TARGET_DIR = Join-Path $root 'target'
 $cargo = Join-Path $HOME ('.cargo/bin/cargo' + ($IsWindows ? '.exe' : ''))  # plain `cargo` may be a broken shim
 # `pwsh -File` passes a,b as one word.
 $Package = @($Package -split ',' | Where-Object { $_ })
+if ($All -and $Package) { throw '-All or -Package, not both' }
 $scope = @(if ($Package) { $Package | ForEach-Object { '-p', $_ } } else { '--workspace' })
 if (-not $All -and -not $Package) {
     $chosen = try { node scripts/affected.mjs local } catch { $null }
     if ($LASTEXITCODE -or -not $chosen) { Write-Warning 'what changed is not known: testing everything' }
     elseif ($chosen -eq 'none') {
-        Write-Host 'No crate is affected by the changes against origin/dev: nothing to test. -All tests everything.'
+        Write-Host 'No crate in crates/ is affected by the changes against origin/dev: nothing to run here (phone and installers are tested on GitHub). -All runs every crate.'
         exit 0
     } else { $scope = @($chosen -split ' ') }
 }

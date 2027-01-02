@@ -42,6 +42,7 @@ test("the icons also run the installers' tests", () => {
 });
 
 test("a local run sees commits, uncommitted changes and new files", () => {
+  // A few KB, left for the system to clear.
   const root = mkdtempSync(join(tmpdir(), "bunshn-affected-"));
   const git = (...args) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", ...args]);
   const put = (file, text) => {
