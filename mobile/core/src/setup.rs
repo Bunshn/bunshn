@@ -477,6 +477,17 @@ impl State {
     }
 
     /// What the open thread runs on, if it is made.
+    /// The agent of `to`, when it is known that nobody is signed in to it.
+    pub fn signed_out(&self, to: &MessageTo) -> Option<Provider> {
+        let provider = match to {
+            MessageTo::Thread(id) => self.thread(id)?.provider,
+            _ => self.setup(to)?.provider,
+        };
+        let plans = &self.offers.plans;
+        let (_, plan) = plans.iter().find(|(p, _)| *p == provider)?;
+        (signed_in(provider, plan) == Some(false)).then_some(provider)
+    }
+
     pub fn runs(&self) -> Option<Runs> {
         let t = self.open_thread()?;
         let s = like(t);
@@ -843,6 +854,22 @@ impl Inner {
         }
         // Which ones are installed.
         self.first_start();
+    }
+
+    /// Ask anew who is signed in to `provider`.
+    pub fn ask_account(&mut self, provider: Provider) {
+        let req = Request::PlanLimits {
+            provider,
+            again: true,
+            start: true,
+        };
+        self.state.offers.forget(std::slice::from_ref(&req));
+        self.learn(req, move |offers, r| {
+            if let Response::PlanLimits(l) = r {
+                offers.plans.retain(|(p, _)| *p != provider);
+                offers.plans.push((provider, l.state));
+            }
+        });
     }
 
     /// Before there is a thread: ask the computer which agents it has and who is signed in, and

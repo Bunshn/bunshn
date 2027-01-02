@@ -23,6 +23,16 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import uniffi.bunshn_mobile_core.Item
+import uniffi.bunshn_mobile_core.Part
+import uniffi.bunshn_mobile_core.Runs
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +98,47 @@ fun Again(app: App, online: Boolean) = Row(horizontalArrangement = Arrangement.s
     ) {
         Icon(painterResource(icon), null, Modifier.padding(end = 6.dp).size(15.dp))
         Text(text)
+    }
+}
+
+/** At the end of a turn that failed: why, in plain words, and the ways on. */
+@Composable
+fun Failed(app: App, item: Item.Again, online: Boolean) {
+    var details by rememberSaveable(item.said) { mutableStateOf(false) }
+    val colours = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(12.dp), color = colours.surfaceContainer, border = BorderStroke(1.dp, colours.outline)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(item.why)
+            if (details) Text(item.said, color = colours.onSurfaceVariant)
+            Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton({ details = !details }) { Text(if (details) "Hide details" else "Details") }
+                OutlinedButton({ app.core.tryAgain() }, enabled = online) { Text("Try again") }
+            }
+        }
+    }
+}
+
+/** Above the message box, which keeps what is typed. */
+@Composable
+fun SignedOut(app: App, name: String, command: String, runs: Runs?, online: Boolean) {
+    var others by rememberSaveable { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+    val colours = MaterialTheme.colorScheme
+    Surface(
+        Modifier.fillMaxWidth().padding(bottom = 6.dp), RoundedCornerShape(12.dp), colours.surfaceContainer,
+        border = BorderStroke(1.dp, colours.outline),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            Text("$name is signed out.")
+            Row(Modifier.align(Alignment.End), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (runs != null) TextButton({ others = true }, enabled = online) { Text("Use another agent") }
+                OutlinedButton({ clipboard.setText(AnnotatedString(command)) }) { Text("Copy sign-in command") }
+            }
+        }
+    }
+    if (others && runs != null) {
+        LaunchedEffect(Unit) { app.core.askPicks(Part.HARNESS) }
+        Sheet({ others = false }) { Agent(app, runs) }
     }
 }
 

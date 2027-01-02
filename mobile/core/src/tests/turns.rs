@@ -67,7 +67,7 @@ fn words(item: &Item) -> String {
         Item::Answered { question, yes, .. } => format!("{question} {yes}"),
         Item::Changed { files, .. } => format!("[{files} files]"),
         Item::Note { text } => format!("note: {text}"),
-        Item::Again => "again".into(),
+        Item::Again { .. } => "again".into(),
         other => format!("{other:?}"),
     }
 }

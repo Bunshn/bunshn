@@ -1,8 +1,10 @@
 //! What the chat screen draws.
 
 use bunshn_client::asks;
+use bunshn_client::choices::{harness_name, sign_in_command};
 use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
+    error_text, plain_error,
     PROJECT_ASK, Permit, Text, TextKind, allow_word, keys_note, may_always, may_load, permit,
     shorten,
 };
@@ -197,8 +199,10 @@ pub enum Item {
     Asks {
         ask: Ask,
     },
-    /// The last turn did not end well, and its message can be sent again: `Core::retry`.
-    Again,
+    /// The last turn did not end well. With a `why`, in plain words, it failed: `said` is what
+    /// the agent's program said, and `Core::try_again` goes on. Without, it was stopped, and its
+    /// message can be sent again: `Core::retry`.
+    Again { why: String, said: String },
 }
 
 /// What a thread is to the one above it.
@@ -348,6 +352,10 @@ pub struct Chat {
     pub items: Vec<Shown>,
     /// The last request that failed, "" if none.
     pub error: String,
+    /// The agent of this chat, when nobody is signed in to it: its name, else "". `sign_in`: the
+    /// words that sign in to it on the computer.
+    pub signed_out: String,
+    pub sign_in: String,
     /// What was said, in any chat, waits for this.
     pub hold: Option<Hold>,
     /// The agent's plan while some of it is left.
@@ -452,6 +460,16 @@ impl Inner {
             helper: None,
         };
         let mut items = self.laid_out(&its);
+        // The card of a failed turn says why: not its head too.
+        if idle && log.failed.as_ref().is_some_and(|e| e != "interrupted") {
+            let mut heads = items.iter_mut().rev().filter_map(|i| match &mut i.item {
+                Item::Turn { why, .. } => Some(why),
+                _ => None,
+            });
+            if let Some(why) = heads.next() {
+                why.clear();
+            }
+        }
         let mut last = |key, item| items.push(Shown::plain(key, item));
         if let Some(u) = starting.filter(|_| !part) {
             let item = Item::User {
@@ -464,8 +482,15 @@ impl Inner {
         if !part {
             waiting.into_iter().for_each(|w| last(w.key, w.item));
         }
-        if log.failed.is_some() && idle && log.last_said().is_some() {
-            last("again".to_owned(), Item::Again);
+        if let Some(e) = &log.failed
+            && idle
+            && log.last_said().is_some()
+        {
+            let (why, said) = match e.as_str() {
+                "interrupted" => Default::default(),
+                e => (plain_error(e), error_text(e)),
+            };
+            last("again".to_owned(), Item::Again { why, said });
         }
         fold(&mut items);
         let spot = at.row.map(|i| match &log.rows[i] {
@@ -504,6 +529,12 @@ impl Inner {
             first: log.earlier.filter(|_| self.online()),
             items,
             error: self.error.clone(),
+            signed_out: (self.state.open.as_ref())
+                .and_then(|to| self.state.signed_out(to))
+                .map_or_else(String::new, |p| harness_name(p).to_owned()),
+            sign_in: (self.state.open.as_ref())
+                .and_then(|to| self.state.signed_out(to))
+                .map_or_else(String::new, sign_in_command),
             hold: self.hold.clone(),
             plan: self.plan(),
             queued: self.state.queued.iter().filter(waits).map(queued).collect(),

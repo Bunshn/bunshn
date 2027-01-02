@@ -259,6 +259,8 @@ impl Inner {
             went: 0,
             items,
             error: String::new(),
+            signed_out: String::new(),
+            sign_in: String::new(),
             hold: None,
             plan: None,
             queued: Vec::new(),
