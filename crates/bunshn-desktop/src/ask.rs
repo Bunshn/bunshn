@@ -12,7 +12,6 @@ use bunshn_protocol::{ApprovalDecision, ApprovalId, Request, Unsent};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
-use crate::reports::Hold;
 use crate::windows::UpdateAt as _;
 use crate::{
     BunshnApp,
@@ -32,14 +31,13 @@ pub(crate) struct Asked {
     enter: Option<Instant>,
     /// Which of its questions each request shows.
     pub pages: HashMap<ApprovalId, usize>,
-    pub hold: Hold,
     pub(crate) cards: Rc<RefCell<Cards>>,
     /// The key that goes down now went to the open thread's own request.
     pub on_card: bool,
 }
 
-/// Where a request stands in the chat; `true`: on the card of a sub-thread.
-type Place = (ApprovalId, bool, Bounds<Pixels>);
+/// Where a request stands in the chat.
+type Place = (ApprovalId, Bounds<Pixels>);
 
 /// Where the cards that can be answered stand in the chat.
 #[derive(Default)]
@@ -62,11 +60,11 @@ impl Cards {
         let scrolled = std::mem::take(&mut self.scrolled);
         // The list may lay a card out twice: the last time counts.
         let mut now = self.last.iter().rev();
-        let under = now.find(|(.., at)| at.contains(&pointer) && view.contains(&pointer));
-        let Some((id, _, at)) = under else {
+        let under = now.find(|(_, at)| at.contains(&pointer) && view.contains(&pointer));
+        let Some((id, at)) = under else {
             return false;
         };
-        let Some((.., was)) = last.iter().find(|(i, ..)| i == id) else {
+        let Some((_, was)) = last.iter().find(|(i, ..)| i == id) else {
             return true;
         };
         let far = |a: Pixels, b: Pixels| (a - b).abs() > px(0.5);
@@ -109,7 +107,54 @@ fn shows(list: &ListState, row: usize) -> bool {
         .is_some_and(|card| whole(card, list.viewport_bounds()))
 }
 
+/// A request in a chat with `cards`: notes where it is.
+pub(crate) fn noted(
+    card: AnyElement,
+    ask: &crate::timeline::ApprovalItem,
+    cards: &Rc<RefCell<Cards>>,
+) -> Div {
+    let (cards, id) = (cards.clone(), ask.id.clone());
+    let note = canvas(
+        move |at, _, _| {
+            let drawn = &mut cards.borrow_mut().drawn;
+            drawn.retain(|(i, _)| *i != id);
+            drawn.push((id, at));
+        },
+        |_, _, _, _| {},
+    );
+    let note = note.absolute().inset_0().size_full();
+    div()
+        .debug_selector(|| "request".into())
+        .relative()
+        .child(card)
+        .children(ask.resolved.is_none().then_some(note))
+}
+
 impl BunshnApp {
+    /// Goes after the chat of a panel in the Sub-threads tool: turns the answers off for a moment
+    /// when a request has come under the pointer there.
+    pub(crate) fn watch_cards(
+        &self,
+        cards: &Rc<RefCell<Cards>>,
+        list: &ListState,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let (cards, list, app) = (cards.clone(), list.clone(), cx.weak_entity());
+        canvas(
+            move |_, window, cx| {
+                let at = window.mouse_position();
+                if cards.borrow_mut().laid(list.viewport_bounds(), at) {
+                    cx.defer(move |cx| {
+                        app.update(cx, |app, cx| app.moved(cx)).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_0()
+    }
+
     /// The row of the approval that Enter and Esc answer, and its key. The next question of a
     /// request must be seen first too.
     fn ask_row(&self) -> Option<(usize, u64)> {
@@ -122,34 +167,6 @@ impl BunshnApp {
             _ => false,
         })?;
         Some((row, hash(&format!("{} {page}", id.0))))
-    }
-
-    /// Goes on a card of the chat, over all of it: notes where that is.
-    pub(crate) fn note_card(&self, id: &ApprovalId, kid: bool) -> impl IntoElement + use<> {
-        let (cards, id) = (self.asked.cards.clone(), id.clone());
-        canvas(
-            move |at, _, _| {
-                let drawn = &mut cards.borrow_mut().drawn;
-                drawn.retain(|(i, ..)| *i != id);
-                drawn.push((id, kid, at));
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .inset_0()
-        .size_full()
-    }
-
-    /// The sub-thread's request whose card the pointer was on in the last frame.
-    pub(crate) fn pointed(&self, window: &Window) -> Option<ApprovalId> {
-        // Windows of a test are never hovered.
-        let here = window.is_window_hovered() || cfg!(test);
-        let pointer = window.mouse_position();
-        let here = here && self.tl_list.viewport_bounds().contains(&pointer);
-        let cards = self.asked.cards.borrow();
-        let mut kids = cards.last.iter().filter(|(_, kid, _)| here && *kid);
-        let under = kids.find(|(.., at)| at.contains(&pointer));
-        under.map(|(id, ..)| id.clone())
     }
 
     /// Goes after the chat list: notes on every frame which card is in view, and turns the answers
@@ -477,7 +494,7 @@ mod tests {
         };
         let slid = |last: &[Card], now: &[Card], view: [f32; 2], wide: [f32; 2], scrolled| {
             let place = |wide| {
-                move |&(id, top, high): &Card| (ApprovalId(id.into()), true, area(top, wide, high))
+                move |&(id, top, high): &Card| (ApprovalId(id.into()), area(top, wide, high))
             };
             let mut cards = Cards {
                 last: last.iter().map(place(wide[0])).collect(),

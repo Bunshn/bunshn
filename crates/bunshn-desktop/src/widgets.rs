@@ -1191,11 +1191,7 @@ impl BunshnApp {
         }
         if let Some(id) = text("thread") {
             let id = ThreadId(id);
-            // What works for this chat shows beside it.
-            return match self.threads_below().iter().any(|(_, t)| t.id == id) {
-                true => self.open_kid_panel(id, window, cx),
-                false => self.open_thread(id, window, cx),
-            };
+            return self.open_sub(&id, window, cx);
         }
         if let Some(turn) = text("turn") {
             self.pick_diff_turn(Some(TurnId(turn)));

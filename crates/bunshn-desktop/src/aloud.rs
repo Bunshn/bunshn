@@ -667,7 +667,6 @@ impl BunshnApp {
         if !(self.aloud.follow.get() && self.aloud.reveal.get()) {
             return;
         }
-        self.asked.hold.held.set(false);
         let is_it = |row: &crate::timeline::Row| matches!(row, crate::timeline::Row::Item(a) if a.key == r.key);
         let Some(row) = self.tl_rows.iter().position(|x| is_it(&x.row)) else {
             return;

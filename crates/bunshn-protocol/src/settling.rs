@@ -1,43 +1,59 @@
-//! What is settled along with a thread, the same for the server and every app.
+//! Which threads are main threads, and what is settled along with one: the same for the server and
+//! every app.
 
 use std::collections::HashSet;
 
-use crate::{Thread, ThreadId, ThreadOrigin};
+use crate::{Project, Thread, ThreadId, ThreadOrigin};
+
+/// Whether a thread is the main thread of a project that keeps only one (`Project::single_thread`).
+pub fn one_main(projects: &[Project]) -> impl Fn(&ThreadId) -> bool {
+    move |id| {
+        let its = |p: &Project| p.single_thread && p.default_thread_id == *id;
+        projects.iter().any(its)
+    }
+}
+
+/// Whether a thread is a main thread, which has a row of its own in the navigation: it has nothing
+/// above it, or was started by a project's only main thread (`one`, see [`one_main`]) or by the
+/// orchestrator, or is a fork of a main thread. A side chat is none. `by`: the thread with an id. An
+/// archived thread has nothing below it.
+pub fn is_main<'a>(
+    mut t: &'a Thread,
+    by: impl Fn(&ThreadId) -> Option<&'a Thread>,
+    one: impl Fn(&ThreadId) -> bool,
+) -> bool {
+    // A server may say anything, also a circle.
+    for _ in 0..64 {
+        let up = t.parent_id.as_ref().and_then(&by);
+        let Some(up) = up.filter(|up| !up.archived) else {
+            return true;
+        };
+        let orchestrator = up.projectless() && up.parent_id.is_none();
+        if (orchestrator || one(&up.id)) && t.origin != Some(ThreadOrigin::Side) {
+            return true;
+        }
+        if t.origin != Some(ThreadOrigin::Fork) {
+            return false;
+        }
+        t = up;
+    }
+    true
+}
 
 /// `top` and the threads below it that are settled with it: all but the forks of a main thread,
-/// which are main threads themselves, and what is below those. A main thread has no parent, was
-/// started by a project's main thread, or is a fork of a main thread. `default`: whether a thread
-/// is a project's main thread.
+/// which are main threads themselves, and what is below those. `one`: see [`one_main`].
 pub fn settled_with<'a>(
     threads: &'a [Thread],
-    default: impl Fn(&ThreadId) -> bool,
+    one: impl Fn(&ThreadId) -> bool,
     top: &ThreadId,
 ) -> Vec<&'a Thread> {
     let by = |id: &ThreadId| -> Option<&'a Thread> { threads.iter().find(|t| &t.id == id) };
-    let main = |mut t: &'a Thread| {
-        // A server may say anything, also a circle.
-        for _ in 0..16 {
-            let Some(up) = &t.parent_id else {
-                return true;
-            };
-            // The orchestrator is no project's, so no app has it as one's main thread.
-            let orchestrator = || by(up).is_some_and(|p| p.projectless() && p.parent_id.is_none());
-            if (default(up) || orchestrator()) && t.origin != Some(ThreadOrigin::Side) {
-                return true;
-            }
-            match by(up).filter(|_| t.origin == Some(ThreadOrigin::Fork)) {
-                Some(original) => t = original,
-                None => break,
-            }
-        }
-        false
-    };
     let mut all: Vec<&Thread> = by(top).into_iter().collect();
     let mut seen: HashSet<&ThreadId> = all.iter().map(|t| &t.id).collect();
     let mut next = 0;
     while let Some(&above) = all.get(next) {
         next += 1;
-        let forks_stay = main(above);
+        let forks_stay = is_main(above, by, &one);
         for k in threads {
             if k.parent_id.as_ref() == Some(&above.id)
                 && !(forks_stay && k.origin == Some(ThreadOrigin::Fork))

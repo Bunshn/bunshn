@@ -6253,8 +6253,8 @@ impl Store {
     /// The threads that settling `id` settles (`bunshn_protocol::settled_with`).
     pub(crate) fn settles_with(&self, id: &ThreadId) -> Result<Vec<String>, ProtoError> {
         let threads = self.threads()?;
-        let default = |id: &ThreadId| self.is_default(id).unwrap_or(false);
-        let all = bunshn_protocol::settled_with(&threads, default, id);
+        let one = bunshn_protocol::one_main(&self.projects()?);
+        let all = bunshn_protocol::settled_with(&threads, one, id);
         Ok(all.into_iter().map(|t| t.id.0.clone()).collect())
     }
 

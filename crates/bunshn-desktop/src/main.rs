@@ -306,7 +306,6 @@ struct BunshnApp {
     /// OS notifications waiting out the coalescing gap.
     notes: notify::Coalescer,
     pair_phone: pairphone::PairPhone,
-    collapsed: HashSet<ThreadId>,
     /// A project's menu was opened from its name: no tooltip over it until the pointer leaves.
     no_path_tip: bool,
     filter: Filter,
@@ -765,7 +764,6 @@ impl BunshnApp {
             data_dir,
             notes: Default::default(),
             pair_phone,
-            collapsed: HashSet::new(),
             no_path_tip: false,
             filter: Filter::All,
             group_sel,
@@ -2361,6 +2359,7 @@ impl Render for BunshnApp {
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);
+        self.permit_sync(cx);
         self.ensure_say(window, cx);
         let pal = theme::palette(cx);
         // Chat column width rules: the right dock shrinks first, then the sidebar collapses.
@@ -2418,10 +2417,8 @@ impl Render for BunshnApp {
             self.sync_find(cx);
             self.aloud_sync();
             self.follow_read();
-            self.hold_still(window);
             self.sync_timeline(v.status == ThreadStatus::Working);
             self.ask_helpers(cx);
-            self.asks_came(cx);
         }
         if max || in_overview || on_page {
             self.asked.cards.borrow_mut().hidden();
@@ -2442,7 +2439,6 @@ impl Render for BunshnApp {
                 .size_full()
                 .min_w_0()
                 .child(self.render_header(title, selected.as_ref(), cx))
-                .children(self.render_sub_tabs(selected.as_ref(), cx))
                 .child(
                     div()
                         .relative()
@@ -3012,7 +3008,7 @@ fn install_tray(view: WeakEntity<BunshnApp>, window: &mut Window, cx: &mut App) 
                     // A notification balloon was clicked: show its request, or its thread.
                     tray::TrayEvent::Open(id, ask) => {
                         view.update_at(cx, |app, window, cx| match ask {
-                            Some(ask) => app.go_to_ask((id, Some(ask)), window, cx),
+                            Some(_) => app.go_to_ask(&id, window, cx),
                             None => app.open_thread(id, window, cx),
                         })
                         .ok();

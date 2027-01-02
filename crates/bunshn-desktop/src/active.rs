@@ -1,27 +1,22 @@
-//! The strip above the message box: what waits for the user below the open chat, answered here, and
-//! the working line, which says what the chat does now and how much works below it.
+//! The strip above the message box: what waits for the user below the open chat (a permission with
+//! its buttons, and one line for the questions, which leads to them), and the working line, which
+//! says what the chat does now and how much works below it.
 
-use bunshn_client::asks::{Tree, waited};
-use bunshn_client::workers::{Kind, Mark, beside};
-use bunshn_protocol::Thread;
+use bunshn_client::asks::{name, waited};
+use bunshn_client::workers::Mark;
+use bunshn_protocol::ThreadId;
 use gpui_kit::component::{
     Sizable as _,
     button::{Button, ButtonVariants as _},
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::BunshnApp;
-use crate::below::way;
-use crate::cards::glyph;
-use crate::sidebar::icon;
-use crate::theme::{self, palette, text};
-use crate::timeline::{hash, now_ms};
+use crate::theme::{palette, text};
+use crate::timeline::now_ms;
 use crate::workers::dot;
 
 pub(crate) const ROW_H: f32 = 32.;
-/// The most requests with a row of their own.
-const MAX_ROWS: usize = 3;
 
 impl BunshnApp {
     /// The strip, or nothing when nothing works or waits.
@@ -31,16 +26,22 @@ impl BunshnApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         // A request shows in one place: a panel in sight has its own.
-        let mut waiting = self.waiting_here();
-        waiting.retain(|id| !self.kid_beside(id, cx));
+        let waiting = self.asking(cx);
         let line = self.working_line();
         let (lines, room) = self.lines_now(line.is_some());
-        let reads = self.below.open.is_some();
-        if waiting.is_empty() && line.is_none() && !reads {
-            return None;
-        }
         let pal = palette(cx);
         let asks = line.as_ref().is_some_and(|l| l.mark == Mark::NeedsYou);
+        let window_h = window.viewport_size().height.as_f32();
+        let below = if self.side_seen(crate::place::Strip::Below) {
+            crate::layout::below_height(self.settings.terminal_height, window_h)
+        } else {
+            0.
+        };
+        let height = window_h - below;
+        let permit = self.render_ask_open(height * 0.5, cx);
+        if waiting.is_empty() && line.is_none() && permit.is_none() {
+            return None;
+        }
         let strip = div()
             .id("active-threads")
             .flex()
@@ -49,47 +50,15 @@ impl BunshnApp {
             .mb(px(6.))
             .rounded(px(10.))
             .border_1()
-            .border_color(if !waiting.is_empty() || reads || asks {
+            .border_color(if !waiting.is_empty() || permit.is_some() || asks {
                 pal.warning
             } else {
                 pal.border
             })
             .overflow_hidden()
             .text_size(px(text::MD));
-        let window_h = window.viewport_size().height.as_f32();
-        let below = if self.side_seen(crate::place::Strip::Below) {
-            crate::layout::below_height(self.settings.terminal_height, window_h)
-        } else {
-            0.
-        };
-        let height = window_h - below;
-        if let Some(open) = self.render_ask_open(height * 0.5, cx) {
-            // The lines are gone, and with them the word that the pointer has left them.
-            self.work_held = None;
-            return Some(strip.child(open).into_any_element());
-        }
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for id in waiting.iter().take(MAX_ROWS) {
-            let t = self.threads.iter().find(|t| t.id == *id);
-            rows.extend(t.map(|t| self.render_waiting_row(t, cx)));
-        }
-        if let Some(next) = waiting.get(MAX_ROWS).cloned() {
-            let n = waiting.len() - MAX_ROWS;
-            let s = if n == 1 { "s" } else { "" };
-            let more = div()
-                .id("waiting-more")
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(ROW_H))
-                .px_3()
-                .cursor_pointer()
-                .hover(|s| s.bg(pal.card))
-                .on_click(cx.listener(move |app, _, _, cx| app.show_first_of(&next, cx)))
-                .child(dot(pal.warning_fg))
-                .child(format!("{n} more need{s} you"));
-            rows.push(more.into_any_element());
-        }
+        let mut rows: Vec<AnyElement> = permit.into_iter().collect();
+        rows.extend(self.render_asking(&waiting, cx));
         if let Some(l) = line {
             rows.extend(room.map(|n| self.render_lines(&lines, n, height * 0.3, cx)));
             rows.push(self.render_line(&l, !lines.is_empty(), room.is_some(), cx));
@@ -97,69 +66,55 @@ impl BunshnApp {
         Some(strip.children(rows).into_any_element())
     }
 
-    /// A thread below the open one that asks something: who, the first line of it and for how
-    /// long. All of it, and the buttons, come with "Answer".
-    fn render_waiting_row(&self, t: &Thread, cx: &mut Context<Self>) -> AnyElement {
+    /// The one line of the sub-threads that ask something: who and what, or how many. It leads to
+    /// the one that waits longest.
+    fn render_asking(&self, waiting: &[ThreadId], cx: &mut Context<Self>) -> Option<AnyElement> {
         let pal = palette(cx);
-        let kind = beside(t).map_or(Kind::SubThread.icon(), |(icon, _)| icon);
-        let key = hash(&t.id.0) as usize;
-        let path = Tree::new(&self.threads).path(&t.id, self.selected.as_ref(), &self.projects);
-        let line = self.first_line(&t.id);
-        let age = line.and_then(|l| waited(&l.id, now_ms()));
-        let id = t.id.clone();
-        let id2 = t.id.clone();
-        let quiet = |s: String| {
-            div()
-                .truncate()
-                .text_size(px(text::SM))
-                .text_color(pal.muted_fg)
-                .child(s)
+        let first = waiting.first()?;
+        let t = self.threads.iter().find(|t| t.id == *first)?;
+        let line = self.question_of(first);
+        let (who, what) = match waiting.len() {
+            1 => (
+                name(t),
+                line.map_or_else(|| "needs you".to_owned(), |l| format!("asks: {}", l.what)),
+            ),
+            n => (format!("{n} sub-threads"), "ask you something".to_owned()),
         };
-        div()
-            .id(("waiting", key))
-            .debug_selector(|| format!("waiting-{}", t.id.0))
+        let age = line.and_then(|l| waited(&l.id, now_ms()));
+        let (go, go2) = (first.clone(), first.clone());
+        let quiet = |s: String| div().truncate().text_color(pal.muted_fg).child(s);
+        let line = div()
+            .id("asking")
+            .debug_selector(|| "asking".into())
             .flex()
             .items_center()
             .gap(px(8.))
             .w_full()
-            .h(px(ROW_H))
+            .h(px(ROW_H + 4.))
             .px_3()
             .cursor_pointer()
             .hover(|s| s.bg(pal.card))
-            .on_click(cx.listener(move |app, _, _, cx| app.show_first_of(&id, cx)))
+            .on_click(cx.listener(move |app, _, window, cx| app.go_to_ask(&go, window, cx)))
             .child(dot(pal.warning_fg))
-            .child(glyph(kind, theme::glyph::MD, pal.foreground))
-            .child(way(&path, &pal).max_w(relative(0.55)).flex_shrink(1.))
             .child(
-                quiet(line.map_or_else(String::new, |l| match l.command {
-                    true => format!("$ {}", l.what),
-                    false => l.what.clone(),
-                }))
-                .when(line.is_some_and(|l| l.command), |d| {
-                    d.font_family(theme::mono())
-                })
-                .flex_1()
-                .min_w_0(),
+                div()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(who),
             )
-            .children(age.map(|s| quiet(s).flex_none()))
+            .child(quiet(what).flex_1().min_w_0())
+            .children(age.map(|s| quiet(s).flex_none().text_size(px(text::SM))))
             .child(
-                Button::new(("answer", key))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child("Answer")
-                            .child(icon("chevron-up")),
-                    )
-                    .ghost()
+                Button::new("asking-open")
+                    .label("Open")
+                    .primary()
                     .xsmall()
-                    .text_color(pal.primary)
-                    .on_click(cx.listener(move |app, _, _, cx| {
+                    .on_click(cx.listener(move |app, _, window, cx| {
                         cx.stop_propagation();
-                        app.show_first_of(&id2, cx)
+                        app.go_to_ask(&go2, window, cx)
                     })),
-            )
-            .into_any_element()
+            );
+        Some(line.into_any_element())
     }
 }

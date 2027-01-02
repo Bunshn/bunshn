@@ -239,8 +239,7 @@ impl State {
 
     /// The threads that work among `id` and what is settled with it.
     pub fn working_with(&self, id: &ThreadId) -> Vec<ThreadId> {
-        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
-        let all = bunshn_protocol::settled_with(&self.threads, default, id).into_iter();
+        let all = bunshn_protocol::settled_with(&self.threads, bunshn_protocol::one_main(&self.projects), id).into_iter();
         all.filter(|t| !t.archived && t.status == ThreadStatus::Working)
             .map(|t| t.id.clone())
             .collect()

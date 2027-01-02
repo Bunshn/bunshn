@@ -482,15 +482,11 @@ impl BunshnApp {
     }
 
     pub(crate) fn next_needing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.next_below(cx) {
-            // Its panel comes into view too, if it has one.
-            if let Some(id) = self.asked_shown().filter(|id| self.kids.panes.has(id)) {
-                self.open_kid_panel(id, window, cx);
-            }
+        if self.next_below(window, cx) {
             return;
         }
-        // Those are in the strip.
-        let below = self.waiting_here();
+        // Those had their turn.
+        let below = self.waiting_subs();
         let threads = &self.threads;
         let done = |t: &&Thread| t.archived || t.settled_at.is_some();
         // A sub-thread reports to the chat above it: what is new there is a bold title, no more.
@@ -510,12 +506,10 @@ impl BunshnApp {
         let needs: Vec<ThreadId> = needs.into_iter().map(|t| t.id.clone()).collect();
         let open = self.selected.as_ref().filter(|_| self.view == View::Chat);
         match next_up(&needs, &unread, open) {
-            Some(id) => self.open_thread(id, window, cx),
+            Some(id) => self.go_to_ask(&id, window, cx),
             // Round again.
             None if !below.is_empty() && self.view == View::Chat => {
-                if let Some(id) = self.selected.clone() {
-                    self.show_first(&id, cx);
-                }
+                self.go_to_ask(&below[0], window, cx);
             }
             None => {
                 let note = Notification::info("No other thread needs you");

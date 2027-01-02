@@ -370,20 +370,13 @@ fn a_request_shows_in_the_panel_while_it_is_in_sight(cx: &mut TestAppContext) {
         });
     });
     app.update(cx, |app, cx| {
-        assert!(
-            app.kid_ask(&app.threads[1], cx).is_none(),
-            "the panel has it"
-        );
         assert!(app.kid_beside(&tid(2), cx), "so the strip leaves it out");
     });
     app.update_in(cx, |app, window, cx| {
         app.set_panel_tab(PanelTab::Diff, window, cx);
     });
     app.update(cx, |app, cx| {
-        assert!(
-            app.kid_ask(&app.threads[1], cx).is_some(),
-            "the chat has it"
-        );
+        assert_eq!(app.asking(cx), [tid(2)], "the chat says so");
     });
 }
 

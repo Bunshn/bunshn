@@ -5,13 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use bunshn_client::review::split;
 use bunshn_client::words::{UNFINISHED, describe, ended_verb, error_text, one_line};
-use bunshn_client::workers::{Load, State, Worker, busy_deeper, is_helper};
+use bunshn_client::workers::{Load, State, Worker, busy_deeper, is_helper, is_worker};
 use bunshn_protocol::{
     MessageTo, Request, Response, Role, Thread, ThreadId, ThreadStatus, TurnInfo,
-};
-use gpui_kit::component::{
-    Sizable as _,
-    button::{Button, ButtonVariants as _},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -19,11 +15,13 @@ use gpui_kit::*;
 use crate::cards::{glyph, mono};
 use crate::msgbox::{MsgBox, Seat};
 use crate::panes::{Key, Open, Panes};
-use crate::reports::{Latest, placed};
 use crate::sidebar::spinner;
 use crate::theme::{Palette, palette};
-use crate::timeline::{ApprovalItem, Item, Kid, TimelineState, ToolItem, hash};
+use crate::timeline::{Item, Kid, Row, TimelineState, ToolItem, hash};
 use crate::{BunshnApp, TIMELINE_PAGE};
+
+/// The sub-threads that were started together, by the key of the first ([`hash`] of its id).
+pub(crate) type Batches = HashMap<u64, Vec<ThreadId>>;
 
 /// The selected thread's sub-threads as the chat shows them.
 #[derive(Default)]
@@ -34,6 +32,7 @@ pub(crate) struct Kids {
     pub brief: HashSet<ThreadId>,
     /// Each child's turns: how many, and when the latest ran.
     pub turns: HashMap<ThreadId, Vec<TurnInfo>>,
+    pub batches: Batches,
     /// The panels of the Threads tab.
     pub panes: Panes,
     /// How many agents were opened.
@@ -136,26 +135,48 @@ impl BunshnApp {
         kids
     }
 
-    /// The same, as the chat places them: in the order their latest turns began. One that has
-    /// `reported` since has no row.
-    pub(crate) fn kid_cards(&self, reported: &Latest) -> Vec<Kid<'_>> {
-        let mut kids: Vec<_> = self
-            .kid_threads()
-            .into_iter()
-            .map(|t| {
-                let turns = self.kids.turns.get(&t.id).map_or(&[][..], Vec::as_slice);
-                let last = reported.get(&hash(&t.id.0)).map(|(_, at)| *at);
-                let (at, row) = placed(t, turns, self.kid_questions(t), last);
-                Kid {
-                    id: &t.id.0,
-                    at,
-                    title: &t.title,
-                    row,
+    /// The same, as the chat places them: one row for those that were started in the same turn of
+    /// the user's, where the first of them was; a fork or a side chat has its own line.
+    pub(crate) fn kid_cards(&self) -> (Vec<Kid<'_>>, Batches) {
+        let asked = self.tl.items.iter().filter_map(|i| match i {
+            Item::Msg {
+                role: Role::User,
+                at,
+                steered: false,
+                ..
+            } if i.report().is_none() => Some(*at),
+            _ => None,
+        });
+        let asked: Vec<i64> = asked.collect();
+        let mut batches = Batches::new();
+        // The turn of the batch that grows, and its key.
+        let mut last: Option<(usize, u64)> = None;
+        let all = self.kid_threads().into_iter().map(|t| {
+            let key = hash(&t.id.0);
+            let row = match is_worker(t) {
+                false => Some(Row::Beside(key)),
+                true => {
+                    let turn = asked.partition_point(|at| *at <= t.created_at);
+                    let of = last.filter(|(n, _)| *n == turn).map_or(key, |(_, key)| key);
+                    last = Some((turn, of));
+                    batches.entry(of).or_default().push(t.id.clone());
+                    (of == key).then_some(Row::Subs(key, false))
                 }
-            })
-            .collect();
-        kids.sort_by_key(|k| k.at);
-        kids
+            };
+            Kid {
+                id: &t.id.0,
+                at: t.created_at,
+                title: &t.title,
+                row,
+            }
+        });
+        let mut kids: Vec<Kid> = all.collect();
+        for k in &mut kids {
+            if let Some(Row::Subs(key, open)) = &mut k.row {
+                *open = self.batch_open(*key, &batches[key]);
+            }
+        }
+        (kids, batches)
     }
 
     /// Ask for the chat of each sub-thread as far as it is needed and not here yet: of a settled
@@ -336,50 +357,6 @@ impl BunshnApp {
             });
         }
         self.show_pane(id, window, cx);
-    }
-
-    /// What a thread under the open one asks, unless its chat beside this one asks it already.
-    pub(crate) fn kid_ask(&self, t: &Thread, cx: &App) -> Option<&ApprovalItem> {
-        let needs = t.status == ThreadStatus::NeedsYou && !self.kid_beside(&t.id, cx);
-        let tl = self.kids.tl.get(&t.id).filter(|_| needs)?;
-        tl.first_approval()
-    }
-
-    /// The line under a thread's row that says who asks further down, with the way to answer.
-    pub(crate) fn kid_below(&self, t: &Thread, key: u64, cx: &mut Context<Self>) -> Option<Div> {
-        let pal = palette(cx);
-        let (who, below_n) = self.below_kid(&t.id);
-        let (who, under) = (who?, t.id.clone());
-        let more = match below_n {
-            0 | 1 => "needs you".to_owned(),
-            n => format!("and {} more need you", n - 1),
-        };
-        let answer = Button::new(("kid-answer", key as usize))
-            .label("Answer")
-            .ghost()
-            .xsmall()
-            .text_color(pal.primary)
-            .on_click(cx.listener(move |app, _, _, cx| app.show_first(&under, cx)));
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .h(px(32.))
-                .pl(px(36.))
-                .pr_3()
-                .child(crate::workers::dot(pal.warning_fg))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(who),
-                )
-                .child(div().flex_none().text_color(pal.muted_fg).child(more))
-                .child(div().flex_1())
-                .child(answer),
-        )
     }
 
     /// The last row of a helper: the spinner while its call runs, why it ended if not well.
@@ -590,7 +567,10 @@ impl BunshnApp {
                     line.into_any_element()
                 }
             }
-            (Some(Item::Approval(a)), _) => self.render_approval(a, Some(t), cx),
+            (Some(Item::Approval(a)), _) => {
+                let card = self.render_approval(a, Some(t), cx);
+                crate::ask::noted(card, a, &p.cards).into_any_element()
+            }
         };
         self.chat_row().pb(px(8.)).child(row).into_any_element()
     }

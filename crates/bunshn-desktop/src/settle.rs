@@ -114,8 +114,11 @@ impl BunshnApp {
 
     /// The thread `id` and what is settled with it.
     fn settled_with(&self, id: &ThreadId) -> Vec<&Thread> {
-        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
-        let mut all = bunshn_protocol::settled_with(&self.threads, default, id);
+        let mut all = bunshn_protocol::settled_with(
+            &self.threads,
+            bunshn_protocol::one_main(&self.projects),
+            id,
+        );
         all.retain(|t| !t.archived);
         all
     }
@@ -344,24 +347,18 @@ mod tests {
     /// The buttons of a row show as you point at it: one under the pointer that came for the
     /// number would settle a thread that works.
     #[gpui_kit::test]
-    fn the_buttons_of_a_row_leave_its_count_and_fold_free(cx: &mut TestAppContext) {
-        use crate::settings::SubThreads;
+    fn the_buttons_of_a_row_leave_its_count_free(cx: &mut TestAppContext) {
         let (app, sent, cx) = app(cx);
-        for (shown, kids) in [
-            (SubThreads::Folded, 2),
-            (SubThreads::Nested, 2),
-            (SubThreads::Nested, 120),
-        ] {
+        for kids in [2, 120] {
             app.update(cx, |app, cx| {
-                app.settings.sub_threads = shown;
                 app.selected = None;
                 app.threads = vec![drawn::working(1)];
                 app.threads.extend((2..kids + 2).map(|n| {
                     let mut kid = drawn::working(n);
                     kid.parent_id = Some(ThreadId("t1".into()));
+                    kid.status = bunshn_protocol::ThreadStatus::NeedsYou;
                     kid
                 }));
-                app.collapsed.insert(ThreadId("t1".into()));
                 cx.notify();
             });
             cx.run_until_parked();
@@ -371,14 +368,10 @@ mod tests {
             let acts = cx
                 .debug_bounds("row-acts-t1")
                 .expect("the buttons are drawn");
-            assert!(
-                acts.right() <= count.left(),
-                "{shown:?} {kids}: {acts:?} {count:?}"
-            );
+            assert!(acts.right() <= count.left(), "{kids}: {acts:?} {count:?}");
             cx.simulate_click(count.center(), Default::default());
-            assert!(settled(&sent).is_empty(), "{shown:?} {kids}");
+            assert!(settled(&sent).is_empty(), "{kids}");
         }
-        assert!(cx.debug_bounds("row-fold-t1").is_some());
     }
 
     /// Nothing is settled over work that goes on without a word about it.
@@ -429,9 +422,9 @@ mod tests {
             app.threads.extend((2..122).map(|n| {
                 let mut kid = drawn::working(n);
                 kid.parent_id = Some(ThreadId("t1".into()));
+                kid.status = bunshn_protocol::ThreadStatus::NeedsYou;
                 kid
             }));
-            app.collapsed.insert(ThreadId("t1".into()));
             cx.notify();
         });
         cx.run_until_parked();

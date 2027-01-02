@@ -461,8 +461,11 @@ impl BunshnApp {
         if !self.autos.tracking.contains(env) {
             return Vec::new();
         }
-        let default = |id: &ThreadId| self.projects.iter().any(|p| &p.default_thread_id == id);
-        let all = bunshn_protocol::settled_with(&self.threads, default, id);
+        let all = bunshn_protocol::settled_with(
+            &self.threads,
+            bunshn_protocol::one_main(&self.projects),
+            id,
+        );
         let below = |id: &ThreadId| all.iter().any(|t| &t.id == id);
         let ends = |a: &&Automation| inside(a).is_some_and(below);
         self.automations.iter().filter(ends).cloned().collect()

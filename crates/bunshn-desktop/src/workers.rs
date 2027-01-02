@@ -31,6 +31,8 @@ pub(crate) type Lines = Vec<(usize, Worker)>;
 const LINE_H: f32 = 28.;
 /// The rows of the Work card that are over; the others are in the chat.
 const FINISHED: usize = 30;
+/// The most sub-threads started together with a line in the chat; the tool has all.
+const SUBS: usize = 12;
 /// And how many a click on the rest adds: each is drawn, on screen or not.
 const MORE: usize = 200;
 
@@ -143,6 +145,8 @@ impl BunshnApp {
             return Work::default();
         };
         let works = workers::works_below(&self.threads);
+        let asks = self.threads.iter().any(bunshn_client::asks::waits);
+        let nav = self.nav();
         let kids = workers::under(top, &self.threads);
         let kids = kids.into_iter().map(|(t, up)| (t, Some(up)));
         let mut all = Vec::new();
@@ -153,7 +157,7 @@ impl BunshnApp {
             };
             if let Some(up) = up {
                 let below = (
-                    self.below_kid(&t.id).1,
+                    if asks { nav.waiting(&t.id).len() } else { 0 },
                     works.get(&t.id).copied().unwrap_or(0),
                 );
                 let differs = apart(t, up, &self.projects, |p| {
@@ -238,13 +242,14 @@ impl BunshnApp {
         })
     }
 
-    /// The question that the reply of a finished sub-thread ends on.
-    fn asks_back(&self, id: &ThreadId) -> Option<String> {
-        let t = self.threads.iter().find(|t| t.id == *id)?;
-        let tl = self.kids.tl.get(id)?;
-        let over = t.status == ThreadStatus::Idle && tl.turn_error.is_none();
-        let question = over.then(|| self.says(t, tl).1)?;
-        (!question.is_empty()).then_some(question)
+    /// Whether each of these sub-threads has its line: once all are done, unless the user says so.
+    pub(crate) fn batch_open(&self, key: u64, kids: &[ThreadId]) -> bool {
+        let said = self.tl.group_open.get(&key).copied();
+        said.unwrap_or_else(|| self.batch_over(kids))
+    }
+
+    fn batch_over(&self, kids: &[ThreadId]) -> bool {
+        (kids.iter()).all(|id| self.work_of(id).is_none_or(|w| w.state.over()))
     }
 
     /// The row that stands for a step of the open chat, if it began a worker.
@@ -269,10 +274,8 @@ impl BunshnApp {
 
     /// The row may fold away behind newer ones.
     pub(crate) fn worker_folds(&self, row: u64) -> bool {
-        self.worker(row).is_some_and(|w| {
-            let done = matches!(w.state, State::Done | State::Stopped);
-            done && w.thread().is_none_or(|id| self.asks_back(id).is_none())
-        })
+        let w = self.worker(row);
+        w.is_some_and(|w| matches!(w.state, State::Done | State::Stopped))
     }
 
     /// The line of the open chat above the message box.
@@ -526,7 +529,7 @@ impl BunshnApp {
     /// helper's steps. Where those are not known, the row unfolds what it was asked and said.
     fn open_worker(&mut self, of: &Of, window: &mut Window, cx: &mut Context<Self>) {
         match of {
-            Of::Thread(id) => self.open_kid_panel(id.clone(), window, cx),
+            Of::Thread(id) => self.open_sub(id, window, cx),
             Of::Command(run) => self.show_terminal(*run, cx),
             Of::Helper(call) => {
                 let top = self.selected.clone();
@@ -554,7 +557,7 @@ impl BunshnApp {
     ) {
         let own = self.selected.as_ref() == Some(&under);
         self.show_in_main(window, cx, move |app, window, cx| match &of {
-            Of::Thread(id) => app.select(id.clone(), window, cx),
+            Of::Thread(id) => app.open_sub(id, window, cx),
             Of::Helper(call)
                 if app.helpers.opens(&under, call) && app.chat_of(&under).is_some() =>
             {
@@ -567,22 +570,11 @@ impl BunshnApp {
         })
     }
 
-    /// One row of a block in the chat, with what it asks or shows under it.
+    /// A helper or a command: one row of a block in the chat.
     pub(crate) fn render_worker(&self, row: u64, edge: Edge, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let Some(w) = self.worker(row) else {
             return div().into_any_element();
-        };
-        let thread = w
-            .thread()
-            .and_then(|id| self.threads.iter().find(|t| t.id == *id));
-        let question = w.thread().and_then(|id| self.asks_back(id));
-        let ask = thread.and_then(|t| self.kid_ask(t, cx));
-        let line = match &question {
-            // It is whole below.
-            Some(q) if *q == w.line => "",
-            _ if ask.is_some() => "needs you",
-            _ => &w.line,
         };
         let step = match &w.of {
             Of::Helper(call) => self.tl.items.iter().find_map(|i| match i {
@@ -591,14 +583,11 @@ impl BunshnApp {
             }),
             _ => None,
         };
-        let news = self.news(w);
-        let (of, go) = (w.of.clone(), w.thread().cloned());
+        let of = w.of.clone();
         let time = w.time(now_ms());
-        let group = SharedString::from(format!("worker-{row}"));
         let head = div()
             .id(("worker", row as usize))
             .debug_selector(|| format!("worker-{}", w.title))
-            .group(group.clone())
             .flex()
             .items_center()
             .gap(px(10.))
@@ -608,23 +597,10 @@ impl BunshnApp {
             .hover(|s| s.bg(pal.card))
             .on_click(cx.listener(move |app, _, window, cx| app.open_worker(&of, window, cx)))
             .child(kind_icon(w, &pal))
-            .child(title(w, news).max_w(relative(0.5)))
-            .child(about(w, line, &pal).flex_1())
-            .when_some(go, |d, id| {
-                let open = Button::new(("worker-open", row as usize))
-                    .icon(icon("maximize-2"))
-                    .ghost()
-                    .xsmall()
-                    .tooltip("Open sub-thread")
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        cx.stop_propagation();
-                        app.open_thread(id.clone(), window, cx)
-                    }));
-                let hidden = div().opacity(0.).group_hover(group, |s| s.opacity(1.));
-                d.child(hidden.child(open))
-            })
+            .child(title(w, None).max_w(relative(0.5)))
+            .child(about(w, &w.line, &pal).flex_1())
             .children((!time.is_empty()).then(|| small(time, &pal)))
-            .child(state_mark(w.state, news == Some(false), &pal));
+            .child(state_mark(w.state, false, &pal));
         div()
             .relative()
             .flex()
@@ -640,41 +616,166 @@ impl BunshnApp {
                 d.child(line.bg(pal.border))
             })
             .child(head)
-            .when_some(question, |d, q| {
-                d.child(
-                    div()
-                        .pl(px(36.))
-                        .pr_3()
-                        .pb(px(10.))
-                        .text_size(px(text::SM))
-                        .child(q),
-                )
-            })
             .when_some(step, |d, t| {
                 d.child(div().pl(px(16.)).pr_3().child(self.step_body(t, &pal)))
             })
-            .when_some(thread, |d, t| {
-                let its = self.documents(t).into_iter().zip(row..);
-                let its = its.map(|(place, key)| self.card_document(key, &t.id, &place, false, cx));
-                let its: Vec<_> = its.collect();
-                d.children((!its.is_empty()).then(|| {
-                    let its = div().flex().flex_col().gap(px(6.)).children(its);
-                    its.pl(px(36.)).pr_3().pb(px(10.))
-                }))
-                .children(self.render_pull_line(t, row, cx))
-                .children(self.kid_below(t, row, cx))
-            })
-            .when_some(ask.zip(thread), |d, (a, t)| {
-                d.child(
-                    div()
-                        .id(("kid-ask", row as usize))
-                        .pl(px(36.))
-                        .pr_3()
-                        .pb(px(10.))
-                        .child(self.render_approval(a, Some(t), cx)),
-                )
-            })
             .into_any_element()
+    }
+
+    /// Where sub-threads were started: one line that opens the tool. Once all are done it unfolds
+    /// to what came of each.
+    pub(crate) fn render_subs(&self, key: u64, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let pal = palette(cx);
+        let Some(kids) = self.kids.batches.get(&key).filter(|kids| !kids.is_empty()) else {
+            return div().into_any_element();
+        };
+        let (nav, n) = (self.nav(), kids.len());
+        // Those of a project's only main thread have their place in the navigation.
+        let listed = kids.iter().any(|id| nav.is_main(id));
+        let over = self.batch_over(kids);
+        let word = if listed { "thread" } else { "sub-thread" };
+        let s = if n == 1 { "" } else { "s" };
+        let said = match over {
+            true => format!("{n} {word}{s}"),
+            false => format!("Started {n} {word}{s}"),
+        };
+        let count = |is: &[State]| {
+            let all = kids.iter().filter_map(|id| self.work_of(id));
+            all.filter(|w| is.contains(&w.state)).count()
+        };
+        let (asks, works) = (
+            count(&[State::NeedsYou, State::Below]),
+            count(&[State::Working]),
+        );
+        let asks = (asks > 0).then(|| {
+            let verb = if asks == 1 { "needs" } else { "need" };
+            small(format!("{asks} {verb} you"), &pal).text_color(pal.warning_fg)
+        });
+        let works = (works > 0).then(|| small(format!("{works} working"), &pal));
+        let unfolds = over || listed;
+        let chevron = match unfolds && open {
+            true => "chevron-down",
+            false => "chevron-right",
+        };
+        let first = (kids.iter())
+            .find(|id| self.work_of(id).is_some_and(|w| !w.state.over()))
+            .or(kids.first())
+            .cloned();
+        let head = div()
+            .id(("subs", key as usize))
+            .debug_selector(|| "subs".into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(30.))
+            .px(px(6.))
+            .mx(px(-6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(pal.card))
+            .text_size(px(text::MD))
+            .on_click(cx.listener(move |app, _, window, cx| match &first {
+                Some(id) if !unfolds => app.open_sub(id, window, cx),
+                _ => {
+                    app.tl.group_open.insert(key, !open);
+                    cx.notify();
+                }
+            }))
+            .child(glyph(
+                Kind::SubThread.icon(),
+                theme::glyph::MD,
+                pal.muted_fg,
+            ))
+            .child(said)
+            .child(div().flex_1())
+            .children(asks)
+            .children(works)
+            .child(glyph(chevron, theme::glyph::MD, pal.muted_fg));
+        let lines = kids.iter().take(SUBS).filter(|_| open && unfolds);
+        let lines: Vec<AnyElement> = lines.filter_map(|id| self.render_sub(id, cx)).collect();
+        let more = n.saturating_sub(SUBS);
+        let rest = kids.get(SUBS).filter(|_| open && unfolds).cloned();
+        let rest = rest.map(|id| {
+            let button = Button::new(("subs-more", key as usize))
+                .label(format!("{more} more"))
+                .link()
+                .small()
+                .on_click(cx.listener(move |app, _, window, cx| app.open_sub(&id, window, cx)));
+            div().flex().pl(px(22.)).child(button)
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(head)
+            .children(lines)
+            .children(rest)
+            .into_any_element()
+    }
+
+    /// What came of one of them: a sentence, and its document.
+    fn render_sub(&self, id: &ThreadId, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let pal = palette(cx);
+        let w = self.work_of(id)?;
+        let t = self.threads.iter().find(|t| t.id == *id)?;
+        let key = hash(&id.0);
+        let line = match w.state {
+            State::Done | State::Ended => self.result_of(t).unwrap_or_else(|| w.line.clone()),
+            _ => w.line.clone(),
+        };
+        let news = self.news(w);
+        let time = w.worked(now_ms());
+        let document = self
+            .result_document(t)
+            .and_then(|place| self.document_link(key, t, place, cx));
+        let (go, failed) = (id.clone(), w.state == State::Failed);
+        let whole = line.clone();
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id(("sub", key as usize))
+                        .debug_selector(|| format!("sub-{}", t.title))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .ml(px(16.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(pal.card))
+                        .text_size(px(text::MD))
+                        .on_click(cx.listener(move |app, _, window, cx| {
+                            app.tell_read(&go);
+                            app.open_sub(&go, window, cx)
+                        }))
+                        .child(state_mark(w.state, news == Some(false), &pal))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(relative(0.4))
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(t.title.clone()),
+                        )
+                        .children((!time.is_empty()).then(|| small(time, &pal)))
+                        .child(
+                            div()
+                                .id(("sub-said", key as usize))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if failed { pal.error_fg } else { pal.muted_fg })
+                                .tooltip(crate::panel::tip(bunshn_client::words::visible(&whole)))
+                                .child(bunshn_client::words::visible(&line)),
+                        )
+                        .children(document),
+                )
+                .children(self.render_pull_line(t, key, cx))
+                .into_any_element(),
+        )
     }
 
     /// The first line of a block whose older rows are folded; a click shows them.
@@ -720,8 +821,7 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// A fork or a side chat: one plain line, as neither is work of this chat. What it asks is
-    /// answered under it.
+    /// A fork or a side chat: one plain line, as neither is work of this chat.
     pub(crate) fn render_beside(&self, row: u64, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let t = self.kid_threads().into_iter();
@@ -733,7 +833,6 @@ impl BunshnApp {
             true => crate::flow::side_label(t),
             false => word,
         };
-        let ask = self.kid_ask(t, cx);
         let id = t.id.clone();
         let mark = match t.status {
             ThreadStatus::Working => Some(spinner(&pal, theme::glyph::MD)),
@@ -751,21 +850,12 @@ impl BunshnApp {
             .hover(|s| s.opacity(0.8))
             .text_size(px(text::SM))
             .text_color(pal.muted_fg)
-            .on_click(
-                cx.listener(move |app, _, window, cx| app.open_kid_panel(id.clone(), window, cx)),
-            )
+            .on_click(cx.listener(move |app, _, window, cx| app.open_sub(&id, window, cx)))
             .child(glyph(glyph_name, theme::glyph::MD, pal.muted_fg))
             .child(div().flex_none().child(format!("{word} \u{b7}")))
             .child(div().min_w_0().truncate().child(t.title.clone()))
             .children(mark);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(div().flex().child(line))
-            .children(self.kid_below(t, row, cx))
-            .children(ask.map(|a| self.render_approval(a, Some(t), cx)))
-            .into_any_element()
+        div().flex().child(line).into_any_element()
     }
 
     /// The Work list, for the chat's panel, from an older server: in one line, and its rows.
@@ -803,23 +893,6 @@ impl BunshnApp {
         let left = left.map(|b| div().flex().child(b));
         let list = div().flex().flex_col().children(rows).children(left);
         Some((self.work.headline(), list.into_any_element()))
-    }
-
-    /// The Work list of the thread `top`, beside its chat.
-    pub(crate) fn open_work_list(
-        &mut self,
-        top: ThreadId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // The chat on screen cannot be left while dictating.
-        if self.selected.as_ref() != Some(&top) || self.view != crate::View::Chat {
-            self.open_thread(top.clone(), window, cx);
-            if self.selected.as_ref() != Some(&top) {
-                return;
-            }
-        }
-        self.open_card("subs", window, cx);
     }
 
     fn work_row(
@@ -1017,7 +1090,9 @@ mod tests {
             let rows = app.tl_rows.iter();
             let rows: Vec<_> = rows.map(|r: &TlRow| r.row).collect();
             let worker = |w: &Row| matches!(w, Row::Worker(..));
-            assert_eq!(rows.iter().filter(|r| worker(r)).count(), 3);
+            assert_eq!(rows.iter().filter(|r| worker(r)).count(), 2);
+            let subs = |r: &&Row| matches!(r, Row::Subs(_, false));
+            assert_eq!(rows.iter().filter(subs).count(), 1);
             assert_eq!(
                 rows.iter().filter(|r| matches!(r, Row::Beside(_))).count(),
                 1
@@ -1117,8 +1192,9 @@ mod tests {
             assert!(app.in_sight(PanelTab::Side));
         });
         click(cx, "line-Thread 2");
-        app.update(cx, |app, _| {
-            assert_eq!(app.selected, Some(ThreadId("t2".into())));
+        app.update(cx, |app, cx| {
+            assert_eq!(app.selected, Some(ThreadId("t1".into())));
+            assert!(app.kid_beside(&ThreadId("t2".into()), cx));
         });
     }
 
