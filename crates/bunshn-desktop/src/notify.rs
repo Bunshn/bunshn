@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use bunshn_client::words::{permit, visible};
-use bunshn_protocol::{ApprovalId, Event, GoalStatus, LimitStop, ThreadId};
+use bunshn_protocol::{ApprovalId, Event, GoalStatus, LimitStop, Thread, ThreadId, ThreadOrigin};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
@@ -321,6 +321,20 @@ impl BunshnApp {
         self.note(id, kind, what, None, window, cx);
     }
 
+    /// The agent of the thread above hears what comes of `t`, and tells the user. As on the server
+    /// (`hears` in its `automation.rs`).
+    fn reports(&self, t: &Thread) -> bool {
+        let above = self
+            .threads
+            .iter()
+            .find(|p| Some(&p.id) == t.parent_id.as_ref());
+        let Some(above) = above.filter(|_| bunshn_client::workers::is_worker(t)) else {
+            return false;
+        };
+        let one = bunshn_protocol::one_main(&self.projects);
+        t.origin == Some(ThreadOrigin::Agent) || above.auto_continue || one(&above.id)
+    }
+
     fn note(
         &mut self,
         id: &ThreadId,
@@ -339,14 +353,28 @@ impl BunshnApp {
         let Some(t) = self.threads.iter().find(|t| &t.id == id) else {
             return;
         };
-        if kind != Kind::NeedsYou && !crate::flow::own(t) {
+        // Of a sub-thread, only what nobody else tells the user.
+        let own = crate::flow::own(t);
+        let unheard = match kind {
+            Kind::NeedsYou => true,
+            Kind::Finished | Kind::GoalMet => false,
+            Kind::Failed | Kind::GoalStops => what != "interrupted" && !self.reports(t),
+            // No report says so.
+            Kind::GoesOn => true,
+            // The report waits until a stop is over that has an end.
+            Kind::Limit => {
+                let planned = self.stop_of(id).and_then(crate::limitstop::goes_on);
+                planned.is_some() || !self.reports(t)
+            }
+        };
+        if !own && !unheard {
             return;
         }
         let note = Note {
             thread_id: id.clone(),
-            title: match kind {
-                Kind::NeedsYou => way(&self.way_to(id, None)),
-                _ => line(&t.title),
+            title: match own && kind != Kind::NeedsYou {
+                true => line(&t.title),
+                false => way(&self.way_to(id, None)),
             },
             kind,
             what,
@@ -786,6 +814,46 @@ mod tests {
         assert_eq!(hear(&app, cx, vec![ended("t2", Some("no network"))]), said);
         set(&app, cx, |n| n.failed = false);
         assert_eq!(hear(&app, cx, vec![ended("t2", Some("no network"))]), []);
+    }
+
+    /// Its parent's agent may be told by a report; else nobody would know.
+    #[gpui_kit::test]
+    fn a_sub_thread_failed_and_nobody_else_hears_of_it(cx: &mut TestAppContext) {
+        let (app, cx) = app(cx);
+        let failed = one("Turn failed", "p › Thread 2 › Thread 3\nno network");
+        let hears =
+            |cx: &mut VisualTestContext| hear(&app, cx, vec![ended("t3", Some("no network"))]);
+        assert_eq!(hears(cx), failed);
+        assert_eq!(
+            hear(&app, cx, vec![ended("t3", None)]),
+            [],
+            "it is read later"
+        );
+        let stop = ended("t3", Some("interrupted"));
+        assert_eq!(hear(&app, cx, vec![stop]), [], "somebody stopped it");
+        let limited = hear(&app, cx, vec![limit("t3", None)]);
+        assert_eq!(limited.len(), 1);
+        hear(&app, cx, vec![over("t3")]);
+        // The parent goes on by itself with what its sub-threads say.
+        app.update(cx, |app, _| app.threads[1].auto_continue = true);
+        assert_eq!(hears(cx), []);
+        assert_eq!(hear(&app, cx, vec![limit("t3", None)]), []);
+        hear(&app, cx, vec![over("t3")]);
+        // A stop that ends by itself is reported to nobody before it does.
+        let planned = hear(&app, cx, vec![limit("t3", Some(i64::MAX))]);
+        assert_eq!(planned.len(), 1);
+        hear(&app, cx, vec![over("t3")]);
+        // A side chat reports to nobody.
+        app.update(cx, |app, _| {
+            app.threads[2].origin = Some(ThreadOrigin::Side)
+        });
+        assert_eq!(hears(cx).len(), 1);
+        // The agent above started it, and is owed what came of it.
+        app.update(cx, |app, _| {
+            app.threads[1].auto_continue = false;
+            app.threads[2].origin = Some(ThreadOrigin::Agent);
+        });
+        assert_eq!(hears(cx), []);
     }
 
     #[gpui_kit::test]

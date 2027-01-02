@@ -18,7 +18,7 @@ use gpui_kit::component::{
         BasePanel, BasePanelView, DockArea, DockEvent, DockSkin, InsertTarget, NodeId, Panel,
         PanelControl, PanelEvent, PanelId, panel_handle,
     },
-    menu::{DropdownMenu as _, PopupMenuItem},
+    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     notification::Notification,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -200,12 +200,25 @@ impl Panel for ThreadPane {
     fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
         let (app, key) = (self.app.clone(), self.key.clone());
         let close = Button::new("close-pane")
+            .debug_selector(|| "close-pane".into())
             .icon(icon("x"))
             .tooltip("Close")
             .on_click(move |_, window, cx| {
                 app.update(cx, |app, cx| app.close_pane(&key, window, cx));
             });
         Some(vec![close])
+    }
+
+    fn dropdown_menu(
+        &mut self,
+        menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> PopupMenu {
+        match &self.key {
+            Key::Thread(id) => crate::menus::panel_menu(&self.app, id, menu, cx),
+            Key::Agent(_) => menu,
+        }
     }
 
     fn inner_padding(&self, _: &App) -> bool {
@@ -1173,7 +1186,7 @@ impl BunshnApp {
             menu = menu.item(PopupMenuItem::label("Nothing working or recently finished"));
         }
         for (depth, t) in rows.shown {
-            menu = menu.item(its.menu_row(app, depth, t, now));
+            menu = menu.item(its.menu_row(app, depth, t, now, cx));
         }
         if !rows.finished.is_empty() {
             let label = format!("Finished ({})", rows.finished.len());
@@ -1182,7 +1195,7 @@ impl BunshnApp {
                 menu = menu.min_w(px(260.)).max_h(px(480.)).scrollable(true);
                 let its = app.read(cx);
                 for t in its.menu_rows().finished {
-                    menu = menu.item(its.menu_row(&app, 0, t, now));
+                    menu = menu.item(its.menu_row(&app, 0, t, now, cx));
                 }
                 menu
             });
@@ -1256,11 +1269,19 @@ impl BunshnApp {
         rows
     }
 
-    fn menu_row(&self, app: &Entity<Self>, depth: usize, t: &Thread, now: i64) -> PopupMenuItem {
+    fn menu_row(
+        &self,
+        app: &Entity<Self>,
+        depth: usize,
+        t: &Thread,
+        now: i64,
+        cx: &App,
+    ) -> PopupMenuItem {
         let w = self.thread_worker(t);
         let (title, time, read) = (t.title.clone(), w.time(now), t.unread_at.is_none());
         let (state, id, app) = (w.state, t.id.clone(), app.clone());
         let shown = self.kids.panes.has(&t.id);
+        let unsent = self.has_unsent(&t.id, cx);
         PopupMenuItem::element(move |_, cx| {
             let pal = palette(cx);
             div()
@@ -1271,6 +1292,11 @@ impl BunshnApp {
                 .pl(px(depth as f32 * 14.))
                 .child(crate::workers::state_mark(state, read, &pal))
                 .child(div().max_w(px(240.)).truncate().child(title.clone()))
+                .children(unsent.then(|| {
+                    icon("pencil")
+                        .with_size(gpui_kit::component::Size::Size(px(crate::theme::glyph::SM)))
+                        .text_color(pal.muted_fg)
+                }))
                 .child(div().flex_1())
                 .child(
                     div()
@@ -1351,7 +1377,9 @@ impl BunshnApp {
         .absolute()
         .size_full();
         let rows = key.clone();
-        let watch = self.watch_cards(&cards, &list, cx);
+        let waits = !read_only
+            && (self.kids.tl.get(&thread)).is_some_and(|tl| tl.pending_approval().is_some());
+        let watch = self.watch_cards(&cards, &list, waits, cx);
         let signed_out = self.render_signed_out(&seat, cx);
         let composer = view.map(|v| self.render_composer(&v, &seat, width, cx));
         let editor = (!read_only)

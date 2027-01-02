@@ -2243,7 +2243,9 @@ impl Core {
                 archived: t.archived,
                 asking: nav.waiting(&t.id).len() as u32,
                 unread: t.unread_at.is_some(),
-                failed: me.state.failed.contains(&t.id) && !me.state.limits.contains_key(&t.id),
+                failed: nav.marked(&t.id).iter().any(|t| {
+                    me.state.failed.contains(&t.id) && !me.state.limits.contains_key(&t.id)
+                }),
             },
         });
         rows.collect()
@@ -8582,6 +8584,35 @@ pub(crate) mod tests {
             thread_id: tid("kid"),
         };
         assert_eq!(asked, [settle, stop]);
+    }
+
+    /// Its own row is in the tool, so the main thread's says it.
+    #[test]
+    fn a_main_thread_says_that_one_below_it_failed() {
+        let phone = Phone::new(vec![]);
+        let mut kid = thread("kid", "p", 1);
+        kid.parent_id = Some(tid("a"));
+        phone.hear(NetMsg::Event(Event::ThreadCreated(kid.clone())));
+        let failed = || {
+            let rows = phone.core.threads(false, false, false).into_iter();
+            let mut its = rows.filter_map(|i| match i {
+                ListItem::Thread { id, failed, .. } if id == "a" => Some(failed),
+                _ => None,
+            });
+            its.next().expect("the main thread is listed")
+        };
+        assert!(!failed());
+        phone.hear(NetMsg::Event(Event::TurnCompleted {
+            thread_id: tid("kid"),
+            turn_id: TurnId("u".into()),
+            ok: false,
+            error: Some("no network".into()),
+            usage: None,
+        }));
+        assert!(failed());
+        kid.settled_at = Some(1);
+        phone.hear(NetMsg::Event(Event::ThreadUpdated(kid)));
+        assert!(!failed(), "put away");
     }
 
     #[test]

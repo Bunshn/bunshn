@@ -475,7 +475,7 @@ fn a_reply_lost_with_the_connection_is_said(cx: &mut TestAppContext) {
     app.update(cx, |app, cx| {
         app.on_reply(None, cx);
         // Taken before a render: the notice needs a part of the window that tests lack.
-        assert!(std::mem::take(&mut app.reply_lost));
+        assert_eq!(std::mem::take(&mut app.reply_lost).len(), 1);
         assert_eq!(app.error, None, "the reconnect would clear it");
     });
 }

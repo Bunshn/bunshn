@@ -617,6 +617,20 @@ impl BunshnApp {
         shown.or_else(|| self.documents(t).into_iter().next())
     }
 
+    /// What the user answered a sub-thread before its last report, in a line. What the agent passed
+    /// on for them has its own.
+    pub(crate) fn answered_line(&self, t: &Thread) -> Option<String> {
+        let key = hash(&t.id.0);
+        let mut reports = self.tl.items.iter().rev().filter_map(Item::report);
+        let r = reports.find(|r| r.kid == key)?;
+        let own = r.answers.iter().filter_map(|(question, answer)| {
+            let (answer, passed) = given(answer.as_ref()?);
+            (!passed).then(|| format!("{question} {answer}"))
+        });
+        let own: Vec<String> = own.collect();
+        (!own.is_empty()).then(|| format!("You answered: {}", own.join(" \u{b7} ")))
+    }
+
     /// What came of a sub-thread, in a sentence: of its last reply, with the question it ends on.
     pub(crate) fn result_of(&self, t: &Thread) -> Option<String> {
         let tl = self.kids.tl.get(&t.id)?;
@@ -1651,6 +1665,37 @@ mod tests {
         let id = ThreadId(uuid(100));
         assert!(app.read_with(cx, |app, cx| app.kid_beside(&id, cx)));
         assert_eq!(read_marks(&asked), [id]);
+    }
+
+    /// The report is no card here, so the line says what the user answered.
+    #[gpui_kit::test]
+    fn the_line_of_a_sub_thread_says_what_the_user_answered(cx: &mut TestAppContext) {
+        let passed = format!("{}No", bunshn_protocol::PASSED_ON);
+        let block = bunshn_protocol::report_answers(&[
+            ("Guests?".into(), Some("Yes".into())),
+            ("Tax?".into(), Some(passed)),
+            ("Old page?".into(), None),
+        ]);
+        let id = uuid(100);
+        let report = ChildReport {
+            title: "Work 100",
+            id: &id,
+            ok: true,
+            reply: Some("Ready."),
+            document: None,
+            answers: block.as_deref(),
+            why: None,
+        };
+        let messages = vec![
+            (Role::User, "Write it up".into()),
+            (Role::User, report.to_string()),
+        ];
+        let mut kid = sub(100, ThreadStatus::Idle);
+        kid.created_at = 61_000;
+        let (app, _asked, cx) = main_thread(vec![kid], messages, cx);
+        let said = app.read_with(cx, |app, _| app.answered_line(&app.threads[1]));
+        assert_eq!(said.as_deref(), Some("You answered: Guests? Yes"));
+        assert!(bounds("sub-answered-Work 100".into(), cx).is_some());
     }
 
     #[gpui_kit::test]

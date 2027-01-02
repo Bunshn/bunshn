@@ -550,3 +550,43 @@ fn the_menu_lists_the_active_first_and_folds_the_finished(cx: &mut TestAppContex
     assert_eq!(super::threads_label(0, 2), "Threads 2 working");
     assert_eq!(super::threads_label(1, 2), "Threads 1 needs you");
 }
+
+/// Behind the "…" of a panel is what the list offers for a thread.
+#[gpui_kit::test]
+fn a_panel_opens_its_thread_in_full_and_manages_it(cx: &mut TestAppContext) {
+    let (app, asked, cx) = rig(cx, 1, 700.);
+    app.update_in(cx, |app, window, cx| app.open_kid_panel(tid(2), window, cx));
+    draw(cx);
+    draw(cx);
+    let choose = |keys: &str, cx: &mut VisualTestContext| {
+        // The last of the buttons: the one to close, the one to enlarge, "…".
+        let close = cx.debug_bounds("close-pane").expect("the panel's buttons");
+        let more = close.center() + gpui_kit::point((close.size.width + px(4.)) * 2., px(0.));
+        cx.simulate_click(more, Default::default());
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        draw(cx);
+    };
+    // Open in full, Rename…, New sub-thread, Fork thread, Project settings…, Settle.
+    choose("down down enter", cx);
+    assert!(cx.update(|window, cx| {
+        use gpui_kit::component::WindowExt as _;
+        let asks = window.has_active_dialog(cx);
+        window.close_all_dialogs(cx);
+        asks
+    }));
+    draw(cx);
+    app.update(cx, |app, _| app.threads[1].status = ThreadStatus::Idle);
+    while asked.try_recv().is_ok() {}
+    choose("down down down down down down enter", cx);
+    let all = std::iter::from_fn(|| asked.try_recv().ok());
+    let settles = |c: Cmd| matches!(c.req, bunshn_protocol::Request::SettleThread { .. });
+    assert_eq!(all.map(settles).filter(|s| *s).count(), 1);
+    choose("down enter", cx);
+    assert_eq!(
+        app.read_with(cx, |app, _| app.selected.clone()),
+        Some(tid(2))
+    );
+}

@@ -652,6 +652,9 @@ impl BunshnApp {
             small(format!("{asks} {verb} you"), &pal).text_color(pal.warning_fg)
         });
         let works = (works > 0).then(|| small(format!("{works} working"), &pal));
+        let failed = count(&[State::Failed]);
+        let failed =
+            (failed > 0).then(|| small(format!("{failed} failed"), &pal).text_color(pal.error_fg));
         let unfolds = over || listed;
         let chevron = match unfolds && open {
             true => "chevron-down",
@@ -693,6 +696,7 @@ impl BunshnApp {
             .child(said)
             .child(div().flex_1())
             .children(asks)
+            .children(failed)
             .children(works)
             .child(glyph(chevron, theme::glyph::MD, pal.muted_fg));
         let lines = kids.iter().take(SUBS).filter(|_| open && unfolds);
@@ -777,6 +781,20 @@ impl BunshnApp {
                         )
                         .children(document),
                 )
+                .children(self.answered_line(t).map(|said| {
+                    let said = bunshn_client::words::visible(&said);
+                    div()
+                        .id(("sub-answered", key as usize))
+                        .debug_selector(|| format!("sub-answered-{}", t.title))
+                        .ml(px(44.))
+                        .mr(px(6.))
+                        .pb(px(4.))
+                        .truncate()
+                        .text_size(px(text::SM))
+                        .text_color(pal.muted_fg)
+                        .tooltip(crate::panel::tip(said.clone()))
+                        .child(said)
+                }))
                 .children(self.render_pull_line(t, key, cx))
                 .into_any_element(),
         )

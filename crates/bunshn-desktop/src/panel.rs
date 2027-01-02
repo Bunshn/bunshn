@@ -248,7 +248,8 @@ impl BunshnApp {
         let news = !open && self.offers.dots.iter().any(|(t, _)| docked(t));
         if self.boards.narrow {
             let thread = self.selected_thread();
-            let asks = open && thread.is_some_and(|t| crate::sidebar::Filter::NeedsYou.matches(t));
+            let own = thread.is_some_and(|t| crate::sidebar::Filter::NeedsYou.matches(t));
+            let asks = open && (own || self.asks_unseen(cx));
             let part = |id: &'static str, label: &'static str, on: bool, new: bool| {
                 div()
                     .id(id)
@@ -264,7 +265,10 @@ impl BunshnApp {
                     .when(on, |d| d.bg(pal.accent))
                     .cursor_pointer()
                     .child(label)
-                    .when(new, |d| d.child(dot(&pal)))
+                    .when(new, |d| {
+                        let dot = dot(&pal).debug_selector(move || format!("{id}-dot"));
+                        d.child(dot)
+                    })
                     .when(!on, |d| {
                         d.tooltip(tip(with_hint(label, Cmd::ToggleDetails, cx)))
                             .on_click(cx.listener(|app, _, window, cx| {
@@ -461,9 +465,6 @@ impl BunshnApp {
                     let place = places.place(t);
                     let out = place.is_some_and(|s| !s.is_main());
                     let new = dots.contains(&t);
-                    if t == PanelTab::Code {
-                        menu = menu.separator();
-                    }
                     menu = menu.item(
                         menu_item(label, new, out)
                             .icon(icon(t.glyph()))
