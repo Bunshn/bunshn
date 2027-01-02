@@ -1138,17 +1138,20 @@ impl Core {
         tokio::task::spawn_blocking(move || poll_pr(&store, &host, &thread_id))
     }
 
-    /// Every [`PR_POLL`], while a client is connected, re-read every open pull request.
+    /// Every [`PR_POLL`], re-read every open pull request; while no client is connected, only those
+    /// that a script wants to hear about.
     pub(crate) async fn poll_prs(self: Arc<Self>) {
         let mut tick = tokio::time::interval(PR_POLL);
         loop {
             tick.tick().await;
-            if lock(&self.clients).is_empty() {
-                continue;
-            }
-            let Ok(threads) = lock(&self.store).threads() else {
+            let alone = lock(&self.clients).is_empty();
+            let Ok(mut threads) = lock(&self.store).threads() else {
                 continue;
             };
+            if alone {
+                let heard = lock(&self.store).pulls_for_scripts(&threads);
+                threads.retain(|t| heard.contains(&t.id));
+            }
             for t in threads {
                 let open = t.pr.is_some_and(|p| p.state == PrState::Open);
                 // Merged by the host, and seen since by a look that tidies nothing up.

@@ -36,6 +36,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "
 portable-pty = "0.9.0"
 # The screen of a command that an agent runs, as text (runs.rs). Already in the tree via the desktop.
 alacritty_terminal = { version = "0.26.0", default-features = false }
+# The engine of scripts (luau.rs): Luau, built in from its sources.
+mlua = { version = "0.12.3", default-features = false, features = ["luau", "async"] }
 # The pairing QR code that `bunshn-server pair` prints for the phone app.
 qrcode = { version = "0.15.0", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

@@ -3,7 +3,8 @@
 use bunshn_client::asks;
 use bunshn_client::unsent::answers_in;
 use bunshn_client::words::{
-    PROJECT_ASK, Permit, Text, TextKind, may_always, may_load, permit, shorten,
+    PROJECT_ASK, Permit, Text, TextKind, allow_word, keys_note, may_always, may_load, permit,
+    shorten,
 };
 use bunshn_client::workers::{asker, folds, is_worker};
 use bunshn_protocol::{
@@ -240,8 +241,12 @@ pub struct Ask {
     pub settings: bool,
     /// Whether those can be loaded at all.
     pub loads: bool,
+    /// What the yes is called.
+    pub allow: String,
     /// The names of the keys that the user enters with a yes (`Core::allow_with_keys`).
     pub keys: Vec<String>,
+    /// Stands under them.
+    pub keys_note: String,
     pub questions: Vec<Question>,
     /// This is what was kept of it, so it cannot be answered.
     pub closed: bool,
@@ -778,7 +783,9 @@ impl Ask {
                 && !beyond::asks_beyond(&a.tool_name, &a.input_json),
             lasts: lasting(&a.input_json, at.project()),
             beyond,
+            allow: allow_word(&a.tool_name).to_owned(),
             keys: permit.keys,
+            keys_note: keys_note(&a.tool_name).to_owned(),
             questions: a.questions.iter().map(question).collect(),
             instead: String::new(),
             filled: 0,

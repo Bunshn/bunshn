@@ -43,7 +43,7 @@ Agents control other threads through an MCP server Bunshn gives every harness.
 | `scratchpad_write` | Adds a page (Markdown, tasks, Mermaid), or replaces one: that needs the `version` the agent read, and is refused when the page has changed since |
 | `scratchpad_edit` | Replaces one place on a page (`old_text` must be there exactly once), or adds at its end |
 | `widget_list` | The widgets of the caller's thread, and of its project with Project access; also what one is made of: places, sources, icons and an example of each part. With `id`, that widget's content |
-| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"` or `"pull-request"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state` |
+| `widget_put` | Puts a widget beside the chat, or replaces one of the caller's: `content`, or `source: "plan"` or `"pull-request"`. 64 KB, 500 rows, groups 4 deep; 20 for a thread, 50 for a project (needs Project access). What is refused is named with its place, such as `parts[0].rows[2].state`. With `script`, Luau keeps it up to date (below) |
 | `widget_configure` | Folds a widget of the caller's, or unfolds it |
 | `widget_remove` | Removes a widget of the caller's |
 | `layout_read` | Where the tools are in the computer's app that the user's last message to the thread, or to one above it, came from (`layout`), with the `tools` and `settings` that can be changed ([Layout](#layout)) |
@@ -258,3 +258,22 @@ Who may do what (`notes::Scopes`, `Store::must_wait`):
 - OpenCode 2.0.6 runs MCP tools through a code-mode `execute` tool (`tools.bunshn.spawn_thread(..)`); the adapter reads the Bunshn calls out of the code, and ACP approvals for Bunshn tools are renamed `bunshn__<tool>`.
 - The apps show Bunshn calls in words (`bunshn-client` `words.rs` `bunshn_call`): "Start a sub-thread?" with the prompt, "Waiting on “title”" in the work log.
 - A working thread with no text, tool or approval in flight for 2 minutes gets one note per turn: "No response from X …" (`automation.rs` `Stalls`).
+
+## Scripts of widgets
+
+`widget_put` takes `script` beside `content` (`widget_script.rs`; the engine is `luau.rs`, what it reaches `reach.rs`). Its `update(event, state)` returns the new content and, if it likes, a state of up to 16 KB.
+
+| Field | Meaning |
+|---|---|
+| `code` | Luau, at most 32 KB |
+| `fetch`, `run`, `keys` | hosts, exact commands, and names of keys with the host each goes to. The user is asked for what is new; a key is entered on the card and never seen by agent or script |
+| `on` | events: `turn.started`, `turn.ended`, `thread.created`, `thread.asks`, `queue.changed`, `goal.changed`, `plan.changed`, `files.changed`, `git.changed`, `pull.changed`, `check.failed` |
+| `every` | minutes, from 1 |
+
+- **Functions:** `fetch(url, options)`, `run(command)`, `threads()`, `json.encode`, `json.decode`, and Luau's own `math`, `string`, `table`, `utf8`, `bit32` and the clock of `os`. No files, network, programs, `require`, bytecode, `debug`, `coroutine`, `print`.
+- **Limits of a run:** 16 MB, 1 s of computing, 60 s in all, 50 calls, 4 scripts at once. `fetch`: https, 20 s, 1 MB. `run`: 30 s, 256 KB. Runs that events start are at least 3 s apart, and what came meanwhile is in `event.events`.
+- **Fetch** goes only to the public internet: the name is looked up by Bunshn, refused if any address is private or this computer's own, and curl connects to just those. Each redirect is checked again and needs its own right. No proxy is used. An answer over 256 KB comes as `text` only. Keys are taken out of every answer; a host that gets a key and sends it back in a form of its own could still tell the script.
+- **Plan mode:** a thread in it can put in only a script that computes. One that the user allowed before goes on.
+- **A failure** leaves the last content with its age, and a line above it. After 3 in a row the script stops until "Try again" or a new `widget_put`. A right taken back in Settings > Allowed stops it at once; a command that runs at that moment still ends by itself (30 s at most).
+- **Buttons:** `{"action": "run", "command"}` runs a command in the thread's terminal as the user's own act; `{"action": "script", "fn"}` calls a global function of the script, with what its choices and switches (`takes`) stand at in `event.values`; `run` takes none. Bunshn writes label and question. A yes counts once, for this button, these values, this chat, this command in this folder and this version of the script. In what a script made, `run` has to be one of its own commands.
+- **Not there:** a thread or tool being opened in an app, or an option changed: the server does not hear of these.

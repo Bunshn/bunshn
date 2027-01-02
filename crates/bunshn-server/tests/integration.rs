@@ -21696,8 +21696,12 @@ async fn nobody_but_the_user_gives_a_goal() {
         .rpc("tools/list", serde_json::json!({}))
         .await
         .to_string();
+    // The script of a widget hears that it changed, and no more.
     assert!(
-        !list.to_lowercase().contains("goal"),
+        !list
+            .to_lowercase()
+            .replace("goal.changed", "")
+            .contains("goal"),
         "no tool is about goals"
     );
 
@@ -28775,6 +28779,93 @@ async fn a_widget_reaches_each_app_and_what_one_sets_the_others_hear() {
             other => phone.absorb(other),
         }
     }
+    server.shutdown().await;
+}
+
+/// The user allows it once, with the key. Then it runs by itself, with no app there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_keeps_its_widget_up_to_date_with_no_app_open() {
+    use bunshn_client::widgets::{about, read};
+    use serde_json::json;
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    rig.prompt("[slow]").await;
+    let mut mcp = Mcp::start(&data, &mcp_token(&data, &rig.thread));
+    let code = r#"function update(event, state)
+        local out = run("echo built")
+        return { title = { text = event.name }, fact = out.out:sub(1, 5) }
+    end"#;
+    let put = json!({"content": {"title": {"text": "Builds"}}, "script": {"code": code,
+        "run": ["echo built"], "fetch": ["api.example.com"],
+        "keys": {"Builds": "api.example.com"}, "on": ["turn.ended"]}});
+    // Without the key, or after a no, there is no widget.
+    for key in ["", "sk-test-0123456789"] {
+        rig.events.clear();
+        let give = async {
+            let asked = rig
+                .wait_event(|e| matches!(e, Event::ApprovalRequested { .. }))
+                .await;
+            let card = format!("{asked:?}");
+            assert!(
+                card.contains("echo built") && card.contains("goes_to"),
+                "{card}"
+            );
+            let approval_id = approval_id(&asked);
+            let keys = vec![("Builds".to_owned(), bunshn_protocol::Secret(key.into()))];
+            rig.call(Request::AllowWithKeys { approval_id, keys }).await;
+        };
+        let (made, ()) = tokio::join!(mcp.tool("widget_put", put.clone()), give);
+        if key.is_empty() {
+            assert!(made.unwrap_err().contains("did not enter the key"));
+            assert!(widgets(&mut rig, Vec::new()).await.list.is_empty());
+            continue;
+        }
+        assert_eq!(made.unwrap()["script"], "ran");
+        assert!(
+            !format!("{:?}", rig.events).contains(key),
+            "no event has it"
+        );
+    }
+    let first = widgets(&mut rig, Vec::new()).await.list.remove(0);
+    let view = read(&first.content);
+    assert_eq!((&*view.title, &*view.fact), ("start", "built"));
+    let lines = match rig.call(Request::ListAllowed).await {
+        Response::Allowed(lines) => lines,
+        other => panic!("{other:?}"),
+    };
+    let kinds: Vec<_> = lines.iter().map(|l| &*l.kind).collect();
+    assert_eq!(kinds, ["fetch", "run", "key"]);
+    // The same again, with other code: nothing new to ask.
+    let mut same = put.clone();
+    same["id"] = first.id.clone().into();
+    same["script"]["code"] = code.replace("event.name", "'2 ' .. event.name").into();
+    let again = same.clone();
+    let same = mcp.tool("widget_put", same).await.unwrap();
+    let thread = rig.thread.clone();
+    assert_eq!(same["script"], "ran");
+    // In plan mode not even that.
+    let mode = |permission_mode| Request::SetThreadOptions {
+        thread_id: thread.clone(),
+        model: None,
+        permission_mode,
+    };
+    rig.call(mode(PermissionMode::Plan)).await;
+    let why = mcp.tool("widget_put", again).await.unwrap_err();
+    assert!(why.contains("plan mode"), "{why}");
+    rig.call(mode(PermissionMode::Default)).await;
+
+    // The turn ends, the app goes, and the script runs some seconds later.
+    let stop = Request::Interrupt {
+        thread_id: thread.clone(),
+    };
+    rig.call(stop).await;
+    drop(rig);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread).await;
+    let now = widgets(&mut rig, Vec::new()).await.list.remove(0);
+    assert_eq!(read(&now.content).title, "2 turn.ended");
+    assert!(about(&now.about).put > about(&first.about).put);
     server.shutdown().await;
 }
 

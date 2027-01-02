@@ -397,6 +397,13 @@ runs without asking you, and for what. Press the x and it asks again. A command 
 word and in the same folder, so a worktree asks again. "Everywhere" is offered only where a project's
 files cannot change what runs: never for `git` or a build. Plan mode asks all the same.
 
+**Widgets that keep themselves up to date.** An agent can give a widget a small script, which then
+runs without the agent and with the app closed: when a turn ends, or every few minutes. On its own it
+can only compute. Before it may fetch from a website, run a command or use a key, Bunshn asks you
+once; you type the key on the card, and neither the agent nor the script sees it. Settings > Allowed
+lists these too: press the x and the script stops. If it fails, the widget keeps its last content and
+says so, and after three failures in a row it stops until you press "Try again".
+
 **Questions.** When an agent asks you a question (Claude `AskUserQuestion`, Codex input
 requests), a question card shows the options: radio buttons, check boxes for multi-select, and
 an "Other" field where allowed. Several questions come one at a time: Next goes on, Back returns.

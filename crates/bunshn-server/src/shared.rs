@@ -1586,6 +1586,17 @@ impl Shared {
         asked.map(|_| ())
     }
 
+    /// The same, with the keys that `args` names in `keys`, which the user enters.
+    pub async fn confirm_with_keys(
+        &self,
+        thread: &ThreadId,
+        name: &str,
+        args: &Value,
+    ) -> Result<Vec<(String, Secret)>, String> {
+        self.ask(thread, name, args, format!("{name} {args}"), None)
+            .await
+    }
+
     /// The same, and whether the user said "always".
     pub async fn confirm_for_good(
         &self,

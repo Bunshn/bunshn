@@ -42,6 +42,7 @@ mod limited;
 mod limits;
 mod lookup;
 mod lsp;
+mod luau;
 mod marketplaces;
 pub mod mcp;
 mod merge;
@@ -62,6 +63,7 @@ mod provider;
 mod pull;
 mod pull_widget;
 mod questions;
+mod reach;
 mod rebase;
 mod repo_actions;
 mod resume;
@@ -89,6 +91,7 @@ mod transcribe;
 mod turn_clock;
 pub mod update;
 pub mod vault;
+mod widget_script;
 mod widgets;
 mod workspace;
 mod write;
@@ -1533,7 +1536,7 @@ impl Core {
             } => {
                 let runs = self.terminals.runs.clone();
                 self.blocking_ok(move |_| {
-                    let run = runs.begin_script(&thread_id, shell, &script)?;
+                    let run = runs.begin_script(&thread_id, shell, &script, None)?;
                     Ok(Response::Runs(vec![run]))
                 })
                 .await
@@ -2578,6 +2581,7 @@ impl Server {
         search::tend(Arc::downgrade(&core.store));
         core.reschedule();
         tokio::spawn(automation::run(core.clone()));
+        tokio::spawn(widget_script::tend(core.clone()));
         tokio::spawn(setup::tend(core.clone()));
         tokio::spawn(core.lsp.clone().reap());
         tokio::spawn(core.clone().poll_prs());

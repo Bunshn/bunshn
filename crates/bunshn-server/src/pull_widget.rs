@@ -81,7 +81,7 @@ struct How {
     keep_worktree: bool,
 }
 
-/// What a button of Bunshn's own is about to do.
+/// What a button is about to do that a client can also ask for by itself.
 pub(crate) struct Doing {
     pub thread: ThreadId,
     pub req: Request,
@@ -90,6 +90,21 @@ pub(crate) struct Doing {
     /// For `Watch::ask`: the press and all that it would do.
     pub what: String,
     keep: Option<How>,
+    /// Where a command runs, as the question has it: not where the thread has moved since.
+    pub folder: Option<String>,
+}
+
+impl Doing {
+    pub fn new(thread: &ThreadId, req: Request, ask: Option<String>, what: String) -> Self {
+        Doing {
+            thread: thread.clone(),
+            req,
+            ask,
+            what,
+            keep: None,
+            folder: None,
+        }
+    }
 }
 
 /// Whether [`Store::pulls_after`] has something to do after it.
@@ -711,11 +726,8 @@ impl Store {
         // All that it would do is in the request.
         let what = json!([press, format!("{req:?}"), ask]).to_string();
         Ok(Doing {
-            thread: thread.clone(),
-            req,
-            ask,
-            what,
             keep,
+            ..Doing::new(thread, req, ask, what)
         })
     }
 }
@@ -810,6 +822,15 @@ impl Core {
                 text,
                 confirm,
             }));
+        }
+        if let (Some(folder), Request::RunScript { shell, script, .. }) =
+            (&doing.folder, &doing.req)
+        {
+            let (folder, shell, script) = (folder.clone(), *shell, script.clone());
+            let (runs, thread) = (self.terminals.runs.clone(), doing.thread);
+            self.blocking_ok(move |_| runs.begin_script(&thread, shell, &script, Some(&folder)))
+                .await?;
+            return Ok(Response::WidgetPressed(WidgetPressed::Done));
         }
         let _busy = Busy::new(&self.store, &doing.thread)?;
         if let Some(how) = doing.keep {
@@ -954,7 +975,7 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use bunshn_client::widgets::{Kind, View};
     use bunshn_protocol::{MergeState, WidgetScope};
 
@@ -991,7 +1012,10 @@ mod tests {
     }
 
     /// One that its host merges in two ways, if `change` leaves it at that.
-    fn mergeable(states: &[CheckState], change: fn(&mut MergeState)) -> PullRequestDetails {
+    pub(crate) fn mergeable(
+        states: &[CheckState],
+        change: fn(&mut MergeState),
+    ) -> PullRequestDetails {
         let mut merge = MergeState {
             methods: vec![MergeMethod::Squash, MergeMethod::Merge],
             commits: Some(3),
@@ -1556,12 +1580,10 @@ mod tests {
         assert!(matches!(rig.s.press_widget(&watch, p), Ok(Step::Do(_))));
     }
 
-    /// A connection that may not send the request is not asked either, and its yes is none.
-    #[tokio::test]
-    async fn a_press_needs_the_right_of_its_request() {
-        let dir = crate::temp::temp_dir("pull-rights");
+    /// One without any agent.
+    pub(crate) async fn server(dir: &std::path::Path) -> crate::Server {
         let none = Some(dir.join("no-agent"));
-        let server = crate::Server::start(crate::Config {
+        crate::Server::start(crate::Config {
             data_dir: dir.join("data"),
             addr: "127.0.0.1:0".parse().unwrap(),
             claude_bin: none.clone(),
@@ -1578,7 +1600,14 @@ mod tests {
             timeouts: Default::default(),
         })
         .await
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A connection that may not send the request is not asked either, and its yes is none.
+    #[tokio::test]
+    async fn a_press_needs_the_right_of_its_request() {
+        let dir = crate::temp::temp_dir("pull-rights");
+        let server = server(&dir).await;
         let core = &server.core;
         let watch = {
             let mut s = lock(&core.store);

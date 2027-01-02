@@ -229,6 +229,8 @@ pub fn examples() -> Value {
             "do": {"action": "message", "say": "Look into the 3 open bugs"}},
         {"part": "button", "id": "site", "label": "Open the tracker",
             "do": {"action": "open", "web": "https://example.com/bugs"}},
+        {"part": "button", "id": "log", "label": "Log",
+            "do": {"action": "run", "command": "git log --oneline -5"}},
         {"part": "choice", "id": "which", "label": "Which", "value": "new",
             "options": [{"value": "new", "label": "Only new ones", "note": "3"},
                 {"value": "all", "label": "All"}]},
@@ -343,8 +345,9 @@ impl Check {
             Is::Id => {
                 let id = line(v, 64, false, path)?;
                 let name = id.as_str().unwrap_or_default().to_owned();
-                if name == TITLE {
-                    return Err(format!("{path}: \"{TITLE}\" is taken"));
+                // What Bunshn itself puts there begins like the second.
+                if name == TITLE || name.starts_with("bunshn.") {
+                    return Err(format!("{path}: \"{name}\" is taken"));
                 }
                 if !self.ids.insert(name.clone()) {
                     return Err(format!("{path}: \"{name}\" is there twice"));
@@ -464,6 +467,11 @@ impl Check {
         if *name == "choice" && option(&out["options"], &out["value"]).is_none() {
             return Err(format!("{path}.value: is not among the options"));
         }
+        if out.contains_key("takes") && out["do"]["action"] == "run" {
+            return Err(format!(
+                "{path}.takes: a command runs as it is; use message or script"
+            ));
+        }
         out.insert("part".into(), (*name).into());
         Ok(Value::Object(out))
     }
@@ -487,6 +495,12 @@ impl Check {
             // `page` opens without being shown first, where the host has no log.
             Some("open") if self.own => &["tool", "thread", "file", "line", "web", "log", "page"],
             Some("open") => &["tool", "thread", "file", "line", "web", "log"],
+            // A title has no place for the label that says so.
+            Some("run" | "script") if path == "title.do" => {
+                return Err(format!("{path}.action: not in a title; use a button"));
+            }
+            Some("run") => &["command"],
+            Some("script") => &["fn"],
             // `with`: what the command is about, so that the button is another one when that changes.
             Some("command") if self.own => &["name", "with"],
             Some("command") => {
@@ -495,7 +509,9 @@ impl Check {
                 ));
             }
             _ => {
-                return Err(format!("{path}.action: has to be one of message, open"));
+                return Err(format!(
+                    "{path}.action: has to be one of message, open, run, script"
+                ));
             }
         };
         if let Some(name) = given
@@ -515,6 +531,16 @@ impl Check {
                 let say = say.ok_or_else(|| format!("{path}.say: is missing"))?;
                 may_say(say.as_str().unwrap_or_default())
                     .map_err(|why| format!("{path}.say: {why}"))?;
+            }
+            ["command"] => {
+                let command = text("command", 1000, false)?;
+                let command = command.ok_or_else(|| format!("{path}.command: is missing"))?;
+                if command.as_str().is_some_and(gaps) {
+                    return Err(format!("{path}.command: has a wide gap"));
+                }
+            }
+            ["fn"] => {
+                text("fn", 64, false)?.ok_or_else(|| format!("{path}.fn: is missing"))?;
             }
             ["name", "with"] => {
                 text("name", 64, false)?.ok_or_else(|| format!("{path}.name: is missing"))?;
@@ -582,6 +608,11 @@ pub fn is_web(url: &str) -> bool {
     };
     let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
     !host.is_empty() && !host.contains(['@', '\\']) && !url.contains(char::is_whitespace)
+}
+
+/// Whether a command has a gap that could push a part of it out of sight where the user is asked.
+pub fn gaps(command: &str) -> bool {
+    command.contains("   ") || command.chars().any(|c| c != ' ' && c.is_whitespace())
 }
 
 /// Whether a widget may put this text in the message box: no command, and nothing that reads as
@@ -768,8 +799,18 @@ pub fn acts<E>(
     Ok(out)
 }
 
+/// The label of a button that runs something says so, whatever its maker calls it.
+fn runs(o: &Value) -> Option<String> {
+    let label = match o["do"]["action"].as_str()? {
+        "run" => format!("Run {}", o["do"]["command"].as_str()?),
+        "script" => format!("Run: {}", o["label"].as_str().or(o["title"].as_str())?),
+        _ => return None,
+    };
+    fit(&label, 60)
+}
+
 /// A checked content with what only the server writes: the plain text of each part, the fields an
-/// app must know, and the numbers to press with.
+/// app must know, the numbers to press with, and the labels of what runs something.
 pub fn filled(content: &Value, acts: &Acts) -> Value {
     fn object(o: &mut Value, id: Option<&str>, acts: &Acts) {
         let must: Vec<&str> = MUST
@@ -790,12 +831,15 @@ pub fn filled(content: &Value, acts: &Acts) -> Value {
         if !must.is_empty() {
             o["must"] = json!(must);
         }
+        if let Some(label) = runs(o).filter(|_| o["id"] != "bunshn.again") {
+            o["label"] = label.into();
+        }
     }
     fn parts(list: &mut Value, acts: &Acts) {
         for part in list.as_array_mut().into_iter().flatten() {
+            object(part, None, acts);
             let plain = plain(part).join("\n");
             part["text"] = plain.into();
-            object(part, None, acts);
             if let Some(rows) = part.get_mut("rows").and_then(Value::as_array_mut) {
                 rows.iter_mut().for_each(|row| object(row, None, acts));
             }
@@ -970,6 +1014,20 @@ pub struct Press {
     /// It does something of Bunshn's own, so its label is Bunshn's too: what is asked before it may
     /// be titled with it.
     pub command: bool,
+    /// It runs a command or the widget's script.
+    pub runs: bool,
+}
+
+impl Press {
+    /// What the yes to a question about it is called, and the question where it has no title of its
+    /// own: never a label that an agent wrote.
+    pub fn asks(&self) -> &str {
+        match (self.command, self.runs) {
+            (true, _) => &self.label,
+            (_, true) => "Run",
+            _ => "Open",
+        }
+    }
 }
 
 /// The content of a widget. Anything can stand in `content`: what cannot be read is one line that
@@ -1041,7 +1099,7 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         return Ok(None);
     }
     let known = match act["action"].as_str() {
-        Some("message" | "command") => true,
+        Some("message" | "command" | "run" | "script") => true,
         Some("open") => match act["tool"].as_str() {
             Some(tool) => TOOLS.contains(&tool),
             None => ["thread", "file", "web", "log"]
@@ -1060,6 +1118,7 @@ fn press(v: &Value, id: &str, known: &[&str]) -> Result<Option<Press>, ()> {
         web: words(act, "web"),
         takes: taken(v).map(str::to_owned).collect(),
         command: act["action"] == "command",
+        runs: matches!(act["action"].as_str(), Some("run" | "script")),
     }))
 }
 
@@ -1751,8 +1810,27 @@ mod tests {
                 "parts[0].do.action: command is only for",
             ),
             (
-                say(json!({"action": "run", "run": "ls"})),
+                say(json!({"action": "deploy", "to": "x"})),
                 "parts[0].do.action: has to be one of",
+            ),
+            (
+                say(json!({"action": "run", "run": "ls"})),
+                "parts[0].do.run: not known here",
+            ),
+            (
+                with(
+                    json!({"part": "button", "id": "b", "label": "B", "takes": ["x"],
+                    "do": {"action": "run", "command": "ls"}}),
+                ),
+                "parts[0].takes: a command runs as it is",
+            ),
+            (
+                say(json!({"action": "run", "command": "ls       ; rm x"})),
+                "parts[0].do.command: has a wide gap",
+            ),
+            (
+                say(json!({"action": "run", "command": "ls\u{2003}x"})),
+                "parts[0].do.command: has a wide gap",
             ),
             (say(json!({"action": "open"})), "open takes one of"),
             (

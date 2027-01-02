@@ -579,12 +579,13 @@ impl Runs {
     }
 
     /// Run a script that the user pressed play on, whatever the thread's permission mode: it is
-    /// their own act. One that goes on already is not started again.
+    /// their own act. One that goes on already is not started again. `folder`: only there.
     pub fn begin_script(
         &self,
         thread: &ThreadId,
         shell: ScriptShell,
         script: &str,
+        folder: Option<&str>,
     ) -> Result<Run, ProtoError> {
         if script.trim().is_empty() || script.len() > SCRIPT_MAX || script.contains('\0') {
             return Err(bad(
@@ -597,6 +598,11 @@ impl Runs {
             let st = lock(&self.store);
             (st.may_run(thread)?, st.head().map_err(internal)?)
         };
+        if folder.is_some_and(|f| f != ctx.cwd) {
+            return Err(bad(
+                "this thread has moved to another folder; press it again",
+            ));
+        }
         let mine = all.threads.entry(thread.clone()).or_default();
         let same = |e: &&Arc<Entry>| {
             e.script.as_ref().is_some_and(|s| s.shell == shell)
