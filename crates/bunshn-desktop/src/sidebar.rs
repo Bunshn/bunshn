@@ -211,6 +211,8 @@ pub fn rel_time(ms: i64) -> String {
 
 /// A button of a row and the space beside it.
 const ACT_W: f32 = 22.;
+/// The slot of the pin at the left edge of a row, which is the row's padding too.
+const PIN_W: f32 = 14.;
 /// What the two icons before a title take, with the space after each.
 const ICONS_W: f32 = 2. * (crate::theme::glyph::MD + 6.);
 /// What the buttons of a row always leave of its icons and title.
@@ -583,10 +585,10 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
         (passing.iter().copied()).partition(|(t, _)| on_top(t));
     if let Some(o) = orch.and_then(|id| i.threads.iter().find(|t| &t.id == id)) {
         let stand = nav.stand(&o.id).unwrap_or(alone(o));
-        mk(Chip::None, 8., &[(o, stand)], &mut out);
+        mk(Chip::None, PIN_W, &[(o, stand)], &mut out);
         out.push(Row::Gap);
     } else {
-        mk(Chip::None, 8., &top, &mut out);
+        mk(Chip::None, PIN_W, &top, &mut out);
     }
     // Default threads first (each computer has its own), then by recency.
     let of_project = |p: &Project| -> Vec<Entry> {
@@ -621,8 +623,12 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                 .filter(|(t, _)| !defaults.contains(&t.id))
                 .partition(|(t, _)| t.pinned_at.is_some());
             top.extend(pinned);
-            mk(Chip::Name, 8., &top, &mut out);
-            out.extend(unsent(None).into_iter().map(|u| Row::Unsent(u.clone(), 8.)));
+            mk(Chip::Name, PIN_W, &top, &mut out);
+            out.extend(
+                unsent(None)
+                    .into_iter()
+                    .map(|u| Row::Unsent(u.clone(), PIN_W)),
+            );
             // A gap between what is listed, not before the first.
             let gap = |out: &mut Vec<Row>| {
                 if out.len() > above {
@@ -642,7 +648,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                     gap(&mut out);
                     let count = its.len();
                     out.push(Row::Label { text, dot, count });
-                    mk(Chip::Name, 8., &its, &mut out);
+                    mk(Chip::Name, PIN_W, &its, &mut out);
                 }
             }
             if !searches && filter == Filter::All {
@@ -653,7 +659,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                     let (count, open) = (settled.len(), i.settled_open);
                     out.push(Row::Settled { count, open });
                     if open {
-                        mk(Chip::Name, 8., &settled, &mut out);
+                        mk(Chip::Name, PIN_W, &settled, &mut out);
                     }
                 }
             }
@@ -664,7 +670,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
             let lost = listed.iter().copied().filter(|(t, _)| !known(t));
             let lost: Vec<Entry> = lost.collect();
             if !lost.is_empty() {
-                mk(Chip::None, 8., &lost, &mut out);
+                mk(Chip::None, PIN_W, &lost, &mut out);
                 out.push(Row::Gap);
             }
             // Under Environment, each environment heads its own projects.
@@ -711,7 +717,7 @@ fn rows(i: &RowsIn) -> (Vec<Row>, Counts) {
                 }
             }
         }
-        Group::None => with_unsent(None, Chip::Name, 8., &listed, &mut out),
+        Group::None => with_unsent(None, Chip::Name, PIN_W, &listed, &mut out),
     }
     // Without headings, the projects of a computer that is off and of which no thread is known
     // (the app started while it was) are listed at the end: they do not vanish.
@@ -1591,48 +1597,62 @@ impl BunshnApp {
         };
         let trailing_w = trailing_w + pencil_w;
         // In a narrow list the buttons leave part of the title: those that find no place are in
-        // the menu of the row. The first kept: settle, pin, archive, delete.
+        // the menu of the row. The first kept: settle, archive, delete.
         let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
         let fit = ((room + 2.) / ACT_W).floor().max(0.) as usize;
-        let there = [
-            settle.is_some(),
-            acts.pin.is_some(),
-            archive.is_some(),
-            delete.is_some(),
-        ];
-        let [settle_fits, pin_fits, archive_fits, delete_fits] = acts_kept(there, fit);
+        let there = [settle.is_some(), archive.is_some(), delete.is_some()];
+        let [settle_fits, archive_fits, delete_fits] = acts_kept(there, fit);
         let pin = acts.pin.map(|pinned| {
             let pid = t.id.clone();
-            Button::new(("pin", ix))
-                .icon(icon("pin"))
+            let label = if pinned { "Unpin" } else { "Pin" };
+            let glyph = icon("pin").with_size(Size::Size(px(crate::theme::glyph::SM)));
+            let button = Button::new(("pin", ix))
+                .icon(glyph.text_color(pal.muted_fg))
                 .ghost()
                 .xsmall()
-                .selected(pinned)
-                .tooltip(if pinned { "Unpin" } else { "Pin to top" })
+                .w(px(PIN_W))
+                .accessibility_label(label)
+                .tooltip(label)
                 .on_click(cx.listener(move |app, _, _, cx| {
                     cx.stop_propagation();
                     app.pin(pid.clone(), !pinned, cx);
-                }))
+                }));
+            div()
+                .id(("pin-slot", ix))
+                .debug_selector(|| format!("row-pin-{}", t.id.0))
+                .absolute()
+                .left_0()
+                // On the title's line.
+                .top(px(pad))
+                .h(px(18.))
+                .w(px(PIN_W))
+                .flex()
+                .items_center()
+                // Quieter than the icons that say what the row is.
+                .opacity(0.6)
+                .hover(|s| s.opacity(1.))
+                .when(!pinned, |d| {
+                    d.invisible().group_hover("thread-row", |s| s.visible())
+                })
+                .child(button)
         });
-        let actions = (pin.is_some() || settle.is_some() || archive.is_some() || delete.is_some())
-            .then(|| {
-                div()
-                    .absolute()
-                    // Left of what stands at the end of the line, which stays visible.
-                    .debug_selector(|| format!("row-acts-{}", t.id.0))
-                    .right(px(trailing_w))
-                    .top(px(pad - 1.))
-                    .flex()
-                    .gap(px(2.))
-                    .invisible()
-                    .group_hover("thread-row", |s| s.visible())
-                    .rounded(px(4.))
-                    .bg(if selected { pal.accent } else { pal.sidebar })
-                    .children(pin.filter(|_| pin_fits))
-                    .children(settle.filter(|_| settle_fits))
-                    .children(archive.filter(|_| archive_fits))
-                    .children(delete.filter(|_| delete_fits))
-            });
+        let actions = (settle.is_some() || archive.is_some() || delete.is_some()).then(|| {
+            div()
+                .absolute()
+                // Left of what stands at the end of the line, which stays visible.
+                .debug_selector(|| format!("row-acts-{}", t.id.0))
+                .right(px(trailing_w))
+                .top(px(pad - 1.))
+                .flex()
+                .gap(px(2.))
+                .invisible()
+                .group_hover("thread-row", |s| s.visible())
+                .rounded(px(4.))
+                .bg(if selected { pal.accent } else { pal.sidebar })
+                .children(settle.filter(|_| settle_fits))
+                .children(archive.filter(|_| archive_fits))
+                .children(delete.filter(|_| delete_fits))
+        });
         let wrap = div()
             .id(("thread", ix))
             .debug_selector(|| format!("row-{}", t.id.0))
@@ -1717,13 +1737,6 @@ impl BunshnApp {
                     .child(display_title(t)),
             )
             .child(div().flex_1())
-            .when(t.pinned, |d| {
-                d.child(
-                    icon("pin")
-                        .with_size(Size::Size(px(crate::theme::glyph::SM)))
-                        .text_color(pal.muted_fg),
-                )
-            })
             .when(t.unsent, |d| {
                 d.child(
                     div()
@@ -1835,6 +1848,7 @@ impl BunshnApp {
                 .child(line1)
                 .when(two_lines, |d| d.child(line2)),
         )
+        .children(pin)
         .children(actions)
         .context_menu({
             let (app, id) = (cx.entity(), t.id.clone());

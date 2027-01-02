@@ -389,7 +389,7 @@ mod tests {
         }
     }
 
-    /// What a thread is, where it runs, its title: in this order, each title below the last, also
+    /// Its pin, what a thread is, where it runs, its title: in this order, each title below the last, also
     /// while the pointer is on one of them.
     #[gpui_kit::test]
     fn a_row_keeps_its_icons_before_its_title(cx: &mut TestAppContext) {
@@ -400,6 +400,7 @@ mod tests {
                 let mut main = drawn::working(2);
                 main.id = ThreadId("main".into());
                 main.branch = Some("feat/one".into());
+                main.pinned_at = Some(1);
                 app.threads = vec![drawn::working(1), main].into();
                 cx.notify();
             });
@@ -412,7 +413,10 @@ mod tests {
             if density == Density::Comfortable {
                 assert_eq!(at("row-line2-main").left(), main[2].left());
             }
-            for icon in &t1[..2] {
+            let pins = ["row-pin-t1", "row-pin-main"].map(&mut at);
+            assert_eq!(pins[0].left(), pins[1].left(), "{density:?}");
+            assert!(pins.iter().all(|p| p.right() <= t1[0].left()), "{pins:?}");
+            for icon in [&pins[0], &t1[0], &t1[1]] {
                 cx.simulate_mouse_move(icon.center(), None, Default::default());
                 cx.run_until_parked();
                 let mut at = |what: &'static str| cx.debug_bounds(what).expect(what);
@@ -420,6 +424,33 @@ mod tests {
                 assert_eq!(now, t1, "{density:?}");
                 assert!(at("row-acts-t1").left() > t1[1].right(), "{density:?}");
             }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_click_at_the_left_edge_pins_and_unpins(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        for pinned in [false, true] {
+            app.update(cx, |app, cx| {
+                app.threads[0].pinned_at = pinned.then_some(1);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let pin = cx.debug_bounds("row-pin-t1").expect("the pin is drawn");
+            cx.simulate_mouse_move(pin.center(), None, Default::default());
+            cx.run_until_parked();
+            cx.simulate_click(pin.center(), Default::default());
+            let asked = std::iter::from_fn(|| sent.try_recv().ok()).find_map(|c| {
+                let asked = match &c.req {
+                    Request::PinThread { thread_id, pinned } => {
+                        Some((thread_id.0.clone(), *pinned))
+                    }
+                    _ => None,
+                };
+                std::mem::forget(c.reply);
+                asked
+            });
+            assert_eq!(asked, Some(("t1".into(), !pinned)));
         }
     }
 
