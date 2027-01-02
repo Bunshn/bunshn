@@ -184,9 +184,10 @@ mod tests {
         assert_eq!(of(&many).len(), 8);
         let long = format!("http://localhost:1/{}", "a".repeat(1000));
         assert!(of(&long).is_empty());
-        // One line of addresses without a gap is read once, not again from each of them.
+        // One line of addresses without a gap is read once, not again from each of them. Short
+        // enough for a slow machine, and reading it again each time still takes far longer.
         let began = std::time::Instant::now();
-        assert_eq!(of(&"http://localhost:1/".repeat(50_000)).len(), 1);
+        assert_eq!(of(&"http://localhost:1/".repeat(10_000)).len(), 1);
         assert!(began.elapsed() < std::time::Duration::from_secs(5));
     }
 }

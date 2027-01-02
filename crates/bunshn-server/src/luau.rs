@@ -708,9 +708,20 @@ mod tests {
         out: 256 * 1024,
     };
 
+    /// For what is not about time: a slow machine must not end it early.
+    const PATIENT: Limits = Limits {
+        busy: Duration::from_secs(20),
+        whole: Some(Duration::from_secs(60)),
+        ..SMALL
+    };
+
     async fn go(code: &str) -> Result<Vec<Value>, Stopped> {
+        go_within(PATIENT, code).await
+    }
+
+    async fn go_within(limits: Limits, code: &str) -> Result<Vec<Value>, Stopped> {
         let (code, f) = (code.to_owned(), Some("f".to_owned()));
-        run(code, f, vec![json!({"n": 2})], Arc::new(Echo), SMALL, ()).await
+        run(code, f, vec![json!({"n": 2})], Arc::new(Echo), limits, ()).await
     }
 
     fn failed(r: Result<Vec<Value>, Stopped>) -> String {
@@ -784,7 +795,7 @@ mod tests {
             r#"local a = string.rep("a", 2e6) local x, y, t = a .. "b", a .. "c", {} for i = 1, 3e4 do t[i] = i % 2 == 0 and x or y end table.sort(t)"#,
         ] {
             let began = Instant::now();
-            let done = go(&format!("function f() {body} end")).await;
+            let done = go_within(SMALL, &format!("function f() {body} end")).await;
             assert!(matches!(done, Err(Stopped::Slow)), "{body}: {done:?}");
             assert!(began.elapsed() < Duration::from_secs(4), "{body}");
         }
@@ -820,7 +831,7 @@ mod tests {
             r#"local n = pairs({}) local t = table.create(1e6) while true do pcall(n, t) end"#,
         ] {
             let began = Instant::now();
-            let done = go(&format!("function f() {body} end")).await;
+            let done = go_within(SMALL, &format!("function f() {body} end")).await;
             let took = began.elapsed();
             assert!(took < Duration::from_secs(3), "{took:?} {body}: {done:?}");
         }
@@ -830,7 +841,7 @@ mod tests {
     #[tokio::test]
     async fn nothing_grows_outside_the_engine() {
         let many = r#"function f() json.decode("[" .. string.rep("[0],", 1.9e6) .. "0]") end"#;
-        let why = go(many).await;
+        let why = go_within(SMALL, many).await;
         assert!(
             matches!(why, Err(Stopped::Memory | Stopped::Slow)),
             "{why:?}"
@@ -876,7 +887,7 @@ mod tests {
             "return table.create(1e9, 1)",
             "local t = {} while true do t = { t, {} } end",
         ] {
-            let done = go(&format!("function f() {body} end")).await;
+            let done = go_within(SMALL, &format!("function f() {body} end")).await;
             let big = matches!(done, Err(Stopped::Memory | Stopped::Slow))
                 || matches!(&done, Err(Stopped::Failed(why)) if why.contains("large") || why.contains("overflow") || why.contains("memory"));
             assert!(big, "{body}: {done:?}");
@@ -902,7 +913,7 @@ mod tests {
     async fn without_a_limit_for_the_whole_a_call_can_wait() {
         let limits = Limits {
             whole: None,
-            ..SMALL
+            ..PATIENT
         };
         let code = "function f() wait() return 1 end".to_owned();
         let out = run(code, Some("f".into()), vec![], Arc::new(Echo), limits, ()).await;
