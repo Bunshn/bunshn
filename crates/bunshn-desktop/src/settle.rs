@@ -234,6 +234,7 @@ mod tests {
     use super::refusal;
     use crate::BunshnApp;
     use crate::drawn;
+    use crate::settings::Density;
     use crate::timeline::Item;
     use crate::timeline::{Row, TimelineState};
     use gpui_kit::component::WindowExt as _;
@@ -385,6 +386,40 @@ mod tests {
             assert!(acts.right() <= count.left(), "{kids}: {acts:?} {count:?}");
             cx.simulate_click(count.center(), Default::default());
             assert!(settled(&sent).is_empty(), "{kids}");
+        }
+    }
+
+    /// What a thread is, where it runs, its title: in this order, each title below the last, also
+    /// while the pointer is on one of them.
+    #[gpui_kit::test]
+    fn a_row_keeps_its_icons_before_its_title(cx: &mut TestAppContext) {
+        let (app, _sent, cx) = app(cx);
+        for density in [Density::Compact, Density::Comfortable] {
+            app.update(cx, |app, cx| {
+                app.settings.density = density;
+                let mut main = drawn::working(2);
+                main.id = ThreadId("main".into());
+                main.branch = Some("feat/one".into());
+                app.threads = vec![drawn::working(1), main].into();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let mut at = |what: &'static str| cx.debug_bounds(what).expect(what);
+            let t1 = ["row-kind-t1", "row-host-t1", "row-title-t1"].map(&mut at);
+            let main = ["row-kind-main", "row-host-main", "row-title-main"].map(&mut at);
+            assert!(t1[0].right() < t1[1].left() && t1[1].right() < t1[2].left());
+            assert_eq!(t1.map(|b| b.left()), main.map(|b| b.left()), "{density:?}");
+            if density == Density::Comfortable {
+                assert_eq!(at("row-line2-main").left(), main[2].left());
+            }
+            for icon in &t1[..2] {
+                cx.simulate_mouse_move(icon.center(), None, Default::default());
+                cx.run_until_parked();
+                let mut at = |what: &'static str| cx.debug_bounds(what).expect(what);
+                let now = ["row-kind-t1", "row-host-t1", "row-title-t1"].map(&mut at);
+                assert_eq!(now, t1, "{density:?}");
+                assert!(at("row-acts-t1").left() > t1[1].right(), "{density:?}");
+            }
         }
     }
 

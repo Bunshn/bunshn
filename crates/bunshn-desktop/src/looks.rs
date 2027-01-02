@@ -44,7 +44,7 @@ pub(crate) struct Host {
 pub(crate) fn host_icon(id: impl Into<ElementId>, host: &Host, cx: &App) -> Stateful<Div> {
     let label = match host.there {
         true => host.name.to_string(),
-        false => format!("{}, not connected", host.name),
+        false => format!("{} (offline)", host.name),
     };
     div()
         .id(id)

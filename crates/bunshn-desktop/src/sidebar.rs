@@ -97,6 +97,16 @@ enum Kind {
     Plain,
 }
 
+impl Kind {
+    fn says(self, project: &str) -> String {
+        match self {
+            Kind::Orchestrator => "Orchestrator".into(),
+            Kind::Main => format!("Main thread of {project}"),
+            Kind::Plain => "Thread".into(),
+        }
+    }
+}
+
 struct ThreadRow {
     id: ThreadId,
     title: SharedString,
@@ -201,8 +211,10 @@ pub fn rel_time(ms: i64) -> String {
 
 /// A button of a row and the space beside it.
 const ACT_W: f32 = 22.;
-/// What the buttons of a row always leave of its icon and title.
-const TITLE_LEFT: f32 = 60.;
+/// What the two icons before a title take, with the space after each.
+const ICONS_W: f32 = 2. * (crate::theme::glyph::MD + 6.);
+/// What the buttons of a row always leave of its icons and title.
+const TITLE_LEFT: f32 = ICONS_W + 40.;
 
 /// Which of `there` are shown when only `fit` find a place: the first ones.
 fn acts_kept<const N: usize>(there: [bool; N], mut fit: usize) -> [bool; N] {
@@ -956,7 +968,13 @@ impl BunshnApp {
             .on_click(cx.listener(move |app, _, window, cx| {
                 app.open_thread(id.clone(), window, cx);
             }))
-            .child(kind_mark(("found-kind", ix), kind, pal))
+            .child(kind_mark(
+                ("found-kind", ix),
+                kind,
+                project.unwrap_or_default(),
+                pal,
+            ))
+            .children(host.map(|h| host_icon(("found-host", ix), &h, cx)))
             .child(
                 div()
                     .min_w_0()
@@ -984,7 +1002,6 @@ impl BunshnApp {
                     .filter(|p| *p != t.title)
                     .map(|p| project_chip(pal, p)),
             )
-            .children(host.map(|h| host_icon(("found-host", ix), &h, cx)))
             .into_any_element()
     }
 
@@ -1567,8 +1584,12 @@ impl BunshnApp {
             (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 10.,
             _ => 38.,
         };
-        // The computer stands before it, and is not covered either.
-        let trailing_w = trailing_w + crate::theme::glyph::MD + 6.;
+        // The pencil of a message not sent stands before it, and is not covered either.
+        let pencil_w = match t.unsent {
+            true => crate::theme::glyph::SM + 6.,
+            false => 0.,
+        };
+        let trailing_w = trailing_w + pencil_w;
         // In a narrow list the buttons leave part of the title: those that find no place are in
         // the menu of the row. The first kept: settle, pin, archive, delete.
         let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
@@ -1674,9 +1695,17 @@ impl BunshnApp {
             .gap(px(6.))
             .h(px(18.))
             .w_full()
-            .child(kind_mark(("kind", ix), t.kind(), pal))
+            .child(
+                kind_mark(("kind", ix), t.kind(), &t.project, pal)
+                    .debug_selector(|| format!("row-kind-{}", t.id.0)),
+            )
+            .child(
+                host_icon(("host", ix), &t.host, cx)
+                    .debug_selector(|| format!("row-host-{}", t.id.0)),
+            )
             .child(
                 div()
+                    .debug_selector(|| format!("row-title-{}", t.id.0))
                     .min_w_0()
                     .truncate()
                     .text_color(fg)
@@ -1687,6 +1716,7 @@ impl BunshnApp {
                     })
                     .child(display_title(t)),
             )
+            .child(div().flex_1())
             .when(t.pinned, |d| {
                 d.child(
                     icon("pin")
@@ -1708,8 +1738,6 @@ impl BunshnApp {
                         ),
                 )
             })
-            .child(div().flex_1())
-            .child(host_icon(("host", ix), &t.host, cx))
             .when_some(trailing, |d, s| {
                 d.child(
                     div()
@@ -1732,7 +1760,7 @@ impl BunshnApp {
             } else {
                 0.
             };
-        let row_w = self.sidebar_width(cx) - lp - 8. - 1.;
+        let row_w = self.sidebar_width(cx) - lp - ICONS_W - 8. - 1.;
         let l2 = t.branch.as_deref().map(|b| {
             crate::layout::line2(
                 row_w - fixed - 5.,
@@ -1745,10 +1773,13 @@ impl BunshnApp {
         let pr_badge =
             (t.pr.as_ref()).map(|pr| pr_badge(ix, pr, l2.is_none_or(|l| l.pr_number), pal));
         let line2 = div()
+            .debug_selector(|| format!("row-line2-{}", t.id.0))
             .flex()
             .items_center()
             .gap(px(5.))
             .h(px(16.))
+            .flex_1()
+            .min_w_0()
             .overflow_hidden()
             .text_size(px(crate::theme::text::XS))
             .text_color(pal.muted_fg)
@@ -1778,6 +1809,14 @@ impl BunshnApp {
                 )
             })
             .children(pr_badge);
+        // It begins under the title at any scale: two spaces as wide as the icons round as they do.
+        let under_icon = || div().flex_none().w(px(crate::theme::glyph::MD));
+        let line2 = div()
+            .flex()
+            .gap(px(6.))
+            .child(under_icon())
+            .child(under_icon())
+            .child(line2);
         wrap.child(
             div()
                 .flex()
@@ -1858,9 +1897,9 @@ impl BunshnApp {
                         d.bg(pal.accent).font_weight(FontWeight::MEDIUM)
                     })
                     .when(!selected, |d| d.hover(move |s| s.bg(hover)))
-                    .child(kind_mark(("unsent-kind", ix), Kind::Plain, pal))
-                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(kind_mark(("unsent-kind", ix), Kind::Plain, "", pal))
                     .children(host.map(|h| host_icon(("unsent-host", ix), &h, cx)))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
                     .child(
                         icon("pencil")
                             .with_size(Size::Size(px(crate::theme::glyph::SM)))
@@ -2009,17 +2048,15 @@ fn kind_icon(leads: bool, pal: &Palette) -> Icon {
         .text_color(tone)
 }
 
-/// The same, named for a screen reader.
-fn kind_mark(id: impl Into<ElementId>, kind: Kind, pal: &Palette) -> Stateful<Div> {
+/// The same, which says what it is when pointed at or read out.
+fn kind_mark(id: impl Into<ElementId>, kind: Kind, project: &str, pal: &Palette) -> Stateful<Div> {
+    let label = kind.says(project);
     div()
         .id(id)
         .flex_none()
         .role(Role::Image)
-        .aria_label(match kind {
-            Kind::Orchestrator => "Orchestrator",
-            Kind::Main => "Main thread",
-            Kind::Plain => "Thread",
-        })
+        .aria_label(label.clone())
+        .tooltip(crate::panel::tip(label))
         .child(kind_icon(kind != Kind::Plain, pal))
 }
 
@@ -2791,6 +2828,7 @@ mod tests {
             assert_eq!([kind("d1"), kind("d2")], [Kind::Main; 2], "{group:?}");
             assert_eq!([kind("x"), kind("y")], [Kind::Plain; 2], "{group:?}");
         }
+        assert_eq!(Kind::Main.says("shop"), "Main thread of shop");
     }
 
     /// A new install: the one thread there is has never been used.
