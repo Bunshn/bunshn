@@ -1,7 +1,6 @@
 package dev.bunshn.mobile
 
 import android.Manifest
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.BorderStroke
@@ -11,7 +10,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
@@ -86,9 +84,10 @@ import uniffi.bunshn_mobile_core.Link
 /** What the computer in use runs by itself, by project. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
+fun AutomationsScreen(app: App, link: Link, version: Int, bar: ToolBar?, onClose: () -> Unit) {
     val core = app.core
     val dictation = app.dictation
+    val me = remember { Any() }
     val online = link == Link.Online
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
     val rows = remember(version) { core.automations() }
@@ -100,13 +99,14 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
     // What a new one should do: it stays when its form is closed.
     var words by rememberSaveable { mutableStateOf("") }
     var delete by remember { mutableStateOf<AutoRow?>(null) }
-    BackHandler { onClose() }
+    if (bar == null) Back { onClose() }
     // Those that work inside a thread come apart, after the others.
     val (inside, own) = rows.partition { it.thread.isNotEmpty() }
     val sorted = own + inside
     // A run's end changes no row, so ask now and then while the screen is open.
-    LaunchedEffect(online, rows, shown) {
-        while (true) {
+    val up = LocalShown.current
+    LaunchedEffect(online, rows, shown, up) {
+        while (up) {
             core.loadAutomations()
             delay(5_000)
         }
@@ -116,11 +116,13 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
         if (said.isNotBlank()) words = listOf(words.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")
         form = ""
     }
-    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start { said -> add(said) } }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) dictation.start("For a new automation", me) { said -> add(said) } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
     Scaffold(
         topBar = {
-            TopAppBar(
+            val add = @Composable { if (canAdd) IconButton({ form = "" }) { Icon(painterResource(R.drawable.plus), "New automation") } }
+            if (bar != null) bar(app.computerName()) { add() }
+            else TopAppBar(
                 navigationIcon = { IconButton(onClose) { Icon(painterResource(R.drawable.arrow_left), "Back") } },
                 title = {
                     Column {
@@ -134,7 +136,7 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
                         }
                     }
                 },
-                actions = { if (canAdd) IconButton({ form = "" }) { Icon(painterResource(R.drawable.plus), "New automation") } },
+                actions = { add() },
             )
         },
         bottomBar = {
@@ -147,7 +149,7 @@ fun AutomationsScreen(app: App, link: Link, version: Int, onClose: () -> Unit) {
                     ErrorNote(dictation.error)
                     WritingDown(dictation, null)
                 }
-                if (dictation.listening && form == null) Recording(dictation) { dictation.finish(send = false) }
+                if (dictation.listening && form == null) Recording(dictation) { dictation.done() }
                 else if (canAdd) Surface(
                     { form = "" }, Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer, border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -278,7 +280,7 @@ private fun ShownAutomation(
                 run.result, "${run.`when`} · ${run.said}", 2,
                 Modifier.fillMaxWidth().clickable(enabled = run.thread.isNotEmpty()) {
                     close()
-                    app.core.open(run.thread)
+                    app.open(run.thread)
                     onLeave()
                 }.padding(vertical = 8.dp),
             )
@@ -330,6 +332,7 @@ private fun AutomationForm(
     val colours = MaterialTheme.colorScheme
     val muted = colours.onSurfaceVariant
     val dictation = app.dictation
+    val me = remember { Any() }
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     val isNew = start.isNew
@@ -378,9 +381,9 @@ private fun AutomationForm(
     )
     val says = remember(version, form) { core.automationSays(form) }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-        if (ok) dictation.start { said -> type(listOf(text.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")) }
+        if (ok) dictation.start("For the automation", me) { said -> type(listOf(text.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ")) }
     }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
     val save = { run: Boolean ->
         saving = true
         error = ""
@@ -484,7 +487,7 @@ private fun AutomationForm(
         ErrorNote(dictation.error)
         WritingDown(dictation, null)
         if (dictation.listening) {
-            Recording(dictation) { dictation.finish(send = false) }
+            Recording(dictation) { dictation.done() }
             return@Column
         }
         ErrorNote(error)

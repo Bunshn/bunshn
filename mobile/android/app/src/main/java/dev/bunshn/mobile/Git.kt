@@ -5,7 +5,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -78,7 +77,7 @@ enum class Seen(val title: String, val scope: Scope) {
 
 @Composable
 fun SeenChips(seen: Seen, onPick: (Seen) -> Unit) = Row(
-    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 6.dp),
+    Modifier.sideways().padding(horizontal = 14.dp, vertical = 6.dp),
     Arrangement.spacedBy(8.dp),
 ) {
     for (its in Seen.entries) PickChip(its == seen, { onPick(its) }) { Text(its.title, fontSize = 14.5.sp, maxLines = 1) }
@@ -262,6 +261,7 @@ fun CommitSheet(
     val muted = colours.onSurfaceVariant
     val small = MaterialTheme.typography.bodySmall
     val dictation = app.dictation
+    val me = remember { Any() }
     val scope = rememberCoroutineScope()
     val keyboard = LocalSoftwareKeyboardController.current
     var files by remember { mutableStateOf<List<FileChange>?>(null) }
@@ -306,9 +306,9 @@ fun CommitSheet(
 
     LocalView.current.keepScreenOn = dictation.listening
     val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
-        if (ok) dictation.start { said -> text.value = listOf(text.value.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ") }
+        if (ok) dictation.start(by = me) { said -> text.value = listOf(text.value.trimEnd(), said).filter { it.isNotEmpty() }.joinToString(" ") }
     }
-    DisposableEffect(Unit) { onDispose { dictation.leave() } }
+    DisposableEffect(Unit) { onDispose { dictation.leave(me) } }
 
     Row(
         Modifier.fillMaxWidth().padding(bottom = 12.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically,

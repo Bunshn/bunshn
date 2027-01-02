@@ -1,8 +1,8 @@
 package dev.bunshn.mobile
 
-import androidx.compose.ui.window.DialogProperties
 import android.Manifest
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -27,8 +27,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -57,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import uniffi.bunshn_mobile_core.Link
@@ -107,8 +108,20 @@ fun ThreadsScreen(
     }
     // Only a tap here says where shared files go.
     val go = { open: () -> Unit ->
-        open()
-        app.placeShared()
+        if (!app.held()) {
+            open()
+            app.placeShared()
+            app.turnTo(CHAT)
+        }
+    }
+    val dictation = app.dictation
+    val mic = rememberLauncherForActivityResult(RequestPermission()) { ok ->
+        if (ok && (app.dictation.starts || app.core.stillStarting())) {
+            Toast.makeText(app, "Your last new thread is still on its way", Toast.LENGTH_SHORT).show()
+        } else if (ok) go {
+            app.core.newThread(null)
+            dictation.start("For the new thread")
+        }
     }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceDim, contentColor = MaterialTheme.colorScheme.onSurface,
@@ -125,7 +138,7 @@ fun ThreadsScreen(
         },
         bottomBar = {
             Column(
-                Modifier.navigationBarsPadding().padding(start = 12.dp, end = 20.dp, bottom = 10.dp),
+                Modifier.navigationBarsPadding().padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
                 Arrangement.spacedBy(10.dp),
             ) {
                 LinkNote(app, link)
@@ -141,12 +154,27 @@ fun ThreadsScreen(
                         Icon(painterResource(R.drawable.x), "Dismiss", Modifier.size(16.dp), tint = muted)
                     }
                 }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Row(Modifier.weight(1f).padding(end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        // In a menu, or there is no room left for the name of the computer.
+                ReadingBar(app)
+                if (!dictation.listening) ErrorNote(dictation.error)
+                if (computers.size > 1) TextButton({ switching = true }) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            computers.firstOrNull { it.current }?.name ?: "", Modifier.weight(1f, fill = false), muted, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (others.isNotEmpty()) {
+                            Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
+                            Text(
+                                others, color = MaterialTheme.colorScheme.tertiary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+                // It goes on while the list is looked at.
+                if (dictation.listening) Recording(dictation) { dictation.done() }
+                else Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Row(Modifier.weight(1f)) {
                         Box {
                             IconButton({ menu = true }) { Icon(painterResource(R.drawable.ellipsis_vertical), "More", tint = muted) }
                             if (menu) HoldMenu(true, { menu = false }) { item ->
@@ -155,29 +183,15 @@ fun ThreadsScreen(
                             }
                         }
                         IconButton(onSearch) { Icon(painterResource(R.drawable.search), "Search", tint = muted) }
-                        if (computers.size > 1) {
-                            TextButton({ switching = true }, Modifier.weight(1f, fill = false)) {
-                                val name = computers.firstOrNull { it.current }?.name ?: ""
-                                Column {
-                                    Text(name, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    if (others.isNotEmpty()) Row(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Box(Modifier.size(7.dp).background(MaterialTheme.colorScheme.tertiary, CircleShape))
-                                        Text(
-                                            others, color = MaterialTheme.colorScheme.tertiary, maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
-                                        )
-                                    }
-                                }
-                            }
-                        }
                     }
                     if (canStart) {
-                        Button({ go { app.core.newThread(null) } }, Modifier.height(48.dp), shape = CircleShape) {
-                            Icon(painterResource(R.drawable.square_pen), null, Modifier.size(20.dp))
-                            Text("New thread", Modifier.padding(start = 8.dp))
+                        FilledIconButton({ mic.launch(Manifest.permission.RECORD_AUDIO) }, Modifier.size(BIG)) {
+                            Icon(painterResource(R.drawable.mic), "Speak a new thread", Modifier.size(32.dp))
+                        }
+                        Box(Modifier.weight(1f), Alignment.CenterEnd) {
+                            IconButton({ go { app.core.newThread(null) } }) {
+                                Icon(painterResource(R.drawable.square_pen), "New thread", tint = muted)
+                            }
                         }
                     }
                 }
@@ -295,8 +309,8 @@ private fun BoxScope.Menu(
             }
             item(R.drawable.pencil, "Rename", onRename)
             if (menu.branch) {
-                item(R.drawable.list_tree, "New sub-thread") { app.core.subThread(row.id) }
-                item(R.drawable.git_fork, "Fork thread") { app.core.fork(row.id) }
+                item(R.drawable.list_tree, "New sub-thread") { if (!app.held()) { app.core.subThread(row.id); app.turnTo(CHAT) } }
+                item(R.drawable.git_fork, "Fork thread") { if (!app.held()) { app.core.fork(row.id); app.turnTo(CHAT) } }
             }
             menu.archived?.let { on ->
                 val icon = if (on) R.drawable.archive_restore else R.drawable.archive

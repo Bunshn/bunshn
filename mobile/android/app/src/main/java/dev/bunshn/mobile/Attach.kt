@@ -3,7 +3,6 @@ package dev.bunshn.mobile
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +17,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
@@ -28,7 +26,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,8 +42,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Attached
 
 private val TILE = 68.dp
@@ -76,7 +71,7 @@ fun AttachSheet(picker: Picker, onClose: () -> Unit) = Sheet(onClose) { close ->
 fun Files(app: App, files: List<Attached>, copying: Boolean, modifier: Modifier = Modifier) {
     if (files.isEmpty() && !copying) return
     var photo by remember { mutableStateOf<String?>(null) }
-    Row(modifier.horizontalScroll(rememberScrollState()), Arrangement.spacedBy(4.dp)) {
+    Row(modifier.sideways(), Arrangement.spacedBy(4.dp)) {
         for (file in files) Box {
             val tap = when {
                 file.failed -> ({ app.core.attachAgain(file.id) })

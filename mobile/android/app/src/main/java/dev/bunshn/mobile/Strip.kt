@@ -1,6 +1,7 @@
 package dev.bunshn.mobile
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,16 +44,17 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import uniffi.bunshn_mobile_core.Strip
 
-/** Above the message box while a thread below the open one asks something: a tap opens it. */
+/** Above the message box while a thread below the open one asks something. A tap opens the thread of a question,
+ * and a permission here; how many there are opens all of them. */
 @Composable
 fun AskStrip(app: App, strip: Strip) {
     val colours = MaterialTheme.colorScheme
     val small = MaterialTheme.typography.bodySmall
     Surface(
-        { app.core.showAsk(null) },
+        { if (strip.question) app.open(strip.threadId) else app.core.showAsk(null) },
         Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp).semantics {
             role = Role.Button
-            onClick("Answer", null)
+            onClick(if (strip.question) "Open the thread" else "Answer", null)
         },
         shape = RoundedCornerShape(14.dp), color = colours.surfaceContainer, border = BorderStroke(1.dp, colours.tertiary),
     ) {
@@ -79,8 +81,11 @@ fun AskStrip(app: App, strip: Strip) {
                 }
                 Text(strip.what, color = colours.onSurfaceVariant, style = small, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            if (strip.count > 1u) Text("1 of ${strip.count}", color = colours.tertiary, style = small, fontWeight = FontWeight.Medium)
-            Icon(painterResource(R.drawable.chevron_up), null, Modifier.size(18.dp), tint = colours.onSurfaceVariant)
+            if (strip.count > 1u) Text(
+                "1 of ${strip.count}", Modifier.clickable(onClickLabel = "Show all", role = Role.Button) { app.core.showAsk(null) }.padding(8.dp),
+                color = colours.tertiary, style = small, fontWeight = FontWeight.Medium,
+            )
+            Icon(painterResource(if (strip.question) R.drawable.chevron_right else R.drawable.chevron_up), null, Modifier.size(18.dp), tint = colours.onSurfaceVariant)
         }
     }
 }
@@ -108,7 +113,7 @@ fun AskSheet(app: App, version: Int) {
                 if (sheet.over.isEmpty()) "$name needs you" else name, Modifier.weight(1f),
                 fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold,
             )
-            IconButton({ if (!app.held()) app.core.open(sheet.threadId) }) {
+            IconButton({ app.open(sheet.threadId) }) {
                 Icon(painterResource(R.drawable.maximize_2), "Open the thread", Modifier.size(18.dp), tint = muted)
             }
         }

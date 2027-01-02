@@ -306,7 +306,7 @@ private fun QuickSheet(app: App, late: Boolean, close: () -> Unit) {
                             Button(quick::sendRead, enabled = text.second.isNotBlank() && !dictation.writing) { Text("Send") }
                         }
                     }
-                    dictation.listening -> Recording(dictation, quick::drop, quick::confirm)
+                    dictation.listening -> Recording(dictation, quick::drop, onDone = quick::confirm)
                     dictation.writing -> WritingDown(dictation, hold, quick::drop)
                 }
             }

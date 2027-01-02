@@ -2,12 +2,10 @@ package dev.bunshn.mobile
 
 import android.Manifest
 import android.app.Activity
-import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,16 +15,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -63,17 +59,14 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -92,7 +85,7 @@ const val ANY = -1L
 
 /** The pages that the user and the agents of a thread write together, at the one `start` first. */
 @Composable
-fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version: Int, onClose: () -> Unit) {
+fun ScratchpadTool(app: App, chat: Chat, start: Long, online: Boolean, version: Int, bar: ToolBar) {
     val id = chat.threadId
     val core = app.core
     val activity = LocalContext.current as Activity
@@ -102,97 +95,90 @@ fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version
     var editing by rememberSaveable { mutableStateOf(false) }
     // What is typed for the agent, while that has its field.
     var draft by rememberSaveable { mutableStateOf<String?>(null) }
+    // An old state may come back more than once, with words that the message box has by now.
+    var number by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
+    remember {
+        if (number in app.given) {
+            draft = null
+            number = UUID.randomUUID().toString()
+        }
+    }
     val here = pad.pages.find { it.id == pick } ?: pad.pages.firstOrNull()
     val said by rememberUpdatedState(draft to here?.id)
     // What was not sent is not lost: it goes on in the message box.
     DisposableEffect(Unit) {
         onDispose {
             val (words, page) = said
-            if (!activity.isChangingConfigurations && words != null && page != null) core.sayAboutPage(id, page, words, false)
+            if (!activity.isChangingConfigurations && !words.isNullOrBlank() && page != null) {
+                core.sayAboutPage(id, page, words, false)
+                app.given += number
+            }
+            app.padding = false
         }
     }
-    val leave = { if (!app.held()) onClose() }
-    Dialog({ if (editing) editing = false else leave() }, DialogProperties(usePlatformDefaultWidth = false)) {
-        val colours = MaterialTheme.colorScheme
-        val scope = rememberCoroutineScope()
-        var error by remember { mutableStateOf("") }
-        val act = { what: suspend () -> Unit ->
-            error = ""
-            scope.launch {
-                try {
-                    what()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    error = why(e)
-                }
+    LaunchedEffect(draft.isNullOrBlank()) { app.padding = !draft.isNullOrBlank() }
+    val colours = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
+    var error by remember { mutableStateOf("") }
+    val act = { what: suspend () -> Unit ->
+        error = ""
+        scope.launch {
+            try {
+                what()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = why(e)
             }
         }
-        // The keyboard makes it less high, and does not push its top off the screen.
-        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-        @Suppress("DEPRECATION")
-        LaunchedEffect(window) { window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE) }
-        // Without the computer pages are only read.
-        val listening = app.dictation.listening
-        val writing = editing && online && here != null && !listening
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.systemBarsPadding().imePadding()) {
-                Row(Modifier.padding(end = 4.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton({ if (editing) editing = false else leave() }) { Icon(painterResource(R.drawable.arrow_left), "Back") }
-                    Column(Modifier.weight(1f)) {
-                        Text("Scratchpad", fontSize = 17.sp, lineHeight = 23.sp, fontWeight = FontWeight.SemiBold)
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                painterResource(R.drawable.folder), null, Modifier.padding(end = 5.dp).size(13.dp),
-                                tint = colours.onSurfaceVariant,
-                            )
-                            Text(
-                                pad.title, color = colours.onSurfaceVariant, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    if (here != null && online && !listening) {
-                        IconButton({ editing = !editing }) {
-                            Icon(
-                                painterResource(if (editing) R.drawable.check else R.drawable.pencil), if (editing) "Done" else "Edit",
-                                tint = if (editing) colours.primary else colours.onSurfaceVariant,
-                            )
-                        }
-                        More(here, { core.renameScratch(id, here.id, it) }) { act { core.deleteScratch(id, here.id) } }
-                    }
+    }
+    // Without the computer pages are only read.
+    val listening = app.dictation.listening
+    val writing = editing && online && here != null && !listening
+    // Back ends the writing first.
+    Back(editing) { editing = false }
+    Column(Modifier.fillMaxSize()) {
+        bar(pad.title) {
+            if (here != null && online && !listening) {
+                IconButton({ editing = !editing }) {
+                    Icon(
+                        painterResource(if (editing) R.drawable.check else R.drawable.pencil), if (editing) "Done" else "Edit",
+                        tint = if (editing) colours.primary else colours.onSurfaceVariant,
+                    )
                 }
-                if (pad.known) Tabs(pad, here, online, news(app.prefs), { pick = it }) {
-                    act {
-                        pick = core.addScratch(id)
-                        editing = true
-                    }
-                }
-                val wrong = error.ifEmpty { pad.error }
-                if (wrong.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(wrong) }
-                if (!online) Box(Modifier.padding(14.dp, 6.dp)) {
-                    val saved = pad.savedAt?.let { "Saved on this phone ${clock(LocalContext.current, it)}. To read only." }
-                    Note(R.drawable.cloud_off, "${app.computerName()} is away", under = saved ?: "")
-                }
-                if (pad.known && start != ANY && pick == start && pad.pages.none { it.id == start }) {
-                    Box(Modifier.padding(14.dp, 6.dp)) { Note(R.drawable.sticky_note, "That page was deleted") }
-                }
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (here == null) Box(Modifier.fillMaxSize().padding(28.dp), Alignment.Center) {
-                        if (!pad.known && !pad.missing) Spinner(24.dp)
-                        else Text(
-                            if (pad.missing) "These pages are not saved on this phone. They open when ${app.computerName()} is back."
-                            else "No pages. A plan, notes or a drawing that you and ${pad.agent} work on together go here.",
-                            color = colours.onSurfaceVariant, textAlign = TextAlign.Center,
-                        )
-                    } else key(here.id) {
-                        if (writing) PageText(app, id, here) else Page(app, id, here, online, version)
-                    }
-                }
-                // A recording can always be ended, whatever became of the page or the computer.
-                if (here != null && (listening || online && !writing)) Speak(app, chat, pad, here, draft) { draft = it }
-                else if (listening) Box(Modifier.padding(14.dp, 8.dp)) { Recording(app.dictation) { app.dictation.finish(false) } }
+                More(here, { core.renameScratch(id, here.id, it) }) { act { core.deleteScratch(id, here.id) } }
             }
         }
+        if (pad.known) Tabs(pad, here, online, news(app.prefs), { pick = it }) {
+            act {
+                pick = core.addScratch(id)
+                editing = true
+            }
+        }
+        val wrong = error.ifEmpty { pad.error }
+        if (wrong.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(wrong) }
+        if (!online) Box(Modifier.padding(14.dp, 6.dp)) {
+            val saved = pad.savedAt?.let { "Saved on this phone ${clock(LocalContext.current, it)}. To read only." }
+            Note(R.drawable.cloud_off, "${app.computerName()} is away", under = saved ?: "")
+        }
+        if (pad.known && start != ANY && pick == start && pad.pages.none { it.id == start }) {
+            Box(Modifier.padding(14.dp, 6.dp)) { Note(R.drawable.sticky_note, "That page was deleted") }
+        }
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (here == null) Box(Modifier.fillMaxSize().padding(28.dp), Alignment.Center) {
+                if (!pad.known && !pad.missing) Spinner(24.dp)
+                else Text(
+                    if (pad.missing) "These pages are not saved on this phone. They open when ${app.computerName()} is back."
+                    else "No pages. A plan, notes or a drawing that you and ${pad.agent} work on together go here.",
+                    color = colours.onSurfaceVariant, textAlign = TextAlign.Center,
+                )
+            } else key(here.id) {
+                if (writing) Box(Modifier.windowInsetsPadding(AtBottom)) { PageText(app, id, here) } else Page(app, id, here, online, version)
+            }
+        }
+        // A recording can always be ended, whatever became of the page or the computer.
+        if (here != null && (listening || online && !writing)) Speak(app, chat, pad, here, draft) { draft = it }
+        else if (listening) Box(Modifier.windowInsetsPadding(AtBottom).padding(14.dp, 8.dp)) { Recording(app.dictation) { app.dictation.done() } }
     }
 }
 
@@ -200,7 +186,7 @@ fun ScratchpadScreen(app: App, chat: Chat, start: Long, online: Boolean, version
 private fun Tabs(pad: Scratchpad, here: PadTab?, online: Boolean, news: Color, onPick: (Long) -> Unit, onAdd: () -> Unit) {
     val colours = MaterialTheme.colorScheme
     Row(
-        Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 8.dp),
+        Modifier.sideways().padding(horizontal = 14.dp, vertical = 8.dp),
         Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
     ) {
         for (its in pad.pages) key(its.id) {
@@ -263,8 +249,9 @@ private const val FRESH = 20_000L
 @Composable
 private fun Page(app: App, id: String, here: PadTab, online: Boolean, version: Int) {
     val life = LocalLifecycleOwner.current
-    LaunchedEffect(here.news, here.version) {
-        if (here.news) life.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+    val shown = LocalShown.current
+    LaunchedEffect(here.news, here.version, shown) {
+        if (here.news && shown) life.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             delay(FRESH)
             app.core.scratchSeen(id, here.id)
         }
@@ -273,11 +260,11 @@ private fun Page(app: App, id: String, here: PadTab, online: Boolean, version: I
     val blocks by produceState<List<PadBlock>?>(null, here.version) {
         value = withContext(Dispatchers.Default) { app.core.scratchPage(id, here.id) }
     }
-    val shown = blocks ?: return
-    if (shown.isEmpty()) return Box(Modifier.fillMaxSize().padding(28.dp), Alignment.Center) {
+    val all = blocks ?: return
+    if (all.isEmpty()) return Box(Modifier.fillMaxSize().padding(28.dp), Alignment.Center) {
         Text("This page is empty.", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    Blocks(app, shown, version, online) { app.core.tick(id, here.id, it.at, it.line) }
+    Blocks(app, all, version, online) { app.core.tick(id, here.id, it.at, it.line) }
 }
 
 /** Markdown in its parts. Without `onTick` its tasks are only to be read. */
@@ -333,7 +320,9 @@ private fun PageText(app: App, id: String, here: PadTab) {
         cursor.text = text
     }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    // Not from beside the chat, where something else may be typed.
+    val on = LocalHere.current
+    LaunchedEffect(Unit) { if (on) focus.requestFocus() }
     Typing(
         text, {
             cursor.text = it
@@ -352,7 +341,7 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
     val muted = colours.onSurfaceVariant
     LocalView.current.keepScreenOn = dictation.listening
     if (!pad.writes && !dictation.listening) return Text(
-        "The agent of a side chat only reads these pages.", Modifier.fillMaxWidth().padding(14.dp), muted,
+        "The agent of a side chat only reads these pages.", Modifier.windowInsetsPadding(AtBottom).fillMaxWidth().padding(14.dp), muted,
         style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center,
     )
     var sent by remember { mutableStateOf(false) }
@@ -370,7 +359,7 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
     val typed by rememberUpdatedState(draft)
     val listen = {
         val page = here.id
-        dictation.start { words ->
+        dictation.start("For “${here.title}”") { words ->
             when {
                 words.isBlank() -> {}
                 app.prefs.sendDictation -> say(page, words)
@@ -380,10 +369,11 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
         }
     }
     val mic = rememberLauncherForActivityResult(RequestPermission()) { if (it) listen() }
-    Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+    Column(Modifier.windowInsetsPadding(AtBottom).padding(horizontal = 14.dp, vertical = 8.dp), Arrangement.spacedBy(8.dp)) {
+        ReadingBar(app)
         ErrorNote(dictation.error)
         WritingDown(dictation, chat.hold)
-        if (dictation.listening) return@Column Recording(dictation) { dictation.finish(false) }
+        if (dictation.listening) return@Column Recording(dictation) { dictation.done() }
         if (!dictation.writing) Row(
             Modifier.align(Alignment.CenterHorizontally).heightIn(min = 24.dp), Arrangement.spacedBy(8.dp), Alignment.CenterVertically,
         ) {
@@ -398,7 +388,8 @@ private fun Speak(app: App, chat: Chat, pad: Scratchpad, here: PadTab, draft: St
         }
         if (draft != null) {
             val focus = remember { FocusRequester() }
-            LaunchedEffect(Unit) { focus.requestFocus() }
+            val on = LocalHere.current
+            LaunchedEffect(Unit) { if (on) focus.requestFocus() }
             Surface(
                 Modifier.fillMaxWidth(), RoundedCornerShape(18.dp), colours.surfaceContainer, border = BorderStroke(1.dp, colours.outline),
             ) {

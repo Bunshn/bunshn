@@ -21,14 +21,16 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import java.io.ByteArrayOutputStream
+import kotlin.concurrent.thread
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,11 +41,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.bunshn_mobile_core.Audio
 import uniffi.bunshn_mobile_core.CoreException
+import uniffi.bunshn_mobile_core.Detail
 import uniffi.bunshn_mobile_core.Polish
 import uniffi.bunshn_mobile_core.Voice
 import uniffi.bunshn_mobile_core.loudness
-import java.io.ByteArrayOutputStream
-import kotlin.concurrent.thread
 
 /**
  * Speech on its way into the open chat's message box. It belongs to the app, not to the screen:
@@ -59,6 +60,16 @@ class Dictation(private val app: App) {
 
     /** The one that `into` is waiting for. */
     private var aside: Job? = null
+
+    /** The screen that `into` belongs to. */
+    private var by: Any? = null
+
+    /** The mic is on for a screen that must stay. */
+    val tied get() = listening && by != null
+
+    /** First messages of new threads that are being written down. */
+    private var firsts by mutableIntStateOf(0)
+    val starts get() = firsts > 0
 
     /** The mic is on. */
     var listening by mutableStateOf(false)
@@ -76,11 +87,17 @@ class Dictation(private val app: App) {
     /** What was said is on its way to text. */
     val writing get() = clips.isNotEmpty()
 
+    /** What the words are for, to read on a page that is not its own. */
+    var name by mutableStateOf("")
+        private set
+
     /** `into` gets the words, if they are not for the message box; `said` the recording itself, with
-     * how to tidy it and what `finish` was told. */
-    fun start(said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null, into: ((String) -> Unit)? = null) {
+     * how to tidy it and what `finish` was told. `by`: whoever ends it with `leave`. */
+    fun start(name: String = "", by: Any? = null, said: (suspend (ByteArray, Polish, Boolean) -> Unit)? = null, into: ((String) -> Unit)? = null) {
+        this.name = name
         this.into = into
         this.said = said
+        this.by = by
         levels.clear()
         seconds = 0
         listening = recorder.start(app, app.prefs.mic) { level, length ->
@@ -98,6 +115,9 @@ class Dictation(private val app: App) {
         }
     }
 
+    /** As `finish`, sent or put into the message box as the settings say. */
+    fun done() = finish(app.prefs.sendDictation)
+
     /** `send`: with nothing else in the message box, the words are sent at once. */
     fun finish(send: Boolean) {
         val pcm = stop() ?: return
@@ -112,6 +132,8 @@ class Dictation(private val app: App) {
         val said = said
         // What was picked before is a part of what is said.
         val key = app.here()?.key
+        val first = into == null && said == null && app.core.chat(Detail.MINIMAL)?.threadId == ""
+        if (first) firsts++
         val copies = app.copying.filterValues { it == key }.keys.toList()
         val clip = run {
             try {
@@ -123,6 +145,7 @@ class Dictation(private val app: App) {
                 error = e.why
             }
         }
+        if (first) clip.invokeOnCompletion { scope.launch { firsts-- } }
         if (into != null) aside = clip
     }
 
@@ -138,9 +161,11 @@ class Dictation(private val app: App) {
     /** Throw away what was said and is not written down yet. */
     fun forget() = clips.toList().forEach { it.cancel() }
 
-    /** The place that `into` writes to is gone; words for the message box still get there. */
-    fun leave() {
+    /** The place that `into` writes to is gone; words for the message box, or for another screen, still get there. */
+    fun leave(its: Any) {
+        if (by !== its) return
         if (into != null) stop()
+        by = null
         into = null
         aside?.cancel()
         aside = null
@@ -190,7 +215,7 @@ fun VoiceDialog(app: App, version: Int) {
                 TextButton({
                     run {
                         app.core.downloadVoice()
-                        app.prefs.readAloud = true
+                        app.voiceFor(true)
                     }
                 }) { Text("Download") }
             },
@@ -210,7 +235,7 @@ fun VoiceDialog(app: App, version: Int) {
                 TextButton({
                     run {
                         app.core.cancelVoice()
-                        app.prefs.readAloud = false
+                        app.voiceFor(false)
                         close()
                     }
                 }) { Text("Cancel") }

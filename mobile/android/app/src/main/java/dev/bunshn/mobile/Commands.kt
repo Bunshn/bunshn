@@ -1,10 +1,11 @@
 package dev.bunshn.mobile
 
+import android.app.Activity
+import android.view.WindowManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateZoom
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,7 +18,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -25,18 +25,16 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -69,9 +67,6 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import androidx.compose.ui.window.SecureFlagPolicy
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -81,6 +76,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.bunshn_mobile_core.About
 import uniffi.bunshn_mobile_core.Chat
 import uniffi.bunshn_mobile_core.Colours
 import uniffi.bunshn_mobile_core.Command
@@ -88,116 +84,115 @@ import uniffi.bunshn_mobile_core.CommandIs
 import uniffi.bunshn_mobile_core.Line
 import uniffi.bunshn_mobile_core.Output
 
-/** What the agent of a thread runs, and the desktop's terminal: to read, and to stop. `start` is the one
+/** What the agent of the thread `id` runs, and the desktop's terminal: to read, and to stop. `start` is the one
  * to begin with. */
 @Composable
-fun Commands(app: App, chat: Chat, start: Long, online: Boolean, version: Int, onClose: () -> Unit) =
-    // Output may hold keys: in no screenshot, and not in the list of recent apps.
-    Dialog(onClose, DialogProperties(usePlatformDefaultWidth = false, securePolicy = SecureFlagPolicy.SecureOn)) {
-        val id = chat.threadId
-        val colours = MaterialTheme.colorScheme
-        val life = LocalLifecycleOwner.current
-        val scope = rememberCoroutineScope()
-        // How long one runs is said in minutes.
-        var tick by remember { mutableIntStateOf(0) }
-        val all = remember(version, tick) { app.core.commands(id) }
-        var pick by rememberSaveable { mutableStateOf<Long?>(start) }
-        val here = all.list.find { it.run.toLong() == pick } ?: all.list.firstOrNull()
-        val run = here?.run
-        // It stays when another one starts.
-        var gone by rememberSaveable { mutableStateOf(false) }
-        LaunchedEffect(run, all.known) {
-            // The list of before may not have it yet.
-            if (all.known && start != ANY && all.list.none { it.run.toLong() == start }) gone = true
-            if (all.known) pick = run?.toLong()
-        }
-        LaunchedEffect(all.running > 0u) {
-            if (all.running > 0u) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                while (true) {
-                    tick++
-                    delay(30_000)
-                }
-            }
-        }
-        // Nothing of it is sent to a phone that is in a pocket.
-        LaunchedEffect(Unit) {
-            life.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                try {
-                    awaitCancellation()
-                } finally {
-                    app.core.leaveCommands()
-                }
-            }
-        }
-        var size by rememberSaveable { mutableFloatStateOf(12.5f) }
-        var stopping by remember { mutableStateOf<ULong?>(null) }
-        var error by remember(run) { mutableStateOf("") }
-        val computer = remember { app.computerName() }
-        Surface(Modifier.fillMaxSize()) {
-            Column(Modifier.systemBarsPadding()) {
-                Row(Modifier.padding(end = 14.dp, top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClose) { Icon(painterResource(R.drawable.x), "Close") }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            here?.title ?: "Commands", maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.titleSmall,
-                        )
-                        if (here != null) Text(
-                            "${here.line} · $computer", color = colours.onSurfaceVariant,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                    if (here?.`is` == CommandIs.RUNNING) OutlinedButton(
-                        {
-                            stopping = run
-                            error = ""
-                            scope.launch {
-                                try {
-                                    app.core.stopCommand(id, here.run)
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (e: Exception) {
-                                    error = why(e)
-                                    stopping = null
-                                }
-                            }
-                        },
-                        Modifier.padding(start = 10.dp), online && stopping != run, MaterialTheme.shapes.medium,
-                        ButtonDefaults.outlinedButtonColors(contentColor = colours.error),
-                        contentPadding = PaddingValues(horizontal = 14.dp),
-                    ) {
-                        Icon(painterResource(R.drawable.stop), null, Modifier.padding(end = 8.dp).size(13.dp))
-                        Text(if (stopping == run) "Stopping…" else "Stop")
-                    }
-                }
-                if (all.list.isNotEmpty()) Row(
-                    Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp),
-                    Arrangement.spacedBy(8.dp),
-                ) {
-                    for (its in all.list) PickChip(its.run == run, { pick = its.run.toLong() }) {
-                        val view = remember { BringIntoViewRequester() }
-                        LaunchedEffect(its.run == run) { if (its.run == run) view.bringIntoView() }
-                        val dot = when (its.`is`) {
-                            CommandIs.RUNNING -> colours.secondary
-                            CommandIs.FAILED -> colours.error
-                            else -> null
-                        }
-                        if (dot != null) Box(Modifier.padding(end = 6.dp).size(7.dp).background(dot, CircleShape))
-                        Text(its.title, Modifier.bringIntoViewRequester(view).widthIn(max = 200.dp), fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                }
-                if (gone) Box(Modifier.padding(14.dp, 6.dp)) { Note(R.drawable.terminal, "That command is no longer in the list") }
-                if (error.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(error) }
-                if (!online) Box(Modifier.padding(14.dp, 6.dp)) {
-                    val seen = here?.seenAt?.let { "Last seen ${clock(LocalContext.current, it)}" }
-                    Note(R.drawable.cloud_off, "$computer is away", under = seen ?: "")
-                }
-                Box(Modifier.fillMaxSize().background(colours.surfaceContainerLowest)) {
-                    key(run) { Terminal(app, id, here, all.known, online, computer, size) { size = it } }
-                }
+fun Commands(app: App, chat: Chat, id: String, start: Long, online: Boolean, version: Int, bar: ToolBar) {
+    Secret()
+    val colours = MaterialTheme.colorScheme
+    val life = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    // How long one runs is said in minutes.
+    var tick by remember { mutableIntStateOf(0) }
+    val all = remember(version, tick) { app.core.commands(id) }
+    var pick by rememberSaveable { mutableStateOf<Long?>(start) }
+    val here = all.list.find { it.run.toLong() == pick } ?: all.list.firstOrNull()
+    val run = here?.run
+    // It stays when another one starts.
+    var gone by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(run, all.known) {
+        // The list of before may not have it yet.
+        if (all.known && start != ANY && all.list.none { it.run.toLong() == start }) gone = true
+        if (all.known) pick = run?.toLong()
+    }
+    LaunchedEffect(all.running > 0u) {
+        if (all.running > 0u) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                tick++
+                delay(30_000)
             }
         }
     }
+    // Nothing of it is sent to a phone that is in a pocket, or that shows something else.
+    val shown = LocalShown.current
+    LaunchedEffect(shown) {
+        if (shown) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            try {
+                awaitCancellation()
+            } finally {
+                app.core.leaveCommands()
+            }
+        }
+    }
+    var size by rememberSaveable { mutableFloatStateOf(12.5f) }
+    var stopping by remember { mutableStateOf<ULong?>(null) }
+    var error by remember(run) { mutableStateOf("") }
+    val computer = remember { app.computerName() }
+    Column(Modifier.fillMaxSize()) {
+        bar(here?.let { "${it.line} · $computer" }.orEmpty()) {
+            if (here?.`is` == CommandIs.RUNNING) OutlinedButton(
+                {
+                    stopping = run
+                    error = ""
+                    scope.launch {
+                        try {
+                            app.core.stopCommand(id, here.run)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            error = why(e)
+                            stopping = null
+                        }
+                    }
+                },
+                Modifier.padding(horizontal = 10.dp), online && stopping != run, MaterialTheme.shapes.medium,
+                ButtonDefaults.outlinedButtonColors(contentColor = colours.error),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Icon(painterResource(R.drawable.stop), null, Modifier.padding(end = 8.dp).size(13.dp))
+                Text(if (stopping == run) "Stopping…" else "Stop")
+            }
+        }
+        if (all.list.isNotEmpty()) Row(
+            Modifier.sideways().padding(horizontal = 14.dp, vertical = 10.dp),
+            Arrangement.spacedBy(8.dp),
+        ) {
+            for (its in all.list) PickChip(its.run == run, { pick = its.run.toLong() }) {
+                val view = remember { BringIntoViewRequester() }
+                LaunchedEffect(its.run == run) { if (its.run == run) view.bringIntoView() }
+                val dot = when (its.`is`) {
+                    CommandIs.RUNNING -> colours.secondary
+                    CommandIs.FAILED -> colours.error
+                    else -> null
+                }
+                if (dot != null) Box(Modifier.padding(end = 6.dp).size(7.dp).background(dot, CircleShape))
+                Text(its.title, Modifier.bringIntoViewRequester(view).widthIn(max = 200.dp), fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        if (gone) Box(Modifier.padding(14.dp, 6.dp)) { Note(R.drawable.terminal, "That command is no longer in the list") }
+        if (error.isNotEmpty()) Box(Modifier.padding(14.dp, 6.dp)) { ErrorNote(error) }
+        if (!online) Box(Modifier.padding(14.dp, 6.dp)) {
+            val seen = here?.seenAt?.let { "Last seen ${clock(LocalContext.current, it)}" }
+            Note(R.drawable.cloud_off, "$computer is away", under = seen ?: "")
+        }
+        Box(Modifier.weight(1f).fillMaxWidth().background(colours.surfaceContainerLowest)) {
+            key(run) { Terminal(app, id, here, all.known, online, computer, size) { size = it } }
+        }
+        SpeakBar(app, chat, About.Thing(here?.let { "the command “${it.title}”" } ?: "the commands"), "Say something about this")
+    }
+}
+
+/** While this is on the screen, or on its way there, the window is in no screenshot, and not in the list of recent
+ * apps: output may hold keys. */
+@Composable
+private fun Secret() {
+    val window = (LocalContext.current as Activity).window
+    val shown = LocalShown.current
+    DisposableEffect(shown) {
+        if (shown) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        onDispose { window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE) }
+    }
+}
 
 /** What a command writes, as it comes; `size` is that of the text, which a pinch changes. */
 @Composable
@@ -212,8 +207,10 @@ private fun Terminal(
     val list = rememberLazyListState()
     var out by remember { mutableStateOf<Output?>(null) }
     val life = LocalLifecycleOwner.current
-    LaunchedEffect(look) {
-        life.repeatOnLifecycle(Lifecycle.State.STARTED) {
+    val shown = LocalShown.current
+    // The chat beside it asks for its own commands when it is turned to.
+    LaunchedEffect(look, shown, LocalHere.current) {
+        if (shown) life.repeatOnLifecycle(Lifecycle.State.STARTED) {
             app.core.watchCommand(id, command?.run)
             var seen = 0u
             while (true) {
@@ -255,7 +252,7 @@ private fun Terminal(
     )
     val whole = out?.screen == true
     // Plain lines wrap; a program that draws the whole screen is as wide as on the computer.
-    Box(pinch.fillMaxSize().then(if (whole) Modifier.horizontalScroll(rememberScrollState()) else Modifier)) {
+    Box(pinch.fillMaxSize().then(if (whole) Modifier.sideways() else Modifier)) {
         LazyColumn(
             if (whole) Modifier.fillMaxHeight() else Modifier.fillMaxSize(), list,
             PaddingValues(horizontal = 12.dp, vertical = 8.dp), reverseLayout = true, verticalArrangement = Arrangement.Top,
