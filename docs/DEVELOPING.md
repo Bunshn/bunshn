@@ -49,7 +49,7 @@ git config core.hooksPath .githooks
 ```
 
 A commit that changes `Cargo.toml` or `Cargo.lock` then runs `cargo deny check licenses bans
-sources` and is refused if a dependency breaks the licence rule in `CLAUDE.md`. A pull that brings
+sources` and is refused if a dependency breaks the licence rule in `AGENTS.md`. A pull that brings
 in new dependencies (such as a Dependabot PR merged on GitHub) runs it too, and warns. Run it by
 hand at any time with `.githooks/check-deps`.
 
@@ -59,7 +59,9 @@ Any commit is refused if a new line names your user folder.
 
 | | |
 |---|---|
-| [`CLAUDE.md`](../CLAUDE.md) | rules, for contributors and agents |
+| [`AGENTS.md`](../AGENTS.md) | rules, for contributors and agents (`CLAUDE.md` only imports it) |
+| [`SPEC.md`](../SPEC.md) | what Bunshn is meant to be; the chapters are in [`spec/`](spec/README.md) |
+| [`DEV_FLOW.md`](DEV_FLOW.md) | review, merging, pushing, GitHub checks |
 | [`STATUS.md`](STATUS.md) | what is built, feature by feature |
 | [`PLAN.md`](PLAN.md) | product and architecture plan, milestones |
 | [`TESTING.md`](TESTING.md) | hands-on test script, review brief, measured RAM and CPU |

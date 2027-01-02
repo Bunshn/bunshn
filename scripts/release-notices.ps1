@@ -56,7 +56,7 @@ $crates = & $cargo tree --locked --manifest-path (Join-Path $repo 'Cargo.toml') 
     ForEach-Object { $n, $l = $_ -split '\|', 2; [pscustomobject]@{ name = ($n -split ' ')[0..1] -join ' '; license = $l } }
 if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
 
-# CLAUDE.md allows permissive licences only. A crate passes if one side of its OR expression is permissive.
+# AGENTS.md allows permissive licences only. A crate passes if one side of its OR expression is permissive.
 $permissive = '^(MIT|MIT-0|Apache-2\.0|Apache-2\.0 WITH LLVM-exception|BSD-[23]-Clause|ISC|Zlib|Unicode-3\.0|Unicode-DFS-2016|CC0-1\.0|0BSD|BSL-1\.0|Unlicense|OFL-1\.1|CDLA-Permissive-2\.0)$'
 function Test-Permissive([string]$expr) {
     if (-not $expr) { return $false }  # no licence field: a licence file to read by hand
@@ -68,7 +68,7 @@ function Test-Permissive([string]$expr) {
     $true
 }
 $bad = $crates | Where-Object { -not (Test-Permissive $_.license) }
-if ($bad) { throw "Non-permissive or unknown licences (check CLAUDE.md): $(($bad | ForEach-Object { "$($_.name) [$($_.license)]" }) -join ', ')" }
+if ($bad) { throw "Non-permissive or unknown licences (check AGENTS.md): $(($bad | ForEach-Object { "$($_.name) [$($_.license)]" }) -join ', ')" }
 
 # MIT, BSD and Apache-2.0 want their text to ship with a binary: each distinct text once, under the
 # crates it came with. A crate packaged without one gets its authors and the standard text.

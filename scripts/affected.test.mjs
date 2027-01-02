@@ -26,7 +26,7 @@ test("a change runs its crate and what depends on it", () => {
 
 test("text runs nothing, the installers only their own tests", () => {
   const none = { crates: [], mobile: false, install: false };
-  const text = ["docs/design/a.html", "README.md", "CLAUDE.md", "crates/bunshn-desktop/CLAUDE.md", "mobile/CLAUDE.md"];
+  const text = ["docs/design/a.html", "README.md", "AGENTS.md", "SPEC.md", "crates/bunshn-desktop/AGENTS.md", "crates/bunshn-desktop/CLAUDE.md", "mobile/AGENTS.md"];
   assert.deepEqual(affected(text, deps), none);
   for (const file of ["scripts/install.sh", "packaging/windows/bunshn.nsi"]) {
     assert.deepEqual(affected([file], deps), { ...none, install: true }, file);

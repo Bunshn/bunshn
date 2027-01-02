@@ -80,11 +80,11 @@ merge that brought `mobile/` in: never rebase or squash it.
 
 ## Steps
 
-1. The integrator pushes reviewed work to `dev`, or merges a pull request into it (`CLAUDE.md`, "Dev
-   flow"). Not before the `publish` of the last push's run has ended: that run would then publish
+1. The integrator pushes reviewed work to `dev`, or merges a pull request into it (`docs/DEV_FLOW.md`, "Steps").
+   Not before the `publish` of the last push's run has ended: that run would then publish
    nothing, and the next one releases everything. Better wait for `update-test` too, the end of the run:
    if it fails, a fix comes first. Never wait for a Mac: "macOS files of ..." and `macos.yml` are other
-   runs. The run checks what changed, on Linux and Windows (`scripts/affected.mjs`, `CLAUDE.md` "Dev flow"), and publishes nothing if that fails.
+   runs. The run checks what changed, on Linux and Windows (`scripts/affected.mjs`, `docs/DEV_FLOW.md` "Steps"), and publishes nothing if that fails.
 2. Download the newest `-dev.N` build from the releases page and try it.
 3. `node packaging/release/stable-pr.mjs` opens (or updates) the pull request from `dev` to `main`,
    with draft notes for both products. Merging it is the one manual step of a release: use a **merge
@@ -470,7 +470,7 @@ Every archive ships a `licences/` folder. The workflow gathers it with
 | `THIRD-PARTY-LICENCES.txt` | every Rust crate linked into the programs of that system, with the licence texts in its package; for a crate packaged without one, its authors and the standard text | `cargo tree -e normal,no-proc-macro --target <triple>` |
 
 The script fails if a linked crate has no permissive licence choice (the licence rule in
-`CLAUDE.md`). Build-time crates (proc-macros, build scripts) are not shipped and not checked:
+`AGENTS.md`). Build-time crates (proc-macros, build scripts) are not shipped and not checked:
 `option-ext` (MPL-2.0) reaches the build only that way, through `rust-embed-impl`. Data a crate
 embeds is not checked (the 2026-12 audit found a GPL-3+ theme inside plantuml-core, since
 removed), so read a new dependency's bundled assets by hand. GPUI's

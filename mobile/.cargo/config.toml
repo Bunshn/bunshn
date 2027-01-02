@@ -1,4 +1,4 @@
-# The phone app is a workspace of its own but builds into the target/ of its checkout (CLAUDE.md,
-# "Build output").
+# The phone app is a workspace of its own but builds into the target/ of its checkout (AGENTS.md,
+# "Rules").
 [build]
 target-dir = "../target"

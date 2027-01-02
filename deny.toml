@@ -1,4 +1,4 @@
-# cargo-deny: licence and source policy (CLAUDE.md "Rules"). Runs from the git hooks in .githooks/.
+# cargo-deny: licence and source policy (AGENTS.md "Rules"). Runs from the git hooks in .githooks/.
 #   cargo deny check licenses bans sources
 
 [graph]

@@ -1,4 +1,4 @@
-# cargo-deny: licence and source policy of the phone app (CLAUDE.md). Apart from the root
+# cargo-deny: licence and source policy of the phone app (AGENTS.md). Apart from the root
 # deny.toml, so that the exception below stays here.
 #   cargo deny check licenses bans sources
 
