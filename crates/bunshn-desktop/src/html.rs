@@ -551,9 +551,10 @@ mod win {
         };
         loop {
             let open = inner.webview.is_some() || inner.page().is_some();
+            let mut cmds = Vec::new();
             if !open && inner.queue.is_empty() {
                 let Ok(cmd) = rx.recv() else { break };
-                inner.handle(cmd);
+                cmds.push(cmd);
             }
             // SAFETY: standard message pump for this thread's windows.
             unsafe {
@@ -563,7 +564,8 @@ mod win {
                     DispatchMessageW(&msg);
                 }
             }
-            while let Ok(cmd) = rx.try_recv() {
+            cmds.extend(rx.try_iter());
+            for cmd in still_wanted(cmds) {
                 inner.handle(cmd);
             }
             while let Ok(step) = reports.try_recv() {
@@ -576,6 +578,22 @@ mod win {
         inner.preview = None;
         inner.live = None;
         inner.close();
+    }
+
+    /// What is left to do of the commands that came while the thread was busy. Opening a page
+    /// takes long, and the cards wait: one that another has taken the place of is not opened.
+    fn still_wanted(cmds: Vec<Cmd>) -> Vec<Cmd> {
+        let places = |c: &Cmd| {
+            matches!(
+                c,
+                Cmd::Preview { .. } | Cmd::OpenLive { .. } | Cmd::ClosePreview
+            )
+        };
+        let last = cmds.iter().rposition(places).unwrap_or(0);
+        let cmds = cmds.into_iter().enumerate();
+        cmds.filter(|(i, c)| *i >= last || !(places(c) || matches!(c, Cmd::Live(_))))
+            .map(|(_, c)| c)
+            .collect()
     }
 
     impl Inner {
@@ -842,6 +860,53 @@ mod win {
             }
         }
 
+        /// Each page takes a browser some hundred milliseconds to open, and seconds on a busy
+        /// computer: the cards of the chat would stay empty for as long.
+        #[test]
+        fn a_page_that_has_given_way_to_another_is_not_opened() {
+            let page = |html: &str| Cmd::Preview {
+                html: html.into(),
+                parent: 0,
+            };
+            let card = || {
+                Cmd::Snapshot(Job {
+                    html: String::new(),
+                    width: 400.,
+                    reply: async_channel::bounded(1).0,
+                })
+            };
+            let app = || Cmd::OpenLive {
+                shared: Arc::new(Shared::new(vec![]).0),
+                parent: 0,
+            };
+            let go = |to: &str| Cmd::Live(Live::Go(to.into()));
+            let left = |cmds: Vec<Cmd>| {
+                let names = still_wanted(cmds).into_iter().map(|c| match c {
+                    Cmd::Snapshot(_) => "card".to_owned(),
+                    Cmd::Preview { html, .. } => html,
+                    Cmd::OpenLive { .. } => "app".into(),
+                    Cmd::Live(Live::Go(to)) => to,
+                    Cmd::ClosePreview => "close".into(),
+                    Cmd::PreviewVisible(v) => format!("visible {v}"),
+                    _ => "other".into(),
+                });
+                names.collect::<Vec<_>>().join(", ")
+            };
+            let many = vec![card(), page("a"), card(), page("b"), card(), page("c")];
+            assert_eq!(left(many), "card, card, card, c");
+            // Where an app goes is said to the one that is open then.
+            let apps = vec![app(), go("x"), app(), go("y"), go("z")];
+            assert_eq!(left(apps), "app, y, z");
+            let gone = vec![
+                page("a"),
+                Cmd::PreviewVisible(true),
+                Cmd::ClosePreview,
+                card(),
+            ];
+            assert_eq!(left(gone), "visible true, close, card");
+            assert_eq!(left(vec![go("x"), card()]), "x, card");
+        }
+
         /// Opening a preview runs the callbacks of a card that is being drawn.
         #[test]
         #[ignore = "opens WebView2"]
@@ -850,21 +915,22 @@ mod win {
             let (host, parent) = (Host::default(), create_window().unwrap());
             let (tx, rx) = async_channel::unbounded();
             for i in 0..12 {
-                let page = format!("<p style='height:{}px'>card {i}</p>", 100 + i);
+                let page = format!("<!doctype html><p style='height:{}px'>card {i}", 100 + i);
                 host.request(page.clone(), 400., tx.clone(), &dir);
                 let preview = Cmd::Preview { html: page, parent };
                 assert!(host.send(preview, &dir).is_ok());
                 pump(Duration::from_millis(150));
             }
             let mut heights = Vec::new();
-            until("12 cards", || {
-                while let Ok(card) = rx.try_recv() {
-                    heights.push(card.unwrap().h);
-                }
-                heights.len() >= 12
-            });
-            assert_eq!(heights.len(), 12);
-            assert!(heights.is_sorted(), "{heights:?}");
+            // Each for itself: the app gives one up after as long, and says so.
+            for i in 0..12 {
+                until(&format!("card {i}"), || {
+                    heights.extend(rx.try_recv().map(|card| card.unwrap().h));
+                    heights.len() > i
+                });
+            }
+            let steps = heights.windows(2).all(|h| h[1] == h[0] + 1.);
+            assert!(steps, "a card with another's picture: {heights:?}");
             host.close_preview();
             pump(Duration::from_millis(500));
         }

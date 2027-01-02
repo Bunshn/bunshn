@@ -2,6 +2,7 @@
      End a line with (computer) or (phone) when only one of them has it. Only add lines at the
      top: the apps count them to tell which ones you have seen. -->
 
+- HTML cards in the chat no longer stay empty while several previews are opened one after another. (computer)
 - Files has "Find a file" above its list, and Preview has a button that shows your app at the size of a phone. (computer)
 - Claude can now do many steps in one script, which fills less of its context; the chat shows it as one line that opens to every step, and it asks you about each step as before.
 - Preview now shows your own app while it runs, and puts a picture or an error of it in your message; Files now also lists by name, which was the Code tab. (computer)
