@@ -1,4 +1,4 @@
-# Keeps the disk that build output takes in check (docs/agents/DEV_FLOW.md, "Build output"):
+# Keeps the disk that build output takes in check (.agents/DEV_FLOW.md, "Build output"):
 #   pwsh -File scripts/target-cap.ps1 [-DryRun]     (daily as a scheduled task: -Install)
 #  1. reports the size of every target dir
 #  2. removes the target dirs of worktrees that are gone (a bunshn-wt-* folder git no longer knows)

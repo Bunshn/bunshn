@@ -1,5 +1,5 @@
 //! Tools that OpenCode gets from plugins and from the user's own tool servers ask the user first,
-//! except in Bypass (see docs/agents/providers/opencode-http.md). A small plugin that Bunshn brings along
+//! except in Bypass (see .agents/providers/opencode-http.md). A small plugin that Bunshn brings along
 //! asks inside OpenCode, and before each start writes down what OpenCode's own tools look like.
 //! Here: its files, whether it is in force, and what its questions say.
 

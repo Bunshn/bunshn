@@ -1,6 +1,6 @@
 # Grok Build provider via ACP (verified)
 
-Verified against `grok` 1.0.97 on Windows, model `grok-4.7-build-fast`, real smoke `real_grok_smoke` passing (text, approval, resume after restart). Transcripts in `crates/bunshn-server/tests/fixtures/grok/` (session ids and paths anonymised, long tool output cut, vendor `_x.ai/*` notifications and `_meta` dropped). Grok Build is open source (xai-org/grok-build); behaviour below was confirmed against its source where noted. Code: `crates/bunshn-server/src/grok.rs` (an `AcpSpec`) on the generic ACP adapter (`acp_adapter.rs`), same as OpenCode (docs/agents/providers/opencode-acp.md).
+Verified against `grok` 1.0.97 on Windows, model `grok-4.7-build-fast`, real smoke `real_grok_smoke` passing (text, approval, resume after restart). Transcripts in `crates/bunshn-server/tests/fixtures/grok/` (session ids and paths anonymised, long tool output cut, vendor `_x.ai/*` notifications and `_meta` dropped). Grok Build is open source (xai-org/grok-build); behaviour below was confirmed against its source where noted. Code: `crates/bunshn-server/src/grok.rs` (an `AcpSpec`) on the generic ACP adapter (`acp_adapter.rs`), same as OpenCode (.agents/providers/opencode-acp.md).
 
 ## Process
 

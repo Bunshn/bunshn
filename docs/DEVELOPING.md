@@ -69,14 +69,14 @@ For people:
 | [`SECURITY.md`](../SECURITY.md) | reporting vulnerabilities |
 | [`PROTOCOL.md`](PROTOCOL.md) | the wire protocol |
 
-For coding agents that work on Bunshn, terse; `AGENTS.md` leads to the rest, which is in [`agents/`](agents):
+For coding agents that work on Bunshn, terse; `AGENTS.md` leads to the rest, which is in [`.agents/`](../.agents):
 
 | | |
 |---|---|
 | [`AGENTS.md`](../AGENTS.md) | rules, for contributors and agents (`CLAUDE.md` only imports it) |
 | [`SPEC.md`](../SPEC.md) | what Bunshn is meant to be; the chapters are in [`spec/`](spec/README.md) |
-| [`DEV_FLOW.md`](agents/DEV_FLOW.md) | review, merging, pushing, GitHub checks |
-| [`STATUS.md`](agents/STATUS.md) | what is built, feature by feature |
-| [`providers/`](agents/providers) | the verified protocol of each harness |
-| [`thread-nesting-options.md`](agents/thread-nesting-options.md) | child threads design |
-| [`ADDING_A_HARNESS.md`](agents/ADDING_A_HARNESS.md) | how to add a coding agent |
+| [`DEV_FLOW.md`](../.agents/DEV_FLOW.md) | review, merging, pushing, GitHub checks |
+| [`STATUS.md`](../.agents/STATUS.md) | what is built, feature by feature |
+| [`providers/`](../.agents/providers) | the verified protocol of each harness |
+| [`thread-nesting-options.md`](../.agents/thread-nesting-options.md) | child threads design |
+| [`ADDING_A_HARNESS.md`](../.agents/ADDING_A_HARNESS.md) | how to add a coding agent |

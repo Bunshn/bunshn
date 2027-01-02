@@ -7,8 +7,9 @@ go through [SECURITY.md](SECURITY.md). Everyone taking part follows the
 ## Before you start
 
 - Start with [docs/DEVELOPING.md](docs/DEVELOPING.md) for the layout, build and test commands.
-  [AGENTS.md](AGENTS.md) holds the project rules and [SPEC.md](SPEC.md) the design; coding agents read them too, so they work as
-  your agent's instructions if you use one.
+  [AGENTS.md](AGENTS.md) holds the project rules and [SPEC.md](SPEC.md) the design.
+- With a coding agent there is nothing to set up: Claude Code, Codex, OpenCode, Grok and Antigravity
+  load `AGENTS.md` by themselves, and it leads them to the rest (`SPEC.md`, [.agents/](.agents)).
 - For anything bigger than a small fix, open an issue first so we can agree the approach.
   Issues labelled `good first issue` or `help wanted` are open for anyone to pick up; say so in
   the issue to avoid two people doing the same work.

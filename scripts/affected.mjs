@@ -46,7 +46,7 @@ export function affected(files, { crates, mobile }) {
       install = true;
     } else if (
       // Read by no test of a pull request; the `changes` and `deps` jobs, which always run, check some.
-      !/^(docs\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices)\.(ps1|sh|mjs)$)/.test(f)
+      !/^(docs\/|\.agents\/|[^/]+\.md$|\.github\/.*\.md$|LICENSE|\.gitignore$|deny\.toml$|\.githooks\/|scripts\/(check|check-linux|try|target-cap|release-build|release-notices)\.(ps1|sh|mjs)$)/.test(f)
     ) {
       return ALL;
     }

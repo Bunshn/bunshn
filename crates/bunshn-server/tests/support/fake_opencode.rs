@@ -1,4 +1,4 @@
-//! Test double for `opencode serve` (the HTTP API, see docs/agents/providers/opencode-http.md). It
+//! Test double for `opencode serve` (the HTTP API, see .agents/providers/opencode-http.md). It
 //! listens on the given port, checks Basic auth, answers the few endpoints Bunshn uses and plays a
 //! scenario per prompt on `/api/event`, picked by a tag in the prompt text:
 //!

@@ -1,6 +1,6 @@
 # Agents
 
-Harnesses, what you pick for them, how long they may run, what context goes with them, and what a project may load. Tools: [agent-tools.md](../agent-tools.md). Adding a harness: [ADDING_A_HARNESS.md](../agents/ADDING_A_HARNESS.md). Use: [user guide](../USER_GUIDE.md).
+Harnesses, what you pick for them, how long they may run, what context goes with them, and what a project may load. Tools: [agent-tools.md](../agent-tools.md). Adding a harness: [ADDING_A_HARNESS.md](../../.agents/ADDING_A_HARNESS.md). Use: [user guide](../USER_GUIDE.md).
 
 ## Harnesses
 

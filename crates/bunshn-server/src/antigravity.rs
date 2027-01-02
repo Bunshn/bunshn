@@ -1,5 +1,5 @@
 //! Google Antigravity CLI as an ACP agent: `agy acp --stdio` (verified protocol in
-//! docs/agents/providers/antigravity-acp.md).
+//! .agents/providers/antigravity-acp.md).
 
 use std::ffi::OsString;
 

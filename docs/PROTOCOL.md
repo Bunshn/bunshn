@@ -175,7 +175,7 @@ The server keeps one list (`allowed.rs`, table `allowed`) and answers each harne
 
 | Harness | Commands | Tools of tool servers |
 |---|---|---|
-| Claude Code | yes; the folder comes from a hook (`docs/agents/providers/claude-code.md`) | yes |
+| Claude Code | yes; the folder comes from a hook (`.agents/providers/claude-code.md`) | yes |
 | Codex | yes, those that start here by themselves; a yes also covers running outside its sandbox, which Codex does not surely say (the card tells) | as before |
 | OpenCode | yes | yes over HTTP |
 | Grok Build | no: variables, aliases and the folder last from one command to the next, and it does not say so | yes |

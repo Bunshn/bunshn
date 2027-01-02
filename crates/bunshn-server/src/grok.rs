@@ -1,5 +1,5 @@
 //! Grok Build as an ACP agent: `grok agent --no-leader stdio` (verified protocol in
-//! docs/agents/providers/grok-acp.md).
+//! .agents/providers/grok-acp.md).
 
 use std::ffi::OsString;
 

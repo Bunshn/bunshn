@@ -177,8 +177,8 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 
 ## 6. Docs
 
-- `docs/agents/providers/foo.md`: the verified protocol, titled "Foo provider via <transport> (verified)". Sections like `grok-acp.md` or `codex.md`: Process, Handshake, Turns, Permissions or Approvals, Interrupt, Updates, Not used or Not exposed. Write only what you saw the real CLI do, with its version.
-- `docs/agents/STATUS.md`: one line for the shipped harness.
+- `.agents/providers/foo.md`: the verified protocol, titled "Foo provider via <transport> (verified)". Sections like `grok-acp.md` or `codex.md`: Process, Handshake, Turns, Permissions or Approvals, Interrupt, Updates, Not used or Not exposed. Write only what you saw the real CLI do, with its version.
+- `.agents/STATUS.md`: one line for the shipped harness.
 - `AGENTS.md`: only if Foo adds a rule.
 
 ## Checklist
@@ -200,5 +200,5 @@ Record fixtures from a real session, then trim them. Run the smoke with `cargo t
 - [ ] `drive.rs` `--provider foo`
 - [ ] Fake binary, fixtures, integration tests, ignored `real_foo_smoke` and `real_foo_agent_tools`
 - [ ] `real_defaults` and `real_commands` cases
-- [ ] `docs/agents/providers/foo.md`, a `docs/agents/STATUS.md` line, and `.github/ISSUE_TEMPLATE/bug.yml` option
+- [ ] `.agents/providers/foo.md`, a `.agents/STATUS.md` line, and `.github/ISSUE_TEMPLATE/bug.yml` option
 - [ ] `cargo build --workspace`, the tests of the crates you touched, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all`

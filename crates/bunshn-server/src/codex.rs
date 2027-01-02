@@ -1,5 +1,5 @@
 //! Codex through `codex app-server` (JSON-RPC over stdio; verified protocol in
-//! docs/agents/providers/codex.md). Unlike the other harnesses, one app-server process serves every
+//! .agents/providers/codex.md). Unlike the other harnesses, one app-server process serves every
 //! Codex thread: model, sandbox and approval policy are set per turn, so nothing forces a
 //! restart, and one process keeps memory low. Codex threads are opened (`thread/start` or
 //! `thread/resume`) in the process on their first turn and stay loaded until it exits.

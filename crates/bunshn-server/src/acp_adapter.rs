@@ -1,4 +1,4 @@
-//! Generic Agent Client Protocol provider adapter (see docs/agents/providers/opencode-acp.md): one
+//! Generic Agent Client Protocol provider adapter (see .agents/providers/opencode-acp.md): one
 //! agent process per active thread, spoken to through [`crate::acp`]. An agent is described by
 //! an [`AcpSpec`]; OpenCode is the first.
 
