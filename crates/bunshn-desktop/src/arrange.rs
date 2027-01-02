@@ -76,7 +76,6 @@ fn of(tool: Tool) -> PanelTab {
         Tool::SubThreads => PanelTab::Thread,
         Tool::Scratchpad => PanelTab::Scratch,
         Tool::Preview => PanelTab::Preview,
-        Tool::Code => PanelTab::Code,
         Tool::Session => PanelTab::Context,
     }
 }
@@ -624,7 +623,7 @@ impl BunshnApp {
             return;
         };
         if let Ok(mut places) = serde_json::from_value::<Places>(kept["places"].clone()) {
-            places.restore();
+            self.settings.files_by_name |= places.restore();
             self.settings.places = places;
         }
         let number = |key: &str| kept[key].as_f64().map(|n| n as f32);

@@ -538,11 +538,14 @@ fn hidden_tabs_reload_when_shown(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(asked(), 0, "hidden tabs ask for nothing");
-    for tab in [PanelTab::Files, PanelTab::Code] {
-        app.update_in(cx, |app, window, cx| app.set_panel_tab(tab, window, cx));
-        cx.run_until_parked();
-        assert!(asked() > 0, "{tab:?} reloads when shown");
-    }
+    app.update_in(cx, |app, window, cx| {
+        app.set_panel_tab(PanelTab::Files, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(asked() > 0, "the folders reload when shown");
+    app.update_in(cx, |app, _, cx| app.list_by_name(true, cx));
+    cx.run_until_parked();
+    assert_eq!(asked(), 1, "and the names when they are");
 }
 
 #[gpui_kit::test]

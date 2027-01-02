@@ -395,7 +395,42 @@ impl Places {
 
     /// After a start: tools that show something of one session are gone, and each tool is in one
     /// place, whatever the file says.
-    pub fn restore(&mut self) {
+    /// True if the Code tab was open, which is a list of Files now.
+    pub fn restore(&mut self) -> bool {
+        self.tidy();
+        self.code_to_files()
+    }
+
+    fn code_to_files(&mut self) -> bool {
+        use PanelTab::{Code, Files};
+        let now = |t: &PanelTab| if *t == Code { Files } else { *t };
+        let was = self.place(Code);
+        let shown = was.is_some() && self.on_show(Code);
+        if was.is_some() && self.place(Files).is_some() {
+            self.close(Code);
+            if let Some(strip) = self.place(Files).filter(|_| shown) {
+                self.put(Files, strip);
+            }
+        }
+        for area in [&mut self.dock, &mut self.below] {
+            area.last = now(&area.last);
+            area.tree = area.tree.as_ref().map(|t| t.map(&now));
+        }
+        if let Some(tabs) = &mut self.tabs {
+            tabs.front = now(&tabs.front);
+            tabs.all = tabs.all.iter().map(now).collect();
+        }
+        self.own = self.own.iter().map(now).collect();
+        if self.under.contains(&Code) {
+            self.under.retain(|t| !matches!(t, Code | Files));
+            if was == Some(Strip::Below) && self.place(Files) == Some(Strip::Below) {
+                self.under.push(Files);
+            }
+        }
+        was.is_some()
+    }
+
+    fn tidy(&mut self) {
         let gone = |t: PanelTab| {
             use PanelTab::{Activity, Automations, Handoff, Log, Preview};
             // Automations and Observability have pages now; a file from before may still name
@@ -675,6 +710,7 @@ impl Places {
 impl Places {
     /// `tool` may be in a window. The others stay docked in every mode.
     pub fn can_leave(tool: PanelTab) -> bool {
+        // Code only in a file from before, until `restore` has read it.
         use PanelTab::{Code, Context, Diff, Files, Scratch, Terminal};
         matches!(tool, Context | Scratch | Diff | Files | Code | Terminal)
     }
@@ -1304,6 +1340,52 @@ mod tests {
         let mut p: Places = serde_json::from_str(file).unwrap();
         p.restore();
         assert_eq!(seen(&p), "dock Diff [Files]");
+    }
+
+    /// The Code tab is a list of Files now: who had it open has Files there.
+    #[test]
+    fn files_stands_where_code_was() {
+        let cases = [
+            (
+                r#"{"details_open":true,"panel_tab":"code","panel_tabs":["diff","code"]}"#,
+                "dock Diff [Files]",
+            ),
+            (
+                r#"{"details_open":true,"panel_tab":"code","panel_tabs":["files","diff","code"]}"#,
+                "dock [Files] Diff",
+            ),
+            (
+                r#"{"details_open":true,"panel_tab":"diff","panel_tabs":["files","diff","code"]}"#,
+                "dock Files [Diff]",
+            ),
+            (
+                r#"{"details_open":true,"panel_tab":"diff","panel_tabs":["diff"],"own_windows":["code"]}"#,
+                "dock [Diff], own [Files]",
+            ),
+            (
+                r#"{"tools_open_in":"tabs","tools_window":{"panel_tab":"code","panel_tabs":["code","diff"]}}"#,
+                "tabs [Files] Diff",
+            ),
+        ];
+        for (file, want) in cases {
+            let mut p: Places = serde_json::from_str(file).unwrap();
+            assert!(p.restore(), "{file}");
+            assert_eq!(seen(&p), want);
+            assert!(!serde_json::to_string(&p).unwrap().contains("code"));
+            assert!(!p.restore(), "only once");
+        }
+        let below = r#"{"tool_groups":{
+            "beside":{"open":true,"last":"files","tree":{"Tabs":{"panes":["files"],"front":0}}},
+            "below":{"open":true,"last":"code","tree":{"Tabs":{"panes":["code","terminal"],"front":0}}},
+            "window":null,"own":[],"under":["code","terminal"]}}"#;
+        let mut p: Places = serde_json::from_str(below).unwrap();
+        assert!(p.restore());
+        assert_eq!(groups(&p), both("Files", "Terminal"));
+        // Closed, it was not open, and does not open.
+        let mut p: Places =
+            serde_json::from_str(r#"{"panel_tab":"code","panel_tabs":[]}"#).unwrap();
+        assert!(!p.restore());
+        assert!(!p.any_on_show());
     }
 
     #[test]

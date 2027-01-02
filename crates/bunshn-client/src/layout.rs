@@ -18,19 +18,17 @@ pub enum Tool {
     SubThreads,
     Scratchpad,
     Preview,
-    Code,
     Session,
 }
 
 impl Tool {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::Changes,
         Self::Files,
         Self::Terminal,
         Self::SubThreads,
         Self::Scratchpad,
         Self::Preview,
-        Self::Code,
         Self::Session,
     ];
 
@@ -42,7 +40,6 @@ impl Tool {
             Self::SubThreads => "sub-threads",
             Self::Scratchpad => "scratchpad",
             Self::Preview => "preview",
-            Self::Code => "code",
             Self::Session => "session",
         }
     }

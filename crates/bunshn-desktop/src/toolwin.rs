@@ -18,13 +18,12 @@ use crate::theme::{glyph, layout, palette, text};
 use crate::{BunshnApp, PANEL_LABELS, chrome, windows};
 
 /// Those of the tools that can have one, and the one with tabs.
-const WINDOWS: [Strip; 7] = [
+const WINDOWS: [Strip; 6] = [
     Strip::Tabs,
     Strip::Own(PanelTab::Context),
     Strip::Own(PanelTab::Scratch),
     Strip::Own(PanelTab::Diff),
     Strip::Own(PanelTab::Files),
-    Strip::Own(PanelTab::Code),
     Strip::Own(PanelTab::Terminal),
 ];
 
@@ -36,7 +35,6 @@ fn name(strip: Strip) -> Option<windows::Name> {
         Strip::Own(PanelTab::Scratch) => "scratchpad",
         Strip::Own(PanelTab::Diff) => "diff",
         Strip::Own(PanelTab::Files) => "files",
-        Strip::Own(PanelTab::Code) => "code",
         Strip::Own(PanelTab::Terminal) => "terminal",
         Strip::Dock | Strip::Below | Strip::Own(_) => return None,
     })
@@ -197,10 +195,12 @@ impl BunshnApp {
             return;
         }
         match tool {
-            PanelTab::Files => self.files_house(window, cx),
+            PanelTab::Files => {
+                self.files_house(window, cx);
+                self.code.house(window, cx);
+            }
             PanelTab::Scratch => self.pad_house(window, cx),
             PanelTab::Diff => self.diff_house(window, cx),
-            PanelTab::Code => self.code.house(window, cx),
             _ => {}
         }
     }
@@ -211,8 +211,14 @@ impl BunshnApp {
         self.house(tool, window, cx);
         self.comment_house(tool, window, cx);
         match tool {
-            PanelTab::Files if self.files.stale => self.files_sync(window, cx),
-            PanelTab::Code if self.code.stale => self.code_sync(cx),
+            PanelTab::Files => {
+                if self.files.stale {
+                    self.files_sync(window, cx);
+                }
+                if self.code.stale {
+                    self.code_sync(cx);
+                }
+            }
             PanelTab::Scratch if self.pads.stale => self.pad_show(window, cx),
             _ => {}
         }
@@ -451,7 +457,7 @@ pub(crate) mod tests {
     use crate::drawn;
     use crate::settings::ScratchView;
 
-    use PanelTab::{Code, Context as Session, Diff, Files, Scratch};
+    use PanelTab::{Context as Session, Diff, Files, Scratch};
 
     fn id(n: usize) -> ThreadId {
         ThreadId(format!("t{n}"))
@@ -886,7 +892,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn the_boxes_of_the_other_tools_go_along(cx: &mut TestAppContext) {
-        let mut b = Bunshn::with(Places::docked(&[Code, Diff]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Files, Diff]), cx);
         b.act(|app, window, cx| {
             let query = app.code.query.clone();
             query.update(cx, |q, cx| q.set_value("needle", window, cx));
@@ -900,7 +906,7 @@ pub(crate) mod tests {
             (Opens::Dock, Some(Strip::Dock)),
         ] {
             b.opens(opens);
-            for tool in [Code, Diff] {
+            for tool in [Files, Diff] {
                 b.act(|app, window, cx| app.pick_tab(tool, window, cx));
                 let at = match home.unwrap_or(Strip::Own(tool)) {
                     Strip::Dock => b.main,
@@ -972,7 +978,7 @@ pub(crate) mod tests {
     fn a_closed_window_closes_its_tools(cx: &mut TestAppContext) {
         let mut b = Bunshn::new(cx);
         b.opens(Opens::Tabs);
-        for tool in [Diff, Code, Session] {
+        for tool in [Diff, Files, Session] {
             b.act(|app, window, cx| app.pick_tab(tool, window, cx));
         }
         b.act_in(Strip::Tabs, |app, window, cx| {
@@ -1127,7 +1133,7 @@ pub(crate) mod tests {
     fn streamed_text_does_not_draw_the_windows(cx: &mut TestAppContext) {
         use crate::net::NetEvent;
         use bunshn_protocol::{EphemeralEvent as Now, Event};
-        let mut b = Bunshn::with(Places::docked(&[Session, Code, Files]), cx);
+        let mut b = Bunshn::with(Places::docked(&[Session, Diff, Files]), cx);
         b.opens(Opens::Windows);
         b.act(|app, _, _| {
             app.loading = false;
@@ -1184,7 +1190,7 @@ pub(crate) mod tests {
 
     #[gpui_kit::test]
     fn only_tools_with_a_clock_are_drawn_each_second(cx: &mut TestAppContext) {
-        let others = [Files, Diff, Scratch, Code];
+        let others = [Files, Diff, Scratch];
         let mut b = Bunshn::with(Places::docked(&others), cx);
         b.opens(Opens::Windows);
         b.act(|app, _, _| app.threads[0].status = ThreadStatus::Working);

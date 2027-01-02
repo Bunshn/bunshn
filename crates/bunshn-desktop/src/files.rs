@@ -16,7 +16,7 @@ use bunshn_protocol::{
 };
 use gpui_kit::component::{
     Selectable as _, Sizable as _, Size,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonGroup, ButtonVariants as _},
     highlighter::{Diagnostic, DiagnosticSeverity},
     input::{Editor, EditorState, HoverProvider, Position, Rope, RopeExt as _},
     text::{
@@ -218,8 +218,11 @@ pub(crate) fn page_extensions(
 }
 
 /// Width of the tree beside the viewer in a Files tab of `width` px.
-fn tree_width(width: f32) -> f32 {
-    (width * 0.32).clamp(150., 280.)
+fn tree_width(width: f32, names: bool) -> f32 {
+    match names {
+        true => (width * 0.45).clamp(180., 360.),
+        false => (width * 0.32).clamp(150., 280.),
+    }
 }
 
 /// Room at the sides of a page, px.
@@ -524,12 +527,12 @@ impl BunshnApp {
         }
     }
 
-    /// Reload what changed on disk in the Files or Code tab, if it is on screen.
+    /// Reload what changed on disk in the Files tab, if it is on screen.
     pub(crate) fn reload_stale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.files.stale && self.in_sight(PanelTab::Files) {
             self.files_sync(window, cx);
         }
-        if self.code.stale && self.in_sight(PanelTab::Code) {
+        if self.code.stale && self.in_sight(PanelTab::Files) {
             self.code_sync(cx);
         }
     }
@@ -1439,24 +1442,35 @@ impl BunshnApp {
     /// The Files tab, `width` px wide.
     pub(crate) fn render_files(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
-        let tree = tree_width(width);
+        let names = self.settings.files_by_name;
+        // Names have all the room until one is picked.
+        let tree = match names && self.files.view().is_none() {
+            true => width,
+            false => tree_width(width, names),
+        };
         self.file_room.set(width - tree);
         div()
             .flex()
             .flex_col()
             .size_full()
+            .child(self.render_tree_actions(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(self.render_tree_and_file(tree, cx)),
+                    .child(self.render_tree_and_file(tree, width, cx)),
             )
             .children(self.render_comment_dock(PanelTab::Files, &pal, cx))
             .into_any_element()
     }
 
-    fn render_tree_and_file(&self, tree_w: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// The list, `tree_w` of `width` px wide, and the open file beside it.
+    fn render_tree_and_file(&self, tree_w: f32, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
+        if self.settings.files_by_name {
+            let names = self.render_names(tree_w, cx);
+            return self.beside_file(names, tree_w, tree_w < width, cx);
+        }
         if let Some(e) = &self.files.error {
             return div()
                 .p_4()
@@ -1478,33 +1492,39 @@ impl BunshnApp {
             Some(v) => self.outline_rows(&pal, v, &mut rows, cx),
             None => self.file_rows(&pal, "", root, 0, &mut rows, cx),
         }
-        let right = self.settings.files_tree_right;
         let tree = div()
-            .flex()
-            .flex_col()
+            .id("files-tree")
+            .size_full()
+            .overflow_y_scroll()
+            .py_2()
+            .px_1()
+            .text_size(px(crate::theme::text::MD))
+            .children(rows);
+        self.beside_file(tree.into_any_element(), tree_w, true, cx)
+    }
+
+    fn beside_file(
+        &self,
+        list: AnyElement,
+        list_w: f32,
+        file: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pal = palette(cx);
+        if !file {
+            return list;
+        }
+        let right = self.settings.files_tree_right;
+        let list = div()
             .flex_none()
-            .w(px(tree_w))
+            .w(px(list_w))
             .h_full()
-            .map(|d| {
-                if right {
-                    d.border_l_1()
-                } else {
-                    d.border_r_1()
-                }
+            .map(|d| match right {
+                true => d.border_l_1(),
+                false => d.border_r_1(),
             })
             .border_color(pal.border)
-            .child(self.render_tree_actions(cx))
-            .child(
-                div()
-                    .id("files-tree")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .py_2()
-                    .px_1()
-                    .text_size(px(crate::theme::text::MD))
-                    .children(rows),
-            );
+            .child(list);
         let viewer = div()
             .flex()
             .flex_col()
@@ -1520,9 +1540,9 @@ impl BunshnApp {
             );
         let row = div().flex().size_full();
         if right {
-            row.child(viewer).child(tree)
+            row.child(viewer).child(list)
         } else {
-            row.child(tree).child(viewer)
+            row.child(list).child(viewer)
         }
         .into_any_element()
     }
@@ -1801,36 +1821,58 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The tree's toolbar: outline or folders, reload, and the side the tree is on.
+    /// The top of the tab: files or names, and over from that the outline, reload, and the side
+    /// the list is on.
     fn render_tree_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        crate::panel::toolbar(&palette(cx))
-            .flex_nowrap()
-            .px_2()
-            .child(
-                Button::new("files-outline")
-                    .icon(icon("list-tree"))
-                    .ghost()
-                    .small()
-                    .selected(self.files.outline)
-                    .tooltip(if self.files.outline {
-                        "Show folders"
-                    } else {
-                        "Show outline"
-                    })
-                    .on_click(cx.listener(|app, _, _, cx| {
-                        app.files.outline = !app.files.outline;
-                        cx.notify();
-                    })),
-            )
+        let names = self.settings.files_by_name;
+        let app = cx.entity();
+        let which = ButtonGroup::new("files-list")
+            .small()
+            .child(Button::new("list-files").label("Files").selected(!names))
+            .child(Button::new("list-names").label("Names").selected(names))
+            .on_click(move |ix, _, cx| {
+                let names = ix.contains(&1);
+                app.update(cx, |app, cx| app.list_by_name(names, cx))
+            });
+        let row = crate::panel::toolbar(&palette(cx)).flex_nowrap().px_2();
+        // Over the list, whichever side that is on.
+        let row = match self.settings.files_tree_right {
+            true => row.flex_row_reverse(),
+            false => row,
+        };
+        let outline = (!names).then(|| {
+            Button::new("files-outline")
+                .icon(icon("list-tree"))
+                .ghost()
+                .small()
+                .selected(self.files.outline)
+                .tooltip(if self.files.outline {
+                    "Show folders"
+                } else {
+                    "Show outline"
+                })
+                .on_click(cx.listener(|app, _, _, cx| {
+                    app.files.outline = !app.files.outline;
+                    cx.notify();
+                }))
+        });
+        row.child(which)
+            .child(div().flex_1())
+            .children(outline)
             .child(
                 Button::new("files-reload")
                     .icon(icon("refresh-cw"))
                     .ghost()
                     .small()
+                    .loading(names && self.code.loading)
                     .tooltip("Reload")
-                    .on_click(cx.listener(|app, _, window, cx| app.files_refresh(window, cx))),
+                    .on_click(
+                        cx.listener(|app, _, window, cx| match app.settings.files_by_name {
+                            true => app.code_refresh(cx),
+                            false => app.files_refresh(window, cx),
+                        }),
+                    ),
             )
-            .child(div().flex_1())
             .child(
                 Button::new("files-side")
                     .icon(icon(if self.settings.files_tree_right {
@@ -1841,9 +1883,9 @@ impl BunshnApp {
                     .ghost()
                     .small()
                     .tooltip(if self.settings.files_tree_right {
-                        "Move the tree to the left"
+                        "Move the list to the left"
                     } else {
-                        "Move the tree to the right"
+                        "Move the list to the right"
                     })
                     .on_click(cx.listener(|app, _, _, cx| {
                         app.settings.files_tree_right = !app.settings.files_tree_right;

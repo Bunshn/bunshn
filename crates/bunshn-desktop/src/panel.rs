@@ -140,8 +140,8 @@ pub(crate) fn dot(pal: &Palette) -> Div {
 }
 
 impl PanelTab {
-    /// Those of the "+" menu; the last three stand apart.
-    pub(crate) const ALL: [PanelTab; 8] = [
+    /// Those of the "+" menu; the last one stands apart.
+    pub(crate) const ALL: [PanelTab; 7] = [
         PanelTab::Diff,
         PanelTab::Files,
         PanelTab::Terminal,
@@ -149,15 +149,13 @@ impl PanelTab {
         PanelTab::Scratch,
         PanelTab::Preview,
         PanelTab::Context,
-        PanelTab::Code,
     ];
 
-    pub(crate) const EVERY: [PanelTab; 11] = [
+    pub(crate) const EVERY: [PanelTab; 10] = [
         PanelTab::Context,
         PanelTab::Scratch,
         PanelTab::Diff,
         PanelTab::Files,
-        PanelTab::Code,
         PanelTab::Preview,
         PanelTab::Thread,
         PanelTab::Terminal,
@@ -533,12 +531,15 @@ impl BunshnApp {
                 });
                 self.refresh_diff(cx);
             }
-            PanelTab::Files => self.in_tool(tab, window, cx, Self::files_sync),
-            PanelTab::Code => self.code_sync(cx),
+            PanelTab::Files => {
+                self.in_tool(tab, window, cx, Self::files_sync);
+                self.code_sync(cx);
+            }
             PanelTab::Context => self.refresh_latest(cx),
             PanelTab::Scratch => self.in_tool(tab, window, cx, Self::pad_show),
             PanelTab::Automations
             | PanelTab::Activity
+            | PanelTab::Code
             | PanelTab::Preview
             | PanelTab::Thread
             | PanelTab::Handoff
@@ -734,9 +735,10 @@ impl BunshnApp {
                 // Diff and Files lay out and scroll their own parts.
                 PanelTab::Diff => self.render_diff_body(cx),
                 PanelTab::Files => self.render_files(width, cx),
-                PanelTab::Code => self.render_code(cx),
-                // No tabs any more (`place.rs`): each has a page.
-                PanelTab::Automations | PanelTab::Activity => Empty.into_any_element(),
+                // No tabs any more (`place.rs`).
+                PanelTab::Automations | PanelTab::Activity | PanelTab::Code => {
+                    Empty.into_any_element()
+                }
                 PanelTab::Scratch => self.render_scratch(width, cx),
                 PanelTab::Terminal => self.render_terminal(window, cx),
                 PanelTab::Context
