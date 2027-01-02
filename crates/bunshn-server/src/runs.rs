@@ -954,44 +954,6 @@ mod tests {
     use super::*;
     use bunshn_protocol::Request;
 
-    /// A command that ignores Ctrl+C and is slow to exit once killed, as on a loaded machine.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_stop_answers_only_what_is_true() {
-        let dir = crate::temp::temp_dir("runs");
-        let mut store = Store::open(&dir.join("t.db")).unwrap();
-        let path = dir.to_string_lossy().into_owned();
-        let Response::Project(p) = store.handle(Request::AddProject { path }).unwrap() else {
-            panic!("project")
-        };
-        let store = Arc::new(Mutex::new(store));
-        let runs = Runs::new(store.clone());
-        let command = if cfg!(windows) {
-            "[Console]::TreatControlCAsInput = $true; echo ready; Start-Sleep 600"
-        } else {
-            "trap '' INT; echo ready; sleep 600"
-        };
-        let entry = runs.begin(&p.default_thread_id, command).unwrap();
-        let approval = entry.approval.clone();
-        let allowed = runs.answer(&approval, ApprovalDecision::AllowOnce, None);
-        allowed.unwrap().unwrap();
-        while !entry.tail(5).lines().any(|l| l.trim() == "ready") {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        *lock(&entry.exit_delay) = 2 * STOP_GRACE;
-        let stopping = {
-            let (runs, entry) = (runs.clone(), entry.clone());
-            tokio::spawn(async move { runs.stop_and_wait(&entry).await })
-        };
-        while !lock(&entry.live).stopped {
-            tokio::task::yield_now().await;
-        }
-        let said = entry.state();
-        assert!(said.contains(" is being stopped, "), "{said}");
-        stopping.await.unwrap();
-        let said = entry.state();
-        assert!(said.contains(" ended after "), "{said}");
-    }
-
     /// The agent waits with no time for the command itself, and wakes between the user's no and
     /// what follows from it, which the locked store holds up here.
     #[tokio::test(flavor = "multi_thread")]

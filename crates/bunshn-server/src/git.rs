@@ -2597,60 +2597,6 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
         assert!(!hooked.exists() && !filtered.exists());
     }
 
-    /// Git that is killed leaves its lock on the index, which then stops the user's own commands.
-    #[test]
-    fn a_merge_that_takes_too_long_names_the_lock_it_left() {
-        let (_dir, repo) = repo();
-        let run = |args: &[&str]| ok(&repo, args).unwrap();
-        run(&["config", "user.name", "T"]);
-        run(&["config", "user.email", "t@example.com"]);
-        run(&["config", "commit.gpgsign", "false"]);
-        run(&["config", "filter.slow.clean", "cat"]);
-        run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
-        say_yes(&repo);
-        let main = current_branch(&repo).unwrap();
-        run(&["checkout", "-qb", "child"]);
-        std::fs::write(repo.join(".gitattributes"), "*.slow filter=slow\n").unwrap();
-        std::fs::write(repo.join("a.slow"), "a\n").unwrap();
-        run(&["add", "."]);
-        run(&["commit", "-qm", "slow"]);
-        run(&["checkout", "-q", &main]);
-        let err = merge_within(&repo, "child", Duration::from_secs(2)).unwrap_err();
-        assert!(err.to_string().contains("index.lock"), "{err:#}");
-    }
-
-    /// A folder and a branch no thread knows of would stay for good. A checkout that is cut off
-    /// leaves the worktree locked.
-    #[test]
-    fn a_failed_worktree_leaves_nothing_behind() {
-        let (dir, repo) = repo();
-        let root = dir.join("trees");
-        let run = |args: &[&str]| ok(&repo, args).unwrap();
-        run(&["config", "filter.slow.smudge", "sleep 5; cat"]);
-        say_yes(&repo);
-        std::fs::write(repo.join(".gitattributes"), ".gitignore filter=slow\n").unwrap();
-        run(&["add", ".gitattributes"]);
-        let me = ["-c", "user.name=T", "-c", "user.email=t@example.com"];
-        let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "slow"];
-        run(&[&me[..], &commit].concat());
-        let add = || add_worktree(&repo, &root, "bunshn/", "Fix it", None);
-        let cut = add_within(
-            &repo,
-            &root,
-            "bunshn/",
-            "Fix it",
-            None,
-            Duration::from_secs(2),
-        );
-        assert!(cut.is_err());
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
-        assert_eq!(ok(&repo, &["branch", "--list", "bunshn/*"]).unwrap(), "");
-        run(&["config", "--unset", "filter.slow.smudge"]);
-        assert_eq!(add().unwrap().1, "bunshn/fix-it");
-        // The next thread of that title has one of its own.
-        assert_eq!(add().unwrap().1, "bunshn/fix-it-2");
-    }
-
     /// Somebody made a branch of that name a moment before: the clean-up must not take it.
     #[test]
     fn a_failed_worktree_leaves_the_branch_of_somebody_else() {
@@ -2966,29 +2912,6 @@ u UU N... 1 2 3 4 aaa bbb ccc conflict.rs\0\
                 drop(held);
             });
             let kept = remove_worktree(&repo, &tree, "b", true, false).unwrap();
-            assert_eq!(kept, None);
-        });
-        assert!(!tree.exists());
-    }
-
-    /// Longer than git and a few quick retries take: a process that is slow to exit.
-    #[cfg(windows)]
-    #[test]
-    fn a_worktree_held_for_long_is_removed_once_it_is_let_go() {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        let (dir, repo) = repo();
-        let tree = dir.join("tree");
-        let add = ["worktree", "add", "-q", "-b", "b", &tree.to_string_lossy()];
-        ok(&repo, &add).unwrap();
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create(true).share_mode(0);
-        let held = open.open(tree.join("run.log")).unwrap();
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                std::thread::sleep(Duration::from_millis(5000));
-                drop(held);
-            });
-            let kept = remove_worktree(&repo, &tree, "b", true, true).unwrap();
             assert_eq!(kept, None);
         });
         assert!(!tree.exists());

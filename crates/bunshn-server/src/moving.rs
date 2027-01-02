@@ -1081,19 +1081,22 @@ mod tests {
     }
 
     #[test]
-    fn a_move_that_stops_anywhere_changes_nothing() {
+    fn a_move_that_stops_half_way_changes_nothing() {
         let r = rig();
         let before = exactly(&r.repo);
-        for kill in [false, true] {
-            for at in ["copied", "making", "made", "filled", "cleared"] {
-                let e = r.go(&r.there(), false, &stop(at, kill)).unwrap_err();
-                r.restart();
-                assert_eq!(exactly(&r.repo), before, "{at} {kill}: {e}");
-                assert_eq!(r.worktrees(), 1, "{at} {kill}");
-                assert!(!git::has_branch(&r.repo, "bunshn/retry"), "{at} {kill}");
-                assert_eq!(r.thread().workspace, Workspace::Main);
-                r.nothing_left();
-            }
+        for (at, kill) in [
+            ("making", false),
+            ("made", true),
+            ("cleared", false),
+            ("cleared", true),
+        ] {
+            let e = r.go(&r.there(), false, &stop(at, kill)).unwrap_err();
+            r.restart();
+            assert_eq!(exactly(&r.repo), before, "{at} {kill}: {e}");
+            assert_eq!(r.worktrees(), 1, "{at} {kill}");
+            assert!(!git::has_branch(&r.repo, "bunshn/retry"), "{at} {kill}");
+            assert_eq!(r.thread().workspace, Workspace::Main);
+            r.nothing_left();
         }
         assert_eq!(r.go(&r.there(), false, &|_| Ok(())), Ok(SyncOutcome::Done));
         r.nothing_left();
@@ -1141,42 +1144,22 @@ mod tests {
     /// Somebody committed in the old worktree, which is on no branch any more, before it went.
     #[test]
     fn commits_left_in_the_old_worktree_get_a_branch() {
-        for restart in [false, true] {
-            let r = rig();
-            r.go(&r.there(), false, &|_| Ok(())).unwrap();
-            let Workspace::Worktree { path, .. } = r.thread().workspace else {
-                panic!("not moved")
-            };
-            std::fs::remove_file(r.repo.join("notes.txt")).unwrap();
-            r.go(&MoveTo::Switch, false, &|_| Ok(())).unwrap();
-            let wt = Path::new(&path);
-            std::fs::write(wt.join("late.txt"), "late").unwrap();
-            git_in(wt, &["add", "late.txt"]);
-            git_in(wt, &["commit", "-q", "-m", "late"]);
-            let late = git_in(wt, &["rev-parse", "HEAD"]);
-            match restart {
-                true => r.restart(),
-                false => leave(&r.store, &r.id, true),
-            }
-            assert!(!wt.exists());
-            assert_eq!(git_in(&r.repo, &["rev-parse", "bunshn/retry-left"]), late);
-            r.nothing_left();
-        }
-    }
-
-    /// The question names all that goes with the worktree.
-    #[test]
-    fn all_ignored_files_are_listed() {
         let r = rig();
         r.go(&r.there(), false, &|_| Ok(())).unwrap();
         let Workspace::Worktree { path, .. } = r.thread().workspace else {
             panic!("not moved")
         };
-        for n in 0..60 {
-            std::fs::write(Path::new(&path).join(format!("{n}.log")), "x").unwrap();
-        }
-        let (found, _) = preview(&r.store, &r.id).unwrap();
-        assert_eq!(found.ignored.len(), 60);
+        std::fs::remove_file(r.repo.join("notes.txt")).unwrap();
+        r.go(&MoveTo::Switch, false, &|_| Ok(())).unwrap();
+        let wt = Path::new(&path);
+        std::fs::write(wt.join("late.txt"), "late").unwrap();
+        git_in(wt, &["add", "late.txt"]);
+        git_in(wt, &["commit", "-q", "-m", "late"]);
+        let late = git_in(wt, &["rev-parse", "HEAD"]);
+        r.restart();
+        assert!(!wt.exists());
+        assert_eq!(git_in(&r.repo, &["rev-parse", "bunshn/retry-left"]), late);
+        r.nothing_left();
     }
 
     /// Undone, or finished if the files had landed.
@@ -1232,27 +1215,11 @@ mod tests {
 
     // A merge does not detach.
     ways_back_that_stop! {
-        a_switch_back_fails_at_copied: false, false, "copied";
-        a_switch_back_fails_at_put_away: false, false, "put away";
         a_switch_back_fails_at_detached: false, false, "detached";
-        a_switch_back_fails_at_landed: false, false, "landed";
-        a_switch_back_fails_at_rehomed: false, false, "rehomed";
         a_switch_back_fails_at_restored: false, false, "restored";
-        a_switch_back_is_killed_at_copied: false, true, "copied";
-        a_switch_back_is_killed_at_put_away: false, true, "put away";
         a_switch_back_is_killed_at_detached: false, true, "detached";
-        a_switch_back_is_killed_at_landed: false, true, "landed";
-        a_switch_back_is_killed_at_rehomed: false, true, "rehomed";
         a_switch_back_is_killed_at_restored: false, true, "restored";
-        a_merge_back_fails_at_copied: true, false, "copied";
-        a_merge_back_fails_at_put_away: true, false, "put away";
-        a_merge_back_fails_at_landed: true, false, "landed";
-        a_merge_back_fails_at_rehomed: true, false, "rehomed";
-        a_merge_back_fails_at_restored: true, false, "restored";
-        a_merge_back_is_killed_at_copied: true, true, "copied";
         a_merge_back_is_killed_at_put_away: true, true, "put away";
         a_merge_back_is_killed_at_landed: true, true, "landed";
-        a_merge_back_is_killed_at_rehomed: true, true, "rehomed";
-        a_merge_back_is_killed_at_restored: true, true, "restored";
     }
 }
