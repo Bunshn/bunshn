@@ -4848,6 +4848,18 @@ pub enum EphemeralEvent {
         on: bool,
         barred: Option<String>,
     },
+    /// Sent once on each connection, after what was missed: every thread whose last turn failed,
+    /// and why. It is all of them, so a mark the client has for another thread of this server is
+    /// out of date. Older clients skip it (appended, v40).
+    FailedTurns(Vec<FailedTurn>),
+}
+
+/// A turn that did not end well, as `Event::TurnCompleted` said it. Not one the user stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedTurn {
+    pub thread_id: ThreadId,
+    pub turn_id: TurnId,
+    pub error: String,
 }
 
 /// A model of a harness and what it can run with (`Response::HarnessModels`).

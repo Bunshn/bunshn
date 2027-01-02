@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bunshn_client::words::{error_text, plain_error, signs_out};
-use bunshn_protocol::{MessageTo, Provider, Request, ThreadId};
+use bunshn_protocol::{FailedTurn, MessageTo, Provider, Request, Thread, ThreadId};
 use gpui_kit::component::{
     Disableable as _, Sizable as _, Size, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -98,6 +98,27 @@ impl BunshnApp {
         let failed = self.turns.last().filter(|t| t.ok == Some(false));
         let known = failed.and_then(|t| self.turn_errors.get(&t.turn_id));
         self.tl.turn_error = known.cloned();
+    }
+
+    /// The server of `env` says on a new connection which of its threads failed last: all of
+    /// them, so its other marks are out of date.
+    pub(crate) fn faults_told(
+        &mut self,
+        env: &crate::env::EnvId,
+        failed: Vec<FailedTurn>,
+        cx: &mut Context<Self>,
+    ) {
+        let here = |t: &&Thread| self.env_of_project(&t.project_id).cfg.id == *env;
+        let here: Vec<ThreadId> = (self.threads.iter().filter(here))
+            .map(|t| t.id.clone())
+            .collect();
+        self.faults.failed.retain(|id| !here.contains(id));
+        for f in failed {
+            self.turn_errors.insert(f.turn_id, f.error.clone());
+            self.fault_heard(&f.thread_id, &f.error, cx);
+        }
+        self.fault_restore();
+        cx.notify();
     }
 
     /// In place of the age on the thread's row.
@@ -325,8 +346,8 @@ impl BunshnApp {
 #[cfg(test)]
 mod tests {
     use bunshn_protocol::{
-        AccountLimits, Event, LimitState, MessageTo, Provider, Request, ThreadId, ThreadStatus,
-        TurnId,
+        AccountLimits, EphemeralEvent, Event, FailedTurn, LimitState, MessageTo, Provider, Request,
+        ThreadId, ThreadStatus, TurnId, TurnInfo,
     };
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
@@ -397,6 +418,63 @@ mod tests {
             provider: None,
         };
         assert_eq!(goes(&sent), [want]);
+    }
+
+    /// As after a restart of the app: no event of the failure was heard, only what the server
+    /// says on a new connection.
+    #[gpui_kit::test]
+    fn a_new_connection_shows_the_mark_and_the_card_of_a_failed_turn(cx: &mut TestAppContext) {
+        let (app, cx) = drawn::app(cx);
+        let (cmds, sent) = async_channel::unbounded();
+        let id = ThreadId("t1".into());
+        let tell = |failed: Vec<FailedTurn>, cx: &mut VisualTestContext| {
+            app.update_in(cx, |app, window, cx| {
+                let env = app.envs[0].cfg.id.clone();
+                let told = EphemeralEvent::FailedTurns(failed);
+                app.apply(env, NetEvent::Ephemeral(told), window, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        app.update_in(cx, |app, window, cx| {
+            let env = app.envs[0].cfg.id.clone();
+            app.envs[0].cmds = cmds;
+            app.envs[0].status = Status::Connected;
+            app.put_project(env, drawn::project("p", "t1"));
+            app.threads = vec![drawn::working(1)];
+            app.threads[0].status = ThreadStatus::Idle;
+            app.selected = Some(id.clone());
+            app.write_to(MessageTo::Thread(id.clone()), window, cx);
+            app.turns = vec![TurnInfo {
+                turn_id: TurnId("u".into()),
+                thread_id: id.clone(),
+                started_at: 1,
+                finished_at: Some(2),
+                ok: Some(false),
+                has_checkpoint: false,
+                reverted: false,
+                files_changed: 0,
+                additions: 0,
+                deletions: 0,
+                usage: None,
+            }];
+        });
+        let failed = FailedTurn {
+            thread_id: id.clone(),
+            turn_id: TurnId("u".into()),
+            error: "API Error: overloaded".into(),
+        };
+        tell(vec![failed], cx);
+        assert!(app.update(cx, |app, _| app.faults.failed.contains(&id)));
+        assert!(cx.debug_bounds("error-card").is_some());
+        app.update(cx, |app, cx| {
+            app.try_again(id.clone(), cx);
+            app.try_again(id.clone(), cx);
+        });
+        assert_eq!(goes(&sent).len(), 1);
+        // The server has none any more: the mark is out of date.
+        tell(Vec::new(), cx);
+        assert!(app.update(cx, |app, _| app.faults.failed.is_empty()));
     }
 
     #[gpui_kit::test]

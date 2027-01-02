@@ -7,13 +7,13 @@ use bunshn_client::{ClientRx, ClientTx, Welcome, connect, load_pairing};
 use bunshn_protocol::{
     AccountLimits, AllowScope, AllowedLine, ApprovalDecision, ApprovalId, BranchHolder, BranchList,
     ChildEffort, ChildOf, ChildReport, ClientInfo, ClientMsg, ConflictFile, ConflictPart,
-    DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event, FileDiff,
-    FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep, LimitState, LimitStop,
-    MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo, OpenMerge,
-    Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId, Provider, Rebased,
-    Request, Response, Role, RunDefaults, STEERED, ScratchPage, ServerMsg, ShownPlace, Side, Stash,
-    StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin, ThreadSetup, ThreadStatus,
-    TurnTimes, Unsent, UpdateMethod, Workspace, Written,
+    DiffLineKind, DiffScope, Document, Effort, EphemeralEvent, ErrorCode, Event, FailedTurn,
+    FileDiff, FileStatus, ForgeKind, Handoff, HandoffReason, HarnessModel, Keep, LimitState,
+    LimitStop, MAX_STEERING, MAX_UNSENT, MergeOf, MergeOutcome, MessageTo, MovePreview, MoveTo,
+    OpenMerge, Pairing, PermissionMode, PlanEntry, PlanStatus, PrState, Project, ProjectId,
+    Provider, Rebased, Request, Response, Role, RunDefaults, STEERED, ScratchPage, ServerMsg,
+    ShownPlace, Side, Stash, StashFate, SwitchTo, SyncOutcome, Thread, ThreadId, ThreadOrigin,
+    ThreadSetup, ThreadStatus, TurnTimes, Unsent, UpdateMethod, Workspace, Written,
 };
 use bunshn_server::{Config, Server, Timeouts};
 
@@ -30798,5 +30798,58 @@ async fn a_message_that_its_device_keeps_says_whose_layout_an_agent_changes() {
     };
     let mut fresh = Mcp::start(&data, &mcp_token(&data, &new.id));
     beside(&mut fresh, "terminal").await;
+    server.shutdown().await;
+}
+
+/// A fresh connection after a restart learns which threads' last turn failed, and can go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_lose_why_a_turn_failed() {
+    let (data, dir) = (temp_dir("data"), temp_dir("project"));
+    let server = start_fake(&data).await;
+    let mut rig = Rig::new(server.pairing(), &dir).await;
+    let thread = rig.thread.clone();
+    // Answered once, so that going on does not send the failed message again.
+    send(&mut rig, &thread, "[text]").await;
+    turn_of(&mut rig, &thread).await;
+    rig.events.clear();
+    send(&mut rig, &thread, "[crash]").await;
+    turn_of(&mut rig, &thread).await;
+    server.shutdown().await;
+
+    let server = start_fake(&data).await;
+    async fn told(pairing: &Pairing) -> Vec<FailedTurn> {
+        let (_tx, mut rx, _) = connect(pairing, None).await.unwrap();
+        loop {
+            match rx.recv().await.unwrap() {
+                ServerMsg::Ephemeral(EphemeralEvent::FailedTurns(all)) => return all,
+                // Sent after it, on every connection.
+                ServerMsg::Ephemeral(EphemeralEvent::ShowsFigures) => panic!("not told"),
+                _ => {}
+            }
+        }
+    }
+    let all = told(server.pairing()).await;
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].thread_id, thread);
+    assert!(!all[0].error.is_empty());
+
+    let mut rig = Rig::new_existing(server.pairing(), &dir, thread.clone()).await;
+    rig.call(Request::GoOn {
+        thread_id: thread.clone(),
+        provider: None,
+    })
+    .await;
+    turn_of(&mut rig, &thread).await;
+    assert_eq!(told(server.pairing()).await, []);
+
+    // A turn that the server cuts off by stopping is no failure.
+    send(&mut rig, &thread, "[hang]").await;
+    rig.wait_event(|e| matches!(e, Event::TurnStarted { .. }))
+        .await;
+    server.shutdown().await;
+    // The killed agent's end is handled after that.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let server = start_fake(&data).await;
+    assert_eq!(told(server.pairing()).await, []);
     server.shutdown().await;
 }

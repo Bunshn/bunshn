@@ -48,6 +48,8 @@ pub enum Diagram {
 pub struct State {
     /// The threads whose last turn failed, as far as this phone has heard.
     pub failed: std::collections::HashSet<ThreadId>,
+    /// Why, as the computer said on this connection, for chats opened after that.
+    pub why_failed: std::collections::HashMap<ThreadId, (bunshn_protocol::TurnId, String)>,
     pub conn: Link,
     /// Of the computer's Bunshn, "" until it was reached.
     pub version: String,
