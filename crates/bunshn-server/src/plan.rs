@@ -802,7 +802,7 @@ mod tests {
         let cloud = json!({"apiProvider": "bedrock"});
         assert_eq!(claude_without_plan(&cloud).1, LimitState::None);
         let out = json!({"tokenSource": "none", "apiProvider": "firstParty"});
-        assert!(why(claude_without_plan(&out)).contains("not signed in"));
+        assert!(why(claude_without_plan(&out)).ends_with(bunshn_protocol::NOT_SIGNED_IN));
         assert!(why(claude_without_plan(&Value::Null)).contains("did not say"));
         let old = json!({"subtype": "error", "error": "Unsupported control request"});
         let e = claude_answer(&old).unwrap_err();
@@ -837,7 +837,7 @@ mod tests {
         let key = json!({"account": {"type": "apiKey"}, "requiresOpenaiAuth": true});
         assert_eq!(codex_without_plan(&key).unwrap().1, LimitState::None);
         let out = json!({"account": null, "requiresOpenaiAuth": true});
-        assert!(why(codex_without_plan(&out).unwrap()).contains("not signed in"));
+        assert!(why(codex_without_plan(&out).unwrap()).ends_with(bunshn_protocol::NOT_SIGNED_IN));
         let plan = json!({"account": {"type": "chatgpt"}});
         assert!(codex_without_plan(&plan).is_none());
     }

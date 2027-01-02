@@ -5,12 +5,12 @@
 use bunshn_client::choices::{
     EFFORTS, HARNESSES, LOCAL, MODES, NEW_WORKTREE, ServerRuns, default_effort_label,
     default_label, effort_label, effort_levels, effort_parts, effort_word, harness_key,
-    harness_name, matches, mode_label, mode_name, model_list, nearest_level,
+    harness_name, matches, mode_label, mode_name, model_list, nearest_level, signed_in,
 };
 use bunshn_client::complete::{self, word_at};
 use bunshn_client::unsent::{all, both};
 use bunshn_protocol::{
-    ChildOf, CommandInfo, CommandKind, HarnessInfo, HarnessModel, MessageTo, ModelInfo,
+    ChildOf, CommandInfo, CommandKind, HarnessInfo, HarnessModel, LimitState, MessageTo, ModelInfo,
     PermissionMode, ProjectId, Provider, Request, Response, RunsWith, Thread, ThreadId,
     ThreadOrigin, ThreadSetup, ThreadStatus, Unsent,
 };
@@ -109,6 +109,8 @@ pub struct Offers {
     /// Each harness's models with their levels (`HarnessModels`).
     lists: Vec<(Provider, Vec<HarnessModel>)>,
     harnesses: Option<Vec<HarnessInfo>>,
+    /// Each installed harness's plan, for who is signed in.
+    plans: Vec<(Provider, LimitState)>,
     models: Vec<(Provider, Vec<ModelInfo>)>,
     /// What each harness runs when nothing is picked.
     defaults: Vec<(Provider, Option<ModelInfo>, Option<String>)>,
@@ -811,6 +813,94 @@ impl Inner {
             };
             self.request(req, what);
         }
+    }
+
+    /// The empty chat is on show again: the user may have signed in or installed one since.
+    pub fn first_start_again(&mut self) {
+        if !self.state.threads.is_empty() {
+            return;
+        }
+        let offers = &mut self.state.offers;
+        let out: Vec<Provider> = (offers.plans.iter())
+            .filter(|(p, plan)| signed_in(*p, plan) == Some(false))
+            .map(|(p, _)| *p)
+            .collect();
+        let again = |provider| Request::PlanLimits {
+            provider,
+            again: true,
+            start: true,
+        };
+        let asked: Vec<Request> = out.iter().map(|&p| again(p)).collect();
+        offers.forget(&asked);
+        offers.forget(&[Request::ListHarnesses]);
+        for (provider, req) in out.into_iter().zip(asked) {
+            self.learn(req, move |offers, r| {
+                if let Response::PlanLimits(l) = r {
+                    offers.plans.retain(|(p, _)| *p != provider);
+                    offers.plans.push((provider, l.state));
+                }
+            });
+        }
+        // Which ones are installed.
+        self.first_start();
+    }
+
+    /// Before there is a thread: ask the computer which agents it has and who is signed in, and
+    /// say it. "" until all of it is known, and once there is a thread. Call again on a change.
+    pub fn first_start(&mut self) -> String {
+        if !self.state.threads.is_empty() {
+            return String::new();
+        }
+        self.learn(Request::ListHarnesses, |offers, r| {
+            if let Response::Harnesses(list) = r {
+                offers.harnesses = Some(list);
+            }
+        });
+        let Some(list) = &self.state.offers.harnesses else {
+            return String::new();
+        };
+        let has: Vec<Provider> = (list.iter().filter(|h| h.version.is_some()))
+            .map(|h| h.provider)
+            .collect();
+        for &provider in &has {
+            let req = Request::PlanLimits {
+                provider,
+                again: false,
+                start: true,
+            };
+            self.learn(req, move |offers, r| {
+                if let Response::PlanLimits(l) = r {
+                    offers.plans.retain(|(p, _)| *p != provider);
+                    offers.plans.push((provider, l.state));
+                }
+            });
+        }
+        let (mut ready, mut out, mut unsure) = (Vec::new(), Vec::new(), Vec::new());
+        for h in HARNESSES.iter().filter(|h| has.contains(&h.provider)) {
+            let plans = &self.state.offers.plans;
+            let Some((_, plan)) = plans.iter().find(|(p, _)| *p == h.provider) else {
+                return String::new();
+            };
+            match signed_in(h.provider, plan) {
+                Some(true) => ready.push(h.name),
+                Some(false) => out.push(h.name),
+                None => unsure.push(h.name),
+            }
+        }
+        if has.is_empty() {
+            return "No agent found on your computer.".into();
+        }
+        let mut lines = Vec::new();
+        if !ready.is_empty() {
+            lines.push(format!("Ready: {}", ready.join(", ")));
+        }
+        if !out.is_empty() {
+            lines.push(format!("Sign in on your computer: {}", out.join(", ")));
+        }
+        if !unsure.is_empty() {
+            lines.push(format!("Also installed: {}", unsure.join(", ")));
+        }
+        lines.join("\n")
     }
 
     /// Ask the computer for something to choose from, once per connection.

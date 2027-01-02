@@ -748,6 +748,8 @@ impl BunshnApp {
         }
         (d.project_id, d.child) = (project_id, None);
         let to = d.to();
+        // Another computer's agents, before there is a thread.
+        self.ready_look(false, cx);
         self.fetch_git(cx);
         // Its repository has other branches.
         self.set_new_worktree(self.ws.new_worktree, window, cx);

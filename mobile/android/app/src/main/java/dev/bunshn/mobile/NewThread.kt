@@ -63,7 +63,7 @@ import uniffi.bunshn_mobile_core.Setup
 
 /** The empty chat of a new thread. The keyboard may leave no room for it. */
 @Composable
-fun Greeting(project: String, modifier: Modifier) = BoxWithConstraints(modifier.fillMaxSize(), Alignment.Center) {
+fun Greeting(project: String, agents: String, modifier: Modifier) = BoxWithConstraints(modifier.fillMaxSize(), Alignment.Center) {
     if (maxHeight > 130.dp) Column(
         Modifier.padding(horizontal = 30.dp), Arrangement.spacedBy(14.dp), Alignment.CenterHorizontally,
     ) {
@@ -74,6 +74,11 @@ fun Greeting(project: String, modifier: Modifier) = BoxWithConstraints(modifier.
         Text(
             if (project.isEmpty()) "What should we work on?" else "What should we work on in $project?", fontSize = 21.sp, lineHeight = 28.sp,
             fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center,
+        )
+        // Before the first thread: which agents are ready.
+        if (agents.isNotEmpty()) Text(
+            agents, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp, lineHeight = 20.sp,
+            textAlign = TextAlign.Center,
         )
     }
 }

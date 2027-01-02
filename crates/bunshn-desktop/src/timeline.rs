@@ -1764,6 +1764,9 @@ impl BunshnApp {
         if self.projects.is_empty() {
             return self.render_onboarding(cx);
         }
+        if self.first_start() {
+            return self.render_first_start(cx);
+        }
         let pal = palette(cx);
         let project = self
             .cview()

@@ -7,9 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bunshn_changelog::{self as changelog, Entry, NOTHING, PAGES, Product, Tell, View};
 use bunshn_update::{CURRENT, Limited, Source};
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
+    Sizable as _,
     button::{Button, ButtonVariants as _},
-    notification::Notification,
 };
 use gpui_kit::*;
 
@@ -17,7 +16,6 @@ use crate::BunshnApp;
 use crate::prefs::{Page, card, heading};
 use crate::sidebar::icon;
 use crate::theme::{Palette, text};
-use crate::windows::KeepWindow as _;
 use gpui_kit::prelude::FluentBuilder as _;
 
 /// Older versions that one press adds.
@@ -112,28 +110,11 @@ impl BunshnApp {
         self.open_settings(Page::WhatsNew, cx);
     }
 
-    /// The one quiet notice after an update.
-    pub(crate) fn say_updated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(version) = self.news.updated.take() else {
-            return;
-        };
-        let app = cx.entity().downgrade();
-        cx.defer_at(window, move |_, window, cx| {
-            struct Updated;
-            let note = Notification::info(format!("Updated to {version}"))
-                .id::<Updated>()
-                .action(move |_, _, cx| {
-                    let app = app.clone();
-                    Button::new("whats-new")
-                        .label("What's new")
-                        .small()
-                        .on_click(cx.listener(move |note, _, window, cx| {
-                            app.update(cx, |app, cx| app.open_whats_new(cx)).ok();
-                            note.dismiss(window, cx);
-                        }))
-                });
-            window.push_notification(note, cx);
-        });
+    /// The one quiet line after an update.
+    pub(crate) fn say_updated(&mut self) {
+        if let Some(version) = self.news.updated.take() {
+            self.lines.updated = Some(version);
+        }
     }
 
     /// Read what is kept, and ask GitHub if it is time.

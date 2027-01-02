@@ -54,6 +54,7 @@ mod layout;
 mod limitlens;
 mod limits;
 mod limitstop;
+mod lines;
 mod linked_image;
 mod links;
 #[cfg(target_os = "linux")]
@@ -445,6 +446,7 @@ struct BunshnApp {
     widgets: widgets::Widgets,
     updates: updater::Updates,
     news: whatsnew::News,
+    lines: lines::Lines,
     /// Whether Bunshn may quit is being asked.
     #[cfg(any(target_os = "macos", test))]
     quit_asked: std::rc::Rc<std::cell::Cell<bool>>,
@@ -730,6 +732,7 @@ impl BunshnApp {
             aloud: Default::default(),
             updates: Default::default(),
             news: Default::default(),
+            lines: Default::default(),
             #[cfg(any(target_os = "macos", test))]
             quit_asked: Default::default(),
             server_updates: Default::default(),
@@ -1021,6 +1024,7 @@ impl BunshnApp {
                     }
                     // The harness select marks what this environment lacks.
                     app.sync_selects(window, cx);
+                    app.ready_look(false, cx);
                     cx.notify();
                 })
                 .ok();
@@ -1790,6 +1794,8 @@ impl BunshnApp {
                     self.write_to(MessageTo::Thread(id.clone()), window, cx);
                     self.selected = Some(id);
                     self.sync_selects(window, cx);
+                } else if self.first_thread().is_none() {
+                    self.open_first_draft(window, cx);
                 }
             }
             NetEvent::Unsent(list) => return self.unsent_listed(&env_id, list, window, cx),
@@ -2286,20 +2292,14 @@ impl Render for BunshnApp {
         if self.ws_places() != self.ws_items {
             self.sync_places(window, cx);
         }
-        self.say_updated(window, cx);
+        self.say_updated();
         if std::mem::take(&mut self.settings.look_reset) {
-            // Saved now, at the new version, so the notice shows once.
+            // Saved now, at the new version, so the line shows once.
             self.save_settings();
-            cx.defer_at(window, |_, window, cx| {
-                window.push_notification(
-                    gpui_kit::component::notification::Notification::info(
-                        "Bunshn has a new look. Palette, sidebar grouping and density were reset \
-                         to the new defaults; change them back in Settings > Appearance.",
-                    )
-                    .autohide(false),
-                    cx,
-                );
-            });
+            self.lines.look = true;
+        }
+        if self.first_start() {
+            cx.defer_at(window, |app, window, cx| app.pick_ready(window, cx));
         }
         for e in self
             .settings_err
@@ -2451,6 +2451,7 @@ impl Render for BunshnApp {
                             .when(chat_max.is_finite(), |d| d.max_w(px(chat_max)))
                             .children(self.render_active(window, cx))
                             .children(self.render_arranged(cx))
+                            .children(self.render_notice(cx))
                             .child(self.render_composer(&view, &Seat::Main, self.chat_w, cx)),
                     ),
                 )

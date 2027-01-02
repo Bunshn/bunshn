@@ -2330,6 +2330,17 @@ impl Core {
         lock(&self.inner).state.thinks()
     }
 
+    /// The empty chat came into sight: ask anew about what may have changed on the computer.
+    pub fn first_start_again(&self) {
+        lock(&self.inner).first_start_again();
+    }
+
+    /// Which agents are ready, for the empty chat before there is any thread; "" else. It asks
+    /// the computer for what it does not know yet.
+    pub fn first_start(&self) -> String {
+        lock(&self.inner).first_start()
+    }
+
     /// The `picks` of a part are about to be shown: get what the computer knows about them.
     pub fn ask_picks(&self, part: Part) {
         let mut me = lock(&self.inner);
@@ -5547,6 +5558,63 @@ pub(crate) mod tests {
                 .typed(&MessageTo::New(ProjectId("One".into())));
             assert_eq!(left.text, "");
         });
+    }
+
+    #[test]
+    fn the_first_start_says_which_agents_are_ready() {
+        use bunshn_protocol::{AccountLimits, HarnessInfo, LimitState};
+        let phone = Phone::start(folder());
+        let core = &phone.core;
+        let snapshot = Snapshot {
+            projects: vec![project("p", "Shop")],
+            ..Default::default()
+        };
+        phone.hear(NetMsg::Online(Some(snapshot), vec![]));
+        assert_eq!(core.first_start(), "");
+        let (asked, id) = phone.asked();
+        assert_eq!(asked, [Request::ListHarnesses]);
+        let has = |provider| HarnessInfo {
+            provider,
+            path: "x".into(),
+            version: Some("1".into()),
+        };
+        let both = vec![has(Provider::ClaudeCode), has(Provider::Codex)];
+        phone.hear(NetMsg::Response(id, Ok(Response::Harnesses(both))));
+        assert_eq!(core.first_start(), "");
+        let (asked, id) = phone.asked();
+        assert_eq!(asked.len(), 2);
+        let plan = |provider, state| {
+            Ok(Response::PlanLimits(AccountLimits {
+                provider,
+                plan: None,
+                state,
+                read_at: 1,
+                now: 1,
+                account: None,
+            }))
+        };
+        let out = LimitState::Unknown("Codex is not signed in.".into());
+        phone.hear(NetMsg::Response(
+            id - 1,
+            plan(Provider::ClaudeCode, LimitState::None),
+        ));
+        phone.hear(NetMsg::Response(id, plan(Provider::Codex, out)));
+        assert_eq!(
+            core.first_start(),
+            "Ready: Claude Code\nSign in on your computer: Codex"
+        );
+        // Signed in since: asked again when the chat comes into sight.
+        core.first_start_again();
+        let (asked, id) = phone.asked();
+        let again = Request::PlanLimits {
+            provider: Provider::Codex,
+            again: true,
+            start: true,
+        };
+        assert_eq!(asked, [again, Request::ListHarnesses]);
+        let now_in = plan(Provider::Codex, LimitState::None);
+        phone.hear(NetMsg::Response(id - 1, now_in));
+        assert_eq!(core.first_start(), "Ready: Claude Code, Codex");
     }
 
     #[test]

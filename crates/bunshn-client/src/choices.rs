@@ -1,8 +1,8 @@
 //! What a thread can run with, and the names of it: the same in every Bunshn app.
 
 use bunshn_protocol::{
-    Effort, EffortLevel, EphemeralEvent, HarnessModel, ModelInfo, PermissionMode, Provider,
-    RunDefaults,
+    Effort, EffortLevel, EphemeralEvent, HarnessModel, LimitState, ModelInfo, NOT_SIGNED_IN,
+    PermissionMode, Provider, RunDefaults,
 };
 
 /// Well-known MCP servers on the web, to pick by name. All let an app they do not know sign the
@@ -67,6 +67,16 @@ pub static HARNESSES: [Harness; 5] = [
 
 fn harness(p: Provider) -> Option<&'static Harness> {
     HARNESSES.iter().find(|h| h.provider == p)
+}
+
+/// Whether anyone is signed in to `p`, by its plan reading; `None` when that cannot be told. Only
+/// Claude Code and Codex say that nobody is. OpenCode works without its Console.
+pub fn signed_in(p: Provider, state: &LimitState) -> Option<bool> {
+    match (p, state) {
+        (_, LimitState::Unknown(why)) if why.ends_with(NOT_SIGNED_IN) => Some(false),
+        (Provider::Grok | Provider::Antigravity, LimitState::Unknown(_)) => None,
+        _ => Some(true),
+    }
 }
 
 pub fn harness_name(p: Provider) -> &'static str {

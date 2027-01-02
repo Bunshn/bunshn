@@ -52,8 +52,6 @@ pub struct MemoryPage {
     more: Vec<(&'static str, usize)>,
     /// The notes that the open thread started with.
     pub of_thread: Vec<Note>,
-    /// The notice of `tell_of_memory` is on show.
-    telling: bool,
 }
 
 impl MemoryPage {
@@ -85,14 +83,12 @@ impl MemoryPage {
             shown: Default::default(),
             more: Vec::new(),
             of_thread: Vec::new(),
-            telling: false,
         }
     }
 
     /// What it knows of the open thread, and not of the page.
     pub(crate) fn keep_of_thread(&mut self, old: &mut Self) {
         self.of_thread = std::mem::take(&mut old.of_thread);
-        self.telling = old.telling;
     }
 
     fn scope(&self) -> NoteScope {
@@ -355,44 +351,22 @@ impl BunshnApp {
             return;
         }
         let req = Request::ListNotes(NoteScope::You);
-        self.request_to(env, req, window, cx, |app, reply, window, cx| {
+        self.request_to(env, req, window, cx, |app, reply, _, cx| {
             let on = matches!(reply, Some(Ok(Response::Notes(Notes { on: true, .. }))));
-            if on && let Some(note) = app.memory_notice(cx) {
-                window.push_notification(note, cx);
+            if on {
+                app.memory_on(cx);
             }
         });
     }
 
-    /// `None`: the user has seen it, or it is on show.
-    fn memory_notice(&mut self, cx: &mut Context<Self>) -> Option<Notification> {
-        if self.settings.memory_told || std::mem::replace(&mut self.prefs.memory.telling, true) {
-            return None;
+    /// The line comes, until the user has closed or opened it.
+    fn memory_on(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.memory_told && !self.lines.memory {
+            self.lines.memory = true;
+            // What stands above it moves: a click on its way answers nothing.
+            self.moved(cx);
+            cx.notify();
         }
-        let app = cx.entity().downgrade();
-        let seen = app.clone();
-        let note = Notification::info("Claude\u{2019}s own memory is off in Bunshn.")
-            .title("Agents now share notes")
-            .autohide(false)
-            // Also by the button below.
-            .on_close(move |_, cx| {
-                seen.update(cx, |a, _| a.memory_seen()).ok();
-            })
-            .action(move |_, _, cx| {
-                let app = app.clone();
-                Button::new("memory-told")
-                    .label("Open Memory")
-                    .small()
-                    .on_click(cx.listener(move |note, _, window, cx| {
-                        note.dismiss(window, cx);
-                        app.update(cx, |a, cx| a.open_memory(None, cx)).ok();
-                    }))
-            });
-        Some(note)
-    }
-
-    fn memory_seen(&mut self) {
-        self.settings.memory_told = true;
-        self.save_settings();
     }
 
     /// The shown page of the scratchpad as a new note, for the user to shorten and save.
@@ -1272,19 +1246,17 @@ mod tests {
     #[gpui_kit::test]
     fn the_notice_comes_back_until_it_is_closed(cx: &mut TestAppContext) {
         let (app, cx) = crate::drawn::app(cx);
-        app.update_in(cx, |app, _, cx| {
-            let shown = app.memory_notice(cx).unwrap();
-            // A second server has memory as well: one notice is enough.
-            assert!(app.memory_notice(cx).is_none() && !app.settings.memory_told);
-            // The next start of the app.
-            drop(shown);
-            app.prefs.memory.telling = false;
-        });
         app.update(cx, |app, cx| {
-            assert!(app.memory_notice(cx).is_some());
-            app.memory_seen();
-            app.prefs.memory.telling = false;
-            assert!(app.memory_notice(cx).is_none());
+            app.memory_on(cx);
+            assert_eq!(app.line(), Some(crate::lines::Line::Memory));
+            assert!(!app.settings.memory_told);
+            // The next start of the app.
+            app.lines = Default::default();
+            app.memory_on(cx);
+            app.close_line(cx);
+            assert!(app.settings.memory_told && app.line().is_none());
+            app.memory_on(cx);
+            assert_eq!(app.line(), None);
         });
     }
 
