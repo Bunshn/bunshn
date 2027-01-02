@@ -215,8 +215,6 @@ const ACT_W: f32 = 22.;
 const PIN_W: f32 = 14.;
 /// What the two icons before a title take, with the space after each.
 const ICONS_W: f32 = 2. * (crate::theme::glyph::MD + 6.);
-/// What the buttons of a row always leave of its icons and title.
-const TITLE_LEFT: f32 = ICONS_W + 40.;
 
 /// Which of `there` are shown when only `fit` find a place: the first ones.
 fn acts_kept<const N: usize>(there: [bool; N], mut fit: usize) -> [bool; N] {
@@ -1577,28 +1575,30 @@ impl BunshnApp {
         let free = t.status != ThreadStatus::NeedsYou && t.asks == 0;
         let stopped = free.then(|| self.stopped_mark(&t.id, pal)).flatten();
         let setup = free.then(|| self.setup_below(&t.id, pal)).flatten();
-        // What stands at the end of the first line, with the space around it.
+        // The width of the lines: without the padding of the list, and of the row at its right.
+        let line_w = self.sidebar_width(cx) - 1.5 * self.settings.ui_font_size - lp;
+        // What stands at the end of the first line, with the space before it.
         let trailing_w = match (t.status, &t.pr) {
-            _ if stopped.is_some() => 84.,
-            _ if t.asks > 0 => 30. + 8. * t.asks.to_string().len() as f32,
-            _ if setup.is_some() => 38.,
+            _ if stopped.is_some() => 70.,
+            _ if t.asks > 0 => 16. + 8. * t.asks.to_string().len() as f32,
+            _ if setup.is_some() => 30.,
             (ThreadStatus::Idle, Some(pr)) if !two_lines => {
                 let digits = pr.number.map_or(0, |n| n.to_string().len() + 1);
-                28. + 7.5 * digits as f32
+                6. + (14. + 7. * digits as f32).max(24.)
             }
-            (ThreadStatus::Idle, _) if self.reading_of() == Some(&t.id) => 38.,
-            (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 10.,
-            _ => 38.,
+            (ThreadStatus::Idle, _) if self.reading_of() == Some(&t.id) => 30.,
+            (ThreadStatus::Idle, _) if !self.settings.show_timestamps => 0.,
+            _ => 30.,
         };
-        // The pencil of a message not sent stands before it, and is not covered either.
+        // The pencil of a message not sent stands before it.
         let pencil_w = match t.unsent {
             true => crate::theme::glyph::SM + 6.,
             false => 0.,
         };
-        let trailing_w = trailing_w + pencil_w;
-        // In a narrow list the buttons leave part of the title: those that find no place are in
-        // the menu of the row. The first kept: settle, archive, delete.
-        let room = self.sidebar_width(cx) - lp - 9. - trailing_w - TITLE_LEFT;
+        // The buttons leave half of the title's place, so that a click there opens the thread:
+        // those that find no place are in the menu of the row. The first kept: settle, archive,
+        // delete.
+        let room = (line_w - ICONS_W - trailing_w - pencil_w) / 2.;
         let fit = ((room + 2.) / ACT_W).floor().max(0.) as usize;
         let there = [settle.is_some(), archive.is_some(), delete.is_some()];
         let [settle_fits, archive_fits, delete_fits] = acts_kept(there, fit);
@@ -1639,11 +1639,13 @@ impl BunshnApp {
         let actions = (settle.is_some() || archive.is_some() || delete.is_some()).then(|| {
             div()
                 .absolute()
-                // Left of what stands at the end of the line, which stays visible.
+                // At the end of the title's place: what stands after it stays visible.
                 .debug_selector(|| format!("row-acts-{}", t.id.0))
-                .right(px(trailing_w))
-                .top(px(pad - 1.))
+                .right_0()
+                .top_0()
+                .h_full()
                 .flex()
+                .items_center()
                 .gap(px(2.))
                 .invisible()
                 .group_hover("thread-row", |s| s.visible())
@@ -1726,17 +1728,22 @@ impl BunshnApp {
             .child(
                 div()
                     .debug_selector(|| format!("row-title-{}", t.id.0))
+                    .relative()
+                    .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(fg)
-                    .font_weight(match (t.news, selected) {
-                        (true, _) => FontWeight::BOLD,
-                        (_, true) => FontWeight::MEDIUM,
-                        _ => FontWeight::NORMAL,
-                    })
-                    .child(display_title(t)),
+                    .child(
+                        div()
+                            .truncate()
+                            .text_color(fg)
+                            .font_weight(match (t.news, selected) {
+                                (true, _) => FontWeight::BOLD,
+                                (_, true) => FontWeight::MEDIUM,
+                                _ => FontWeight::NORMAL,
+                            })
+                            .child(display_title(t)),
+                    )
+                    .children(actions),
             )
-            .child(div().flex_1())
             .when(t.unsent, |d| {
                 d.child(
                     div()
@@ -1754,6 +1761,7 @@ impl BunshnApp {
             .when_some(trailing, |d, s| {
                 d.child(
                     div()
+                        .debug_selector(|| format!("row-end-{}", t.id.0))
                         .flex_none()
                         .min_w(px(24.))
                         .flex()
@@ -1766,25 +1774,18 @@ impl BunshnApp {
                 .with_size(Size::Size(px(crate::theme::glyph::SM)))
                 .text_color(pal.muted_fg)
         };
-        // Width left for the branch and PR badge after the fixed parts of the line.
-        let fixed = 20.
-            + if show_project_chip(t) {
-                (t.project.chars().count() as f32 * 5.5 + 16.).min(110.) + 5.
-            } else {
-                0.
+        // Width left for the branch and PR badge beside the project.
+        let chip_w = match show_project_chip(t) {
+            true => (t.project.chars().count() as f32 * 5.5 + 16.).min(110.) + 5.,
+            false => 0.,
+        };
+        let pr_badge = t.pr.as_ref().map(|pr| {
+            let number = pr.number.map_or(0, |n| n.to_string().len() + 1);
+            let fits = |b: &String| {
+                crate::layout::pr_number_fits(line_w - ICONS_W - chip_w, b.chars().count(), number)
             };
-        let row_w = self.sidebar_width(cx) - lp - ICONS_W - 8. - 1.;
-        let l2 = t.branch.as_deref().map(|b| {
-            crate::layout::line2(
-                row_w - fixed - 5.,
-                b.chars().count(),
-                t.pr.as_ref()
-                    .and_then(|p| p.number)
-                    .map(|n| n.to_string().len() + 1),
-            )
+            pr_badge(ix, pr, t.branch.as_ref().is_none_or(fits), pal)
         });
-        let pr_badge =
-            (t.pr.as_ref()).map(|pr| pr_badge(ix, pr, l2.is_none_or(|l| l.pr_number), pal));
         let line2 = div()
             .debug_selector(|| format!("row-line2-{}", t.id.0))
             .flex()
@@ -1800,11 +1801,7 @@ impl BunshnApp {
                 d.child(project_chip(pal, &t.project))
             })
             .when_some(t.branch.clone(), |d, b| {
-                // Only cap the branch when the line is short of room; the estimate runs a little
-                // under the real text width, so an uncapped branch that fits is not cut.
-                let full = crate::layout::text_px(b.chars().count());
-                let px_w = l2.map_or(120., |l| l.branch_px);
-                let capped = px_w < full;
+                // It gives way to what stands beside it, and is cut only then.
                 d.child(
                     div()
                         .flex()
@@ -1814,8 +1811,8 @@ impl BunshnApp {
                         .child(small(crate::git::branch_glyph(t.worktree)))
                         .child(
                             div()
+                                .debug_selector(|| format!("row-branch-{}", t.id.0))
                                 .min_w_0()
-                                .when(capped, |d| d.max_w(px(px_w)))
                                 .truncate()
                                 .child(b),
                         ),
@@ -1849,7 +1846,6 @@ impl BunshnApp {
                 .when(two_lines, |d| d.child(line2)),
         )
         .children(pin)
-        .children(actions)
         .context_menu({
             let (app, id) = (cx.entity(), t.id.clone());
             move |menu, window, cx| thread_menu(&app, &id, acts, menu, window, cx)

@@ -115,41 +115,13 @@ pub fn text_px(chars: usize) -> f32 {
 const ICON: f32 = 11.;
 const GAP: f32 = 5.;
 
-/// What the sidebar's second line shows of the branch and the pull request.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Line2 {
-    /// The "#N" next to the PR icon. Dropped before the branch is shortened.
-    pub pr_number: bool,
-    /// The branch text is cut with an ellipsis to this width.
-    pub branch_px: f32,
-}
-
-/// `room` is what is left of the line after its fixed parts (icons, project chip, gaps).
-/// Truncation order: the PR number goes first, the branch name last. The branch keeps at
-/// least 40px.
-pub fn line2(room: f32, branch_chars: usize, pr_chars: Option<usize>) -> Line2 {
-    let branch = branch_chars as f32 * CH;
-    // branch icon + gap, then the branch text.
-    let after_icon = room - ICON - GAP;
-    let Some(pr) = pr_chars else {
-        return Line2 {
-            pr_number: false,
-            branch_px: branch.min(after_icon.max(40.)),
-        };
-    };
-    let badge_full = ICON + 2. + pr as f32 * CH;
-    let left_with_number = after_icon - badge_full - GAP;
-    if branch <= left_with_number || left_with_number >= 60. {
-        return Line2 {
-            pr_number: true,
-            branch_px: branch.min(left_with_number.max(40.)),
-        };
-    }
-    let left_icon_only = after_icon - ICON - GAP;
-    Line2 {
-        pr_number: false,
-        branch_px: branch.min(left_icon_only.max(40.)),
-    }
+/// Whether the sidebar's second line has room for the "#N" next to the PR icon: it goes before the
+/// branch is cut much. `room` is what the line has for the branch and the pull request.
+pub fn pr_number_fits(room: f32, branch_chars: usize, pr_chars: usize) -> bool {
+    let badge = ICON + 2. + text_px(pr_chars);
+    // Branch icon + gap, then the branch text, then a gap and the badge.
+    let left = room - ICON - GAP - badge - GAP;
+    text_px(branch_chars) <= left || left >= 60.
 }
 
 #[cfg(test)]
@@ -239,21 +211,11 @@ mod tests {
     }
 
     #[core::prelude::v1::test]
-    fn line2_drops_the_pr_number_before_shortening_the_branch() {
-        // Plenty of room: everything shows.
-        let l = line2(220., 12, Some(3));
-        assert!(l.pr_number);
-        assert_eq!(l.branch_px, 12. * CH);
-        // Tight: the number goes while the branch still fits whole.
-        let l = line2(100., 12, Some(3));
-        assert!(!l.pr_number);
-        assert!(l.branch_px >= 40.);
-        // Very tight: the branch is cut, never below 40px.
-        let l = line2(40., 30, Some(3));
-        assert!(!l.pr_number);
-        assert_eq!(l.branch_px, 40.);
-        // No PR: only the branch shrinks.
-        let l = line2(60., 30, None);
-        assert!(!l.pr_number && l.branch_px < 30. * CH);
+    fn the_pr_number_goes_before_the_branch_is_cut_short() {
+        assert!(pr_number_fits(220., 12, 4));
+        // The branch is cut, but much of it stays.
+        assert!(pr_number_fits(160., 40, 4));
+        assert!(!pr_number_fits(100., 12, 4));
+        assert!(pr_number_fits(100., 3, 4));
     }
 }

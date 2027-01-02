@@ -427,6 +427,59 @@ mod tests {
         }
     }
 
+    /// The title has all the room there is, the buttons are at its end, and a click in its middle
+    /// opens the thread: with a pull request's number at the end of the row, and without.
+    #[gpui_kit::test]
+    fn a_click_in_the_middle_of_a_title_opens_the_thread(cx: &mut TestAppContext) {
+        let (app, sent, cx) = app(cx);
+        let long = "A title that is much longer than the list is wide, and then some";
+        for (density, number) in [
+            (Density::Compact, None),
+            (Density::Compact, Some(7)),
+            (Density::Compact, Some(138)),
+            (Density::Compact, Some(12345)),
+            (Density::Comfortable, Some(138)),
+        ] {
+            let at = format!("{density:?} {number:?}");
+            app.update(cx, |app, cx| {
+                app.settings.density = density;
+                app.selected = None;
+                let t = &mut app.threads[0];
+                t.title = long.into();
+                t.branch = Some(long.replace(' ', "-"));
+                t.pr = number.map(|n| bunshn_protocol::PrInfo {
+                    url: "https://example.com/1".into(),
+                    number: Some(n),
+                    state: bunshn_protocol::PrState::Open,
+                    checks: None,
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let title = cx.debug_bounds("row-title-t1").expect("the title");
+            let end = cx.debug_bounds("row-end-t1").expect("the end");
+            assert_eq!(end.left() - title.right(), gpui_kit::px(6.), "{at}");
+            cx.simulate_mouse_move(title.center(), None, Default::default());
+            cx.run_until_parked();
+            let acts = cx.debug_bounds("row-acts-t1").expect("the buttons");
+            assert_eq!(acts.right(), title.right(), "{at}");
+            assert!(acts.left() > title.center().x, "{at}: {acts:?} {title:?}");
+            if density == Density::Comfortable {
+                let line = cx.debug_bounds("row-line2-t1").expect("the line");
+                let branch = cx.debug_bounds("row-branch-t1").expect("the branch");
+                // Nothing but the badge of the pull request after it.
+                let rest = line.right() - branch.right();
+                assert!(rest < gpui_kit::px(55.), "{at}: {rest:?}");
+            }
+            cx.simulate_click(title.center(), Default::default());
+            cx.run_until_parked();
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.selected, Some(ThreadId("t1".into())), "{at}");
+            });
+            assert!(settled(&sent).is_empty(), "{at}");
+        }
+    }
+
     #[gpui_kit::test]
     fn a_click_at_the_left_edge_pins_and_unpins(cx: &mut TestAppContext) {
         let (app, sent, cx) = app(cx);
