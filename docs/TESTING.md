@@ -189,7 +189,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] Click a problem row: the cursor jumps to it.
 - [ ] A Markdown file opens as a page: its links lead to files, lines and headings, project pictures show, and a picture from the web is a link until it is clicked. The eye button shows the source, also for the next Markdown file. The wrap button works in Files and in both Diff views.
 - [ ] **Outline** (list icon above the Files tree): the file's definitions, nested; a click jumps to the line.
-- [ ] **Code** tab ("+" › Code): files ranked with importance bars; expand one, click a definition → Files opens at that line with its folders expanded.
+- [ ] **Files** tab, list **Names**: files ranked with importance bars; expand one, click a definition → the file opens beside it at that line with its folders expanded.
 - [ ] Type in **Find a symbol**: results by name with path:line; clear it to return to the map.
 - [ ] After an agent turn that edits code, the map refreshes.
 - [ ] Ask an agent "use code_map, then lsp_diagnostics on a file you change": both tools run without an approval.
@@ -222,6 +222,7 @@ Needs key or agent sign-in, and the host already in `known_hosts` (`ssh host` on
 - [ ] A ```` ```mermaid ```` fence in a reply renders as a diagram (a ```` ```plantuml ```` one stays code); a broken one shows the error and the source. Maximise (or click) opens the viewer: zoom, 1:1, drag, copy source, Esc closes.
 - [ ] A click on a picture in a reply, on one you sent and on one in a Markdown file shows it large: wheel, drag, double-click, `+`/`-`/`0`. Esc closes it and does not answer a waiting approval.
 - [ ] A ```` ```svg ```` fence renders as an image. A ```` ```html ```` fence renders as a snapshot; its **Interactive** button opens the **Preview** tab with a live page (inline scripts run, the network stays off). Opening settings or the palette hides the Preview page and closing them shows it again.
+- [ ] Run a development server with `run_command` or an action: **Preview** ("+") offers its address. It opens; a link to another site opens the browser; the camera and **Add to message** put a picture and an error in the message box, and × takes each out. Security (Windows, opens WebView2): `cargo test -p bunshn-desktop -- --ignored the_users_app a_way_out`.
 - [ ] A linked image in a reply shows a preview; several show as a gallery.
 - [ ] **Long threads**: a thread with more than 200 messages opens on the newest ones. Scrolling to the top (the first wheel there is enough) or **Load earlier messages** loads older ones, and the row you were reading stays in place. New output follows only while you are at the bottom.
 
@@ -329,7 +330,7 @@ Same machine and method, one server, a clone of this repo (111 indexed files) as
 |---|---|---|---|---|
 | Server alone | – | – | 12.7 / 3.6 MB | 0% |
 | Idle, Context tab | 104 / 86 MB | 1.8% | 15.1 / 4.0 MB | 0% |
-| Code tab (map built) | 107 / 89 MB | 1.7% | 28.3 / 16.0 MB | 0% |
+| Files tab, by name (then the Code tab; map built) | 107 / 89 MB | 1.7% | 28.3 / 16.0 MB | 0% |
 | Files: 36 KB file highlighted + outline | 128 / 108 MB | 2.0% | 27.9 / 15.0 MB | 0.2% |
 | Scrolling that file (wheel 20/s) | 129 / 110 MB | 12% | 27.9 / 15.0 MB | 0% |
 

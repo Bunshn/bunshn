@@ -68,7 +68,7 @@ Language servers (`lsp.rs`): one per (workspace, language), started on first use
 | `code_outline` | A file's definitions, nested, with lines |
 | `code_symbols`, `code_references` | Definitions matching a name across the workspace; where a name is used |
 
-Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScript, TypeScript/TSX, C, C++ and Java, over `git ls-files` (or a walk skipping `target`, `node_modules` and the like). Per workspace, cached by mtime and size, parsed in parallel; no language server needed. The desktop uses the same index: the **Code** tab (map with importance bars and expandable definitions, symbol search; a click opens the Files tab at the line) and the Files viewer's **Outline** toggle. Problem rows in the viewer jump to their line too.
+Code index (`code.rs`): tree-sitter tags queries for Rust, Python, Go, JavaScript, TypeScript/TSX, C, C++ and Java, over `git ls-files` (or a walk skipping `target`, `node_modules` and the like). Per workspace, cached by mtime and size, parsed in parallel; no language server needed. The desktop uses the same index: the Files tab's **Names** list (map with importance bars and expandable definitions, symbol search; a click opens the file beside it at the line) and its **Outline** toggle. Problem rows in the viewer jump to their line too.
 
 The agent of a thread with no project is also told that its folder goes with the thread, and to show the user things on the scratchpad rather than in files (`NO_PROJECT`).
 

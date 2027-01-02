@@ -107,14 +107,6 @@ impl Shared {
         });
     }
 
-    pub fn failed(&self, why: &str) {
-        self.change(|s| {
-            s.nav = None;
-            s.seen.loading = false;
-            s.seen.failed = Some(why.to_owned());
-        });
-    }
-
     /// The user has read where the page led to.
     pub fn outside_done(&self) {
         self.change(|s| s.seen.outside = None);
@@ -124,6 +116,14 @@ impl Shared {
 /// What the webview's events do. Apart from the webview, so that it can be tried without one.
 #[cfg_attr(not(windows), allow(dead_code))]
 impl Shared {
+    pub fn failed(&self, why: &str) {
+        self.change(|s| {
+            s.nav = None;
+            s.seen.loading = false;
+            s.seen.failed = Some(why.to_owned());
+        });
+    }
+
     pub fn close_port(&self, port: u16) {
         self.state().closed.push(port);
     }
