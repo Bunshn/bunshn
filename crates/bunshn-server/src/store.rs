@@ -1756,7 +1756,6 @@ impl Store {
                 .map(Response::AgentLimits),
             Request::SetCodeMode { on } => {
                 self.set_config("code_mode", Some(if on { "on" } else { "off" }))?;
-                self.kept(EphemeralEvent::CodeMode { on });
                 Ok(Response::Ok)
             }
             Request::ResumeAtReset { thread_id } => {

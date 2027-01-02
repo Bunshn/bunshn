@@ -619,7 +619,7 @@ Where the tools of the computer's app are, so that an agent can change it ([agen
 | `ShowsWidgets{schema}` | Sent once on each connection: the server answers `GetWidgets`, `SetWidget` and `PressWidget`, and writes contents of this schema. An older client skips it. |
 | `WidgetChanged{scope, id, rev}` | A widget of a watched scope is new or changed: ask with `GetWidgets`. At most one each half second for a widget, and never dropped: the last one always comes. |
 | `WidgetGone{scope, id}` | It was removed. |
-| `CodeMode{on}` | Sent once on each connection, and after each change: the server answers `SetCodeMode`, and this is what it is set to. An older client skips it. |
+| `CodeMode{on, barred?}` | Sent once on each connection, and after each change: the server answers `SetCodeMode`, and this is what it is set to. `barred` says why it has no effect on this computer though it is on, in words for the user. An older client skips it. |
 
 ### Widgets
 

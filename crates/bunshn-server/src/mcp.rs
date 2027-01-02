@@ -394,7 +394,7 @@ pub(crate) async fn handle(
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
             "capabilities": {"tools": {"listChanged": true}},
             "serverInfo": {"name": NAME, "version": env!("CARGO_PKG_VERSION")},
-            "instructions": instructions(core, &caller),
+            "instructions": instructions(core, &caller, has_scripts(core, &caller).await),
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": listed(core, &caller).await})),
@@ -452,6 +452,19 @@ pub(crate) async fn handle(
     Ok(Response::Mcp(reply.to_string()))
 }
 
+/// What an agent's tools can be called: Bunshn's and those of the shared servers.
+pub(crate) fn names(core: &Core) -> Vec<String> {
+    let all = tools(AgentAccess::All).into_iter();
+    let all = all.chain(core.shared.tools());
+    all.filter_map(|t| Some(t["name"].as_str()?.to_owned()))
+        .collect()
+}
+
+async fn has_scripts(core: &Core, caller: &ThreadId) -> bool {
+    let on = crate::code_mode::is_on(&lock(&core.store), caller);
+    on && crate::code_mode::barred(core, Some(caller)).await.is_none()
+}
+
 /// The tools that the thread's agent has now.
 pub(crate) async fn listed(core: &Core, caller: &ThreadId) -> Vec<Value> {
     let (access, line) = caller_may(core, caller);
@@ -460,12 +473,11 @@ pub(crate) async fn listed(core: &Core, caller: &ThreadId) -> Vec<Value> {
     if access != AgentAccess::Off {
         tools.extend(core.shared.tools());
     }
-    let (notes, scripts) = {
+    let scripts = has_scripts(core, caller).await;
+    let notes = {
         let st = lock(&core.store);
-        let notes = line
-            .first()
-            .is_some_and(|t| crate::notes::has_memory(&st, t));
-        (notes, crate::code_mode::is_on(&st, caller))
+        line.first()
+            .is_some_and(|t| crate::notes::has_memory(&st, t))
     };
     tools.retain(|t| {
         let name = t["name"].as_str().unwrap_or_default();
@@ -596,7 +608,7 @@ deleted with the thread. Put what the user should see on the scratchpad rather t
 const NO_FOLDER: &str = " You work in a folder of this thread's own, which is deleted with the \
 thread. Put what the user should see on the scratchpad rather than in files.";
 
-fn instructions(core: &Core, caller: &ThreadId) -> String {
+fn instructions(core: &Core, caller: &ThreadId, scripts: bool) -> String {
     let store = lock(&core.store);
     core.ruled(caller, delegate_rule(&store, caller).is_some());
     let ctx = store.ctx(caller).ok();
@@ -628,7 +640,7 @@ fn instructions(core: &Core, caller: &ThreadId) -> String {
         Some(t) => upward(&line, t).cloned().collect(),
         None => Vec::new(),
     };
-    if crate::code_mode::is_on(&store, caller) && may_use(&line, crate::code_mode::RUN) {
+    if scripts && may_use(&line, crate::code_mode::RUN) {
         text.insert_str(0, crate::code_mode::INSTRUCTIONS);
     }
     if !folders.is_empty() {

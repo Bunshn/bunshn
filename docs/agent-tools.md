@@ -277,7 +277,15 @@ An agent writes one Luau script instead of many calls (`code_mode.rs`; the engin
 - **It ends with its turn,** and Stop ends it with what it started, and with the question it waits for; so does switching scripts off. A call to Bunshn's own tools that has begun is finished first, never half done.
 - **In the chat** a script is one line with its calls inside (`bunshn-client` `turn.rs`): its event is `mcp__bunshn__script`, and the number of each call in it begins with `bunshn-script-`. In Observability each call is an event.
 - **Claude Code** hides the tools of servers until it searches for them, and cuts a server's instructions after about 2 KB. So both tools carry `_meta` `anthropic/alwaysLoad`, and their sentence comes first.
-- **Claude Code's own rules:** `permissions.deny` and `ask` in its settings (the user's, the project's, managed) that name one of these tools count in a script too (`rule_of`). Its hooks do not: they hear only of `run_script`.
+- **Claude Code's own rules:** `permissions.deny` and `ask` in its settings (the user's, the project's, managed) that name one of these tools count in a script too, and one about `Bash` or `PowerShell` counts for `run` (`claude_rules.rs`).
+- **No scripts where Claude Code's own protection would not see the calls.** Looked at as a session starts and again as each script starts. The agent is told why, and so is the user beside the switch if it holds for the whole computer. The hook that Bunshn itself gives Claude is in no file and does not count.
+
+| No scripts if | Where it is looked for |
+|---|---|
+| a `PreToolUse` or `PermissionRequest` hook could match a tool that a script can call, or a shell | settings of user, project, local and managed; plugins that are on; skills, agents and commands |
+| the organization has rules that Bunshn does not read | Windows: value `Settings` in `SOFTWARE\Policies\ClaudeCode` (HKLM, HKCU); macOS: profile `com.anthropic.claudecode`; anywhere: `policyHelper` |
+| one of these cannot be read, or the matcher is a pattern too complex to read | the same |
+| plugins come from elsewhere | `CLAUDE_CODE_PLUGIN_DIRS`, `_SEED_DIR`, `_CACHE_DIR`, `CLAUDE_CODE_SYNC_PLUGIN_INSTALL`; also `CLAUDE_CONFIG_DIR` in settings; a plugin that is on and neither installed nor in the folder of its known marketplace |
 
 ## Scripts of widgets
 

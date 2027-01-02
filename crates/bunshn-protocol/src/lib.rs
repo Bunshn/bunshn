@@ -4817,9 +4817,11 @@ pub enum EphemeralEvent {
         change: String,
     },
     /// What `Request::SetCodeMode` set. Sent once on each connection, which also says that this
-    /// server takes the request, and after each change. Older clients skip it (appended, v40).
+    /// server takes the request, and after each change. `barred`: why it has no effect on this
+    /// computer, in one line for the user. Older clients skip it (appended, v40).
     CodeMode {
         on: bool,
+        barred: Option<String>,
     },
 }
 

@@ -453,7 +453,7 @@ struct BunshnApp {
     /// The agent limits of each connected computer whose server has them.
     agent_limits: std::collections::HashMap<env::EnvId, bunshn_protocol::AgentLimits>,
     /// Whether agents get scripts, of each connected computer whose server has them.
-    code_mode: std::collections::HashMap<env::EnvId, bool>,
+    code_mode: std::collections::HashMap<env::EnvId, (bool, Option<String>)>,
     /// Computers whose server answers `ListSkills`.
     pub(crate) skill_servers: std::collections::HashSet<env::EnvId>,
 }
@@ -1808,8 +1808,8 @@ impl BunshnApp {
                 self.agent_limits.insert(env_id, limits);
                 cx.notify();
             }
-            NetEvent::Ephemeral(EphemeralEvent::CodeMode { on }) => {
-                self.code_mode.insert(env_id, on);
+            NetEvent::Ephemeral(EphemeralEvent::CodeMode { on, barred }) => {
+                self.code_mode.insert(env_id, (on, barred));
                 cx.notify();
             }
             NetEvent::Ephemeral(EphemeralEvent::TakesMessages { days }) => {
