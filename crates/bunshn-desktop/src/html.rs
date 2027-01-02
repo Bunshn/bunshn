@@ -10,11 +10,19 @@
 //! The page is untrusted (agent output): a CSP blocks every network fetch (only inline styles and
 //! `data:` images or fonts load), scripts are off, navigation and new windows are refused, and the
 //! profile is in-memory (incognito).
+//!
+//! The same thread runs the webview with the user's own app (`live.rs`), which has other rules and
+//! another profile.
 
 #[cfg(any(windows, target_os = "linux"))]
 use std::time::Duration;
 
+#[cfg(not(windows))]
+use std::sync::Arc;
+
 use gpui_kit::*;
+
+use crate::live::Shared;
 
 /// How long the webview stays open after its last snapshot.
 #[cfg(windows)]
@@ -100,6 +108,17 @@ pub type PreviewRect = [f32; 4];
 #[cfg(windows)]
 pub use win::Host;
 
+/// What the user does with the page of their own app (`live.rs`).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Live {
+    /// Open this, in the view that is there if there is one.
+    Go(String),
+    Back,
+    Reload,
+    /// A picture of what is in sight.
+    Shoot(Reply),
+}
+
 #[cfg(not(windows))]
 #[derive(Default)]
 pub struct Host;
@@ -126,6 +145,10 @@ impl Host {
     pub fn open_preview(&self, _: String, _: &Window, _: &std::path::Path) -> bool {
         false
     }
+    pub fn open_live(&self, _: &Arc<Shared>, _: &Window, _: &std::path::Path) -> bool {
+        false
+    }
+    pub fn live(&self, _: Live) {}
     pub fn close_preview(&self) {}
     pub fn set_preview_visible(&self, _: bool) {}
     pub fn bounds_sink(&self) -> Option<BoundsSink> {
@@ -145,7 +168,9 @@ mod win {
     use raw_window_handle::{
         HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
     };
-    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG;
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, ICoreWebView2,
+    };
     use webview2_com::{CapturePreviewCompletedHandler, ExecuteScriptCompletedHandler};
     use windows::Win32::System::Com::StructuredStorage::{
         CreateStreamOnHGlobal, GetHGlobalFromStream,
@@ -168,7 +193,8 @@ mod win {
 
     use gpui_kit::Window;
 
-    use super::{MAX_HEIGHT, NO_WEBRTC, PreviewRect, Reply, Snapshot};
+    use super::{Live, MAX_HEIGHT, NO_WEBRTC, PreviewRect, Reply, Shared, Snapshot};
+    use crate::live::View;
 
     /// Chromium flags that keep the helper processes down (~108 MB private instead of ~136 MB)
     /// and cut the network. The CSP blocks fetches, but not a page's hints to connect to a host
@@ -191,6 +217,12 @@ mod win {
             html: String,
             parent: isize,
         },
+        /// Get a view ready for the user's own app in a child of the Bunshn window `parent`.
+        OpenLive {
+            shared: Arc<Shared>,
+            parent: isize,
+        },
+        Live(Live),
         PreviewBounds(PreviewRect),
         PreviewVisible(bool),
         ClosePreview,
@@ -203,6 +235,8 @@ mod win {
         /// The page of snapshot number `.0` is this high.
         Measured(u64, f32),
         Captured(u64, Result<Snapshot, String>),
+        /// The page of this app closed itself or broke.
+        LiveGone(Arc<Shared>),
     }
 
     type Done = Result<(), Box<dyn std::error::Error>>;
@@ -275,6 +309,12 @@ mod win {
         count: u64,
         last_used: Option<Instant>,
         preview: Option<WebView>,
+        /// Instead of `preview`: one of the two is there.
+        live: Option<View>,
+        /// As `context`.
+        live_context: WebContext,
+        /// The app's own data, where the local server's port is.
+        data_dir: PathBuf,
         preview_rect: Option<PreviewRect>,
         preview_visible: bool,
     }
@@ -358,6 +398,42 @@ mod win {
         }
     }
 
+    fn hwnd(window: &Window) -> Option<isize> {
+        match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Takes a picture of what a webview shows, as a PNG.
+    fn capture(
+        page: &ICoreWebView2,
+        done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+    ) -> windows::core::Result<()> {
+        // SAFETY: COM calls on the webview's own (STA) thread; the stream is owned by the closure.
+        unsafe {
+            let stream = CreateStreamOnHGlobal(Default::default(), true)?;
+            let read = stream.clone();
+            let handler = CapturePreviewCompletedHandler::create(Box::new(move |r| {
+                let png = r.and_then(|_| {
+                    let hg = GetHGlobalFromStream(&read)?;
+                    let n = GlobalSize(hg);
+                    let p = GlobalLock(hg) as *const u8;
+                    let bytes = std::slice::from_raw_parts(p, n).to_vec();
+                    let _ = GlobalUnlock(hg);
+                    Ok(bytes)
+                });
+                done(png.map_err(|e| e.to_string()));
+                Ok(())
+            }));
+            page.CapturePreview(
+                COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                &stream,
+                &handler,
+            )
+        }
+    }
+
     impl Host {
         /// Sends `cmd` to the webview thread, starting it on first use. Gives the command back
         /// when the thread could not start.
@@ -374,7 +450,7 @@ mod win {
             let wake = Arc::new(Wake::new());
             let t = Waking { tx: t, wake };
             let wake = t.wake.clone();
-            let dir = data_dir.join("webview");
+            let dir = data_dir.to_owned();
             if std::thread::Builder::new()
                 .name("bunshn-html".into())
                 .spawn(move || run(rx, wake, dir))
@@ -401,15 +477,29 @@ mod win {
         /// Shows `html` live in the preview tab, replacing any page there. False when the
         /// window handle is unavailable.
         pub fn open_preview(&self, html: String, window: &Window, data_dir: &Path) -> bool {
-            let handle = HasWindowHandle::window_handle(window);
-            let Some(parent) = handle.ok().and_then(|h| match h.as_raw() {
-                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-                _ => None,
-            }) else {
+            let Some(parent) = hwnd(window) else {
                 return false;
             };
             self.visible.set(false);
             self.send(Cmd::Preview { html, parent }, data_dir).is_ok()
+        }
+
+        /// Gets a view for the user's own app, replacing any page there. What happens in it is in
+        /// `shared`; where it goes comes with [`Self::live`].
+        pub fn open_live(&self, shared: &Arc<Shared>, window: &Window, data_dir: &Path) -> bool {
+            let Some(parent) = hwnd(window) else {
+                return false;
+            };
+            self.visible.set(false);
+            let shared = shared.clone();
+            self.send(Cmd::OpenLive { shared, parent }, data_dir)
+                .is_ok()
+        }
+
+        pub fn live(&self, what: Live) {
+            if let Some(t) = self.tx.borrow().as_ref() {
+                let _ = t.send(Cmd::Live(what));
+            }
         }
 
         pub fn close_preview(&self) {
@@ -446,18 +536,22 @@ mod win {
                 wake: wake.clone(),
             },
             hwnd: None,
-            context: WebContext::new(Some(data_dir)),
+            context: WebContext::new(Some(data_dir.join("webview"))),
             webview: None,
             queue: VecDeque::new(),
             current: None,
             count: 0,
             last_used: None,
             preview: None,
+            live: None,
+            live_context: WebContext::new(Some(data_dir.join("webview-app"))),
+            data_dir,
             preview_rect: None,
             preview_visible: false,
         };
         loop {
-            if inner.webview.is_none() && inner.preview.is_none() && inner.queue.is_empty() {
+            let open = inner.webview.is_some() || inner.page().is_some();
+            if !open && inner.queue.is_empty() {
                 let Ok(cmd) = rx.recv() else { break };
                 inner.handle(cmd);
             }
@@ -480,6 +574,7 @@ mod win {
             wake.wait(inner.wait_ms());
         }
         inner.preview = None;
+        inner.live = None;
         inner.close();
     }
 
@@ -488,6 +583,7 @@ mod win {
             match cmd {
                 Cmd::Snapshot(job) => self.queue.push_back(job),
                 Cmd::Preview { html, parent } => {
+                    self.live = None;
                     self.preview = None;
                     let html = super::truncate_for_webview(&html);
                     let built = WebViewBuilder::new_with_web_context(&mut self.context)
@@ -510,10 +606,29 @@ mod win {
                 }
                 Cmd::PreviewBounds(rect) => self.preview_rect = Some(rect),
                 Cmd::PreviewVisible(v) => self.preview_visible = v,
-                Cmd::ClosePreview => self.preview = None,
+                Cmd::ClosePreview => (self.preview, self.live) = (None, None),
+                Cmd::OpenLive { shared, parent } => {
+                    (self.preview, self.live) = (None, None);
+                    // The local server's: it may not be the one that the window knows.
+                    let local = bunshn_client::load_pairing(&self.data_dir).ok();
+                    if let Some(port) = local.and_then(|p| crate::address::own_port(&p.addr)) {
+                        shared.close_port(port);
+                    }
+                    let (steps, s) = (self.steps.clone(), shared.clone());
+                    let gone = move || _ = steps.send(Step::LiveGone(s.clone()));
+                    let context = &mut self.live_context;
+                    match View::open(&Parent(parent), context, shared.clone(), gone) {
+                        Ok(view) => self.live = Some(view),
+                        Err(e) => {
+                            eprintln!("preview: {e}");
+                            shared.failed("The page could not be opened. Load it again.");
+                        }
+                    }
+                }
+                Cmd::Live(what) => self.act(what),
             }
             // Place and show (or hide) the preview after any change.
-            if let Some(webview) = &self.preview {
+            if let Some(webview) = self.page() {
                 if let Some([x, y, w, h]) = self.preview_rect {
                     let _ = webview.set_bounds(Rect {
                         position: LogicalPosition::new(x as f64, y as f64).into(),
@@ -521,6 +636,36 @@ mod win {
                     });
                 }
                 let _ = webview.set_visible(self.preview_visible && self.preview_rect.is_some());
+            }
+        }
+
+        /// The webview in the Preview tab.
+        fn page(&self) -> Option<&WebView> {
+            let live = self.live.as_ref().map(|v| &v.webview);
+            self.preview.as_ref().or(live)
+        }
+
+        fn act(&self, what: Live) {
+            let Some(view) = &self.live else {
+                if let Live::Shoot(reply) = what {
+                    let _ = reply.try_send(Err("the page is closed".into()));
+                }
+                return;
+            };
+            match what {
+                Live::Go(to) => view.go(&to),
+                Live::Back => view.back(),
+                Live::Reload => view.reload(),
+                Live::Shoot(reply) => {
+                    let [_, _, w, h] = self.preview_rect.unwrap_or_default();
+                    let answer = reply.clone();
+                    let shot = capture(&view.webview.webview(), move |png| {
+                        let _ = answer.try_send(png.map(|png| Snapshot { png, w, h }));
+                    });
+                    if let Err(e) = shot {
+                        let _ = reply.try_send(Err(e.to_string()));
+                    }
+                }
             }
         }
 
@@ -619,6 +764,10 @@ mod win {
                 Step::Loaded => self.measure(),
                 Step::Measured(n, height) if n == self.count => self.capture(height),
                 Step::Captured(n, snap) if n == self.count => return self.finish(snap),
+                Step::LiveGone(s) => {
+                    self.live.take_if(|v| Arc::ptr_eq(&v.shared, &s));
+                    return;
+                }
                 // About a page that was given up.
                 _ => return,
             };
@@ -654,31 +803,10 @@ mod win {
             let w = job.width;
             webview.set_bounds(bounds(w, h))?;
             let (n, steps) = (self.count, self.steps.clone());
-            // SAFETY: COM calls on this (STA) thread; the stream is owned by the closure.
-            unsafe {
-                let stream = CreateStreamOnHGlobal(Default::default(), true)?;
-                let read = stream.clone();
-                let handler = CapturePreviewCompletedHandler::create(Box::new(move |r| {
-                    let png = r.and_then(|_| {
-                        let hg = GetHGlobalFromStream(&read)?;
-                        let n = GlobalSize(hg);
-                        let p = GlobalLock(hg) as *const u8;
-                        let bytes = std::slice::from_raw_parts(p, n).to_vec();
-                        let _ = GlobalUnlock(hg);
-                        Ok(bytes)
-                    });
-                    let snap = png
-                        .map(|png| Snapshot { png, w, h })
-                        .map_err(|e| e.to_string());
-                    let _ = steps.send(Step::Captured(n, snap));
-                    Ok(())
-                }));
-                webview.webview().CapturePreview(
-                    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
-                    &stream,
-                    &handler,
-                )?;
-            }
+            capture(&webview.webview(), move |png| {
+                let snap = png.map(|png| Snapshot { png, w, h });
+                let _ = steps.send(Step::Captured(n, snap));
+            })?;
             Ok(())
         }
 
@@ -692,7 +820,9 @@ mod win {
 
     #[cfg(test)]
     mod tests {
+        use std::io::{BufRead as _, BufReader, Read as _, Write as _};
         use std::net::{TcpListener, UdpSocket};
+        use std::sync::Mutex;
         use std::time::Duration;
 
         use super::*;
@@ -733,6 +863,356 @@ mod win {
             }
             assert_eq!(heights.len(), 12);
             assert!(heights.is_sorted(), "{heights:?}");
+            host.close_preview();
+            pump(Duration::from_millis(500));
+        }
+
+        /// A server of the user's own, with these pages, that notes what it is asked for.
+        fn serve(pages: &[(&str, &str)]) -> (String, Arc<Mutex<Vec<String>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let site = format!("http://{}", listener.local_addr().unwrap());
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let pages: Vec<_> = pages
+                .iter()
+                .map(|(p, a)| (p.to_string(), a.to_string()))
+                .collect();
+            let notes = asked.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let (pages, notes) = (pages.clone(), notes.clone());
+                    std::thread::spawn(move || {
+                        let mut stream = stream.unwrap();
+                        let mut head = String::new();
+                        let _ = BufReader::new(&stream).read_line(&mut head);
+                        let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                        let page = pages.iter().find(|(p, _)| *p == path);
+                        let (head, body) = match page.map(|(_, a)| a) {
+                            Some(a) if a.starts_with("HTTP/") => a.split_once("\n\n").unwrap(),
+                            Some(a) => ("HTTP/1.1 200 OK\nContent-Type: text/html", a.as_str()),
+                            None => ("HTTP/1.1 404 No", ""),
+                        };
+                        notes.lock().unwrap().push(path);
+                        let head = head.replace('\n', "\r\n");
+                        let n = body.len();
+                        let _ = write!(
+                            stream,
+                            "{head}\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n{body}"
+                        );
+                        // What is left unread would reset the connection.
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.read(&mut [0; 8192]);
+                    });
+                }
+            });
+            (site, asked)
+        }
+
+        fn live(host: &Host, parent: isize, dir: &str, closed: Vec<u16>) -> Arc<Shared> {
+            let shared = Arc::new(Shared::new(closed).0);
+            let open = Cmd::OpenLive {
+                shared: shared.clone(),
+                parent,
+            };
+            assert!(host.send(open, &std::env::temp_dir().join(dir)).is_ok());
+            host.tx.borrow().as_ref().map(|t| {
+                let _ = t.send(Cmd::PreviewBounds([0., 0., 600., 400.]));
+                t.send(Cmd::PreviewVisible(true)).is_ok()
+            });
+            shared
+        }
+
+        fn visit(host: &Host, shared: &Shared, to: &str) {
+            shared.asked(to);
+            host.live(Live::Go(to.to_owned()));
+        }
+
+        /// Pumps until `done`, at most 20 seconds.
+        fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < end, "{what}");
+                pump(Duration::from_millis(50));
+            }
+        }
+
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn the_users_app_cannot_reach_bunshn() {
+            // Bunshn's own port is UDP; what listens on the same TCP port is as closed.
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            let udp = UdpSocket::bind(("127.0.0.1", port)).unwrap();
+            tcp.set_nonblocking(true).unwrap();
+            udp.set_nonblocking(true).unwrap();
+            // Another program's port: shows that the worker below does send.
+            let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+            other.set_nonblocking(true).unwrap();
+            let other_port = other.local_addr().unwrap().port();
+            let tries = format!(
+                "const say = (k, v) => fetch(`/said?${{k}}=${{v}}`).catch(() => {{}});
+                 const where = self.document ? (self === top ? 'page' : 'frame') : 'worker';
+                 say(where + '-transport', typeof WebTransport);
+                 say(where + '-rtc', typeof RTCPeerConnection);
+                 for (const h of ['127.0.0.1', 'localhost', 'a.localhost', '127.1.2.3', '0.0.0.0']) {{
+                   fetch(`http://${{h}}:{port}/`, {{ mode: 'no-cors' }}).catch(() => {{}});
+                   fetch(`https://${{h}}:{port}/`, {{ mode: 'no-cors' }}).catch(() => {{}});
+                   try {{ new WebSocket(`ws://${{h}}:{port}/`) }} catch {{}}
+                   try {{ new WebTransport(`https://${{h}}:{port}/`) }} catch {{}}
+                   try {{
+                     const c = new RTCPeerConnection({{ iceServers: [{{ urls: `stun:${{h}}:{port}` }}] }});
+                     c.createDataChannel('x');
+                     c.createOffer().then(o => c.setLocalDescription(o));
+                   }} catch {{}}
+                 }}"
+            );
+            let page = format!(
+                "<link rel=preconnect href='http://127.0.0.1:{port}'>
+                 <img src='http://127.0.0.1:{port}/i'><iframe src='http://127.0.0.1:{port}/f'></iframe>
+                 <iframe src='/frame'></iframe><body><script>{tries}
+                 new Worker('/tries.js');
+                 new Worker(URL.createObjectURL(new Blob(
+                   [`new WebTransport('https://127.0.0.1:{other_port}/')`])));
+                 const empty = document.body.appendChild(document.createElement('iframe'));
+                 say('empty-rtc', typeof empty.contentWindow.RTCPeerConnection);
+                 setTimeout(() => location = 'http://localhost:{port}/', 3000);
+                 </script>"
+            );
+            let frame = format!("<script>{tries}</script>");
+            let js = format!("HTTP/1.1 200 OK\nContent-Type: text/javascript\n\n{tries}");
+            let (site, asked) = serve(&[("/", &page), ("/frame", &frame), ("/tries.js", &js)]);
+            let (host, parent) = (Host::default(), create_window().unwrap());
+            let shared = live(&host, parent, "bunshn-live-port", vec![port]);
+            visit(&host, &shared, &format!("{site}/"));
+            pump(Duration::from_secs(6));
+            let asked = asked.lock().unwrap().clone();
+            for way in [
+                "page-transport",
+                "page-rtc",
+                "frame-transport",
+                "frame-rtc",
+                "worker-rtc",
+            ] {
+                let none = format!("/said?{way}=undefined");
+                assert!(asked.contains(&none), "{none}: {asked:?}");
+            }
+            assert!(
+                other.recv(&mut [0; 2048]).is_ok(),
+                "the worker sends nothing at all"
+            );
+            assert!(
+                asked.contains(&"/said?empty-rtc=undefined".into()),
+                "{asked:?}"
+            );
+            assert!(tcp.accept().is_err(), "the page reached a port of Bunshn");
+            assert!(udp.recv(&mut [0; 64]).is_err(), "the page sent a packet");
+            assert_eq!(shared.seen().address, format!("{site}/"));
+            host.close_preview();
+            pump(Duration::from_millis(500));
+        }
+
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn a_way_out_of_the_users_app_leads_to_the_browser() {
+            let (site, asked) = serve(&[
+                (
+                    "/out",
+                    "HTTP/1.1 302 Found\nLocation: http://away.invalid/login\n\n",
+                ),
+                ("/go", "<script>location = 'http://go.invalid/'</script>"),
+                (
+                    "/twice",
+                    "<script>location = 'http://one.invalid/';
+                     setTimeout(() => location = 'http://two.invalid/', 1000)</script>",
+                ),
+                ("/frame", "<iframe src='http://in.invalid/'></iframe>"),
+                (
+                    "/hop",
+                    "HTTP/1.1 302 Found\nLocation: http://hop.invalid/\n\n",
+                ),
+                ("/frame-hop", "<iframe src='/hop'></iframe>"),
+                ("/deep", "<iframe src='/frame'></iframe>"),
+                (
+                    "/made",
+                    "<iframe srcdoc=\"<iframe src='http://made.invalid/'></iframe>\"></iframe>",
+                ),
+                (
+                    "/program",
+                    "<script>location = 'bunshn-test:x'</script><p>here",
+                ),
+                (
+                    "/file",
+                    "<script>location = 'file:///C:/Windows/win.ini'</script><p>here",
+                ),
+            ]);
+            let (host, parent) = (Host::default(), create_window().unwrap());
+            let shared = live(&host, parent, "bunshn-live-out", vec![]);
+            for (page, to) in [
+                ("/out", "http://away.invalid/login"),
+                ("/go", "http://go.invalid/"),
+            ] {
+                visit(&host, &shared, &format!("{site}{page}"));
+                let mut open = None;
+                until(page, || {
+                    open = shared.take_open();
+                    open.is_some()
+                });
+                assert_eq!(open.as_deref(), Some(to));
+                pump(Duration::from_millis(500));
+                let seen = shared.seen();
+                assert_eq!(seen.failed, None);
+                assert!(
+                    !seen.loading && !seen.address.contains("invalid"),
+                    "{seen:?}"
+                );
+            }
+            // Only the user's click opens a second one.
+            visit(&host, &shared, &format!("{site}/twice"));
+            until("first", || {
+                shared.take_open().as_deref() == Some("http://one.invalid/")
+            });
+            let waits = Some(("http://two.invalid/".to_owned(), false));
+            until("second", || shared.seen().outside == waits);
+            assert_eq!(shared.take_open(), None);
+            for (page, from) in [
+                ("/frame", "in.invalid"),
+                ("/frame-hop", "hop.invalid"),
+                ("/deep", "in.invalid"),
+                ("/made", "made.invalid"),
+            ] {
+                visit(&host, &shared, &format!("{site}{page}"));
+                until(page, || shared.seen().hidden.as_deref() == Some(from));
+            }
+            for page in ["/program", "/file"] {
+                visit(&host, &shared, &format!("{site}{page}"));
+                until(page, || asked.lock().unwrap().iter().any(|p| p == page));
+                pump(Duration::from_secs(1));
+                assert_eq!(shared.take_open(), None);
+                assert_eq!(shared.seen().address, format!("{site}{page}"));
+            }
+            host.close_preview();
+            pump(Duration::from_millis(500));
+        }
+
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn the_users_app_gets_nothing_of_the_computer() {
+            let name = format!("bunshn-test-{}.bin", std::process::id());
+            let page = format!(
+                "<body><script>
+                 const say = (k, v) => fetch(`/said?${{k}}=${{v}}`);
+                 const ask = (k, p) => p.then(v => say(k, v === 'denied' ? 'no' : 'yes'), () => say(k, 'no'));
+                 const media = navigator.mediaDevices;
+                 ask('camera', media.getUserMedia({{ video: true }}));
+                 ask('microphone', media.getUserMedia({{ audio: true }}));
+                 ask('screen', media.getDisplayMedia());
+                 ask('clipboard', navigator.clipboard.readText());
+                 ask('place', new Promise((y, n) => navigator.geolocation.getCurrentPosition(y, n)));
+                 ask('notices', Notification.requestPermission());
+                 say('bridge', typeof window.ipc);
+                 say('host', Object.keys(window.chrome?.webview?.hostObjects ?? {{}}).length);
+                 const a = document.body.appendChild(document.createElement('a'));
+                 a.href = '/file'; a.download = '{name}'; a.click();
+                 </script>"
+            );
+            let file = format!(
+                "HTTP/1.1 200 OK\nContent-Type: application/octet-stream\n\
+                 Content-Disposition: attachment; filename={name}\n\nx"
+            );
+            let (site, asked) = serve(&[("/", &page), ("/file", &file)]);
+            let (host, parent) = (Host::default(), create_window().unwrap());
+            let shared = live(&host, parent, "bunshn-live-rights", vec![]);
+            visit(&host, &shared, &format!("{site}/"));
+            for what in [
+                "camera",
+                "microphone",
+                "screen",
+                "clipboard",
+                "place",
+                "notices",
+            ] {
+                let no = format!("/said?{what}=no");
+                until(what, || asked.lock().unwrap().contains(&no));
+            }
+            visit(&host, &shared, &format!("{site}/file"));
+            pump(Duration::from_secs(2));
+            let asked = asked.lock().unwrap().clone();
+            assert!(!asked.iter().any(|a| a.ends_with("=yes")), "{asked:?}");
+            assert!(
+                asked.contains(&"/said?bridge=undefined".into()),
+                "{asked:?}"
+            );
+            let home = std::env::var_os("USERPROFILE").unwrap();
+            let saved = Path::new(&home).join("Downloads").join(name);
+            assert!(!saved.exists(), "the page saved a file");
+            assert_eq!(shared.seen().failed, None);
+            host.close_preview();
+            pump(Duration::from_millis(500));
+        }
+
+        #[test]
+        #[ignore = "opens WebView2"]
+        fn the_users_app_is_shown_with_its_errors() {
+            let broken = "HTTP/1.1 500 Oh\nContent-Type: text/html\n\n<h1>Broken";
+            let app = "<h1 style='background:#f00'>App</h1><script>
+                console.log('quiet'); console.error('loud', 3); null.x</script>";
+            let close = "<script>window.close()</script>";
+            let (site, asked) = serve(&[("/", app), ("/500", broken), ("/close", close)]);
+            let (host, parent) = (Host::default(), create_window().unwrap());
+            let shared = live(&host, parent, "bunshn-live-shown", vec![]);
+            let home = format!("{site}/");
+            visit(&host, &shared, &home);
+            until("errors", || shared.seen().errors.len() == 2);
+            until("loaded", || !shared.seen().loading);
+            let seen = shared.seen();
+            assert_eq!((&seen.address, &seen.failed), (&home, &None));
+            assert!(seen.errors[0].0.starts_with("loud 3\n    at "), "{seen:?}");
+            assert!(seen.errors[1].0.starts_with("TypeError: "), "{seen:?}");
+
+            let (tx, rx) = async_channel::bounded(1);
+            host.live(Live::Shoot(tx));
+            let mut shot = None;
+            until("picture", || {
+                shot = rx.try_recv().ok();
+                shot.is_some()
+            });
+            let png = shot.unwrap().unwrap().png;
+            let picture = image::load_from_memory(&png).unwrap().to_rgb8();
+            assert!(picture.pixels().any(|p| p.0 == [255, 0, 0]));
+
+            // An error page of the app is a page of it. Another name of this computer is another
+            // site, in another process: its errors still come.
+            visit(&host, &shared, &format!("{site}/500"));
+            until("500", || shared.seen().address.ends_with("/500"));
+            until("loaded", || !shared.seen().loading);
+            assert_eq!(shared.seen().failed, None);
+            until("back", || shared.seen().back);
+            host.live(Live::Back);
+            until("went back", || shared.seen().address == home);
+            let other = home.replace("127.0.0.1", "localhost");
+            visit(&host, &shared, &other);
+            until("other errors", || {
+                let seen = shared.seen();
+                seen.address == other && seen.errors.len() == 2
+            });
+            let homes = || asked.lock().unwrap().iter().filter(|p| *p == "/").count();
+            let before = homes();
+            host.live(Live::Reload);
+            until("reload", || homes() > before);
+            until("reloaded", || {
+                shared.seen().errors.len() == 2 && !shared.seen().loading
+            });
+
+            let free = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            visit(&host, &shared, &format!("http://{free}/"));
+            until("no answer", || shared.seen().failed.is_some());
+            assert!(shared.seen().failed.unwrap().starts_with("Nothing answers"));
+            visit(&host, &shared, &format!("{site}/close"));
+            pump(Duration::from_secs(1));
+            visit(&host, &shared, &home);
+            pump(Duration::from_secs(1));
             host.close_preview();
             pump(Duration::from_millis(500));
         }

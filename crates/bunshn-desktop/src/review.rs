@@ -127,8 +127,12 @@ impl Review {
     }
 }
 
-/// `a.rs:12-14`
+/// `a.rs:12-14`, or the address of a page.
 fn place(c: &Comment) -> String {
+    if c.page {
+        let site = c.path.split_once("://").map_or(&*c.path, |(_, site)| site);
+        return format!("Error in the page {}", site.trim_end_matches('/'));
+    }
     let name = c.path.rsplit('/').next().unwrap_or(&c.path);
     format!("{name}:{}", c.lines())
 }
@@ -344,9 +348,14 @@ impl BunshnApp {
         let list = Some(self.review.of(to)).filter(|l| !l.is_empty())?;
         let pal = theme::palette(cx);
         let chips = list.iter().enumerate().map(|(ix, c)| {
-            let first = c.text.lines().next().unwrap_or_default();
+            let text = if c.page {
+                c.code.join("\n")
+            } else {
+                c.text.clone()
+            };
+            let first = text.lines().next().unwrap_or_default();
             let mut label: String = first.chars().take(40).collect();
-            if label.len() < c.text.len() {
+            if label.len() < text.len() {
                 label.push('…');
             }
             let (edit, gone) = ((to.clone(), c.clone()), (to.clone(), c.clone()));
@@ -361,19 +370,29 @@ impl BunshnApp {
                     Button::new(("comment", ix))
                         .ghost()
                         .xsmall()
-                        .icon(icon("message-square"))
+                        .icon(icon(if c.page { "globe" } else { "message-square" }))
                         .label(format!("{}  {label}", place(c)))
-                        .tooltip(format!("{}:{}\n{}", c.path, c.lines(), c.text))
-                        .on_click(cx.listener(move |app, _, window, cx| {
-                            app.edit_comment(&edit.0, edit.1.clone(), window, cx)
-                        })),
+                        .tooltip(match c.page {
+                            true => format!("{}\n{text}", c.path),
+                            false => format!("{}:{}\n{text}", c.path, c.lines()),
+                        })
+                        // The page's words are not the user's to change.
+                        .when(!c.page, |b| {
+                            b.on_click(cx.listener(move |app, _, window, cx| {
+                                app.edit_comment(&edit.0, edit.1.clone(), window, cx)
+                            }))
+                        }),
                 )
                 .child(
                     Button::new(("comment-x", ix))
                         .ghost()
                         .xsmall()
                         .icon(icon("x"))
-                        .tooltip("Remove comment")
+                        .tooltip(if c.page {
+                            "Remove error"
+                        } else {
+                            "Remove comment"
+                        })
                         .on_click(cx.listener(move |app, _, _, cx| {
                             let (to, c) = &gone;
                             let mut list = app.review.of(to).to_vec();

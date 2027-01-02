@@ -24,7 +24,7 @@ use alacritty_terminal::{
 use anyhow::Result;
 use bunshn_protocol::{
     ApprovalDecision, ApprovalId, EphemeralEvent, Event, PermissionMode, ProjectAction, ProtoError,
-    Response, Run, RunOp, SCRIPT_MAX, ScriptShell, ThreadId, ThreadStatus,
+    Response, Run, RunAddress, RunOp, SCRIPT_MAX, ScriptShell, ThreadId, ThreadStatus,
 };
 use portable_pty::CommandBuilder;
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ use tokio::{
 
 use crate::{
     acp_adapter::{approval_json, truncate},
-    actions,
+    actions, addresses,
     allowed::Call,
     job::{self, Ending, Tree},
     repo_actions,
@@ -815,6 +815,22 @@ impl Runs {
         let mine = self.of(thread);
         let listed = mine.iter().filter(|e| e.listed());
         listed.map(|e| lock(&e.live).run.clone()).collect()
+    }
+
+    /// `Request::GetAddresses`.
+    pub fn addresses(&self, thread: &ThreadId) -> Vec<RunAddress> {
+        let mine = self.of(thread);
+        let going = mine.iter().filter(|e| e.phase() == Phase::Runs);
+        going
+            .flat_map(|e| {
+                let (run, text) = {
+                    let l = lock(&e.live);
+                    (l.run.id, l.screen.text())
+                };
+                let found = addresses::of(&text).into_iter();
+                found.map(move |address| RunAddress { run, address })
+            })
+            .collect()
     }
 
     /// `Request::Run`: what the user does with a command.

@@ -782,6 +782,7 @@ impl BunshnApp {
             | EphemeralEvent::TracksAutomations
             | EphemeralEvent::TakesMessages { .. }
             | EphemeralEvent::TakesLayout
+            | EphemeralEvent::FindsAddresses
             | EphemeralEvent::ArrangeLayout { .. }
             | EphemeralEvent::ProjectLinks(_)
             | EphemeralEvent::RunsScripts

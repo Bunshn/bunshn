@@ -5,6 +5,7 @@
 mod actions;
 mod active;
 mod add_tool;
+mod address;
 mod allowed;
 mod aloud;
 mod arrange;
@@ -58,6 +59,7 @@ mod linked_image;
 mod links;
 #[cfg(target_os = "linux")]
 mod linux;
+mod live;
 #[cfg(any(target_os = "macos", test))]
 mod mac;
 mod math;
@@ -417,6 +419,8 @@ struct BunshnApp {
     html: html::Host,
     /// The Preview tab has a page.
     preview: bool,
+    /// The rest of it: an address of the user's own app.
+    web: preview::Web,
     linked_images: Entity<linked_image::Cache>,
     /// The Preview tab's last bounds sent to the webview.
     preview_rect: std::rc::Rc<std::cell::Cell<Option<html::PreviewRect>>>,
@@ -710,6 +714,7 @@ impl BunshnApp {
             pressed_from: None,
             html: Default::default(),
             preview: false,
+            web: Default::default(),
             linked_images,
             preview_rect: Default::default(),
             terms: HashMap::new(),
@@ -1179,6 +1184,7 @@ impl BunshnApp {
         self.code_sync(cx);
         self.pad_sync(window, cx);
         self.runs_sync(cx);
+        self.addresses_sync(cx);
         self.tools_sync(cx);
         self.takeover_sync(window, cx);
         self.pull_sync(cx);
@@ -1735,6 +1741,7 @@ impl BunshnApp {
                     self.code_sync(cx);
                     self.pad_sync(window, cx);
                     self.runs_sync(cx);
+                    self.addresses_sync(cx);
                     self.sync_agents(&Seat::Main, window, cx);
                     self.sync_models(&Seat::Main, window, cx);
                 }
@@ -1830,6 +1837,9 @@ impl BunshnApp {
                 self.allowed_changed(env_id, cx);
             }
             NetEvent::Ephemeral(EphemeralEvent::TakesLayout) => self.takes_layout(env_id, cx),
+            NetEvent::Ephemeral(EphemeralEvent::FindsAddresses) => {
+                return self.finds_addresses(env_id, cx);
+            }
             NetEvent::Ephemeral(EphemeralEvent::ArrangeLayout {
                 ask,
                 thread_id,
@@ -2333,6 +2343,7 @@ impl Render for BunshnApp {
         }
         // Before the preview, which hides while a tab is dragged.
         self.sync_drag(window, cx);
+        self.ensure_address(window, cx);
         self.sync_preview(window, cx);
         self.sync_thumbs(window, cx);
         self.ensure_question_inputs(window, cx);

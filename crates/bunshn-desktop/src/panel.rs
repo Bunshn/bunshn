@@ -719,9 +719,7 @@ impl BunshnApp {
                 .into_any_element()
         };
         match thread {
-            _ if tab == PanelTab::Preview && !self.preview => {
-                says("A page opens here when you press Preview on it in the chat or in Files.")
-            }
+            _ if tab == PanelTab::Preview && !self.preview => self.render_no_preview(cx),
             _ if tab == PanelTab::Thread && !self.has_threads() => {
                 says("The sub-threads of this chat appear here.")
             }
