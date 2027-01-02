@@ -113,6 +113,8 @@ mod sidebar;
 mod skills;
 mod subthread;
 mod suggest;
+mod tab_list;
+mod tab_row;
 mod tabs;
 mod takeover;
 mod terminal;
@@ -359,6 +361,7 @@ struct BunshnApp {
     diff: diff::DiffPanel,
     review: review::Review,
     open_in: open_in::OpenIn,
+    tab_list: tab_list::TabList,
     offers: panel::Offers,
     /// The documents that agents began while this app ran: each opens by itself once.
     plans: HashSet<edits::Key>,
@@ -688,6 +691,7 @@ impl BunshnApp {
             turns: Vec::new(),
             diff: diff::DiffPanel::new(),
             open_in: Default::default(),
+            tab_list: Default::default(),
             offers: Default::default(),
             plans: Default::default(),
             writing: Default::default(),
@@ -2687,7 +2691,8 @@ impl Render for BunshnApp {
             .children(chrome::caption_buttons(&pal, window))
             .children(palette)
             .children(viewer)
-            .children(self.render_open_in(window));
+            .children(self.render_open_in(window))
+            .children(self.render_tab_list(window, cx));
         keymap::handlers(root, cx)
     }
 }

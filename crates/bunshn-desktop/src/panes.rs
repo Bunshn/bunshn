@@ -31,6 +31,8 @@ use crate::msgbox::Seat;
 use crate::places_grid::{LEAST, Node, grid};
 use crate::settings::PanelTab;
 use crate::sidebar::{Filter, icon};
+use crate::tab_list::TabOf;
+use crate::tab_row::tab_row;
 use crate::theme::{palette, text};
 use crate::windows::KeepWindow as _;
 use crate::{BunshnApp, board, helpers, menus, tabs};
@@ -45,6 +47,16 @@ pub(crate) enum Key {
     Thread(ThreadId),
     /// A harness's own sub-agent, by the number it was opened with.
     Agent(u64),
+}
+
+impl Key {
+    /// For the ids of what is drawn for it.
+    pub(crate) fn name(&self) -> SharedString {
+        match self {
+            Self::Thread(id) => id.0.clone().into(),
+            Self::Agent(n) => format!("agent-{n}").into(),
+        }
+    }
 }
 
 /// The arrangement of one chat, as the settings keep it.
@@ -188,19 +200,14 @@ impl TabGroupRenderer for PaneSkin {
         div().id("thread-group").relative().bg(pal.background)
     }
 
-    fn render_tab_bar(
-        &self,
-        group: &TabGroupContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    fn render_tab_bar(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> AnyElement {
         let key = |p: &Arc<dyn BasePanelView>| {
             let pane = p.view().downcast::<ThreadPane>().ok()?;
             Some(pane.read(cx).key.clone())
         };
         let keys: Vec<Key> = group.panels().iter().filter_map(key).collect();
         self.0.update(cx, |app, cx| {
-            app.render_pane_row(&keys, group.active_ix(), Some(group), window, cx)
+            app.render_pane_row(&keys, group.active_ix(), Some(group), cx)
         })
     }
 
@@ -262,14 +269,14 @@ impl BunshnApp {
     }
 
     /// How a sub-thread stands.
-    fn thread_worker(&self, t: &Thread) -> Worker {
+    pub(crate) fn thread_worker(&self, t: &Thread) -> Worker {
         let tl = self.kids.tl.get(&t.id);
         let turn: Turn = self.latest_turn(t, tl);
         sub_thread(t, t.title.clone(), Vec::new(), turn, (0, 0))
     }
 
     /// A panel behind another tab has news: its thread waits for the user, or ended unread.
-    fn pane_dot(&self, key: &Key) -> bool {
+    pub(crate) fn pane_dot(&self, key: &Key) -> bool {
         let Key::Thread(id) = key else {
             return false;
         };
@@ -278,7 +285,7 @@ impl BunshnApp {
     }
 
     /// The state mark and name on a panel's tab.
-    fn pane_heading(&self, key: &Key, cx: &App) -> (Option<AnyElement>, SharedString) {
+    pub(crate) fn pane_heading(&self, key: &Key, cx: &App) -> (Option<AnyElement>, SharedString) {
         let pal = palette(cx);
         match key {
             Key::Thread(id) => {
@@ -491,8 +498,8 @@ impl BunshnApp {
     }
 
     /// The dock shows one group of tabs and so does `tree`, with some gone or more at the end: the
-    /// group stays, and with it its open menu and where its tabs are scrolled to. False if the
-    /// dock has to be made anew.
+    /// group stays, and with it its open menu and which of its tabs show. False if the dock has to
+    /// be made anew.
     fn same_tabs(
         &self,
         tree: Option<&Node<Key>>,
@@ -904,7 +911,7 @@ impl BunshnApp {
         true
     }
 
-    fn focus_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.kids.panes.get(key) else {
             return;
         };
@@ -1192,11 +1199,7 @@ impl BunshnApp {
     }
 
     /// The Threads tab: the panels, each group with its row of tabs.
-    pub(crate) fn render_threads_tab(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(crate) fn render_threads_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = palette(cx);
         let hears = cx.entity();
         let room = canvas(
@@ -1220,8 +1223,8 @@ impl BunshnApp {
         };
         let body = match &self.kids.panes.dock {
             Some(_) if let Some(one) = self.kids.panes.alone() => {
-                let key = std::slice::from_ref(&one.key);
-                let row = self.render_pane_row(key, 0, None, window, cx);
+                let (keys, front) = self.row_of_pane(&one.key).unwrap_or_default();
+                let row = self.render_pane_row(&keys, front, None, cx);
                 bare(row, one.view.clone().into_any_element())
             }
             Some(dock) if !empty => dock.clone().into_any_element(),
@@ -1231,7 +1234,7 @@ impl BunshnApp {
                     .text_size(px(text::MD))
                     .text_color(pal.muted_fg)
                     .child("No thread is open.");
-                let row = self.render_pane_row(&[], 0, None, window, cx);
+                let row = self.render_pane_row(&[], 0, None, cx);
                 bare(row, none.into_any_element())
             }
         };
@@ -1243,14 +1246,35 @@ impl BunshnApp {
             .into_any_element()
     }
 
-    /// The row above a group of panels, or above one that stands alone: a tab for each, "+", and
-    /// at the right what is for the one in front.
+    /// The tabs of the row that has `key`, and which is in front. Of one that stands alone, where
+    /// the arrangement has no room, all that are open.
+    pub(crate) fn row_of_pane(&self, key: &Key) -> Option<(Vec<Key>, usize)> {
+        let panes = &self.kids.panes;
+        let tree = panes.tree.as_ref()?;
+        let Some(one) = panes.alone() else {
+            let (group, front) = tree.group(key)?;
+            return Some((group.to_vec(), front));
+        };
+        let all = tree.panes();
+        let front = all.iter().position(|k| *k == one.key)?;
+        all.contains(key).then_some((all, front))
+    }
+
+    /// The user picks the tab of `key` in the list of its row. The keyboard stays where it is.
+    pub(crate) fn pick_pane(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.front_pane(key, window, cx);
+        self.save_panes();
+        self.load_kids(cx);
+        cx.notify();
+    }
+
+    /// The row above a group of panels, or above one that stands alone: the tabs, "+", and at the
+    /// right what is for the one in front.
     fn render_pane_row(
         &self,
         keys: &[Key],
         front: usize,
         group: Option<&TabGroupContext>,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (pal, app) = (palette(cx), cx.entity());
@@ -1258,10 +1282,7 @@ impl BunshnApp {
         for (ix, key) in keys.iter().enumerate() {
             let (mark, name) = self.pane_heading(key, cx);
             let its = tabs::Tab {
-                id: match key {
-                    Key::Thread(id) => id.0.clone().into(),
-                    Key::Agent(n) => format!("agent-{n}").into(),
-                },
+                id: key.name(),
                 name: name.clone(),
                 mark,
                 named: true,
@@ -1269,14 +1290,16 @@ impl BunshnApp {
                 dot: ix != front && self.pane_dot(key),
                 compact: false,
             };
+            let of = its.of(false);
             let (picks, closes, used) = (group.cloned(), key.clone(), key.clone());
             let mut tab = tabs::tab(
                 its,
-                move |app, window, cx| {
-                    app.kids.panes.last = Some(used.clone());
-                    if let Some(group) = &picks {
+                move |app, window, cx| match &picks {
+                    Some(group) => {
+                        app.kids.panes.last = Some(used.clone());
                         group.select_tab(ix, window, cx);
                     }
+                    None => app.pick_pane(&used, window, cx),
                 },
                 move |app, window, cx| app.close_pane(&closes, window, cx),
                 &pal,
@@ -1302,7 +1325,7 @@ impl BunshnApp {
                         group.drop_panel(drag.clone(), Some(ix), true, window, cx);
                     });
             }
-            all.push(tab);
+            all.push((of, tab));
         }
         let tree = self.kids.panes.tree.as_ref();
         let large = group.is_some_and(|g| g.is_zoomed());
@@ -1312,11 +1335,11 @@ impl BunshnApp {
             || tree.and_then(|t| t.panes().into_iter().next()).as_ref() == keys.first();
         let rows = self.menu_rows();
         let says = active(rows.needs, rows.working).filter(|_| first);
-        let menu = app.clone();
+        let (menu, here) = (app.clone(), keys.to_vec());
         let plus = tabs::plus("threads-menu", "Open a thread")
             .when_some(says, |b, says| b.label(says))
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |m, window, cx| {
-                Self::threads_menu(&menu, m, window, cx)
+                Self::threads_menu(&menu, &here, m, window, cx)
             });
         let used = keys.get(front);
         // With nothing beside it, it fills the room already.
@@ -1340,7 +1363,14 @@ impl BunshnApp {
                     menus::panel_menu(&app, &id, menu, cx)
                 })
         });
-        let strip = tabs::strip(all, front, window, cx);
+        let plus = div().flex_none().child(plus);
+        let strip = match used {
+            Some(key) => {
+                let others = self.more_tabs(TabOf::Pane(key.clone()), cx);
+                tab_row(all, plus, others).into_any_element()
+            }
+            None => plus.into_any_element(),
+        };
         tabs::row("pane-row", &pal)
             .when_some(group.filter(|g| g.is_droppable()).cloned(), |d, group| {
                 d.drag_over::<DragPanel>(move |s, _, _, _| s.bg(tabs::taking(&pal)))
@@ -1352,14 +1382,15 @@ impl BunshnApp {
                     })
             })
             .child(strip)
-            .child(div().flex_none().child(plus))
             .child(div().flex_1())
             .child(tabs::right().children(enlarge).children(more))
             .into_any_element()
     }
 
+    /// "+" of a row: the threads but for those of its tabs, which are `here`.
     fn threads_menu(
         app: &Entity<Self>,
+        here: &[Key],
         menu: gpui_kit::component::menu::PopupMenu,
         window: &mut Window,
         cx: &mut Context<gpui_kit::component::menu::PopupMenu>,
@@ -1373,8 +1404,15 @@ impl BunshnApp {
         if rows.shown.is_empty() {
             menu = menu.item(PopupMenuItem::label("Nothing working or recently finished"));
         }
+        // Of those above a thread, which are left out: it does not stand in under another.
+        let mut above: Vec<bool> = Vec::new();
         for (depth, t) in rows.shown {
-            menu = menu.item(its.menu_row(app, depth, t, now, cx));
+            above.truncate(depth);
+            let depth = above.iter().filter(|out| !**out).count();
+            above.push(here.contains(&Key::Thread(t.id.clone())));
+            if above.last() == Some(&false) {
+                menu = menu.item(its.menu_row(app, depth, t, now, cx));
+            }
         }
         if !rows.finished.is_empty() {
             let label = format!("Finished ({})", rows.finished.len());

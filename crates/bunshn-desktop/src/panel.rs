@@ -16,6 +16,8 @@ use crate::keymap::{Cmd, hint, with_hint};
 use crate::place::{Opens, Spot, Strip};
 use crate::settings::{PanelTab, TabLabels};
 use crate::sidebar::icon;
+use crate::tab_list::TabOf;
+use crate::tab_row::{TabRow, tab_row};
 use crate::tabs::{self, Tab};
 use crate::theme::{Palette, palette};
 use crate::{BunshnApp, View};
@@ -303,6 +305,7 @@ impl BunshnApp {
             }));
         let dot = news.then(|| dot(&pal).absolute().top(px(3.)).right(px(3.)));
         div()
+            .debug_selector(|| "panel-toggle".into())
             .relative()
             .child(button)
             .children(dot)
@@ -422,7 +425,8 @@ impl BunshnApp {
         self.settings.places.show_dock(false);
     }
 
-    /// "+": the tools, checked when open, and git. A closed one opens in the group of `beside`.
+    /// "+": git, and the tools but for those whose tabs stand beside it; checked when open
+    /// elsewhere. A closed one opens in the group of `beside`.
     pub(crate) fn render_tools_menu(
         &self,
         beside: Option<PanelTab>,
@@ -437,6 +441,11 @@ impl BunshnApp {
             .collect();
         // An open tool has the dot at its own place.
         let news = dots.iter().any(|t| places.place(*t).is_none());
+        let row = beside.and_then(|t| self.row_of(&TabOf::Tool(t)));
+        let here = move |t: PanelTab| {
+            let tab = TabOf::Tool(t);
+            row.as_ref().is_some_and(|(all, _)| all.contains(&tab))
+        };
         // With tools set to open in windows, they do so from here too.
         let beside = beside.filter(|t| places.opens() == Opens::Dock || !places.is_docked(*t));
         let anchor = match beside {
@@ -444,11 +453,11 @@ impl BunshnApp {
             None => Anchor::TopRight,
         };
         let button = tabs::plus("tools-menu", "Open a tool")
-            .disabled(off)
+            .disabled(off || git_off && PanelTab::ALL.into_iter().all(&here))
             .dropdown_menu_with_anchor(anchor, move |menu, window, cx| {
                 let git = app.clone();
                 let mut menu = menu.min_w(px(220.));
-                for t in PanelTab::ALL {
+                for t in PanelTab::ALL.into_iter().filter(|t| !here(*t)) {
                     let key = match t {
                         PanelTab::Diff => hint(Cmd::ToggleDiff, cx),
                         PanelTab::Terminal => hint(Cmd::ToggleTerminal, cx),
@@ -625,16 +634,15 @@ impl BunshnApp {
         tab.label()
     }
 
-    /// The tabs of `strip`, with `tab` in front.
+    /// The tabs of `strip`, with `tab` in front, and "+".
     pub(crate) fn render_tabs(
         &self,
         strip: Strip,
         shown: &[PanelTab],
         tab: PanelTab,
         compact: bool,
-        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> TabRow {
         let pal = palette(cx);
         let labels = self.settings.tab_labels;
         let mut tabs = Vec::new();
@@ -656,6 +664,7 @@ impl BunshnApp {
                 dot: self.has_dot(t),
                 compact,
             };
+            let of = its.of(compact && labels == TabLabels::Both);
             let row = tabs::tab(
                 its,
                 move |app, window, cx| app.pick_tab(t, window, cx),
@@ -664,13 +673,14 @@ impl BunshnApp {
                 cx,
             );
             // Only the main window takes a tab in.
-            tabs.push(match strip.is_main() {
+            let row = match strip.is_main() {
                 true => self.drag_tab(row, t, cx),
                 false => row,
-            });
+            };
+            tabs.push((of, row));
         }
-        let front = shown.iter().position(|t| *t == tab).unwrap_or(0);
-        tabs::strip(tabs, front, window, cx)
+        let plus = self.render_tools_menu(Some(tab), cx);
+        tab_row(tabs, plus, self.more_tabs(TabOf::Tool(tab), cx))
     }
 
     /// What `tab` shows, `width` px wide.
@@ -697,7 +707,7 @@ impl BunshnApp {
                 says("The sub-threads of this chat appear here.")
             }
             _ if tab == PanelTab::Preview => self.render_preview(cx),
-            _ if tab == PanelTab::Thread => self.render_threads_tab(window, cx),
+            _ if tab == PanelTab::Thread => self.render_threads_tab(cx),
             _ if tab == PanelTab::Handoff => self.render_takeover_tab(cx),
             _ if tab == PanelTab::Log => self.render_log_tab(cx),
             None if self.draft.is_some() => says("Tools appear once the first message is sent."),

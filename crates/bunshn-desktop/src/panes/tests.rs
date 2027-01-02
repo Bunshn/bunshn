@@ -15,7 +15,7 @@ use super::{Key, Node};
 use crate::BunshnApp;
 use crate::drawn::{main_window, project, working};
 use crate::net::{Cmd, NetEvent};
-use crate::place::Spot;
+use crate::place::{Spot, Strip};
 use crate::settings::PanelTab;
 use bunshn_client::layout::Edge;
 
@@ -817,19 +817,323 @@ fn a_tab_is_dragged_along_its_row_to_an_edge_and_back(cx: &mut TestAppContext) {
     assert_eq!(tree(&app, cx).groups().len(), 1);
 }
 
+/// The sub-threads' tabs that are drawn, in the order they stand, and that each is whole: between
+/// the row's start and what comes after the tabs, none over another.
+fn whole(cx: &mut VisualTestContext, all: std::ops::RangeInclusive<i64>) -> Vec<i64> {
+    let row = at(cx, "pane-row");
+    let mut drawn: Vec<(Bounds<Pixels>, i64)> = all
+        .filter_map(|n| {
+            let tab: &'static str = format!("tab-t{n}").leak();
+            Some((cx.debug_bounds(tab)?, n))
+        })
+        .collect();
+    drawn.sort_by(|a, b| a.0.left().partial_cmp(&b.0.left()).unwrap());
+    let mut from = row.left();
+    for (tab, n) in &drawn {
+        assert!(tab.left() >= from, "t{n} is over the one before it");
+        from = tab.right();
+    }
+    if let Some(more) = cx.debug_bounds("more-tabs") {
+        assert!(more.left() >= from - px(0.5), "right after the last tab");
+        assert!(more.left() - from < px(8.), "right after the last tab");
+        from = more.right();
+    }
+    let plus = at(cx, "threads-menu");
+    assert!(plus.left() >= from - px(0.5) && plus.left() - from < px(8.));
+    assert!(plus.right() <= row.right());
+    let middle = (plus.center().y - row.center().y).abs();
+    assert!(middle <= px(1.), "{middle}");
+    drawn.into_iter().map(|(_, n)| n).collect()
+}
+
 #[gpui_kit::test]
-fn of_more_tabs_than_fit_the_one_in_front_is_in_view(cx: &mut TestAppContext) {
-    let (app, _asked, cx) = rig(cx, 12, 500.);
-    let inside = |cx: &mut VisualTestContext, tab: &'static str| {
-        let (tab, plus) = (at(cx, tab), at(cx, "threads-menu"));
-        let row = at(cx, "pane-row");
-        tab.left() >= row.left() && tab.right() <= plus.left() && plus.right() <= row.right()
-    };
-    assert!(inside(cx, "tab-t2"));
-    for (n, tab) in [(13, "tab-t13"), (6, "tab-t6"), (2, "tab-t2")] {
-        app.update_in(cx, |app, window, cx| app.open_kid_panel(tid(n), window, cx));
+fn of_more_tabs_than_fit_none_is_cut_off_and_the_rest_are_behind_a_button(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 12, 1200.);
+    let mut most = 0;
+    for width in [360., 420., 510., 640., 777., 900., 1200.] {
+        app.update(cx, |app, cx| {
+            widen(app, width);
+            cx.notify();
+        });
         draw(cx);
-        assert!(inside(cx, tab), "{tab}");
+        let shown = whole(cx, 2..=13);
+        let first: Vec<i64> = (2..).take(shown.len()).collect();
+        assert_eq!(shown, first, "{width}");
+        assert!(shown.len() >= most && !shown.is_empty(), "{width}");
+        most = shown.len();
+        let more: &'static str = format!("{}-more", 12 - shown.len()).leak();
+        at(cx, more);
+    }
+    assert!(most > 3, "{most}");
+    // All fit.
+    app.update_in(cx, |app, window, cx| {
+        for n in 5..=13 {
+            app.close_pane(&key(n), window, cx);
+        }
+    });
+    draw(cx);
+    assert_eq!(whole(cx, 2..=13), [2, 3, 4]);
+    assert!(cx.debug_bounds("more-tabs").is_none());
+}
+
+#[gpui_kit::test]
+fn the_tab_in_front_is_shown_and_the_others_stay_where_they_are(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 12, 800.);
+    let all: Vec<i64> = (2..=13).collect();
+    let before = whole(cx, 2..=13);
+    app.update_in(cx, |app, window, cx| {
+        app.open_kid_panel(tid(12), window, cx)
+    });
+    draw(cx);
+    let now = whole(cx, 2..=13);
+    let (last, rest) = now.split_last().unwrap();
+    assert_eq!(*last, 12, "in the last place");
+    assert!(before.starts_with(rest));
+    assert_eq!(tree(&app, cx), tabs(&all, 10), "the order is the user's");
+    // A click on one that is shown moves none.
+    press(cx, "tab-t2", MouseButton::Left);
+    assert_eq!(tree(&app, cx), tabs(&all, 0));
+    assert_eq!(whole(cx, 2..=13), now);
+    // Another hidden one takes that place.
+    app.update_in(cx, |app, window, cx| app.open_kid_panel(tid(9), window, cx));
+    draw(cx);
+    let now = whole(cx, 2..=13);
+    assert_eq!(now.last(), Some(&9));
+    assert!(!now.contains(&12));
+}
+
+#[gpui_kit::test]
+fn the_button_has_the_dot_of_a_hidden_tab_that_waits(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 12, 800.);
+    let wait = |cx: &mut VisualTestContext, n: usize, status: ThreadStatus| {
+        app.update(cx, |app, cx| {
+            app.threads[n].status = status;
+            cx.notify();
+        });
+        draw(cx);
+    };
+    assert!(cx.debug_bounds("dot-more").is_none());
+    // "t3", which is shown, has its own.
+    wait(cx, 2, ThreadStatus::NeedsYou);
+    at(cx, "dot-t3");
+    assert!(cx.debug_bounds("dot-more").is_none());
+    wait(cx, 12, ThreadStatus::NeedsYou);
+    at(cx, "dot-more");
+    wait(cx, 12, ThreadStatus::Working);
+    assert!(cx.debug_bounds("dot-more").is_none());
+}
+
+#[gpui_kit::test]
+fn a_tab_picked_from_the_list_comes_to_the_front_and_the_user_types_on(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 12, 800.);
+    let all: Vec<i64> = (2..=13).collect();
+    app.update_in(cx, |app, window, cx| {
+        app.input.update(cx, |i, cx| i.focus(window, cx))
+    });
+    draw(cx);
+    let in_chat = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| {
+            app.input.focus_handle(cx).is_focused(window)
+        })
+    };
+    // All are in it, with the room that it has.
+    press(cx, "more-tabs", MouseButton::Left);
+    for row in ["pick-t2", "pick-t3", "pick-t7"] {
+        at(cx, row);
+    }
+    press(cx, "pick-t7", MouseButton::Left);
+    assert_eq!(tree(&app, cx), tabs(&all, 5));
+    assert!(in_chat(cx));
+    assert!(cx.debug_bounds("pick-t2").is_none(), "closed");
+    // With the keys; Esc changes nothing.
+    press(cx, "more-tabs", MouseButton::Left);
+    cx.simulate_keystrokes("down down enter");
+    draw(cx);
+    assert_eq!(tree(&app, cx), tabs(&all, 1));
+    assert!(in_chat(cx));
+    press(cx, "more-tabs", MouseButton::Left);
+    cx.simulate_keystrokes("down escape");
+    draw(cx);
+    assert_eq!(tree(&app, cx), tabs(&all, 1));
+    assert!(in_chat(cx) && cx.debug_bounds("pick-t2").is_none());
+    // A second press on the button closes it.
+    press(cx, "more-tabs", MouseButton::Left);
+    press(cx, "more-tabs", MouseButton::Left);
+    assert!(cx.debug_bounds("pick-t2").is_none() && in_chat(cx));
+    // The button is reached with Tab, and has the keyboard again afterwards.
+    let opens = |cx: &mut VisualTestContext| {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui_kit::KeyUpEvent {
+            keystroke: gpui_kit::Keystroke::parse("enter").unwrap(),
+        });
+        draw(cx);
+        let opens = cx.debug_bounds("pick-t2").is_some();
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(cx.debug_bounds("pick-t2").is_none());
+        opens
+    };
+    let found = (0..30).find(|k| {
+        app.update_in(cx, |app, window, cx| {
+            window.focus(app.boards.focus(PanelTab::Thread), cx)
+        });
+        draw(cx);
+        for _ in 0..=*k {
+            cx.simulate_keystrokes("tab");
+            draw(cx);
+        }
+        opens(cx)
+    });
+    assert!(found.is_some() && opens(cx));
+    // Who wrote in the panel that is covered now writes in the one that covers it.
+    app.update_in(cx, |app, window, cx| app.focus_pane(&key(3), window, cx));
+    draw(cx);
+    press(cx, "more-tabs", MouseButton::Left);
+    press(cx, "pick-t7", MouseButton::Left);
+    assert!(types_in(&app, cx, 7));
+}
+
+#[gpui_kit::test]
+fn the_list_stays_open_while_tabs_come_and_go(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 8, 600.);
+    press(cx, "more-tabs", MouseButton::Left);
+    hear(&app, cx, NetEvent::Event(Event::ThreadCreated(kid(10))));
+    app.update(cx, |app, cx| {
+        app.threads[2].status = ThreadStatus::NeedsYou;
+        cx.notify();
+    });
+    draw(cx);
+    at(cx, "pick-t10");
+    at(cx, "pick-dot-t3");
+    press(cx, "pick-t10", MouseButton::Left);
+    assert_eq!(tree(&app, cx), tabs(&[2, 3, 4, 5, 6, 7, 8, 9, 10], 8));
+    // In a group beside another, where the dock is made anew.
+    beside(&app, cx);
+    for n in 3..=9 {
+        drag_to_tab(&app, cx, key(n), key(2));
+    }
+    press(cx, "more-tabs", MouseButton::Left);
+    app.update_in(cx, |app, window, cx| app.close_pane(&key(6), window, cx));
+    draw(cx);
+    assert!(cx.debug_bounds("pick-t6").is_none());
+    press(cx, "pick-t4", MouseButton::Left);
+    app.update(cx, |app, cx| {
+        assert_eq!(app.panes_in_sight(cx), [key(4), key(10)])
+    });
+}
+
+#[gpui_kit::test]
+fn of_an_arrangement_without_room_the_others_are_in_the_row(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 3, 800.);
+    beside(&app, cx);
+    app.update_in(cx, |app, window, cx| {
+        let beside = Spot::Split(Edge::Left, PanelTab::Thread);
+        app.send_tool(PanelTab::Files, beside, window, cx);
+    });
+    cx.simulate_resize(size(px(1090.), px(980.)));
+    draw(cx);
+    app.update(cx, |app, cx| assert_eq!(app.panes_in_sight(cx).len(), 1));
+    press(cx, "more-tabs", MouseButton::Left);
+    press(cx, "pick-t4", MouseButton::Left);
+    app.update(cx, |app, cx| assert_eq!(app.panes_in_sight(cx), [key(4)]));
+    at(cx, "tab-t4");
+}
+
+/// The tools' row works the same.
+#[gpui_kit::test]
+fn of_more_tools_than_fit_the_rest_are_behind_a_button(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 2, 420.);
+    let tools = [
+        PanelTab::Diff,
+        PanelTab::Files,
+        PanelTab::Terminal,
+        PanelTab::Thread,
+        PanelTab::Scratch,
+    ];
+    app.update_in(cx, |app, window, cx| {
+        app.settings.places = crate::place::Places::docked(&tools);
+        app.settings.tab_labels = crate::settings::TabLabels::Text;
+        app.set_panel_tab(PanelTab::Diff, window, cx);
+        app.input.update(cx, |i, cx| i.focus(window, cx));
+    });
+    draw(cx);
+    let (bar, more) = (at(cx, "group-bar"), at(cx, "more-tabs"));
+    let plus = at(cx, "tools-menu");
+    let whole = |cx: &mut VisualTestContext| {
+        let tabs = tools.map(|t| cx.debug_bounds(format!("tab-{}", t.label()).leak()));
+        let shown: Vec<_> = tabs.into_iter().flatten().collect();
+        let fits = |t: &Bounds<Pixels>| t.left() >= bar.left() && t.right() <= plus.left();
+        assert!(shown.iter().all(fits) && !shown.is_empty());
+        shown.len()
+    };
+    assert!(whole(cx) < tools.len());
+    assert!(more.right() <= plus.left() + px(0.5));
+    assert!(cx.debug_bounds("tab-Scratchpad").is_none());
+    press(cx, "more-tabs", MouseButton::Left);
+    press(cx, "pick-Scratchpad", MouseButton::Left);
+    at(cx, "tab-Scratchpad");
+    whole(cx);
+    app.update_in(cx, |app, window, cx| {
+        assert!(app.settings.places.on_show(PanelTab::Scratch));
+        assert_eq!(app.settings.places.tabs(Strip::Dock), tools);
+        assert!(app.input.focus_handle(cx).is_focused(window));
+    });
+    // Neither a shell nor a file that an agent shows takes the keyboard from the chat.
+    for (tool, row) in [
+        (PanelTab::Terminal, "pick-Terminal"),
+        (PanelTab::Files, "pick-Files"),
+    ] {
+        app.update(cx, |app, cx| {
+            let file = bunshn_protocol::ShownPlace::File {
+                path: "a.rs".into(),
+                line: None,
+            };
+            app.offer_tab(PanelTab::Files, Some((tid(1), file)), cx);
+        });
+        draw(cx);
+        press(cx, "more-tabs", MouseButton::Left);
+        press(cx, row, MouseButton::Left);
+        app.update_in(cx, |app, window, cx| {
+            assert!(app.settings.places.on_show(tool));
+            assert!(app.input.focus_handle(cx).is_focused(window), "{row}");
+        });
+    }
+    // From the tool that is covered it goes to the shell.
+    app.update_in(cx, |app, window, cx| {
+        window.focus(app.boards.focus(PanelTab::Files), cx)
+    });
+    draw(cx);
+    press(cx, "more-tabs", MouseButton::Left);
+    press(cx, "pick-Terminal", MouseButton::Left);
+    app.update_in(cx, |app, window, _| {
+        assert!(app.term_focus.is_focused(window))
+    });
+}
+
+#[gpui_kit::test]
+fn the_narrowest_row_of_tools_keeps_clear_of_its_buttons(cx: &mut TestAppContext) {
+    let (app, _asked, cx) = rig(cx, 2, 360.);
+    use crate::settings::TabLabels;
+    for labels in [TabLabels::Both, TabLabels::Text, TabLabels::Icons] {
+        for front in [PanelTab::Diff, PanelTab::Scratch] {
+            app.update_in(cx, |app, window, cx| {
+                let tools = [PanelTab::Diff, PanelTab::Files, PanelTab::Terminal];
+                let all = [&tools[..], &[PanelTab::Thread, PanelTab::Scratch]].concat();
+                app.settings.places = crate::place::Places::docked(&all);
+                app.settings.tab_labels = labels;
+                app.set_panel_tab(front, window, cx);
+            });
+            draw(cx);
+            let bar = at(cx, "group-bar");
+            let (more, plus) = (at(cx, "more-tabs"), at(cx, "tools-menu"));
+            let (max, hide) = (at(cx, "max-panel"), at(cx, "panel-toggle"));
+            assert!(more.right() <= plus.left() + px(0.5));
+            assert!(plus.right() <= max.left() + px(0.5), "{labels:?}");
+            let free = px(crate::chrome::reserved_right());
+            assert!(hide.right() <= bar.right() - free, "{labels:?}");
+            at(cx, format!("tab-{}", front.label()).leak());
+            at(cx, format!("close-tab-{}", front.label()).leak());
+        }
     }
 }
 

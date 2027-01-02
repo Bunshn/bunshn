@@ -229,6 +229,7 @@ impl BunshnApp {
     fn tool_window_closed(&mut self, strip: Strip, window: &Window, cx: &mut Context<Self>) {
         let here = window.window_handle();
         self.close_viewer_in(here, cx);
+        self.close_tab_list_in(here);
         let closed = self.settings.places.close_window(strip);
         self.settings.side_open &= !closed.contains(&PanelTab::Side);
         if !closed.is_empty() {
@@ -359,8 +360,9 @@ impl BunshnApp {
         });
         let tabs = (!own).then(|| {
             let all = self.settings.places.tabs(strip);
-            let tabs = self.render_tabs(strip, &all, tab, width < PANEL_LABELS, window, cx);
-            tabs.flex_shrink_0().max_w(relative(0.8))
+            let tabs = self.render_tabs(strip, &all, tab, width < PANEL_LABELS, cx);
+            let room = div().flex().flex_none().h_full().max_w(relative(0.8));
+            room.child(tabs)
         });
         // No drag area holds what can be clicked.
         let (dotted, name) = match self.has_dot(tab) {
@@ -383,7 +385,6 @@ impl BunshnApp {
             .border_color(pal.border)
             .text_size(px(text::MD))
             .children(tabs)
-            .when(!own, |d| d.child(self.render_tools_menu(Some(tab), cx)))
             .children(dotted)
             .child(
                 chrome::drag_region(div())
@@ -439,7 +440,8 @@ impl BunshnApp {
             )
             .children(chrome::caption_buttons(&pal, window))
             .children(viewer)
-            .children(self.render_open_in(window));
+            .children(self.render_open_in(window))
+            .children(self.render_tab_list(window, cx));
         keymap::handlers(root, cx).into_any_element()
     }
 }

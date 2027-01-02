@@ -308,20 +308,14 @@ impl TabGroupRenderer for ToolSkin {
             .when(ring, |d| d.child(crate::sections::ring(&pal)))
     }
 
-    fn render_tab_bar(
-        &self,
-        group: &TabGroupContext,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    fn render_tab_bar(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> AnyElement {
         let (tools, front) = Self::tools(group, cx);
         let Some(front) = front else {
             return Empty.into_any_element();
         };
         let strip = self.strip;
-        self.app.update(cx, |app, cx| {
-            app.render_group_bar(strip, &tools, front, window, cx)
-        })
+        self.app
+            .update(cx, |app, cx| app.render_group_bar(strip, &tools, front, cx))
     }
 
     fn render_active_panel(
@@ -731,7 +725,6 @@ impl BunshnApp {
         strip: Strip,
         tools: &[PanelTab],
         front: PanelTab,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pal = palette(cx);
@@ -750,7 +743,8 @@ impl BunshnApp {
             .get(&front)
             .map_or(0., |p| p.read(cx).width);
         let compact = width < PANEL_LABELS;
-        let strip_of_tabs = self.render_tabs(strip, tools, front, compact, window, cx);
+        let tight = corner && !narrow && width > 0. && width < 440.;
+        let strip_of_tabs = self.render_tabs(strip, tools, front, compact, cx);
         let right = match corner {
             true => chrome::reserved_right() + 8.,
             false => 8.,
@@ -778,11 +772,11 @@ impl BunshnApp {
                 d.child(self.render_sidebar_toggle(cx))
             })
             .child(strip_of_tabs)
-            .child(self.render_tools_menu(Some(front), cx))
             .child(fill.flex_1().h_full())
             .child(
                 tabs::right()
-                    .when(Places::can_leave(front), |d| {
+                    // In the narrowest row the tabs need its room; they can be dragged out.
+                    .when(Places::can_leave(front) && !tight, |d| {
                         d.child(self.render_move_button(front, cx))
                     })
                     .when(corner && !narrow, |d| {

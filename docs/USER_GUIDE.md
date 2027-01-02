@@ -507,6 +507,10 @@ git answer.
 Open one from the "+" menu at the end of the tabs. The selected tab has a ×; middle-click closes
 any tab. The maximise button lets the tools take the chat's place.
 
+Where not all tabs fit, those that do are shown whole, always with the selected one, and **3 more**
+after them opens a list of all: click one, or use the arrows, Enter and Esc. The keyboard stays where
+you were typing. A dot on the button means that a tab you do not see has something for you.
+
 **Arrange them** by dragging a tab: into another group, to an edge of a group for a new one, below
 the chat, or out of the window for a window of its own. Ctrl+K has the same moves: type "move" and
 the tool's name. Each computer keeps its own arrangement, and a new one starts with the one used
@@ -588,16 +592,18 @@ Settling a thread deletes the automations that work in it; **Undo** brings both 
 - A sub-thread that the open chat starts opens its tab by itself, last and behind the one in front.
   It never switches tabs, opens hidden tools or takes the keyboard. Helpers and sub-threads of
   sub-threads open when you click them.
-- "+" after the last tab lists the sub-threads below the chat: those that need you first, then the
-  working ones, then the last 5 that finished and those with a panel. Settled and older ones are under
-  **Finished**. Beside it is how many need you or work. Pick a thread to open or show its panel, or
+- "+" after the last tab lists the sub-threads below the chat that have no tab beside it: those that
+  need you first, then the working ones, then the last 5 that finished. Settled and older ones are
+  under **Finished**. Beside "+" is how many need you or work. Pick a thread to open its panel, or
   start one with **New sub-thread**.
+- With more tabs than fit, the list behind **3 more** has them all, each with its full name, how long
+  it has worked or when it ended, and a pencil if it holds a message you have not sent.
 - **As tabs** and **Side by side**, in the same menu, arrange the open chat that way at once. The one
   you pick also holds for every chat that you have not arranged yourself, on this computer.
 - Drag a tab along its row to move it, to an edge to split, or to the middle of another panel to join
   it; drag the dividers to resize. Side by side, each panel has a button to enlarge it. No panel gets
   smaller than 360 by 280: where there is no room it becomes a tab, and in a narrower group only the
-  one you used last shows.
+  one you used last shows, with the others as tabs above it.
 - The message box is full in the panel you type in, and one line in the others.
 - A panel stays when its thread ends, until you close it. Closing does not stop the thread.
   Archiving or deleting the thread removes its panel.

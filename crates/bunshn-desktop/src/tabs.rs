@@ -12,10 +12,14 @@ use gpui_kit::*;
 use crate::BunshnApp;
 use crate::panel::{dot, tip};
 use crate::sidebar::icon;
+use crate::tab_row::Of;
 use crate::theme::{Palette, glyph, text};
 
 /// A row that is not at the top of the window, where it is as high as the chat's header.
 pub(crate) const ROW: f32 = 36.;
+/// The longest name on a tab, and the gaps in one.
+pub(crate) const NAME: f32 = 180.;
+pub(crate) const GAP: f32 = 6.;
 
 pub(crate) struct Tab {
     /// Its own among the tabs of a row.
@@ -30,6 +34,18 @@ pub(crate) struct Tab {
     /// Something in it wants a look.
     pub dot: bool,
     pub compact: bool,
+}
+
+impl Tab {
+    /// For `tab_row`. `front_named`: of this row only the one in front has its name.
+    pub(crate) fn of(&self, front_named: bool) -> Of {
+        Of {
+            id: self.id.clone(),
+            name: front_named.then(|| self.name.clone()),
+            on: self.on,
+            dot: self.dot,
+        }
+    }
 }
 
 /// Own tabs rather than gpui-kit's `TabBar`: its underline tabs pad their labels down to the line,
@@ -67,7 +83,7 @@ pub(crate) fn tab(
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(6.))
+        .gap(px(GAP))
         .h_full()
         .px(px(if tab.compact { 10. } else { 8. }))
         .border_b_2()
@@ -82,7 +98,7 @@ pub(crate) fn tab(
             true => d.child(
                 div()
                     .id(SharedString::from(format!("tab-name-{id}")))
-                    .max_w(px(180.))
+                    .max_w(px(NAME))
                     .min_w_0()
                     .truncate()
                     .child(name),
@@ -103,38 +119,6 @@ pub(crate) fn tab(
             }),
         )
         .on_click(cx.listener(move |app, _, window, cx| pick(app, window, cx)))
-}
-
-/// Where the tabs of a row are scrolled to, and for what: the front one, how many there are and
-/// the room for them.
-#[derive(Clone, Default)]
-struct Scrolled {
-    to: ScrollHandle,
-    was: Option<(usize, usize, Pixels)>,
-}
-
-/// The tabs of a row. More than fit scroll, with the one in front in view.
-pub(crate) fn strip(
-    tabs: Vec<Stateful<Div>>,
-    front: usize,
-    window: &mut Window,
-    cx: &mut App,
-) -> Stateful<Div> {
-    let state = window.use_keyed_state("tabs-scrolled", cx, |_, _| Scrolled::default());
-    let Scrolled { to, was } = state.read(cx).clone();
-    let now = Some((front, tabs.len(), to.bounds().size.width));
-    if was != now {
-        to.scroll_to_item(front);
-        state.update(cx, |s, _| s.was = now);
-    }
-    div()
-        .id("tabs")
-        .flex()
-        .h_full()
-        .min_w_0()
-        .overflow_x_scroll()
-        .track_scroll(&to)
-        .children(tabs)
 }
 
 /// The row: the tabs, "+", then what is for the one in front at the right.
@@ -224,6 +208,6 @@ impl Render for Ghost {
             .text_color(pal.foreground)
             .text_size(px(text::MD))
             .children((self.mark)(cx))
-            .child(div().max_w(px(180.)).truncate().child(self.name.clone()))
+            .child(div().max_w(px(NAME)).truncate().child(self.name.clone()))
     }
 }
